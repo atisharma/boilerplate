@@ -35,6 +35,20 @@ let test_stdin_file_is_not_truncated () =
   assert (Util.read_text input_path = Ok "payload");
   Sys.remove input_path
 
+let test_signal_status_matches_sys_command () =
+  let command = "kill -TERM $$" in
+  let expected = Sys.command command in
+  assert (expected = 255);
+  let actual =
+    match Process.run ["/bin/sh"; "-c"; command] with
+    | Ok status -> status
+    | Error error -> failwith error
+  in
+  if actual <> expected then
+    failwith
+      (Printf.sprintf "signal status %d does not match Sys.command status %d"
+         actual expected)
+
 let test_missing_executable () =
   (* A failed exec exits the child with status 127, as Sys.command does. *)
   match Process.run ["/nonexistent/ocaml-agent-no-such-program"] with
@@ -46,5 +60,6 @@ let () =
   test_empty_argv ();
   test_exit_status_and_redirects ();
   test_stdin_file_is_not_truncated ();
+  test_signal_status_matches_sys_command ();
   test_missing_executable ();
   print_endline "test_process: ok"

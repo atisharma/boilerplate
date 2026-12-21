@@ -59,7 +59,8 @@ let run ?stdin ?stdout ?stderr argv =
         let status =
           match status with
           | Unix.WEXITED code -> code
-          | Unix.WSIGNALED signal -> -signal
+          (* Sys.command uses 255 for signal termination on this runtime. *)
+          | Unix.WSIGNALED _ -> 255
           | Unix.WSTOPPED signal -> signal
         in
         Ok status
