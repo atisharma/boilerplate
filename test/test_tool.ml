@@ -74,7 +74,7 @@ let test_execute_validation () =
       expect_error (Unix.error_message Unix.ENOENT)
         (Tool.execute ~session_dir:(Filename.concat directory "nope") ~id:"demo"
            ~argv:["/bin/true"]);
-      expect_error "executable is not runnable"
+      expect_error "is not runnable"
         (let plain = Filename.concat directory "plain" in
          write plain "#!/bin/sh\nexec \"$@\"\n";
          Unix.chmod plain 0o644;

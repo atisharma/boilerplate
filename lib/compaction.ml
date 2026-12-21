@@ -5,15 +5,11 @@ type plan = {
   summary : string;
 }
 
-let field name json =
-  match json with
-  | `Assoc fields -> List.assoc_opt name fields
-  | _ -> None
 
 let message_info entry =
   if entry.Session.kind <> "message" then Ok None
   else
-    match field "message" (Session.json entry) with
+    match Util.field "message" (Session.json entry) with
     | None -> Error "message entry has no message object"
     | Some message ->
       let role =
@@ -36,7 +32,7 @@ let previous_summary entries =
   let rec find = function
     | [] -> None
     | entry :: _ when entry.Session.kind = "compaction" -> (
-      match field "summary" (Session.json entry) with
+      match Util.field "summary" (Session.json entry) with
       | Some (`String summary) -> Some summary
       | _ -> None)
     | _ :: rest -> find rest

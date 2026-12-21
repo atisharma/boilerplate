@@ -1,31 +1,27 @@
-let field name json =
-  match json with
-  | `Assoc fields -> List.assoc_opt name fields
-  | _ -> None
 
 let role message =
-  match field "role" message with
+  match Util.field "role" message with
   | Some (`String role) -> Some role
   | _ -> None
 
 let block_text block =
-  match field "type" block with
+  match Util.field "type" block with
   | Some (`String "text") -> (
-    match field "text" block with
+    match Util.field "text" block with
     | Some (`String text) -> Ok text
     | _ -> Error "text content block has no text")
   | Some (`String "thinking") -> (
-    match field "thinking" block with
+    match Util.field "thinking" block with
     | Some (`String text) -> Ok ("> Thinking\n> " ^ text)
     | _ -> Error "thinking content block has no thinking text")
   | Some (`String "toolCall") ->
     let name =
-      match field "name" block with
+      match Util.field "name" block with
       | Some (`String name) -> name
       | _ -> "unknown"
     in
     let arguments =
-      match field "arguments" block with
+      match Util.field "arguments" block with
       | Some arguments -> Yojson.Basic.to_string arguments
       | None -> "{}"
     in
@@ -49,6 +45,6 @@ let content_text json =
   | _ -> Error "message content must be a string or an array"
 
 let text message =
-  match field "content" message with
+  match Util.field "content" message with
   | Some content -> content_text content
   | None -> Error "message has no content"

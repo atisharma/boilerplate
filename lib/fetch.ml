@@ -1,16 +1,5 @@
 let ( let* ) = Result.bind
 
-let read_text path =
-  try
-    let channel = open_in_bin path in
-    Fun.protect
-      ~finally:(fun () -> close_in channel)
-      (fun () ->
-        let length = in_channel_length channel in
-        if length > 5_242_880 then Error "fetched content exceeds 5 MiB"
-        else Ok (really_input_string channel length))
-  with Sys_error message -> Error message | End_of_file -> Error "unexpected end of file"
-
 let remove path = try Sys.remove path with Sys_error _ -> ()
 
 let file_size path =
@@ -19,7 +8,7 @@ let file_size path =
 
 let status_error status path =
   let detail =
-    match read_text path with
+    match Util.read_text ~max_bytes:5_242_880 ~max_message:"fetched content exceeds 5 MiB" path with
     | Ok text -> String.trim text
     | Error _ -> ""
   in
@@ -49,49 +38,18 @@ let url_parts url =
           else Ok (host, port)
   with _ -> Error "fetch URL could not be parsed"
 
-let parse_octet value =
-  match int_of_string_opt value with
-  | Some octet when octet >= 0 && octet <= 255 -> Some octet
-  | _ -> None
-
-let ipv4_octets address =
-  match String.split_on_char '.' address with
-  | [a; b; c; d] -> (
-    match parse_octet a, parse_octet b, parse_octet c, parse_octet d with
-    | Some a, Some b, Some c, Some d -> Some [a; b; c; d]
-    | _ -> None)
-  | _ -> None
-
-let allowed_public_ipv4 address =
-  match ipv4_octets address with
-  | Some [0; _; _; _] | Some [10; _; _; _] | Some [127; _; _; _]
-  | Some [169; 254; _; _] | Some [192; 168; _; _]
-  | Some [224; _; _; _] | Some [240; _; _; _] -> false
-  | Some [100; second; _; _] when second >= 64 && second <= 127 -> false
-  | Some [172; second; _; _] when second >= 16 && second <= 31 -> false
-  | Some [192; 0; 2; _] | Some [198; 51; 100; _] | Some [203; 0; 113; _] -> false
-  | Some _ -> true
-  | None -> false
-
 let resolved_public_ipv4 host =
-  try
-    let infos = Unix.getaddrinfo host "0" [] in
-    let addresses =
-      List.filter_map
-        (fun info ->
-          match info.Unix.ai_addr with
-          | Unix.ADDR_INET (address, _) -> (
-            let text = Unix.string_of_inet_addr address in
-            match ipv4_octets text with Some _ -> Some text | None -> None)
-          | _ -> None)
-        infos
-    in
-    if addresses = [] then Error "fetch host has no IPv4 address"
-    else if List.exists (fun address -> not (allowed_public_ipv4 address)) addresses then
-      Error "fetch host resolves to a non-public address"
-    else Ok addresses
-  with Unix.Unix_error (error, _, _) ->
-    Error ("fetch host could not be resolved: " ^ Unix.error_message error)
+  let* addresses = Net.resolve_addresses ~kind:"fetch" host in
+  let addresses =
+    List.filter_map
+      (fun text ->
+        match Net.ipv4_octets text with Some _ -> Some text | None -> None)
+      addresses
+  in
+  if addresses = [] then Error "fetch host has no IPv4 address"
+  else if List.exists (fun address -> not (Net.is_public_ipv4 address)) addresses then
+    Error "fetch host resolves to a non-public address"
+  else Ok addresses
 
 type detailed_output = {
   output : Tool.output;
@@ -117,12 +75,16 @@ let execute_detailed ~url =
       | Some curl -> curl
       | None -> "/usr/bin/curl"
     in
-    let* curl = Tool.validate_executable curl in
-    let* pandoc = Tool.validate_executable "/usr/bin/pandoc" in
-    let* timeout = Tool.validate_executable "/usr/bin/timeout" in
-    let* html_path = Tool.temp_file "ocaml-agent-fetch" ".html" in
-    let* text_path = Tool.temp_file "ocaml-agent-fetch" ".txt" in
-    let* error_path = Tool.temp_file "ocaml-agent-fetch-error" ".txt" in
+    let* curl = Util.validate_executable ~label:curl curl in
+    let* pandoc =
+      Util.validate_executable ~label:"/usr/bin/pandoc" "/usr/bin/pandoc"
+    in
+    let* timeout =
+      Util.validate_executable ~label:"/usr/bin/timeout" "/usr/bin/timeout"
+    in
+    let* html_path = Util.temp_file "ocaml-agent-fetch" ".html" in
+    let* text_path = Util.temp_file "ocaml-agent-fetch" ".txt" in
+    let* error_path = Util.temp_file "ocaml-agent-fetch-error" ".txt" in
     Fun.protect
       ~finally:(fun () -> remove html_path; remove text_path; remove error_path)
       (fun () ->
@@ -138,8 +100,7 @@ let execute_detailed ~url =
            "--max-filesize"; "5242880"; "--output"; html_path]
           @ resolve_arguments @ [url]
         in
-        let curl_command = String.concat " " (List.map Filename.quote curl_arguments) in
-        let status = Sys.command (curl_command ^ " 2>" ^ Filename.quote error_path) in
+        let* status = Process.run ~stderr:error_path curl_arguments in
         if status <> 0 then Error (status_error status error_path)
         else
           let* html_size = file_size html_path in
@@ -149,11 +110,10 @@ let execute_detailed ~url =
               [timeout; "--kill-after=5"; "30"; pandoc; "--from=html"; "--to=plain";
                "--output"; text_path; html_path]
             in
-            let pandoc_command = String.concat " " (List.map Filename.quote pandoc_arguments) in
-            let status = Sys.command (pandoc_command ^ " 2>" ^ Filename.quote error_path) in
+            let* status = Process.run ~stderr:error_path pandoc_arguments in
             if status <> 0 then Error (status_error status error_path)
             else
-              let* content = read_text text_path in
+              let* content = Util.read_text ~max_bytes:5_242_880 ~max_message:"fetched content exceeds 5 MiB" text_path in
               let truncated = Web.truncate content 30000 in
               let output =
                 if String.length content > 30000 then truncated ^ "\n...[truncated]"

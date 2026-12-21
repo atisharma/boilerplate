@@ -74,6 +74,52 @@ let test_file_tools () =
       | Error _ -> ()
       | Ok _ -> failwith "file-tool traversal was accepted")
 
+let test_output_text () =
+  let output ~stdout ~stderr ~exit_code =
+    { Tool.stdout; stderr; exit_code }
+  in
+  assert (Tools.output_text (output ~stdout:"out" ~stderr:"" ~exit_code:0) = "out");
+  assert (Tools.output_text (output ~stdout:"" ~stderr:"err" ~exit_code:0) = "err");
+  assert (Tools.output_text (output ~stdout:"out" ~stderr:"err" ~exit_code:0)
+          = "out\nerr");
+  assert (Tools.output_text (output ~stdout:"" ~stderr:"" ~exit_code:7) = "[exit 7]");
+  assert (Tools.output_text (output ~stdout:"out" ~stderr:"" ~exit_code:3)
+          = "out\n[exit 3]")
+
+let test_path_and_array_validation () =
+  with_temp_dir (fun directory ->
+      let workspace = Filename.concat directory "demo.workspace" in
+      Unix.mkdir workspace 0o755;
+      let sandbox = Filename.concat directory "fake-sandbox" in
+      write sandbox "#!/bin/sh\nshift 2\nexec \"$@\"\n";
+      Unix.chmod sandbox 0o755;
+      Unix.putenv "OCAML_AGENT_SANDBOX" sandbox;
+      let expect_error fragment result =
+        match result with
+        | Error error -> assert (contains error fragment)
+        | Ok _ -> failwith ("expected Error containing: " ^ fragment)
+      in
+      let read_file path =
+        Tools.execute ~session_dir:directory ~id:"demo"
+          ~call:(call "read_file" (`Assoc ["path", `String path]))
+      in
+      expect_error "tool path must be a non-empty relative path" (read_file "");
+      expect_error "tool path must be a non-empty relative path" (read_file "/abs");
+      expect_error "tool path contains traversal" (read_file "a/../b");
+      expect_error "path must be a string"
+        (Tools.execute ~session_dir:directory ~id:"demo"
+           ~call:(call "read_file" (`Assoc ["path", `Int 1])));
+      (* Non-string elements and non-array JSON are rejected for urls. *)
+      expect_error "expected an array of strings"
+        (Tools.execute ~session_dir:directory ~id:"demo"
+           ~call:(call "fetch_content" (`Assoc ["urls", `String "[1,2]"])));
+      expect_error "expected an array of strings"
+        (Tools.execute ~session_dir:directory ~id:"demo"
+           ~call:(call "fetch_content" (`Assoc ["urls", `String "{}"])));
+      expect_error "Invalid token"
+        (Tools.execute ~session_dir:directory ~id:"demo"
+           ~call:(call "fetch_content" (`Assoc ["urls", `String "not json"]))))
+
 let test_web_search_schema () =
   let schema = Yojson.Basic.to_string Tools.web_search_schema in
   assert (contains schema "queries");
@@ -89,6 +135,8 @@ let test_web_search_schema () =
   assert (contains (Yojson.Basic.to_string Tools.web_search_schema) "recencyFilter")
 
 let () =
+  test_output_text ();
+  test_path_and_array_validation ();
   test_file_tools ();
   test_web_search_schema ();
   print_endline "test_tools: ok"

@@ -2,17 +2,6 @@ let ( let* ) = Result.bind
 
 let max_file_bytes = 16 * 1024 * 1024
 
-let read_text path =
-  try
-    let channel = open_in_bin path in
-    Fun.protect
-      ~finally:(fun () -> close_in channel)
-      (fun () ->
-        let length = in_channel_length channel in
-        if length > max_file_bytes then Error "file exceeds 16 MiB"
-        else Ok (really_input_string channel length))
-  with Sys_error message -> Error message
-
 let valid_name name =
   let length = String.length name in
   let rec check index =
@@ -74,7 +63,7 @@ let read_skill ~root ~name =
     let* root = canonical_directory root in
     let path = Filename.concat root (Filename.concat name "SKILL.md") in
     let* resolved = canonical_file path in
-    if has_prefix (root ^ "/") resolved then read_text resolved
+    if has_prefix (root ^ "/") resolved then Util.read_text ~max_bytes:max_file_bytes ~max_message:"file exceeds 16 MiB" resolved
     else Error "skill path escapes the skills root"
 
 let valid_relative_parts parts =
@@ -94,5 +83,6 @@ let read_memory ~root ~relative_path =
     let* root = canonical_directory root in
     let path = Filename.concat root relative_path in
     let* resolved = canonical_file path in
-    if resolved <> root && has_prefix (root ^ "/") resolved then read_text resolved
+    if resolved <> root && has_prefix (root ^ "/") resolved then
+      Util.read_text ~max_bytes:max_file_bytes ~max_message:"file exceeds 16 MiB" resolved
     else Error "memory path escapes the memory root"

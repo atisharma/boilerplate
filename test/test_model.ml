@@ -45,15 +45,27 @@ let config_path directory =
     "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"secret\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}";
   path
 
-let test_load_and_allowlist () =
+let test_load_requires_configured_model () =
   with_temp_dir (fun directory ->
       let path = config_path directory in
       let config = ok (Model.load ~path ~provider_model:"ninfer-jupiter/nemochonk-nano") in
       assert (config.Model.base_url = "http://127.0.0.1:9/v1");
       assert (config.Model.api_key = Some "secret");
-      match Model.load ~path ~provider_model:"mistral/mistral-large" with
-      | Error _ -> ()
-      | Ok _ -> failwith "cloud model was allowed")
+      (* Any provider/model present in the configuration loads; there is no
+         separate allowlist. Unconfigured ones are rejected by the config. *)
+      let expect_unconfigured = function
+        | Error error -> assert (contains error "model provider is not present in models.json")
+        | Ok _ -> failwith "unconfigured model was accepted"
+      in
+      expect_unconfigured (Model.load ~path ~provider_model:"mistral/mistral-large");
+      let cloud_path = Filename.concat directory "cloud.json" in
+      write cloud_path
+        "{\"providers\":{\"mistral\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"key\",\"models\":[{\"id\":\"mistral-large\"}]}}}";
+      let cloud =
+        ok (Model.load ~path:cloud_path ~provider_model:"mistral/mistral-large")
+      in
+      assert (cloud.Model.base_url = "http://127.0.0.1:9/v1");
+      assert (cloud.Model.model_id = "mistral-large"))
 
 let test_model_and_runner_use_local_curl_without_exposing_key () =
   with_temp_dir (fun directory ->
@@ -124,7 +136,9 @@ let test_model_and_runner_use_local_curl_without_exposing_key () =
       write response_path
         "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"printf tool-output\\\"}\"}}]}}]}";
       Unix.putenv "CURL_RESPONSE_FILE" response_path;
-      let detailed = ok (Model.complete_detailed config ~messages ~tools:[]) in
+      let detailed =
+        ok (Model.complete_detailed ~on_text_delta:(fun _ -> ()) config ~messages ~tools:[])
+      in
       assert (List.length detailed.Model.tool_calls = 1);
       let call = List.hd detailed.Model.tool_calls in
       assert (call.Model.name = "shell");
@@ -478,7 +492,9 @@ let test_complete_detailed_serializes_requests () =
         { Context.role; content; tool_call_id; tool_name; tool_calls; details = None }
       in
       let complete messages =
-        let result = Model.complete_detailed config ~messages ~tools:[] in
+        let result =
+          Model.complete_detailed ~on_text_delta:(fun _ -> ()) config ~messages ~tools:[]
+        in
         result, read request_log
       in
       let expect_request messages check =
@@ -596,7 +612,7 @@ let test_complete_detailed_parses_responses () =
       in
       let complete text =
         write response_file text;
-        Model.complete_detailed config ~messages ~tools:[]
+        Model.complete_detailed ~on_text_delta:(fun _ -> ()) config ~messages ~tools:[]
       in
       let expect_error text fragment =
         match complete text with
@@ -726,9 +742,88 @@ let test_load_default_ports () =
       assert (config.Model.host = "::1");
       assert (config.Model.port = 9))
 
+let test_complete_detailed_parses_streaming_responses () =
+  (* Streaming responses are SSE data: chunks. Text deltas accumulate and
+     report through on_text_delta; tool call fragments assemble by index. *)
+  with_temp_dir (fun directory ->
+      let config =
+        ok (Model.load ~path:(config_path directory)
+              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"$CURL_RESPONSE_FILE\" \"$out\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      let response_file = Filename.concat directory "response.sse" in
+      Unix.putenv "CURL_RESPONSE_FILE" response_file;
+      let messages =
+        [{ Context.role = "user"; content = `String "hello";
+           tool_call_id = None; tool_name = None; tool_calls = []; details = None }]
+      in
+      let complete body deltas =
+        write response_file body;
+        Model.complete_detailed ~on_text_delta:(fun delta -> deltas := delta :: !deltas)
+          config ~messages ~tools:[]
+      in
+      let stream_body =
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n\n"
+        ^ "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n"
+        ^ "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n"
+        ^ "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"true\\\"}\"}}]}}]}\n\n"
+        ^ "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+        ^ "data: [DONE]\n"
+      in
+      let deltas = ref [] in
+      let response = ok (complete stream_body deltas) in
+      assert (response.Model.text = "Hello");
+      assert (!deltas = ["lo"; "Hel"]);
+      assert (response.Model.tool_calls = [
+        { Model.id = "call-1"; name = "shell";
+          arguments = `Assoc ["command", `String "true"] } ]);
+      let expect_error body fragment =
+        match complete body (ref []) with
+        | Error error -> assert (contains error fragment)
+        | Ok _ -> failwith ("complete_detailed accepted bad streaming response: " ^ body)
+      in
+      expect_error "data: not json\n" "Invalid token";
+      expect_error "data: {\"choices\":[]}\n" "streaming chunk has no choices";
+      expect_error
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"shell\"}}]}}]}\n"
+        "streaming tool call fragment has no index";
+      expect_error
+        ("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}}]}\n\n"
+         ^ "data: [DONE]\n")
+        "streamed tool call id and name must be non-empty";
+      expect_error
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n"
+        "streaming response ended without [DONE]";
+      (* Fragments arriving out of index order assemble in index order. *)
+      let reordered =
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call-2\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}}]}\n\n"
+        ^ "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}}]}\n\n"
+        ^ "data: [DONE]\n"
+      in
+      let response = ok (complete reordered (ref [])) in
+      assert (List.map (fun call -> call.Model.id) response.Model.tool_calls
+              = ["call-1"; "call-2"]);
+      expect_error
+        ("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}}]}\n\n"
+         ^ "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call-1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}}]}\n\n"
+         ^ "data: [DONE]\n")
+        "duplicate tool call id call-1";
+      (* A comment line before the first data chunk still counts as a stream. *)
+      let commented =
+        ": PROCESSING\n"
+        ^ "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"
+        ^ "data: [DONE]\n"
+      in
+      let response = ok (complete commented (ref [])) in
+      assert (response.Model.text = "ok"))
+
 let () =
   Test_support.run_tests
-    [ test_load_and_allowlist;
+    [ test_load_requires_configured_model;
       test_model_base_url_override;
       test_model_and_runner_use_local_curl_without_exposing_key;
       test_base_url_validation;
@@ -739,6 +834,7 @@ let () =
       test_complete_detailed_timeouts_and_headers;
       test_complete_detailed_serializes_requests;
       test_complete_detailed_parses_responses;
+      test_complete_detailed_parses_streaming_responses;
       test_load_rejects_bad_provider_model;
       test_load_rejects_bad_config_shapes;
       test_validate_base_url_private_ranges;

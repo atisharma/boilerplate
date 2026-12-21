@@ -6,14 +6,6 @@ type output = {
 
 let ( let* ) = Result.bind
 
-let read_text path =
-  try
-    let channel = open_in_bin path in
-    Fun.protect
-      ~finally:(fun () -> close_in channel)
-      (fun () -> Ok (really_input_string channel (in_channel_length channel)))
-  with Sys_error message -> Error message | End_of_file -> Error "unexpected end of file"
-
 let remove path = try Sys.remove path with Sys_error _ -> ()
 
 let canonical_directory path =
@@ -33,35 +25,7 @@ let canonical_workspace session_dir id =
     Error "workspace escapes the session directory"
   else Ok (session_dir, workspace)
 
-let validate_executable path =
-  if Filename.is_relative path || not (Sys.file_exists path) then
-    Error (path ^ " must be an absolute existing executable")
-  else
-    let* resolved =
-      try Ok (Unix.realpath path) with Unix.Unix_error (error, _, _) ->
-        Error ("cannot resolve executable: " ^ Unix.error_message error)
-    in
-    if (Unix.lstat resolved).Unix.st_kind <> Unix.S_REG then
-      Error (path ^ " must resolve to a regular executable file")
-    else
-      try
-        Unix.access resolved [Unix.X_OK];
-        Ok path
-      with Unix.Unix_error (error, _, _) ->
-        Error ("executable is not runnable: " ^ Unix.error_message error)
-
-let validate_sandbox sandbox = validate_executable sandbox
-
-let temp_file prefix suffix =
-  try Ok (Filename.temp_file prefix suffix) with Sys_error message -> Error message
-
-let timeout_seconds () =
-  match Sys.getenv_opt "OCAML_AGENT_TOOL_TIMEOUT" with
-  | None -> Ok 30
-  | Some value -> (
-    match int_of_string_opt value with
-    | Some seconds when seconds > 0 -> Ok seconds
-    | _ -> Error "OCAML_AGENT_TOOL_TIMEOUT must be a positive integer")
+let validate_sandbox sandbox = Util.validate_executable ~label:sandbox sandbox
 
 let execute ~session_dir ~id ~argv =
   if argv = [] then Error "no command supplied"
@@ -72,10 +36,14 @@ let execute ~session_dir ~id ~argv =
       | Some sandbox -> validate_sandbox sandbox
       | None -> Error "OCAML_AGENT_SANDBOX is not set"
     in
-    let* timeout = timeout_seconds () in
-    let* timeout_command = validate_executable "/usr/bin/timeout" in
-    let* stdout_path = temp_file "ocaml-agent-stdout" ".txt" in
-    let* stderr_path = temp_file "ocaml-agent-stderr" ".txt" in
+    let* timeout =
+      Util.timeout_seconds ~env:"OCAML_AGENT_TOOL_TIMEOUT" ~default:30
+    in
+    let* timeout_command =
+      Util.validate_executable ~label:"/usr/bin/timeout" "/usr/bin/timeout"
+    in
+    let* stdout_path = Util.temp_file "ocaml-agent-stdout" ".txt" in
+    let* stderr_path = Util.temp_file "ocaml-agent-stderr" ".txt" in
     Fun.protect
       ~finally:(fun () -> remove stdout_path; remove stderr_path)
       (fun () ->
@@ -83,13 +51,11 @@ let execute ~session_dir ~id ~argv =
           [timeout_command; "--kill-after=5"; string_of_int timeout; sandbox; session_dir; workspace]
           @ argv
         in
-        let command = String.concat " " (List.map Filename.quote command_args) in
-        let status =
-          Sys.command
-            (command ^ " >" ^ Filename.quote stdout_path ^ " 2>" ^ Filename.quote stderr_path)
+        let* status =
+          Process.run ~stdout:stdout_path ~stderr:stderr_path command_args
         in
-        let* stdout = read_text stdout_path in
-        let* stderr = read_text stderr_path in
+        let* stdout = Util.read_text stdout_path in
+        let* stderr = Util.read_text stderr_path in
         (* technical-debt: 1 MiB post-capture limit; add streaming truncation for larger tools. *)
         if String.length stdout > 1_048_576 || String.length stderr > 1_048_576 then
           Error "tool output exceeds 1 MiB"

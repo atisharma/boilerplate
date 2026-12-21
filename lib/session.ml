@@ -19,31 +19,23 @@ type t = {
 
 let ( let* ) = Result.bind
 
-let field name json =
-  match json with
-  | `Assoc fields -> List.assoc_opt name fields
-  | _ -> None
 
-let string_field name json =
-  match field name json with
-  | Some (`String value) -> Some value
-  | _ -> None
 
 let int_field name json =
-  match field name json with
+  match Util.field name json with
   | Some (`Int value) -> Some value
   | _ -> None
 
 let optional_string_field name json =
-  match field name json with
+  match Util.field name json with
   | None | Some `Null -> Ok None
   | Some (`String value) -> Ok (Some value)
   | _ -> Error (Printf.sprintf "field %s must be a string or null" name)
 
 let parse_header (value : Jsonl.value) =
-  match string_field "type" value.json with
+  match Util.string_field "type" value.json with
   | Some "session" -> (
-    match string_field "id" value.json, int_field "version" value.json with
+    match Util.string_field "id" value.json, int_field "version" value.json with
     | Some id, Some version when List.mem version [1; 2; 3] -> (
       match optional_string_field "cwd" value.json with
       | Ok cwd -> Ok { raw = value; id; version; cwd }
@@ -53,7 +45,7 @@ let parse_header (value : Jsonl.value) =
   | _ -> Error "first JSONL record must be a session header"
 
 let parse_entry (value : Jsonl.value) =
-  match string_field "type" value.json with
+  match Util.string_field "type" value.json with
   | None -> Error (Printf.sprintf "JSONL line %d has no entry type" value.line)
   | Some kind -> (
     match optional_string_field "id" value.json with
@@ -113,9 +105,9 @@ let json (entry : entry) = entry.raw.json
 let rollback_target entry =
   if entry.kind <> "custom" then Ok None
   else
-    match field "customType" (json entry) with
+    match Util.field "customType" (json entry) with
     | Some (`String "ocaml-agent.rollback") -> (
-      match field "data" (json entry) with
+      match Util.field "data" (json entry) with
       | Some (`Assoc data) -> (
         match List.assoc_opt "targetId" data with
         | Some (`String target) -> Ok (Some target)
@@ -156,9 +148,9 @@ let active_path session =
 let message_role entry =
   if entry.kind <> "message" then None
   else
-    match field "message" (json entry) with
+    match Util.field "message" (json entry) with
     | Some message -> (
-      match field "role" message with
+      match Util.field "role" message with
       | Some (`String role) -> Some role
       | _ -> None)
     | None -> None
@@ -168,7 +160,7 @@ let is_system_message entry = message_role entry = Some "system"
 let compaction_first_kept entry =
   if entry.kind <> "compaction" then Ok None
   else
-    match field "firstKeptEntryId" (json entry) with
+    match Util.field "firstKeptEntryId" (json entry) with
     | Some (`String id) -> Ok (Some id)
     | _ -> Error "compaction entry has no firstKeptEntryId"
 
@@ -231,7 +223,7 @@ let apply_replacement (entry : entry) replacement =
       in
       let* updated =
         if entry.kind = "message" then (
-          match field "message" (json entry) with
+          match Util.field "message" (json entry) with
           | Some message ->
             Ok
               (replace_field "message"
@@ -248,13 +240,13 @@ let apply_replacement (entry : entry) replacement =
 let rec collect_edits seen acc = function
   | [] -> Ok acc
   | entry :: rest when entry.kind = "context_edit" -> (
-    match string_field "targetId" (json entry) with
+    match Util.string_field "targetId" (json entry) with
     | None -> Error "context_edit entry has no targetId"
     | Some target ->
       if not (List.mem target seen) then
         Error "context_edit target does not precede the edit"
       else (
-        match field "replacement" (json entry) with
+        match Util.field "replacement" (json entry) with
         | None -> Error "context_edit entry has no replacement"
         | Some replacement ->
           let seen = match entry.id with Some id -> id :: seen | None -> seen in

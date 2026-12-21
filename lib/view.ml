@@ -1,17 +1,9 @@
 let ( let* ) = Result.bind
 
-let field name json =
-  match json with
-  | `Assoc fields -> List.assoc_opt name fields
-  | _ -> None
 
-let string_field name json =
-  match field name json with
-  | Some (`String value) -> Some value
-  | _ -> None
 
 let message_text entry =
-  match field "message" (Session.json entry) with
+  match Util.field "message" (Session.json entry) with
   | None -> Error "message entry has no message object"
   | Some message -> (
     let role =
@@ -41,13 +33,13 @@ let render_entry entry =
     | Ok text -> Ok (prefix ^ text))
   | "compaction" ->
     let summary =
-      match string_field "summary" (Session.json entry) with
+      match Util.string_field "summary" (Session.json entry) with
       | Some summary -> summary
       | None -> "<no summary>"
     in
     Ok (prefix ^ Printf.sprintf "> Compaction: %s\n" summary)
   | "custom_message" -> (
-    match field "display" (Session.json entry) with
+    match Util.field "display" (Session.json entry) with
     | Some (`Bool false) -> Ok ""
     | _ -> Ok (prefix ^ "> [custom_message entry]\n"))
   | kind -> Ok (prefix ^ Printf.sprintf "> [%s entry]\n" kind)

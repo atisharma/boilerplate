@@ -189,12 +189,10 @@ let test_rpc_tool_prompt () =
         | None -> "/pi/venvs/omnivoice/bin/python"
       in
       Unix.putenv "OCAML_AGENT_PYTHON" python;
-      let reranker_model =
-        match Sys.getenv_opt "OCAML_AGENT_RERANKER_MODEL" with
-        | Some value -> value
-        | None -> "/srv/models/cross-encoder/ms-marco-MiniLM-L6-v2"
-      in
-      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" reranker_model;
+      let model_dir = Filename.concat directory "model" in
+      Unix.mkdir model_dir 0o755;
+      write (Filename.concat model_dir "model.safetensors") "";
+      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" model_dir;
       Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
       let _ = ok (Store.create ~session_dir:directory ~id:"rpc-tools" ~cwd:"/tmp/work") in
       let main_exe =
@@ -343,7 +341,13 @@ let assert_clean_exit = function
   | Unix.WSTOPPED signal ->
     failwith (Printf.sprintf "rpc server stopped by signal %d" signal)
 
-let run_rpc_commands_with_provider ~provider_model ~id ~directory ~config ~commands =
+let environment_without name =
+  let prefix = name ^ "=" in
+  Array.to_list (Unix.environment ())
+  |> List.filter (fun entry -> not (String.starts_with ~prefix entry))
+  |> Array.of_list
+
+let run_rpc_commands_with_provider_env ~env ~provider_model ~id ~directory ~config ~commands =
   let exe = main_exe () in
   let arguments =
     [| exe; "rpc"; "--session-dir"; directory; "--id"; id;
@@ -351,7 +355,7 @@ let run_rpc_commands_with_provider ~provider_model ~id ~directory ~config ~comma
        "--models-path"; config |]
   in
   let server_out, server_in, server_err =
-    Unix.open_process_args_full exe arguments (Unix.environment ())
+    Unix.open_process_args_full exe arguments env
   in
   List.iter
     (fun command -> output_string server_in command; output_char server_in '\n')
@@ -362,6 +366,14 @@ let run_rpc_commands_with_provider ~provider_model ~id ~directory ~config ~comma
   let errors = read_all server_err in
   let status = Unix.close_process_full (server_out, server_in, server_err) in
   output, errors, status
+
+let run_rpc_commands_with_provider ~provider_model ~id ~directory ~config ~commands =
+  run_rpc_commands_with_provider_env ~env:(Unix.environment ())
+    ~provider_model ~id ~directory ~config ~commands
+
+let run_rpc_commands_with_env ~env ~id ~directory ~config ~commands =
+  run_rpc_commands_with_provider_env ~env
+    ~provider_model:"ninfer-jupiter/nemochonk-nano" ~id ~directory ~config ~commands
 
 let run_rpc_commands ~id ~directory ~config ~commands =
   run_rpc_commands_with_provider ~provider_model:"ninfer-jupiter/nemochonk-nano"
@@ -428,6 +440,29 @@ let test_rpc_prompt_success_resets_streaming () =
       assert (contains output "\"aborted\":false");
       assert (contains output "\"command\":\"get_state\",\"success\":true");
       assert (contains output "\"isStreaming\":false"))
+
+let test_rpc_prompt_streams_message_updates () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let stream_reply =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n"
+        ^ "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n"
+        ^ "data: [DONE]\n"
+      in
+      let _ = write_fake_curl directory stream_reply 0 in
+      let _ = ok (Store.create ~session_dir:directory ~id:"stream-ok" ~cwd:"/tmp/work") in
+      let output, errors, status =
+        run_rpc_commands ~id:"stream-ok" ~directory ~config
+          ~commands:["{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"hello\"}"]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (occurrences output "\"type\":\"message_update\"" = 2);
+      assert (contains output "\"text\":\"Hel\"");
+      assert (contains output "\"text\":\"lo\"");
+      assert (index_of output "\"type\":\"message_update\""
+              < index_of output "\"type\":\"message_end\"");
+      assert (contains output "\"text\":\"Hello\""))
 
 let test_rpc_prompt_model_load_failure_resets_streaming () =
   (* Runner returns Error when the models file is unreadable; the prompt must
@@ -1100,7 +1135,8 @@ let test_run_tools_loop_exhaustion_exits_one () =
                "ninfer-jupiter/nemochonk-nano"; "go" |]
           in
           let server_out, server_in, server_err =
-            Unix.open_process_args_full (main_exe ()) arguments (Unix.environment ())
+            Unix.open_process_args_full (main_exe ()) arguments
+              (environment_without "OCAML_AGENT_MAX_TURNS")
           in
           close_out server_in;
           let output = read_all server_out in
@@ -1360,6 +1396,59 @@ let test_main_cli_session_commands () =
       expect_main_exit_zero ["--session-dir"; directory; "compact"; "cli-forked"; first_id; "summary"];
       expect_main_exit_zero ["--session-dir"; directory; "compact-auto"; "cli-fork"])
 
+let run_main_filtered ~exclude arguments =
+  let exe = main_exe () in
+  let env =
+    List.filter
+      (fun entry ->
+        not
+          (List.exists
+             (fun prefix -> String.starts_with ~prefix entry)
+             exclude))
+      (Array.to_list (Unix.environment ()))
+    |> Array.of_list
+  in
+  let server_out, server_in, server_err =
+    Unix.open_process_args_full exe (Array.of_list (exe :: arguments)) env
+  in
+  close_out server_in;
+  let output = read_all server_out in
+  let errors = read_all server_err in
+  let status = Unix.close_process_full (server_out, server_in, server_err) in
+  status, output, errors
+
+let test_main_cli_skills_memory_defaults () =
+  (* With no OCAML_AGENT_SKILLS or OCAML_AGENT_MEMORY set, skills and
+     memory resolve relative to the agent's working directory. *)
+  with_temp_dir (fun directory ->
+      let skills = Filename.concat directory "skills" in
+      Unix.mkdir skills 0o755;
+      let demo = Filename.concat skills "demo" in
+      Unix.mkdir demo 0o755;
+      let channel = open_out_bin (Filename.concat demo "SKILL.md") in
+      output_string channel "skill text";
+      close_out channel;
+      let memory = Filename.concat directory "memory" in
+      Unix.mkdir memory 0o755;
+      let channel = open_out_bin (Filename.concat memory "MEMORY.md") in
+      output_string channel "memory text";
+      close_out channel;
+      let expect_ok arguments fragment =
+        let status, output, errors =
+          run_main_filtered ~exclude:["OCAML_AGENT_SKILLS="; "OCAML_AGENT_MEMORY="]
+            arguments
+        in
+        assert (match status with Unix.WEXITED 0 -> true | _ -> false);
+        assert (errors = "");
+        assert (contains output fragment)
+      in
+      let previous_cwd = Sys.getcwd () in
+      Unix.chdir directory;
+      Fun.protect ~finally:(fun () -> Unix.chdir previous_cwd) (fun () ->
+          expect_ok ["skills-list"] "demo";
+          expect_ok ["skill"; "demo"] "skill text";
+          expect_ok ["memory"; "MEMORY.md"] "memory text"))
+
 let test_main_cli_skills_memory_import () =
   with_temp_dir (fun directory ->
       let skills = Filename.concat directory "skills" in
@@ -1375,7 +1464,7 @@ let test_main_cli_skills_memory_import () =
       output_string channel "memory text";
       close_out channel;
       Unix.putenv "OCAML_AGENT_SKILLS" skills;
-      Unix.putenv "OCAML_AGENT_PI_MEM" memory;
+      Unix.putenv "OCAML_AGENT_MEMORY" memory;
       expect_main_ok ["skills-list"] "demo";
       expect_main_ok ["skill"; "demo"] "skill text";
       let status, _output, _errors = run_main ["skill"; "missing"] in
@@ -1395,6 +1484,72 @@ let test_main_cli_skills_memory_import () =
       expect_main_ok
         ["--session-dir"; imported_dir; "import-pi"; source_path; "imported"]
         (Filename.concat imported_dir "imported.jsonl"))
+
+let test_rpc_max_turns_env () =
+  (* OCAML_AGENT_MAX_TURNS bounds the loop: with 3 turns, two tool
+     executions run, the third model call hits the guard, and the error
+     names the configured limit. *)
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let counter = Filename.concat directory "curl-count" in
+      let curl = write_sequence_curl directory [ shell_true_response "call-1" ] in
+      let fake_sandbox = Filename.concat directory "fake-sandbox" in
+      write fake_sandbox
+        "#!/bin/sh\nworkspace=$2\nshift 2\ncd \"$workspace\"\nexec \"$@\"\n";
+      Unix.chmod fake_sandbox 0o755;
+      with_env
+        [ ("CURL", Some curl); ("CURL_CALL_COUNT", Some counter);
+          ("OCAML_AGENT_SANDBOX", Some fake_sandbox);
+          ("OCAML_AGENT_MAX_TURNS", Some "3") ]
+        (fun () ->
+          let _ =
+            ok (Store.create ~session_dir:directory ~id:"max-turns" ~cwd:"/tmp/work")
+          in
+          let output, errors, status =
+            run_rpc_commands ~id:"max-turns" ~directory ~config
+              ~commands:
+                [ "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"go\"}";
+                  "{\"id\":\"2\",\"type\":\"get_state\"}" ]
+          in
+          assert_clean_exit status;
+          assert (errors = "");
+          assert (occurrences output "\"type\":\"tool_result\"" = 2);
+          assert (occurrences output "\"type\":\"agent_settled\"" = 1);
+          assert (contains output "\"aborted\":true");
+          assert (contains output "\"error\":\"tool loop exceeded 3 model turns\"");
+          assert (contains output "\"isStreaming\":false");
+          let channel = open_in_bin counter in
+          let calls =
+            Fun.protect ~finally:(fun () -> close_in channel) (fun () ->
+                int_of_string (String.trim (really_input_string channel (in_channel_length channel))))
+          in
+          assert (calls = 3)))
+
+let test_rpc_max_turns_invalid () =
+  (* An invalid OCAML_AGENT_MAX_TURNS settles the prompt aborted before any
+     model call runs. *)
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let counter = Filename.concat directory "curl-count" in
+      let curl = write_sequence_curl directory [ ok_reply ] in
+      with_env
+        [ ("CURL", Some curl); ("CURL_CALL_COUNT", Some counter);
+          ("OCAML_AGENT_MAX_TURNS", Some "abc") ]
+        (fun () ->
+          let _ =
+            ok (Store.create ~session_dir:directory ~id:"bad-turns" ~cwd:"/tmp/work")
+          in
+          let output, errors, status =
+            run_rpc_commands ~id:"bad-turns" ~directory ~config
+              ~commands:
+                [ "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"hello\"}" ]
+          in
+          assert_clean_exit status;
+          assert (errors = "");
+          assert (occurrences output "\"type\":\"agent_settled\"" = 1);
+          assert (contains output "\"aborted\":true");
+          assert (contains output "OCAML_AGENT_MAX_TURNS must be a positive integer");
+          assert (not (Sys.file_exists counter))))
 
 let test_rpc_prompt_tool_loop_exhaustion_resets_streaming () =
   (* A model that always requests a tool call must hit the 20-turn guard;
@@ -1424,7 +1579,9 @@ let test_rpc_prompt_tool_loop_exhaustion_resets_streaming () =
             ok (Store.create ~session_dir:directory ~id:"loop" ~cwd:"/tmp/work")
           in
           let output, errors, status =
-            run_rpc_commands ~id:"loop" ~directory ~config
+            run_rpc_commands_with_env
+              ~env:(environment_without "OCAML_AGENT_MAX_TURNS")
+              ~id:"loop" ~directory ~config
               ~commands:
                 [ "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"search\"}";
                   "{\"id\":\"2\",\"type\":\"get_state\"}" ]
@@ -1499,9 +1656,9 @@ let test_rpc_get_state_provider_model_fallback () =
           assert (contains output "\"provider\":\"unknown\",\"modelId\":\"unknown\""))
         [ "no-slash"; "/"; "provider/"; "/model" ])
 
-let test_rpc_client_allowlist_error () =
-  (* A model outside the allowlist aborts the prompt server-side; the client
-     must report that as Error rather than returning the transcript. *)
+let test_rpc_client_unconfigured_model_error () =
+  (* A model missing from the configuration aborts the prompt server-side;
+     the client must report that as Error rather than returning the transcript. *)
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
       let _ = write_fake_curl directory ok_reply 0 in
@@ -1512,8 +1669,9 @@ let test_rpc_client_allowlist_error () =
           ~provider_model:"ninfer-jupiter/unknown-model" ~models_path:config
           ~prompt:"hello"
       with
-      | Error error -> assert (contains error "allowlist")
-      | Ok _ -> failwith "client accepted a model outside the allowlist")
+      | Error error ->
+        assert (contains error "model is not present in the provider configuration")
+      | Ok _ -> failwith "client accepted an unconfigured model")
 
 let test_rpc_client_missing_models_error () =
   with_temp_dir (fun directory ->
@@ -1534,12 +1692,18 @@ let test_rpc_client_missing_models_error () =
    even where that test's reranker dependency is unavailable. *)
 
 
+let test_default_turn_limit_ignores_ambient_setting () =
+  Unix.putenv "OCAML_AGENT_MAX_TURNS" "3";
+  test_run_tools_loop_exhaustion_exits_one ();
+  test_rpc_prompt_tool_loop_exhaustion_resets_streaming ()
+
 let () =
   Test_support.run_tests
     [ test_read_all_bounds_output;
       test_tool_result_event;
       test_rpc_process;
       test_rpc_prompt_success_resets_streaming;
+      test_rpc_prompt_streams_message_updates;
       test_rpc_prompt_model_load_failure_resets_streaming;
       test_rpc_prompt_model_parse_failure_resets_streaming;
       test_rpc_command_errors_continue;
@@ -1566,13 +1730,17 @@ let () =
       test_rpc_prompt_model_exit_failure_resets_streaming;
       test_rpc_prompt_context_failure_resets_streaming;
       test_rpc_tool_loop_partial_session;
+      test_rpc_max_turns_env;
+      test_rpc_max_turns_invalid;
       test_rpc_prompt_tool_loop_exhaustion_resets_streaming;
+      test_default_turn_limit_ignores_ambient_setting;
       test_main_cli_argument_parsing;
       test_main_cli_session_commands;
+      test_main_cli_skills_memory_defaults;
       test_main_cli_skills_memory_import;
       test_rpc_get_messages_invalid_entry;
       test_rpc_get_state_provider_model_fallback;
-      test_rpc_client_allowlist_error;
+      test_rpc_client_unconfigured_model_error;
       test_rpc_client_missing_models_error;
       test_rpc_tool_prompt;
       test_rpc_provider_model_slashes ];

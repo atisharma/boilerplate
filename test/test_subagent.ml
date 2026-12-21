@@ -112,15 +112,12 @@ let test_subagent_timeout_kills_child () =
            ~tasks:[ "slow" ]))
 
 let test_subagent_signal_kill () =
-  (* The script kills the OCaml child via the ppid of its $PPID: Sys.command
-     inserts an sh -c layer between the child and the curl script, so the
-     grandparent is the forked child. If complete_detailed ever execs curl
-     directly, this fixture would kill the test runner instead. *)
+  (* The script kills its parent: complete_detailed execs curl directly
+     from the forked subagent child, so $PPID is the child itself. *)
   with_temp_dir (fun directory ->
       let config = write_config directory in
       let _ =
-        write_curl directory "kill-curl"
-          "#!/bin/sh\nkill -KILL $(ps -o ppid= -p $PPID | tr -d ' ')\n"
+        write_curl directory "kill-curl" "#!/bin/sh\nkill -KILL $PPID\n"
       in
       Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
       (* WSIGNALED decoding is runtime-specific (SIGKILL reports as -7 on
@@ -181,7 +178,7 @@ let test_subagent_child_create_failure () =
            ~tasks:[ "x" ]))
 
 let test_subagent_child_model_load_failure () =
-  (* A model outside the allowlist fails in the child before any curl runs;
+  (* An unconfigured model fails in the child before any curl runs;
      the parent reports the child's error detail. *)
   with_temp_dir (fun directory ->
       let config = write_config directory in
@@ -192,7 +189,8 @@ let test_subagent_child_model_load_failure () =
       in
       Unix.putenv "CURL_INVOKED" invoked;
       Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
-      expect_error "subagent exited with status 1: model is not in the configured local allowlist"
+      expect_error
+        "subagent exited with status 1: model provider is not present in models.json"
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
            ~provider_model:"mistral/mistral-large" ~models_path:config
            ~tasks:[ "x" ]);

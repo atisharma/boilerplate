@@ -1,14 +1,6 @@
 let ( let* ) = Result.bind
 
-let field name json =
-  match json with
-  | `Assoc fields -> List.assoc_opt name fields
-  | _ -> None
 
-let string_field name json =
-  match field name json with
-  | Some (`String value) -> Some value
-  | _ -> None
 
 let write_record record =
   try
@@ -72,23 +64,23 @@ let handle_get_state ~session_dir ~id ~provider_model ~prompt_active command =
        "model", `Assoc ["provider", `String provider; "modelId", `String model_id];
        "isStreaming", `Bool !prompt_active]
   in
-  response (string_field "id" command) "get_state" true (`Data data)
+  response (Util.string_field "id" command) "get_state" true (`Data data)
 
 let handle_get_messages ~session_dir ~id command =
   let* session = Store.read ~session_dir ~id in
   let* messages = Context.messages session in
   let data = `Assoc ["messages", `List (List.map message_json messages)] in
-  response (string_field "id" command) "get_messages" true (`Data data)
+  response (Util.string_field "id" command) "get_messages" true (`Data data)
 
 let handle_prompt ~session_dir ~id ~provider_model ~models_path ~prompt_active command =
   let* message =
-    match string_field "message" command with
+    match Util.string_field "message" command with
     | Some message -> Ok message
     | None -> Error "prompt command requires a message string"
   in
   let* _ = Store.read ~session_dir ~id in
   let* () =
-    response (string_field "id" command) "prompt" true
+    response (Util.string_field "id" command) "prompt" true
       (`Data (`Assoc ["disposition", `String "started"]))
   in
   let* () =
@@ -119,6 +111,16 @@ let handle_prompt ~session_dir ~id ~provider_model ~models_path ~prompt_active c
       try
         let result =
           Runner.run_tools_with_callback
+            ~on_text_delta:(fun delta ->
+              ignore
+                (event
+                   (`Assoc
+                     ["type", `String "message_update";
+                      "message",
+                      `Assoc
+                        ["role", `String "assistant";
+                         "content",
+                         `List [`Assoc ["type", `String "text"; "text", `String delta]]]])))
             ~on_tool_result:(fun (call_id, tool_name, details) ->
               ignore (event (tool_result_event call_id tool_name details)))
             ~session_dir ~id ~provider_model ~models_path ~prompt:message
@@ -145,13 +147,13 @@ let handle_prompt ~session_dir ~id ~provider_model ~models_path ~prompt_active c
       with exn -> settle true (Some (Printexc.to_string exn)))
 
 let handle_command ~session_dir ~id ~provider_model ~models_path ~prompt_active command =
-  match string_field "type" command with
+  match Util.string_field "type" command with
   | Some "get_state" ->
     handle_get_state ~session_dir ~id ~provider_model ~prompt_active command
   | Some "get_messages" -> handle_get_messages ~session_dir ~id command
   | Some "prompt" ->
     handle_prompt ~session_dir ~id ~provider_model ~models_path ~prompt_active command
-  | _ -> response (string_field "id" command) "unknown" false (`Error "unknown command")
+  | _ -> response (Util.string_field "id" command) "unknown" false (`Error "unknown command")
 
 let handle_command_safely ~session_dir ~id ~provider_model ~models_path ~prompt_active command =
   try
@@ -159,22 +161,22 @@ let handle_command_safely ~session_dir ~id ~provider_model ~models_path ~prompt_
     | Ok () -> Ok ()
     | Error error ->
       let command_name =
-        match string_field "type" command with
+        match Util.string_field "type" command with
         | Some name -> name
         | None -> "unknown"
       in
-      response (string_field "id" command) command_name false (`Error error)
+      response (Util.string_field "id" command) command_name false (`Error error)
   with exn ->
     let command_name =
-      match string_field "type" command with
+      match Util.string_field "type" command with
       | Some name -> name
       | None -> "unknown"
     in
-    response (string_field "id" command) command_name false
+    response (Util.string_field "id" command) command_name false
       (`Error (Printexc.to_string exn))
 
 let error_text record =
-  match string_field "error" record with
+  match Util.string_field "error" record with
   | Some error -> error
   | None -> "RPC command failed"
 
@@ -185,13 +187,13 @@ let check_response output =
       let* record =
         try Ok (Yojson.Basic.from_string line) with Yojson.Json_error message -> Error message
       in
-      match field "type" record with
+      match Util.field "type" record with
       | Some (`String "response") -> (
-        match field "success" record with
+        match Util.field "success" record with
         | Some (`Bool false) -> Error (error_text record)
         | _ -> loop rest)
       | Some (`String "agent_settled") -> (
-        match field "aborted" record with
+        match Util.field "aborted" record with
         | Some (`Bool true) -> Error (error_text record)
         | _ -> loop rest)
       | _ -> loop rest)

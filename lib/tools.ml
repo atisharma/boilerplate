@@ -1,7 +1,3 @@
-let field name json =
-  match json with
-  | `Assoc fields -> List.assoc_opt name fields
-  | _ -> None
 
 let ( let* ) = Result.bind
 
@@ -94,7 +90,7 @@ let schemas =
    subagent_schema]
 
 let required_string name arguments =
-  match field name arguments with
+  match Util.field name arguments with
   | Some (`String value) -> Ok value
   | _ -> Error (Printf.sprintf "%s must be a string" name)
 
@@ -126,13 +122,13 @@ let valid_relative_path path =
     check (String.split_on_char '/' path)
 
 let optional_int name arguments =
-  match field name arguments with
+  match Util.field name arguments with
   | None -> Ok None
   | Some (`Int value) when value >= 0 -> Ok (Some value)
   | _ -> Error (name ^ " must be a non-negative integer")
 
 let optional_string name arguments =
-  match field name arguments with
+  match Util.field name arguments with
   | None -> Ok None
   | Some (`String value) -> Ok (Some value)
   | _ -> Error (name ^ " must be a string")
@@ -355,7 +351,7 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
   | "search_files" -> (
     let* pattern = required_string "pattern" call.Model.arguments in
     let path =
-      match field "path" call.Model.arguments with
+      match Util.field "path" call.Model.arguments with
       | Some (`String path) -> path
       | _ -> "."
     in
@@ -364,19 +360,19 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
       ~argv:["/usr/bin/rg"; "--fixed-strings"; "--line-number"; "--"; pattern; path])
   | "web_search" -> (
     let* result_limit =
-      match field "numResults" call.Model.arguments with
+      match Util.field "numResults" call.Model.arguments with
       | None -> Ok None
       | Some (`Int value) when value > 0 && value <= 20 -> Ok (Some value)
       | Some _ -> Error "numResults must be an integer between 1 and 20"
     in
     let* include_content =
-      match field "includeContent" call.Model.arguments with
+      match Util.field "includeContent" call.Model.arguments with
       | None -> Ok false
       | Some (`Bool value) -> Ok value
       | Some _ -> Error "includeContent must be a boolean"
     in
     let* domain_filter =
-      match field "domainFilter" call.Model.arguments with
+      match Util.field "domainFilter" call.Model.arguments with
       | None -> Ok None
       | Some (`List values) ->
         let rec parse_domains = function
@@ -395,7 +391,7 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
       | Some _ -> Error "domainFilter must be an array of strings or a JSON array string"
     in
     let* recency_filter =
-      match field "recencyFilter" call.Model.arguments with
+      match Util.field "recencyFilter" call.Model.arguments with
       | None -> Ok None
       | Some (`String value) when Web.valid_recency_filter value -> Ok (Some value)
       | Some _ -> Error "recencyFilter must be day, week, month, or year"
@@ -432,7 +428,7 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
         else Ok providers
     in
     let* providers =
-      match field "provider" call.Model.arguments with
+      match Util.field "provider" call.Model.arguments with
       | None -> Ok None
       | Some (`String value) ->
         let provider = normalize_provider value in
@@ -472,10 +468,10 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
        | None | Some [_] -> true
        | Some _ -> false)
       &&
-      (match field "queries" call.Model.arguments with
+      (match Util.field "queries" call.Model.arguments with
        | Some _ -> false
        | None -> (
-         match field "query" call.Model.arguments with
+         match Util.field "query" call.Model.arguments with
          | Some (`String query) ->
            let trimmed = String.trim query in
            not (String.length trimmed > 0 && trimmed.[0] = '[')
@@ -581,7 +577,7 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
       else None
     in
     let* query_input =
-      match field "queries" call.Model.arguments with
+      match Util.field "queries" call.Model.arguments with
       | Some (`List values) ->
         let rec parse_queries = function
           | [] -> Ok []
@@ -607,7 +603,7 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
     if include_content then run_content_queries ~label_single queries
     else run_search_queries ~label_single queries)
   | "fetch_content" -> (
-    match field "urls" call.Model.arguments with
+    match Util.field "urls" call.Model.arguments with
     | Some (`List values) ->
       let rec parse_urls = function
         | [] -> Ok []
@@ -644,7 +640,7 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
         | Ok prompts -> Ok (prompt :: prompts))
       | _ -> Error "subagent tasks must be strings"
     in
-    match field "tasks" call.Model.arguments with
+    match Util.field "tasks" call.Model.arguments with
     | Some (`List tasks) -> (
       match parse_tasks tasks with
       | Error error -> Error error

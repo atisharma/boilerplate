@@ -106,10 +106,44 @@ let test_write_failure_is_best_effort () =
       Stats.record_attempt ~engine:"test" ~outcome:"answer" ~results:1 ~ms:5;
       assert (read parent = "x"))
 
+let test_records_append_and_preserve_attempt_order () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "stats.jsonl" in
+      Unix.putenv "SEARCH_STATS_PATH" path;
+      Stats.record_attempt ~engine:"first" ~outcome:"ok" ~results:1 ~ms:1;
+      Stats.record_attempt ~engine:"second" ~outcome:"fail" ~results:0 ~ms:2;
+      Stats.record_search ~mode:"chain" ~ok:false ~winner:None ~results:3
+        ~attempts:
+          [ { Stats.engine = "mwmbl"; outcome = "ok"; results = 2; ms = 10 };
+            { Stats.engine = "mojeek"; outcome = "fail"; results = 0; ms = 20 } ];
+      let lines =
+        read path |> String.split_on_char '\n' |> List.filter (fun line -> line <> "")
+      in
+      assert (List.length lines = 3);
+      let first = Yojson.Basic.from_string (List.nth lines 0) in
+      let second = Yojson.Basic.from_string (List.nth lines 1) in
+      let third = Yojson.Basic.from_string (List.nth lines 2) in
+      let engine_of record =
+        match record with
+        | `Assoc fields -> List.assoc "engine" fields
+        | _ -> failwith "record was not an object"
+      in
+      assert (engine_of first = `String "first");
+      assert (engine_of second = `String "second");
+      (match third with
+       | `Assoc fields -> (
+         match List.assoc_opt "attempts" fields with
+         | Some (`List [`Assoc mwmbl; `Assoc mojeek]) ->
+           assert (List.assoc "engine" mwmbl = `String "mwmbl");
+           assert (List.assoc "engine" mojeek = `String "mojeek")
+         | _ -> failwith "attempt order was not preserved")
+       | _ -> failwith "search record was not an object"))
+
 let () =
   test_creates_parent_directories ();
   test_attempt_record_has_timestamp ();
   test_record_search_creates_parent_directories ();
   test_record_search_fields ();
   test_write_failure_is_best_effort ();
+  test_records_append_and_preserve_attempt_order ();
   print_endline "test_search_stats: ok"

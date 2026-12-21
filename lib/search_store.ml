@@ -5,14 +5,6 @@ let directory () =
   | Some path when path <> "" -> Ok path
   | _ -> Ok "./search-cache"
 
-let read_text path =
-  try
-    let channel = open_in_bin path in
-    Fun.protect
-      ~finally:(fun () -> close_in channel)
-      (fun () -> Ok (really_input_string channel (in_channel_length channel)))
-  with Sys_error message -> Error message | End_of_file -> Error "unexpected end of file"
-
 let rec ensure_directory path =
   if path = "" || path = "." || path = "/" then Ok ()
   else
@@ -101,7 +93,7 @@ let prune_fetch_cache directory =
       |> List.filter (fun name -> Filename.check_suffix name ".json")
       |> List.map (fun name -> Filename.concat directory name)
       |> List.filter (fun path ->
-             match read_text path with
+             match Util.read_text path with
              | Error _ -> false
              | Ok text -> (
                match Yojson.Basic.from_string text with
@@ -138,7 +130,7 @@ let load kind id =
   else
     let* directory = directory () in
     let path = path_for directory id in
-    let* text = read_text path in
+    let* text = Util.read_text path in
     let* document =
       try Ok (Yojson.Basic.from_string text) with Yojson.Json_error message -> Error message
     in

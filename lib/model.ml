@@ -21,38 +21,7 @@ type response = {
 
 let ( let* ) = Result.bind
 
-let allowed_models =
-  ["ninfer-jupiter/nemochonk-nano"; "muse-jupiter/muse-glimmer-1.5-30b";
-   "llamacpp-eos/qwen4-35b-a3b"]
 
-let field name json =
-  match json with
-  | `Assoc fields -> List.assoc_opt name fields
-  | _ -> None
-
-let string_field name json =
-  match field name json with
-  | Some (`String value) -> Some value
-  | _ -> None
-
-let read_text path =
-  try
-    let channel = open_in_bin path in
-    Fun.protect
-      ~finally:(fun () -> close_in channel)
-      (fun () -> Ok (really_input_string channel (in_channel_length channel)))
-  with Sys_error message -> Error message
-
-let write_text path text =
-  try
-    let channel = open_out_bin path in
-    Fun.protect
-      ~finally:(fun () -> close_out channel)
-      (fun () ->
-        output_string channel text;
-        Unix.chmod path 0o600);
-    Ok ()
-  with Sys_error message -> Error message
 
 let parse_document text =
   try Ok (Yojson.Basic.from_string text)
@@ -66,7 +35,7 @@ let split_provider_model value =
 let find_model_config models model_id =
   match models with
   | `List entries ->
-    List.find_opt (fun entry -> string_field "id" entry = Some model_id) entries
+    List.find_opt (fun entry -> Util.string_field "id" entry = Some model_id) entries
   | _ -> None
 
 let starts_with prefix value =
@@ -109,45 +78,6 @@ let authority_parts authority =
         | None -> Error "model baseUrl has an invalid port")
       | None -> Ok (authority, None)
 
-let parse_octet value =
-  match int_of_string_opt value with
-  | Some octet when octet >= 0 && octet <= 255 -> Some octet
-  | _ -> None
-
-let ipv4_octets address =
-  match String.split_on_char '.' address with
-  | [a; b; c; d] -> (
-    match parse_octet a, parse_octet b, parse_octet c, parse_octet d with
-    | Some a, Some b, Some c, Some d -> Some [a; b; c; d]
-    | _ -> None)
-  | _ -> None
-
-let allowed_ip address =
-  if address = "::1" then true
-  else
-    match ipv4_octets address with
-    | Some [127; _; _; _] -> true
-    | Some [10; _; _; _] -> true
-    | Some [172; second; _; _] when second >= 16 && second <= 31 -> true
-    | Some [192; 168; _; _] -> true
-    | _ -> false
-
-let resolved_addresses host =
-  try
-    let infos = Unix.getaddrinfo host "0" [] in
-    let addresses =
-      List.filter_map
-        (fun info ->
-          match info.Unix.ai_addr with
-          | Unix.ADDR_INET (address, _) -> Some (Unix.string_of_inet_addr address)
-          | _ -> None)
-        infos
-    in
-    if addresses = [] then Error "model host did not resolve to an IP address"
-    else Ok addresses
-  with Unix.Unix_error (error, _, _) ->
-    Error ("model host could not be resolved: " ^ Unix.error_message error)
-
 let resolve_base_url url =
   let scheme_length =
     if starts_with "http://" url then 7
@@ -170,8 +100,8 @@ let resolve_base_url url =
       | Some port -> port
       | None -> if scheme_length = 7 then 80 else 443
     in
-    let* addresses = resolved_addresses host in
-    if List.for_all allowed_ip addresses then Ok (host, port, addresses)
+    let* addresses = Net.resolve_addresses ~kind:"model" host in
+    if List.for_all Net.is_loopback_or_private addresses then Ok (host, port, addresses)
     else Error "model baseUrl must resolve only to loopback or private-network addresses"
 
 let validate_base_url url =
@@ -179,43 +109,40 @@ let validate_base_url url =
   Ok ()
 
 let required_string name json =
-  match string_field name json with
+  match Util.string_field name json with
   | Some value -> Ok value
   | None -> Error (Printf.sprintf "missing string field %s" name)
 
 let load ~path ~provider_model =
   let* provider, model_id = split_provider_model provider_model in
-  if not (List.mem provider_model allowed_models) then
-    Error "model is not in the configured local allowlist"
-  else
-    let* text = read_text path in
-    let* document = parse_document text in
-    let* providers =
-      match field "providers" document with
+  let* text = Util.read_text path in
+  let* document = parse_document text in
+  let* providers =
+      match Util.field "providers" document with
       | Some (`Assoc providers) -> Ok providers
       | _ -> Error "models.json has no providers object"
-    in
-    let* provider_config =
+  in
+  let* provider_config =
       match List.assoc_opt provider providers with
       | Some config -> Ok config
       | None -> Error "model provider is not present in models.json"
-    in
-    let* model =
-      match field "models" provider_config with
+  in
+  let* model =
+      match Util.field "models" provider_config with
       | Some models -> (
         match find_model_config models model_id with
         | Some model -> Ok model
         | None -> Error "model is not present in the provider configuration")
       | _ -> Error "model provider has no models array"
-    in
-    let* base_url =
-      match string_field "baseUrl" model with
+  in
+  let* base_url =
+      match Util.string_field "baseUrl" model with
       | Some url -> Ok url
       | None -> required_string "baseUrl" provider_config
-    in
-    let* host, port, addresses = resolve_base_url base_url in
-    let api_key = string_field "apiKey" provider_config in
-    Ok { provider; model_id; base_url; host; port; addresses; api_key }
+  in
+  let* host, port, addresses = resolve_base_url base_url in
+  let api_key = Util.string_field "apiKey" provider_config in
+  Ok { provider; model_id; base_url; host; port; addresses; api_key }
 
 let rec map_result f = function
   | [] -> Ok []
@@ -228,7 +155,7 @@ let rec map_result f = function
       | Ok mapped_rest -> Ok (mapped :: mapped_rest)))
 
 let is_tool_call_block block =
-  match field "type" block with
+  match Util.field "type" block with
   | Some (`String "toolCall") -> true
   | _ -> false
 
@@ -238,7 +165,7 @@ let api_tool_call block =
   if id = "" || name = "" then Error "tool call id and name must be non-empty"
   else
     let* arguments =
-      match field "arguments" block with
+      match Util.field "arguments" block with
       | Some (`String text) -> parse_document text
       | Some arguments -> Ok arguments
       | None -> Error "tool call block has no arguments"
@@ -303,7 +230,7 @@ let api_message (message : Context.message) =
 let request_json config messages tools =
   let* messages = map_result api_message messages in
   let fields =
-    ["model", `String config.model_id; "messages", `List messages; "stream", `Bool false]
+    ["model", `String config.model_id; "messages", `List messages; "stream", `Bool true]
   in
   let fields = if tools = [] then fields else fields @ ["tools", `List tools] in
   Ok (`Assoc fields)
@@ -311,13 +238,13 @@ let request_json config messages tools =
 let parse_tool_call value =
   let* id = required_string "id" value in
   let* function_ =
-    match field "function" value with
+    match Util.field "function" value with
     | Some function_ -> Ok function_
     | None -> Error "tool call has no function object"
   in
   let* name = required_string "name" function_ in
   let* arguments =
-    match field "arguments" function_ with
+    match Util.field "arguments" function_ with
     | Some (`String text) -> parse_document text
     | Some arguments -> Ok arguments
     | None -> Error "tool call has no arguments"
@@ -338,17 +265,17 @@ let validate_tool_calls calls =
 
 let parse_response response =
   let* document = parse_document response in
-  match field "choices" document with
+  match Util.field "choices" document with
   | Some (`List (choice :: _)) -> (
-    match field "message" choice with
+    match Util.field "message" choice with
     | Some message -> (
       let* text =
-        match field "content" message with
+        match Util.field "content" message with
         | None | Some `Null -> Ok ""
         | Some _ -> Content.text message
       in
       let* tool_calls =
-        match field "tool_calls" message with
+        match Util.field "tool_calls" message with
         | None | Some `Null -> Ok []
         | Some (`List calls) -> map_result parse_tool_call calls
         | _ -> Error "model response tool_calls must be an array"
@@ -357,6 +284,138 @@ let parse_response response =
       Ok { text; tool_calls })
     | None -> Error "model response choice has no message")
   | _ -> Error "model response has no choices"
+
+type tool_call_fragment = {
+  index : int;
+  id : string;
+  name : string;
+  arguments : string;
+}
+
+let merge_tool_call_fragment fragments fragment =
+  if List.exists (fun existing -> existing.index = fragment.index) fragments then
+    List.map
+      (fun existing ->
+        if existing.index <> fragment.index then existing
+        else
+          { existing with
+            id =
+              if existing.id <> "" then existing.id else fragment.id;
+            name =
+              if existing.name <> "" then existing.name else fragment.name;
+            arguments = existing.arguments ^ fragment.arguments })
+      fragments
+  else fragments @ [fragment]
+
+let is_stream_body body =
+  let rec loop = function
+    | [] -> false
+    | line :: rest ->
+      let line = String.trim line in
+      if line = "" || line.[0] = ':' then loop rest
+      else String.starts_with ~prefix:"data:" line
+  in
+  loop (String.split_on_char '\n' body)
+
+let parse_stream_response ~on_text_delta body =
+  let text = Buffer.create 256 in
+  let fragments_ref = ref [] in
+  let done_seen = ref false in
+  let rec process_lines = function
+    | [] -> Ok ()
+    | line :: rest ->
+      let line =
+        if String.length line > 0 && line.[String.length line - 1] = '\r' then
+          String.sub line 0 (String.length line - 1)
+        else line
+      in
+      if line = "" || line.[0] = ':' then process_lines rest
+      else if String.starts_with ~prefix:"data:" line then (
+        let payload = String.trim (String.sub line 5 (String.length line - 5)) in
+        if payload = "[DONE]" then (done_seen := true; Ok ())
+        else
+          let* document = parse_document payload in
+          match Util.field "choices" document with
+          | Some (`List (choice :: _)) -> (
+            match Util.field "delta" choice with
+            | Some delta -> (
+              let* () =
+                match Util.field "content" delta with
+                | None | Some `Null -> Ok ()
+                | Some (`String chunk) ->
+                  Buffer.add_string text chunk;
+                  if chunk <> "" then on_text_delta chunk;
+                  Ok ()
+                | Some _ -> Error "streaming chunk delta content must be a string"
+              in
+              let* () =
+                match Util.field "tool_calls" delta with
+                | None | Some `Null -> Ok ()
+                | Some (`List calls) ->
+                  List.fold_left
+                    (fun acc call ->
+                      match Util.field "index" call with
+                      | Some (`Int index) ->
+                        let function_ = Util.field "function" call in
+                        let id = match Util.string_field "id" call with Some id -> id | None -> "" in
+                        let name =
+                          match function_ with
+                          | Some function_ ->
+                            (match Util.string_field "name" function_ with
+                             | Some name -> name
+                             | None -> "")
+                          | None -> ""
+                        in
+                        let arguments =
+                          match function_ with
+                          | Some function_ ->
+                            (match Util.field "arguments" function_ with
+                             | Some (`String arguments) -> arguments
+                             | _ -> "")
+                          | None -> ""
+                        in
+                        (match acc with
+                         | Ok fragments ->
+                           Ok (merge_tool_call_fragment fragments { index; id; name; arguments })
+                         | Error _ as acc -> acc)
+                      | _ -> Error "streaming tool call fragment has no index")
+                    (Ok !fragments_ref) calls
+                  |> (fun result ->
+                        match result with
+                        | Ok fragments -> fragments_ref := fragments; Ok ()
+                        | Error _ as error -> error)
+                | Some _ -> Error "streaming chunk delta tool_calls must be an array"
+              in
+              process_lines rest)
+            | None -> Error "streaming chunk choice has no delta")
+          | _ -> Error "streaming chunk has no choices")
+      else process_lines rest
+  in
+  let* () = process_lines (String.split_on_char '\n' body) in
+  let* () =
+    if !done_seen then Ok () else Error "streaming response ended without [DONE]"
+  in
+  let fragments =
+    List.sort (fun a b -> compare a.index b.index) !fragments_ref
+  in
+  let* calls =
+    List.fold_left
+      (fun acc fragment ->
+        match acc with
+        | Error _ as acc -> acc
+        | Ok calls ->
+          if fragment.id = "" || fragment.name = "" then
+            Error "streamed tool call id and name must be non-empty"
+          else
+            let* arguments = parse_document fragment.arguments in
+            Ok
+              ({ id = fragment.id; name = fragment.name; arguments }
+               :: calls))
+      (Ok []) fragments
+    |> Result.map List.rev
+  in
+  let* () = validate_tool_calls calls in
+  Ok { text = Buffer.contents text; tool_calls = calls }
 
 let remove path = try Sys.remove path with Sys_error _ -> ()
 
@@ -388,35 +447,25 @@ let resolve_api_key = function
       ~finally:(fun () -> remove output_path; remove error_path)
       (fun () ->
         let* words = credential_words (String.sub raw 1 (String.length raw - 1)) in
-        let command =
-          String.concat " "
-            (List.map Filename.quote (["timeout"; "--kill-after=5"; "30"] @ words))
-        in
-        let status =
-          Sys.command
-            (command ^ " > " ^ Filename.quote output_path ^ " 2>" ^ Filename.quote error_path)
+        let* status =
+          Process.run ~stdout:output_path ~stderr:error_path
+            (["timeout"; "--kill-after=5"; "30"] @ words)
         in
         if status <> 0 then
-          let* error = read_text error_path in
+          let* error = Util.read_text error_path in
           Error
             (Printf.sprintf "credential command failed with status %d: %s" status
                (String.trim error))
         else
-          let* key = read_text output_path in
+          let* key = Util.read_text output_path in
           let key = String.trim key in
           if key = "" then Error "credential command returned an empty key"
           else Ok (Some key))
   | Some raw -> Ok (Some raw)
 
-let timeout_from_env name default =
-  match Sys.getenv_opt name with
-  | None -> Ok default
-  | Some value -> (
-    match int_of_string_opt value with
-    | Some seconds when seconds > 0 -> Ok seconds
-    | _ -> Error (name ^ " must be a positive integer"))
 
-let complete_detailed config ~messages ~tools =
+
+let complete_detailed ~on_text_delta config ~messages ~tools =
   let request_path = Filename.temp_file "ocaml-agent-request" ".json" in
   let headers_path = Filename.temp_file "ocaml-agent-headers" ".txt" in
   let response_path = Filename.temp_file "ocaml-agent-response" ".json" in
@@ -426,7 +475,7 @@ let complete_detailed config ~messages ~tools =
     ~finally:(fun () -> List.iter remove paths)
     (fun () ->
       let* request = request_json config messages tools in
-      let* () = write_text request_path (Yojson.Basic.to_string request) in
+      let* () = Util.write_text ~chmod:0o600 request_path (Yojson.Basic.to_string request) in
       let* api_key = resolve_api_key config.api_key in
       let escape value =
         let buffer = Buffer.create (String.length value) in
@@ -448,15 +497,19 @@ let complete_detailed config ~messages ~tools =
         | None -> ""
       in
       let* () =
-        write_text headers_path (header "Content-Type" "application/json" ^ authorization)
+        Util.write_text ~chmod:0o600 headers_path (header "Content-Type" "application/json" ^ authorization)
       in
       let curl =
         match Sys.getenv_opt "CURL" with
         | Some curl -> curl
         | None -> "curl"
       in
-      let* connect_timeout = timeout_from_env "OCAML_AGENT_MODEL_CONNECT_TIMEOUT" 10 in
-      let* total_timeout = timeout_from_env "OCAML_AGENT_MODEL_TIMEOUT" 300 in
+      let* connect_timeout =
+        Util.timeout_seconds ~env:"OCAML_AGENT_MODEL_CONNECT_TIMEOUT" ~default:10
+      in
+      let* total_timeout =
+        Util.timeout_seconds ~env:"OCAML_AGENT_MODEL_TIMEOUT" ~default:300
+      in
       let resolve_args =
         List.flatten
           (List.map
@@ -468,29 +521,31 @@ let complete_detailed config ~messages ~tools =
                let address =
                  if String.contains address ':' then "[" ^ address ^ "]" else address
                in
-               ["--resolve"; Filename.quote (Printf.sprintf "%s:%d:%s" host config.port address)])
+               ["--resolve"; Printf.sprintf "%s:%d:%s" host config.port address])
              config.addresses)
       in
-      let command =
-        String.concat " "
-          ([Filename.quote curl; "--silent"; "--show-error"; "--fail"; "--request"; "POST";
-            "--connect-timeout"; string_of_int connect_timeout;
-            "--max-time"; string_of_int total_timeout;
-            "--config"; Filename.quote headers_path;
-            "--data-binary"; Filename.quote ("@" ^ request_path);
-            "--output"; Filename.quote response_path]
-           @ resolve_args
-           @ [Filename.quote (config.base_url ^ "/chat/completions")])
-        ^ " 2>" ^ Filename.quote error_path
+      let arguments =
+        [curl; "--silent"; "--show-error"; "--fail"; "--request"; "POST";
+         "--connect-timeout"; string_of_int connect_timeout;
+         "--max-time"; string_of_int total_timeout;
+         "--config"; headers_path;
+         "--data-binary"; "@" ^ request_path;
+         "--output"; response_path]
+        @ resolve_args
+        @ [config.base_url ^ "/chat/completions"]
       in
-      let status = Sys.command command in
+      let* status = Process.run ~stderr:error_path arguments in
       if status <> 0 then
-        let* error = read_text error_path in
+        let* error = Util.read_text error_path in
         Error (Printf.sprintf "model request failed with status %d: %s" status error)
       else
-        let* response = read_text response_path in
-        parse_response response)
+        let* response = Util.read_text response_path in
+        if is_stream_body response then
+          parse_stream_response ~on_text_delta response
+        else parse_response response)
 
 let complete config ~messages =
-  let* response = complete_detailed config ~messages ~tools:[] in
+  let* response =
+    complete_detailed ~on_text_delta:(fun _ -> ()) config ~messages ~tools:[]
+  in
   Ok response.text

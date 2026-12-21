@@ -83,6 +83,10 @@ let test_web_search () =
       Unix.chmod reranker 0o755;
       Unix.putenv "OCAML_AGENT_RERANK" reranker;
       Unix.putenv "OCAML_AGENT_PYTHON" "/pi/venvs/omnivoice/bin/python";
+      let model_dir = Filename.concat directory "model" in
+      Unix.mkdir model_dir 0o755;
+      write (Filename.concat model_dir "model.safetensors") "";
+      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" model_dir;
       Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
       let response = Filename.concat directory "response.json" in
       write response
@@ -854,7 +858,10 @@ let test_long_output () =
       Unix.chmod reranker 0o755;
       Unix.putenv "OCAML_AGENT_RERANK" reranker;
       Unix.putenv "OCAML_AGENT_PYTHON" "/pi/venvs/omnivoice/bin/python";
-      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" "/srv/models/cross-encoder/ms-marco-MiniLM-L6-v2";
+      let model_dir = Filename.concat directory "model" in
+      Unix.mkdir model_dir 0o755;
+      write (Filename.concat model_dir "model.safetensors") "";
+      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" model_dir;
       Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
       Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search";
       Unix.putenv "MOJEEK_API_KEY" "";
@@ -862,6 +869,7 @@ let test_long_output () =
       Unix.putenv "OCAML_AGENT_DDG_PYTHON" "";
       Unix.putenv "OCAML_AGENT_DDG_SCRIPT" "";
       Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
       let long_results =
         List.init 12 (fun index ->
             Printf.sprintf
@@ -998,9 +1006,64 @@ let test_domain_filter () =
    | Ok _ -> failwith "invalid direct recency filter was accepted");
   Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9"
 
+let test_truncate () =
+  assert (Web.truncate "abc" 10 = "abc");
+  assert (Web.truncate "abc" 3 = "abc");
+  assert (Web.truncate "abc" 0 = "");
+  assert (Web.truncate "abcdef" 3 = "abc");
+  (* A limit landing on a UTF-8 continuation byte backs up to the boundary. *)
+  let text = "\xc3\xa9x" in
+  assert (Web.truncate text 1 = "");
+  assert (Web.truncate text 2 = "\xc3\xa9");
+  assert (Web.truncate text 3 = "\xc3\xa9x")
+
+(* The child process preserves absence in the parent; this runtime has no
+   Unix.unsetenv. Restoring present values also covers assertion failures. *)
+let with_url_env f =
+  Test_support.run_isolated (fun () ->
+    let previous =
+      List.map (fun name -> name, Sys.getenv_opt name)
+        ["OCAML_AGENT_SEARCH_URL"; "SEARXNG_URL"]
+    in
+    let restore () =
+      List.iter
+        (fun (name, value) ->
+          match value with
+          | Some value -> Unix.putenv name value
+          | None -> ())
+        previous
+    in
+    Fun.protect ~finally:restore f)
+
+let test_endpoint_error_paths () =
+  let previous_search = Sys.getenv_opt "OCAML_AGENT_SEARCH_URL" in
+  let previous_searxng = Sys.getenv_opt "SEARXNG_URL" in
+  with_url_env (fun () ->
+    let expect_error fragment =
+    match Web.endpoint () with
+    | Error error -> assert (contains error fragment)
+    | Ok _ -> failwith ("endpoint accepted value expected to fail with: " ^ fragment)
+  in
+  Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search?x=1";
+  expect_error "must not contain a query or fragment";
+  Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search#frag";
+  expect_error "must not contain a query or fragment";
+  Unix.putenv "OCAML_AGENT_SEARCH_URL" "ftp://127.0.0.1:9/search";
+  expect_error "search endpoint must use http or https";
+  Unix.putenv "OCAML_AGENT_SEARCH_URL" "   ";
+  Unix.putenv "SEARXNG_URL" "   ";
+    expect_error "must be set");
+  assert (Sys.getenv_opt "OCAML_AGENT_SEARCH_URL" = previous_search);
+  assert (Sys.getenv_opt "SEARXNG_URL" = previous_searxng)
+
+(* Hermetic helper tests run first so they are exercised even where the
+   network/reranker-dependent tests cannot run. *)
 let () =
-  test_web_search ();
-  test_long_output ();
-  test_endpoint_join ();
-  test_domain_filter ();
+  Test_support.run_tests
+    [ test_truncate;
+      test_endpoint_error_paths;
+      test_web_search;
+      test_long_output;
+      test_endpoint_join;
+      test_domain_filter ];
   print_endline "test_web: ok"

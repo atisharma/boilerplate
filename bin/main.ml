@@ -75,21 +75,17 @@ let page_markdown markdown =
       in
       if pager_words = [] then Error "PAGER is empty"
       else
-        let command =
-          String.concat " " (List.map Filename.quote (pager_words @ [path]))
-        in
-        let status = Sys.command command in
+        let* status = Ocaml_agent.Process.run (pager_words @ [path]) in
         if status = 0 then Ok ()
         else Error (Printf.sprintf "pager exited with status %d" status))
 
 let search_sessions session_dir pattern =
-  let command =
-    Printf.sprintf "rg --fixed-strings --glob %s -- %s %s"
-      (Filename.quote "*.jsonl") (Filename.quote pattern) (Filename.quote session_dir)
-  in
-  match Sys.command command with
-  | 0 | 1 -> Ok ()
-  | status -> Error (Printf.sprintf "rg exited with status %d" status)
+  match
+    Ocaml_agent.Process.run ["rg"; "--fixed-strings"; "--glob"; "*.jsonl"; "--"; pattern; session_dir]
+  with
+  | Ok (0 | 1) -> Ok ()
+  | Ok status -> Error (Printf.sprintf "rg exited with status %d" status)
+  | Error error -> Error error
 
 let list_sessions session_dir =
   try
@@ -227,7 +223,7 @@ let execute session_dir = function
     let root =
       match Sys.getenv_opt "OCAML_AGENT_SKILLS" with
       | Some root -> root
-      | None -> "/pi/skills"
+      | None -> "./skills"
     in
     let* names = Inputs.list_skills ~root in
     List.iter print_endline names;
@@ -236,16 +232,16 @@ let execute session_dir = function
     let root =
       match Sys.getenv_opt "OCAML_AGENT_SKILLS" with
       | Some root -> root
-      | None -> "/pi/skills"
+      | None -> "./skills"
     in
     let* text = Inputs.read_skill ~root ~name in
     print_string text;
     Ok ()
   | ["memory"; relative_path] ->
     let root =
-      match Sys.getenv_opt "OCAML_AGENT_PI_MEM" with
+      match Sys.getenv_opt "OCAML_AGENT_MEMORY" with
       | Some root -> root
-      | None -> "/pi/nereus/memory"
+      | None -> "./memory"
     in
     let* text = Inputs.read_memory ~root ~relative_path in
     print_string text;

@@ -4,27 +4,11 @@ let max_response_bytes = 1_048_576
 let max_output_bytes = 8_000
 let max_results = 5
 
-let field name json =
-  match json with
-  | `Assoc fields -> List.assoc_opt name fields
-  | _ -> None
 
-let string_field name json =
-  match field name json with
-  | Some (`String value) -> Some value
-  | _ -> None
-
-let read_text path =
-  try
-    let channel = open_in_bin path in
-    Fun.protect
-      ~finally:(fun () -> close_in channel)
-      (fun () -> Ok (really_input_string channel (in_channel_length channel)))
-  with Sys_error message -> Error message | End_of_file -> Error "unexpected end of file"
 
 let status_error status path =
   let detail =
-    match read_text path with
+    match Util.read_text path with
     | Ok text -> String.trim text
     | Error _ -> ""
   in
@@ -32,19 +16,6 @@ let status_error status path =
   else Printf.sprintf "command failed with status %d: %s" status detail
 
 let remove path = try Sys.remove path with Sys_error _ -> ()
-
-let write_text path text =
-  try
-    let channel = open_out_bin path in
-    Fun.protect
-      ~finally:(fun () -> close_out channel)
-      (fun () -> output_string channel text);
-    Unix.chmod path 0o600;
-    Ok ()
-  with Sys_error message -> Error message
-
-let temp_file prefix suffix =
-  try Ok (Filename.temp_file prefix suffix) with Sys_error message -> Error message
 
 let file_size path =
   try Ok (Unix.stat path).Unix.st_size with Unix.Unix_error (error, _, _) ->
@@ -178,24 +149,10 @@ let validate_curl () =
     | Some curl -> curl
     | None -> "/usr/bin/curl"
   in
-  if Filename.is_relative curl || not (Sys.file_exists curl) then
-    Error "CURL must name an absolute existing executable"
-  else
-    let* resolved =
-      try Ok (Unix.realpath curl) with Unix.Unix_error (error, _, _) ->
-        Error ("cannot resolve CURL: " ^ Unix.error_message error)
-    in
-    if (Unix.lstat resolved).Unix.st_kind <> Unix.S_REG then
-      Error "CURL must resolve to a regular executable file"
-    else
-      try
-        Unix.access resolved [Unix.X_OK];
-        Ok curl
-      with Unix.Unix_error (error, _, _) ->
-        Error ("CURL is not executable: " ^ Unix.error_message error)
+  Util.validate_executable ~label:"CURL" curl
 
 let score_field result =
-  match field "score" result with
+  match Util.field "score" result with
   | Some (`Float score) -> score
   | Some (`Int score) -> float_of_int score
   | Some (`String score) -> (match float_of_string_opt score with Some score -> score | None -> 0.0)
@@ -205,22 +162,22 @@ let parse_result position result =
   match result with
   | `Assoc _ -> (
     let* title =
-      match string_field "title" result with
+      match Util.string_field "title" result with
       | Some title -> Ok title
       | None -> Error "search result has no title"
     in
     let* url =
-      match string_field "url" result with
+      match Util.string_field "url" result with
       | Some url -> Ok url
       | None -> Error "search result has no URL"
     in
     if not (valid_http_scheme url) then Error "search result URL must use http or https"
     else
       let content =
-        match field "content" result with
+        match Util.field "content" result with
         | Some (`String content) -> content
         | _ -> (
-          match string_field "snippet" result with
+          match Util.string_field "snippet" result with
           | Some snippet -> snippet
           | None -> "")
       in
@@ -440,7 +397,7 @@ let format_response ~query ~result_limit ~domain_filter response =
     let* document =
       try Ok (Yojson.Basic.from_string response) with Yojson.Json_error message -> Error message
     in
-    match field "results" document with
+    match Util.field "results" document with
     | Some (`List results) ->
       let* parsed, notes = parse_results 0 [] [] results in
       let parsed =
@@ -477,8 +434,8 @@ let execute_url_with_config_and_query ~config_path ~url ~query ~request_query ~n
   else if String.length query > 2000 then Error "search query exceeds 2000 characters"
   else
     let* curl = validate_curl () in
-    let* response_path = temp_file "ocaml-agent-search" ".json" in
-    let* error_path = temp_file "ocaml-agent-search-error" ".txt" in
+    let* response_path = Util.temp_file "ocaml-agent-search" ".json" in
+    let* error_path = Util.temp_file "ocaml-agent-search-error" ".txt" in
     Fun.protect
       ~finally:(fun () -> remove response_path; remove error_path)
       (fun () ->
@@ -500,14 +457,13 @@ let execute_url_with_config_and_query ~config_path ~url ~query ~request_query ~n
            "--output"; response_path]
           @ recency_arguments @ url_arguments
         in
-        let command = String.concat " " (List.map Filename.quote arguments) in
-        let status = Sys.command (command ^ " 2>" ^ Filename.quote error_path) in
+        let* status = Process.run ~stderr:error_path arguments in
         if status <> 0 then Error (status_error status error_path)
         else
           let* response_size = file_size response_path in
           if response_size > max_response_bytes then Error "search response exceeds 1 MiB"
           else
-            let* response = read_text response_path in
+            let* response = Util.read_text response_path in
             let* normalized = normalize response in
             let* search = format_response ~query ~result_limit ~domain_filter normalized in
             finish_search ~query search)
@@ -624,23 +580,23 @@ let normalize_mojeek response =
   let* document =
     try Ok (Yojson.Basic.from_string response) with Yojson.Json_error message -> Error message
   in
-  match field "response" document with
+  match Util.field "response" document with
   | Some (`Assoc response_fields) -> (
     match List.assoc_opt "results" response_fields with
     | Some (`List hits) ->
       let normalized =
         List.filter_map
           (fun hit ->
-            match string_field "url" hit with
+            match Util.string_field "url" hit with
             | None -> None
             | Some url ->
               let title =
-                match string_field "title" hit with
+                match Util.string_field "title" hit with
                 | Some title -> title
                 | None -> url
               in
               let content =
-                match string_field "desc" hit with
+                match Util.string_field "desc" hit with
                 | Some description -> description
                 | None -> ""
               in
@@ -656,7 +612,7 @@ let execute_mojeek ~result_limit ~domain_filter ~query =
   | None | Some "" -> Ok None
   | Some api_key ->
     let started = Unix.gettimeofday () in
-    let* config_path = temp_file "ocaml-agent-mojeek-config" ".conf" in
+    let* config_path = Util.temp_file "ocaml-agent-mojeek-config" ".conf" in
     Fun.protect
       ~finally:(fun () -> remove config_path)
       (fun () ->
@@ -672,7 +628,7 @@ let execute_mojeek ~result_limit ~domain_filter ~query =
           Buffer.contents buffer
         in
         let url = "https://www.mojeek.com/search?fmt=json&api_key=" ^ api_key in
-        let* () = write_text config_path ("url = \"" ^ escape url ^ "\"\n") in
+        let* () = Util.write_text ~chmod:0o600 config_path ("url = \"" ^ escape url ^ "\"\n") in
         let output =
           execute_url_with_config ~config_path:(Some config_path) ~url:"" ~query
             ~normalize:normalize_mojeek ~result_limit ~domain_filter ~recency_filter:None
@@ -696,10 +652,10 @@ let required_env name =
 
 let normalize_ddg html =
   let* python = required_env "OCAML_AGENT_DDG_PYTHON" in
-  let* python = Rerank.validate_executable python in
+  let* python = Util.validate_executable ~label:python python in
   let* script = required_env "OCAML_AGENT_DDG_SCRIPT" in
-  let* script = Rerank.validate_executable script in
-  let* timeout_command = Rerank.validate_executable "/usr/bin/timeout" in
+  let* script = Util.validate_executable ~label:script script in
+  let* timeout_command = Util.validate_executable ~label:"/usr/bin/timeout" "/usr/bin/timeout" in
   let* timeout =
     match Sys.getenv_opt "OCAML_AGENT_DDG_TIMEOUT" with
     | None -> Ok 30
@@ -708,24 +664,21 @@ let normalize_ddg html =
       | Some seconds when seconds > 0 -> Ok seconds
       | _ -> Error "OCAML_AGENT_DDG_TIMEOUT must be a positive integer")
   in
-  let* input_path = temp_file "ocaml-agent-ddg-input" ".html" in
-  let* output_path = temp_file "ocaml-agent-ddg-output" ".json" in
-  let* error_path = temp_file "ocaml-agent-ddg-error" ".txt" in
+  let* input_path = Util.temp_file "ocaml-agent-ddg-input" ".html" in
+  let* output_path = Util.temp_file "ocaml-agent-ddg-output" ".json" in
+  let* error_path = Util.temp_file "ocaml-agent-ddg-error" ".txt" in
   Fun.protect
     ~finally:(fun () -> remove input_path; remove output_path; remove error_path)
     (fun () ->
-      let* () = write_text input_path html in
+      let* () = Util.write_text ~chmod:0o600 input_path html in
       let arguments =
         [timeout_command; "--kill-after=5"; string_of_int timeout; python; script; input_path]
       in
-      let command = String.concat " " (List.map Filename.quote arguments) in
-      let status =
-        Sys.command
-          (command ^ " <" ^ Filename.quote input_path ^ " >" ^ Filename.quote output_path
-           ^ " 2>" ^ Filename.quote error_path)
+      let* status =
+        Process.run ~stdin:input_path ~stdout:output_path ~stderr:error_path arguments
       in
       if status <> 0 then Error (Rerank.status_error status error_path)
-      else read_text output_path)
+      else Util.read_text output_path)
 
 let execute_ddg ~result_limit ~domain_filter ~query =
   match Sys.getenv_opt "OCAML_AGENT_DDG_PYTHON", Sys.getenv_opt "OCAML_AGENT_DDG_SCRIPT" with
@@ -751,23 +704,23 @@ let normalize_kagi response =
   let* document =
     try Ok (Yojson.Basic.from_string response) with Yojson.Json_error message -> Error message
   in
-  match field "data" document with
+  match Util.field "data" document with
   | Some (`Assoc data_fields) -> (
     match List.assoc_opt "search" data_fields with
     | Some (`List hits) ->
       let normalized =
         List.filter_map
           (fun hit ->
-            match string_field "url" hit with
+            match Util.string_field "url" hit with
             | None -> None
             | Some url ->
               let title =
-                match string_field "title" hit with
+                match Util.string_field "title" hit with
                 | Some title -> title
                 | None -> url
               in
               let content =
-                match string_field "snippet" hit with
+                match Util.string_field "snippet" hit with
                 | Some snippet -> snippet
                 | None -> ""
               in
@@ -784,10 +737,10 @@ let execute_kagi ~result_limit ~domain_filter ~query =
   | Some api_key ->
     let started = Unix.gettimeofday () in
     let* curl = validate_curl () in
-    let* request_path = temp_file "ocaml-agent-kagi-request" ".json" in
-    let* header_path = temp_file "ocaml-agent-kagi-headers" ".conf" in
-    let* response_path = temp_file "ocaml-agent-kagi" ".json" in
-    let* error_path = temp_file "ocaml-agent-kagi-error" ".txt" in
+    let* request_path = Util.temp_file "ocaml-agent-kagi-request" ".json" in
+    let* header_path = Util.temp_file "ocaml-agent-kagi-headers" ".conf" in
+    let* response_path = Util.temp_file "ocaml-agent-kagi" ".json" in
+    let* error_path = Util.temp_file "ocaml-agent-kagi-error" ".txt" in
     Fun.protect
       ~finally:(fun () -> remove request_path; remove header_path; remove response_path; remove error_path)
       (fun () ->
@@ -803,11 +756,11 @@ let execute_kagi ~result_limit ~domain_filter ~query =
           Buffer.contents buffer
         in
         let* () =
-          write_text request_path
+          Util.write_text ~chmod:0o600 request_path
             (Yojson.Basic.to_string (`Assoc ["query", `String query]))
         in
         let* () =
-          write_text header_path
+          Util.write_text ~chmod:0o600 header_path
             ("header = \"Authorization: Bearer " ^ escape api_key ^ "\"\n\
              header = \"Content-Type: application/json\"\n")
         in
@@ -818,11 +771,10 @@ let execute_kagi ~result_limit ~domain_filter ~query =
            "--max-time"; "30"; "--max-filesize"; string_of_int max_response_bytes;
            "--output"; response_path; "https://kagi.com/api/v1/search"]
         in
-        let command = String.concat " " (List.map Filename.quote arguments) in
-        let status = Sys.command (command ^ " 2>" ^ Filename.quote error_path) in
+        let* status = Process.run ~stderr:error_path arguments in
         if status <> 0 then Error (status_error status error_path)
         else
-          let* response = read_text response_path in
+          let* response = Util.read_text response_path in
           let* normalized = normalize_kagi response in
           let* search = format_response ~query ~result_limit ~domain_filter normalized in
           let output = finish_search ~query search in

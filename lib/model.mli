@@ -23,5 +23,6 @@ type response = {
 val load : path:string -> provider_model:string -> (config, string) result
 val complete : config -> messages:Context.message list -> (string, string) result
 val complete_detailed :
+  on_text_delta:(string -> unit) ->
   config -> messages:Context.message list -> tools:Yojson.Basic.t list ->
   (response, string) result

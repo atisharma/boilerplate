@@ -19,9 +19,18 @@ let run ~session_dir ~id ~provider_model ~models_path ~prompt =
       let* _ = Store.append_turn_unlocked ~session_dir ~id ~prompt ~reply in
       Ok reply)
 
-let run_tools_with_callback ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
+let max_turns () =
+  match Sys.getenv_opt "OCAML_AGENT_MAX_TURNS" with
+  | None -> Ok 20
+  | Some value -> (
+    match int_of_string_opt value with
+    | Some turns when turns > 0 -> Ok turns
+    | _ -> Error "OCAML_AGENT_MAX_TURNS must be a positive integer")
+
+let run_tools_with_callback ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
   try
     let* config = Model.load ~path:models_path ~provider_model in
+    let* max_turns = max_turns () in
   Store.with_run_lock ~session_dir ~id (fun () ->
       let user_message =
         { Context.role = "user"; content = `String prompt;
@@ -63,13 +72,15 @@ let run_tools_with_callback ~on_tool_result ~session_dir ~id ~provider_model ~mo
           run_calls first_error rest)
       in
       let rec loop first remaining =
-        if remaining <= 0 then Error "tool loop exceeded 20 model turns"
+        if remaining <= 0 then
+          Error (Printf.sprintf "tool loop exceeded %d model turns" max_turns)
         else
           let* session = Store.read ~session_dir ~id in
           let* messages = Context.messages session in
           let messages = if first then messages @ [user_message] else messages in
           let* response =
-            Model.complete_detailed config ~messages ~tools:Tools.schemas
+            Model.complete_detailed ~on_text_delta config ~messages
+              ~tools:Tools.schemas
           in
           if response.Model.tool_calls = [] then (
             if first then (
@@ -87,7 +98,8 @@ let run_tools_with_callback ~on_tool_result ~session_dir ~id ~provider_model ~mo
               Ok
                 { reply = Some response.Model.text;
                   tool_results = List.rev !tool_results; error = None }))
-          else if remaining <= 1 then Error "tool loop exceeded 20 model turns"
+          else if remaining <= 1 then
+            Error (Printf.sprintf "tool loop exceeded %d model turns" max_turns)
           else (
             let* () =
               if first then (
@@ -110,7 +122,7 @@ let run_tools_with_callback ~on_tool_result ~session_dir ~id ~provider_model ~mo
             let* () = run_calls (ref None) response.Model.tool_calls in
             loop false (remaining - 1))
       in
-      match loop true 20 with
+      match loop true max_turns with
       | Ok run -> Ok run
       | Error error ->
         Ok
@@ -118,7 +130,8 @@ let run_tools_with_callback ~on_tool_result ~session_dir ~id ~provider_model ~mo
   with exn -> Error (Printexc.to_string exn)
 
 let run_tools_detailed ~session_dir ~id ~provider_model ~models_path ~prompt =
-  run_tools_with_callback ~on_tool_result:(fun _ -> ()) ~session_dir ~id ~provider_model
+  run_tools_with_callback ~on_text_delta:(fun _ -> ())
+    ~on_tool_result:(fun _ -> ()) ~session_dir ~id ~provider_model
     ~models_path ~prompt
 
 let run_tools ~session_dir ~id ~provider_model ~models_path ~prompt =

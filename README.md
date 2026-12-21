@@ -53,8 +53,7 @@ ocaml-agent get-search-results SEARCH_ID
 ocaml-agent get-search-content RESPONSE_ID [OFFSET] [LIMIT] [FIND_TEXT]
 ```
 
-`run` accepts only `ninfer-jupiter/nemochonk-nano`,
-`muse-jupiter/muse-glimmer-1.5-30b`, and `llamacpp-eos/qwen4-35b-a3b`.
+`run` accepts a configured `provider/model`; model selection is config-driven.
 Model-specific `baseUrl` overrides are supported. The default model registry is
 `/pi/shared/models.json`; set `OCAML_AGENT_MODELS` to use another registry. Base URLs are
 restricted to addresses that resolve only to loopback or private networks. Leading
@@ -89,6 +88,11 @@ HTML is parsed by `scripts/ddg_search.py` using `OCAML_AGENT_DDG_PYTHON` and
 `OCAML_AGENT_DDG_SCRIPT`. If either is unset, DDG is skipped with a
 `ddg: not configured` note; `OCAML_AGENT_DDG_TIMEOUT` defaults to 30 seconds. Reranking uses `OCAML_AGENT_RERANK`, `OCAML_AGENT_PYTHON`, and
 `OCAML_AGENT_RERANKER_MODEL`; `OCAML_AGENT_RERANK_TIMEOUT` defaults to 30 seconds.
+`OCAML_AGENT_RERANKER_MODEL` names the local weights directory, defaulting to
+`./models/cross-encoder/ms-marco-MiniLM-L6-v2`. The runtime loads weights
+only from that directory and never downloads. Provision it once per machine
+with `<python> scripts/fetch_rerank_model.py`, which downloads the weights
+into the configured location and is a no-op when they are already present.
 `web_search` accepts `includeContent: true` for single or multiple queries and
 single or multiple providers. It fetches the selected result URLs through
 `fetch_content` and appends their retained content, with per-query and
@@ -148,6 +152,8 @@ Planned, not yet implemented:
 
 - Full pi v1/v2 migration and complete branch/context-edit semantics.
 - Terminal and web clients beyond the current CLI and JSONL RPC client.
+- Incremental model-output streaming with a non-streaming compatibility path.
+- Cordis-style component architecture: explicit lifecycle, named-service context with declared dependencies, owned disposers, durable and live events, and declarative profiles, bundles, and patches. Configuration reconciliation and hot reload remain gated; untrusted plugins are not enabled.
 
 The sandbox provides filesystem containment, not a hard security boundary. It does not
 mount pi's credential store or shared model registry into the workspace. A failed tool

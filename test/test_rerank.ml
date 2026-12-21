@@ -106,7 +106,12 @@ let configure directory =
   configure_python directory;
   Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
   Unix.putenv "RERANK_MODE" "normal";
-  Unix.putenv "OCAML_AGENT_RERANKER_MODEL" "/srv/models/cross-encoder/ms-marco-MiniLM-L6-v2";
+  (* A temp model directory with an empty weights file satisfies
+     validate_model_path without any machine-specific model install. *)
+  let model_dir = Filename.concat directory "model" in
+  Unix.mkdir model_dir 0o755;
+  write (Filename.concat model_dir "model.safetensors") "";
+  Unix.putenv "OCAML_AGENT_RERANKER_MODEL" model_dir;
   Unix.putenv "RERANK_REQUEST_LOG" request_log;
   request_log
 
@@ -216,12 +221,25 @@ let test_model_path_validation () =
         | Error error -> assert (contains error fragment)
         | Ok _ -> failwith ("invalid model path accepted: " ^ fragment)
       in
-      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" "relative/model";
-      expect_error "reranker model path must be absolute";
+      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" (Filename.concat directory "no-such-model");
+      expect_error "reranker model directory does not exist";
       let empty_dir = Filename.concat directory "empty-model" in
       Unix.mkdir empty_dir 0o755;
       Unix.putenv "OCAML_AGENT_RERANKER_MODEL" empty_dir;
-      expect_error "reranker model weights are missing")
+      expect_error "reranker model weights are missing";
+      (* Relative paths are resolved against the working directory and
+         get the same weights check as absolute ones. *)
+      let relative_model = Filename.concat directory "relative-model" in
+      Unix.mkdir relative_model 0o755;
+      Unix.chdir directory;
+      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" "relative-model";
+      expect_error "reranker model weights are missing";
+      write (Filename.concat relative_model "model.safetensors") "";
+      assert (match Rerank.rank_with_python ~query:"test" results with Ok _ -> true | Error _ -> false);
+      (* Empty and absent values share this fallback. This runtime has no
+         Unix.unsetenv, so exercise the empty form explicitly. *)
+      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" "";
+      expect_error "reranker model directory does not exist: ./models")
 
 let test_score_parsing_errors () =
   with_temp_dir (fun directory ->

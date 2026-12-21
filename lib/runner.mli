@@ -12,6 +12,7 @@ type detailed_run = {
 }
 
 val run_tools_with_callback :
+  on_text_delta:(string -> unit) ->
   on_tool_result:(string * string * Yojson.Basic.t option -> unit) ->
   session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
   (detailed_run, string) result

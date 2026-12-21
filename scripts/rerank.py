@@ -24,9 +24,10 @@ def main():
 
     torch.set_num_threads(int(os.environ.get("OCAML_AGENT_RERANK_THREADS", "2")))
     model_path = os.environ.get(
-        "OCAML_AGENT_RERANKER_MODEL",
-        "/srv/models/cross-encoder/ms-marco-MiniLM-L6-v2",
-    )
+        "OCAML_AGENT_RERANKER_MODEL", ""
+    ) or "./models/cross-encoder/ms-marco-MiniLM-L6-v2"
+    # Weights are provisioned into this local directory explicitly; the
+    # runtime never downloads.
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
     model = AutoModelForSequenceClassification.from_pretrained(
         model_path, local_files_only=True

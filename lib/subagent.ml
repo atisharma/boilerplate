@@ -1,33 +1,8 @@
 let ( let* ) = Result.bind
 
-let read_text path =
-  try
-    let channel = open_in_bin path in
-    Fun.protect
-      ~finally:(fun () -> close_in channel)
-      (fun () -> Ok (really_input_string channel (in_channel_length channel)))
-  with Sys_error message -> Error message | End_of_file -> Error "unexpected end of file"
-
-let write_text path text =
-  try
-    let channel = open_out_bin path in
-    Fun.protect
-      ~finally:(fun () -> close_out channel)
-      (fun () -> output_string channel text);
-    Ok ()
-  with Sys_error message -> Error message
-
 let remove path = try Sys.remove path with Sys_error _ -> ()
 
 let random_state = Random.State.make_self_init ()
-
-let timeout_seconds () =
-  match Sys.getenv_opt "OCAML_AGENT_SUBAGENT_TIMEOUT" with
-  | None -> Ok 60
-  | Some value -> (
-    match int_of_string_opt value with
-    | Some seconds when seconds > 0 -> Ok seconds
-    | _ -> Error "OCAML_AGENT_SUBAGENT_TIMEOUT must be a positive integer")
 
 let run_chat ~session_dir ~id ~provider_model ~models_path ~prompt =
   let* config = Model.load ~path:models_path ~provider_model in
@@ -46,18 +21,18 @@ let child_main session_dir id provider_model models_path prompt result_path erro
   try
     match Store.create ~session_dir ~id ~cwd:(Sys.getcwd ()) with
     | Error error ->
-      let _ = write_text error_path error in
+      let _ = Util.write_text error_path error in
       exit 1
     | Ok _ -> (
       match run_chat ~session_dir ~id ~provider_model ~models_path ~prompt with
       | Ok reply ->
-        let _ = write_text result_path reply in
+        let _ = Util.write_text result_path reply in
         exit 0
       | Error error ->
-        let _ = write_text error_path error in
+        let _ = Util.write_text error_path error in
         exit 1)
   with exn ->
-    let _ = write_text error_path (Printexc.to_string exn) in
+    let _ = Util.write_text error_path (Printexc.to_string exn) in
     exit 1
 
 let rec wait_child pid deadline =
@@ -94,13 +69,13 @@ let wait_child_result (pid, id, result_path, error_path) deadline =
     match wait_child pid deadline with
     | Error error ->
       let detail =
-        match read_text error_path with
+        match Util.read_text error_path with
         | Ok text -> String.trim text
         | Error _ -> ""
       in
       if detail = "" then Error error else Error (error ^ ": " ^ detail)
     | Ok () -> (
-      match read_text result_path with
+      match Util.read_text result_path with
       | Ok reply -> Ok (id, reply)
       | Error error -> Error error)
   in
@@ -150,7 +125,9 @@ let rec run_batches session_dir parent_id provider_model models_path timeout tas
       take 4 tasks
     in
     let* deadline =
-      let* timeout = timeout_seconds () in
+      let* timeout =
+    Util.timeout_seconds ~env:"OCAML_AGENT_SUBAGENT_TIMEOUT" ~default:60
+  in
       Ok (Unix.gettimeofday () +. float_of_int timeout)
     in
     let* results = run_batch session_dir parent_id provider_model models_path batch deadline in
@@ -159,7 +136,9 @@ let rec run_batches session_dir parent_id provider_model models_path timeout tas
 let execute ~session_dir ~parent_id ~provider_model ~models_path ~tasks =
   if tasks = [] then Error "subagent requires at least one task"
   else
-    let* timeout = timeout_seconds () in
+    let* timeout =
+    Util.timeout_seconds ~env:"OCAML_AGENT_SUBAGENT_TIMEOUT" ~default:60
+  in
     let* results =
       run_batches session_dir parent_id provider_model models_path timeout tasks []
     in
