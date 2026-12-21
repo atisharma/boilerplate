@@ -177,6 +177,22 @@ let test_subagent_child_create_failure () =
            ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
            ~tasks:[ "x" ]))
 
+let test_subagent_endpoint_load_failure_stays_in_child () =
+  with_temp_dir (fun directory ->
+      let config = Filename.concat directory "models.json" in
+      write config
+        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"ftp://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}";
+      let invoked = Filename.concat directory "curl-invoked" in
+      let _ = write_curl directory "ok-curl" "#!/bin/sh\n: > \"$CURL_INVOKED\"\n" in
+      Unix.putenv "CURL_INVOKED" invoked;
+      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      expect_error
+        "subagent exited with status 1: model baseUrl must use http or https"
+        (Subagent.execute ~session_dir:directory ~parent_id:"parent"
+           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+           ~tasks:[ "x" ]);
+      assert (not (Sys.file_exists invoked)))
+
 let test_subagent_child_model_load_failure () =
   (* An unconfigured model fails in the child before any curl runs;
      the parent reports the child's error detail. *)
@@ -204,6 +220,7 @@ let test_subagent_child_model_load_failure () =
 let () =
   Test_support.run_tests
     [ test_subagent_child_model_load_failure;
+      test_subagent_endpoint_load_failure_stays_in_child;
       test_parallel_subagents;
       test_subagent_timeout_kills_child;
       test_subagent_signal_kill;

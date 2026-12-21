@@ -113,36 +113,41 @@ Define the target component semantics in `SPEC.md` before implementing them.
 - **Verified:** Strict spec lint reports zero errors and warnings; fresh-eyes
   review approved the revised contract. No code changes in this phase.
 
-## Phase 6: Pure lifecycle and disposer core (P1) — IN PROGRESS
+## Phase 6: Pure lifecycle and disposer core (P1) — COMPLETED
 
-- [ ] Add `lib/component.ml`/`.mli` as a pure lifecycle state machine and
+- [x] Add `lib/component.ml`/`.mli` as a pure lifecycle state machine and
   owned-disposer registry, without wiring existing modules.
-- [ ] Test legal/illegal transitions, ownership, idempotent unmount, disposer
+- [x] Test legal/illegal transitions, ownership, idempotent unmount, disposer
   ordering, and disposer failure reporting.
-- [ ] Obtain fresh-eyes review and full verification.
+- [x] Obtain fresh-eyes review and full verification.
+- **Verified:** Commit `d36c0e7`, freshly reviewed and merged at `06d5a20`;
+  full verification passes. The component module remains unwired.
 - **Constraint:** A disposer releases a registration or resource; it does not
   undo filesystem, shell, network, or model side effects.
 
-## Phase 7: Named-service context (P1) — NOT STARTED
+## Phase 7: Named-service context (P1) — COMPLETED
 
-- [ ] Add `lib/service.ml`/`.mli` for named services, declared dependencies,
-  missing-dependency errors, and cycle detection.
-- [ ] Test registration, duplicate names, resolution order, missing services,
+- [x] Add `lib/service_context.ml`/`.mli` for named services, declared
+  dependencies, missing-dependency errors, and cycle detection.
+- [x] Test registration, duplicate names, resolution order, missing services,
   and cycles.
-- [ ] Obtain fresh-eyes review and full verification.
+- [x] Obtain fresh-eyes review and full verification.
+- **Verified:** Commit `75bc8aa`, freshly reviewed and merged at `06d5a20`;
+  full verification passes. Existing modules remain on their current paths.
 - **Constraint:** Keep existing modules on their current paths until Phase 9.
 
-## Phase 8: Durable and live event boundary (P2) — NOT STARTED
+## Phase 8: Durable and live event boundary (P2) — COMPLETED
 
-- [ ] Audit `lib/session.ml`/`lib/jsonl.ml` against `lib/rpc.ml` and pin the
-  boundary with regression tests, or split the handling if the audit finds a
-  real leak.
-- [ ] Verify model-visible projections derive only from the append-only log,
+- [x] Audit `lib/session.ml`/`lib/jsonl.ml` against `lib/rpc.ml` and pin the
+  boundary with regression tests; no leak found and no lib change needed.
+- [x] Verify model-visible projections derive only from the append-only log,
   live events cannot corrupt durable history, and prompt settlement remains
   exactly once.
-- [ ] Obtain fresh-eyes review and full verification.
+- [x] Obtain fresh-eyes review and full verification.
+- **Verified:** Commit `8150342`; fresh-eyes review approved the tests and full
+  verification passes.
 
-## Phase 9: Capability interfaces, one at a time (P2) — NOT STARTED
+## Phase 9: Capability interfaces, one at a time (P2) — IN PROGRESS
 
 ### Goal
 

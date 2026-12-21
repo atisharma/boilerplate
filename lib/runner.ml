@@ -6,8 +6,7 @@ type detailed_run = {
   error : string option;
 }
 
-let run ~session_dir ~id ~provider_model ~models_path ~prompt =
-  let* config = Model.load ~path:models_path ~provider_model in
+let run_with_capability ~capability ~session_dir ~id ~prompt =
   Store.with_run_lock ~session_dir ~id (fun () ->
       let* session = Store.read ~session_dir ~id in
       let* messages = Context.messages session in
@@ -15,9 +14,13 @@ let run ~session_dir ~id ~provider_model ~models_path ~prompt =
         { Context.role = "user"; content = `String prompt;
           tool_call_id = None; tool_name = None; tool_calls = []; details = None }
       in
-      let* reply = Model.complete config ~messages:(messages @ [user_message]) in
+      let* reply = capability.Model.complete ~messages:(messages @ [user_message]) in
       let* _ = Store.append_turn_unlocked ~session_dir ~id ~prompt ~reply in
       Ok reply)
+
+let run ~session_dir ~id ~provider_model ~models_path ~prompt =
+  let* capability = Model.load_capability ~path:models_path ~provider_model in
+  run_with_capability ~capability ~session_dir ~id ~prompt
 
 let max_turns () =
   match Sys.getenv_opt "OCAML_AGENT_MAX_TURNS" with
@@ -27,9 +30,8 @@ let max_turns () =
     | Some turns when turns > 0 -> Ok turns
     | _ -> Error "OCAML_AGENT_MAX_TURNS must be a positive integer")
 
-let run_tools_with_callback ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
+let run_tools_with_capability_and_callback ~capability ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
   try
-    let* config = Model.load ~path:models_path ~provider_model in
     let* max_turns = max_turns () in
   Store.with_run_lock ~session_dir ~id (fun () ->
       let user_message =
@@ -79,7 +81,7 @@ let run_tools_with_callback ~on_text_delta ~on_tool_result ~session_dir ~id ~pro
           let* messages = Context.messages session in
           let messages = if first then messages @ [user_message] else messages in
           let* response =
-            Model.complete_detailed ~on_text_delta config ~messages
+            capability.Model.complete_detailed ~on_text_delta ~messages
               ~tools:Tools.schemas
           in
           if response.Model.tool_calls = [] then (
@@ -127,6 +129,13 @@ let run_tools_with_callback ~on_text_delta ~on_tool_result ~session_dir ~id ~pro
       | Error error ->
         Ok
           { reply = None; tool_results = List.rev !tool_results; error = Some error })
+  with exn -> Error (Printexc.to_string exn)
+
+let run_tools_with_callback ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
+  try
+    let* capability = Model.load_capability ~path:models_path ~provider_model in
+    run_tools_with_capability_and_callback ~capability ~on_text_delta ~on_tool_result
+      ~session_dir ~id ~provider_model ~models_path ~prompt
   with exn -> Error (Printexc.to_string exn)
 
 let run_tools_detailed ~session_dir ~id ~provider_model ~models_path ~prompt =

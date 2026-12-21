@@ -2,6 +2,10 @@ val run :
   session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
   (string, string) result
 
+val run_with_capability :
+  capability:Model.capability -> session_dir:string -> id:string -> prompt:string ->
+  (string, string) result
+
 val run_tools :
   session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
   (string, string) result
@@ -16,6 +20,14 @@ val run_tools_with_callback :
   on_tool_result:(string * string * Yojson.Basic.t option -> unit) ->
   session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
   (detailed_run, string) result
+
+val run_tools_with_capability_and_callback :
+  capability:Model.capability ->
+  on_text_delta:(string -> unit) ->
+  on_tool_result:(string * string * Yojson.Basic.t option -> unit) ->
+  session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
+  (detailed_run, string) result
+
 val run_tools_detailed :
   session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
   (detailed_run, string) result

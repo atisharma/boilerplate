@@ -935,6 +935,237 @@ let test_stream_delivers_first_delta_before_process_exits () =
       | ("first", false) :: _ -> ()
       | _ -> failwith "first text delta was delivered only after curl exited")
 
+let test_load_capability_preserves_config () =
+  with_temp_dir (fun directory ->
+      let path = config_path directory in
+      let config =
+        ok (Model.load ~path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let capability =
+        ok (Model.load_capability ~path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      assert (capability.Model.config = config))
+
+let test_load_capability_reports_load_errors () =
+  with_temp_dir (fun directory ->
+      let path = config_path directory in
+      (match Model.load_capability ~path ~provider_model:"invalid" with
+       | Error error -> assert (contains error "model must be written as provider/model")
+       | Ok _ -> failwith "invalid provider/model was accepted");
+      let missing = Filename.concat directory "missing.json" in
+      match Model.load_capability ~path:missing ~provider_model:"local/model" with
+      | Error error -> assert (contains error (Unix.error_message Unix.ENOENT))
+      | Ok _ -> failwith "missing configuration was accepted")
+
+let test_capability_matches_direct_completion () =
+  with_temp_dir (fun directory ->
+      let path = config_path directory in
+      let config =
+        ok (Model.load ~path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let capability =
+        ok (Model.load_capability ~path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"$CURL_RESPONSE_FILE\" \"$out\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      let response_path = Filename.concat directory "response.sse" in
+      write response_path
+        ("data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n"
+         ^ "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n"
+         ^ "data: [DONE]\n");
+      Unix.putenv "CURL_RESPONSE_FILE" response_path;
+      let direct_text = ok (Model.complete config ~messages:[]) in
+      let capability_text = ok (capability.Model.complete ~messages:[]) in
+      assert (direct_text = "Hello");
+      assert (capability_text = direct_text);
+      let direct_deltas = ref [] in
+      let capability_deltas = ref [] in
+      let direct =
+        ok
+          (Model.complete_detailed
+             ~on_text_delta:(fun delta -> direct_deltas := delta :: !direct_deltas)
+             config ~messages:[] ~tools:[])
+      in
+      let via_capability =
+        ok
+          (capability.Model.complete_detailed
+             ~on_text_delta:(fun delta -> capability_deltas := delta :: !capability_deltas)
+             ~messages:[] ~tools:[])
+      in
+      assert (direct = via_capability);
+      assert (List.rev !direct_deltas = ["Hel"; "lo"]);
+      assert (List.rev !capability_deltas = ["Hel"; "lo"]))
+
+let test_openai_compatible_constructor_is_pure () =
+  with_temp_dir (fun directory ->
+      let marker = Filename.concat directory "credential-ran" in
+      let config =
+        { Model.provider = "local"; model_id = "model";
+          base_url = "http://invalid.example/v1"; host = "invalid.example";
+          port = 80; addresses = []; api_key = Some ("!touch " ^ marker) }
+      in
+      let pid = Unix.fork () in
+      if pid = 0 then (
+        Unix.putenv "CURL" (Filename.concat directory "missing-curl");
+        Unix.putenv "OCAML_AGENT_MODEL_CONNECT_TIMEOUT" "invalid";
+        Unix.putenv "OCAML_AGENT_MODEL_TIMEOUT" "invalid";
+        let capability = Model.make_openai_compatible config in
+        assert (capability.Model.config = config);
+        assert (not (Sys.file_exists marker));
+        (match capability.Model.complete ~messages:[] with
+         | Error error ->
+           if error <> "credential command returned an empty key" then failwith error;
+           assert (Sys.file_exists marker);
+           let no_credential =
+             Model.make_openai_compatible { config with Model.api_key = None }
+           in
+           (match no_credential.Model.complete ~messages:[] with
+            | Error timeout_error ->
+              if
+                not
+                  (contains timeout_error
+                     "OCAML_AGENT_MODEL_CONNECT_TIMEOUT must be a positive integer")
+              then failwith timeout_error
+            | Ok _ -> failwith "invalid timeout was accepted")
+         | Ok _ -> failwith "invalid completion was accepted");
+        exit 0)
+      else
+        let waited, status = Unix.waitpid [] pid in
+        assert (waited = pid);
+        assert (match status with Unix.WEXITED 0 -> true | _ -> false))
+
+let test_runner_uses_injected_capability () =
+  with_temp_dir (fun directory ->
+      let config =
+        ok
+          (Model.load ~path:(config_path directory)
+             ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let seen_messages = ref [] in
+      let capability =
+        { Model.config = config;
+          complete = (fun ~messages -> seen_messages := messages; Ok "injected reply");
+          complete_detailed =
+            (fun ~on_text_delta ~messages ~tools ->
+              ignore (on_text_delta, messages, tools);
+              Error "unexpected detailed completion") }
+      in
+      let session_dir = Filename.concat directory "runner" in
+      let _ = ok (Store.create ~session_dir ~id:"demo" ~cwd:"/tmp/work") in
+      let reply =
+        ok
+          (Runner.run_with_capability ~capability ~session_dir ~id:"demo"
+             ~prompt:"hello injected")
+      in
+      assert (reply = "injected reply");
+      assert (List.length !seen_messages = 1);
+      let message = List.hd !seen_messages in
+      assert (message.Context.role = "user");
+      assert (message.Context.content = `String "hello injected");
+      let session = ok (Store.read ~session_dir ~id:"demo") in
+      assert (List.length session.Session.entries = 2))
+
+let test_runner_capability_error_does_not_persist_prompt () =
+  with_temp_dir (fun directory ->
+      let config =
+        ok
+          (Model.load ~path:(config_path directory)
+             ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let capability =
+        { Model.config = config;
+          complete = (fun ~messages -> ignore messages; Error "injected simple failure");
+          complete_detailed =
+            (fun ~on_text_delta ~messages ~tools ->
+              ignore (on_text_delta, messages, tools);
+              Error "unexpected detailed completion") }
+      in
+      let session_dir = Filename.concat directory "runner-error" in
+      let path = ok (Store.create ~session_dir ~id:"demo" ~cwd:"/tmp/work") in
+      let before = read path in
+      (match
+         Runner.run_with_capability ~capability ~session_dir ~id:"demo" ~prompt:"no persist"
+       with
+       | Error error ->
+         assert (error = "injected simple failure");
+         assert (read path = before)
+       | Ok _ -> failwith "injected model failure was accepted"))
+
+let test_runner_tool_capability_settles_success () =
+  with_temp_dir (fun directory ->
+      let models_path = config_path directory in
+      let config =
+        ok
+          (Model.load ~path:models_path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let seen_tools = ref None in
+      let capability =
+        { Model.config = config;
+          complete = (fun ~messages -> ignore messages; Error "unexpected simple completion");
+          complete_detailed =
+            (fun ~on_text_delta ~messages ~tools ->
+              ignore messages;
+              seen_tools := Some tools;
+              on_text_delta "injected delta";
+              Ok { Model.text = "injected reply"; tool_calls = [] }) }
+      in
+      let session_dir = Filename.concat directory "runner-tools" in
+      let _ = ok (Store.create ~session_dir ~id:"demo" ~cwd:"/tmp/work") in
+      let deltas = ref [] in
+      let tool_results = ref [] in
+      let run =
+        ok
+          (Runner.run_tools_with_capability_and_callback ~capability
+             ~on_text_delta:(fun delta -> deltas := delta :: !deltas)
+             ~on_tool_result:(fun result -> tool_results := result :: !tool_results)
+             ~session_dir ~id:"demo"
+             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path
+             ~prompt:"hello tools")
+      in
+      assert (run.Runner.reply = Some "injected reply");
+      assert (run.Runner.error = None);
+      assert (run.Runner.tool_results = []);
+      assert (List.rev !deltas = ["injected delta"]);
+      assert (!tool_results = []);
+      assert (match !seen_tools with Some (_ :: _) -> true | _ -> false);
+      let session = ok (Store.read ~session_dir ~id:"demo") in
+      assert (List.length session.Session.entries = 2))
+
+let test_runner_tool_capability_error_settles_without_persisting () =
+  with_temp_dir (fun directory ->
+      let models_path = config_path directory in
+      let config =
+        ok
+          (Model.load ~path:models_path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let capability =
+        { Model.config = config;
+          complete = (fun ~messages -> ignore messages; Error "unexpected simple completion");
+          complete_detailed =
+            (fun ~on_text_delta ~messages ~tools ->
+              ignore (on_text_delta, messages, tools);
+              Error "injected detailed failure") }
+      in
+      let session_dir = Filename.concat directory "runner-tools-error" in
+      let path = ok (Store.create ~session_dir ~id:"demo" ~cwd:"/tmp/work") in
+      let before = read path in
+      (match
+         Runner.run_tools_with_capability_and_callback ~capability
+           ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+           ~session_dir ~id:"demo"
+           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path
+           ~prompt:"no tool settlement"
+       with
+       | Ok run ->
+         assert (run.Runner.reply = None);
+         assert (run.Runner.error = Some "injected detailed failure");
+         assert (run.Runner.tool_results = []);
+         assert (read path = before)
+       | Error error -> failwith ("injected detailed failure escaped settlement: " ^ error)))
+
 let () =
   Test_support.run_tests
     [ test_load_requires_configured_model;
@@ -956,5 +1187,13 @@ let () =
       test_load_rejects_bad_provider_model;
       test_load_rejects_bad_config_shapes;
       test_validate_base_url_private_ranges;
-      test_load_default_ports ];
+      test_load_default_ports;
+      test_load_capability_preserves_config;
+      test_load_capability_reports_load_errors;
+      test_capability_matches_direct_completion;
+      test_openai_compatible_constructor_is_pure;
+      test_runner_uses_injected_capability;
+      test_runner_capability_error_does_not_persist_prompt;
+      test_runner_tool_capability_settles_success;
+      test_runner_tool_capability_error_settles_without_persisting ];
   print_endline "test_model: ok"

@@ -19,6 +19,15 @@ type response = {
   tool_calls : tool_call list;
 }
 
+type capability = {
+  config : config;
+  complete : messages:Context.message list -> (string, string) result;
+  complete_detailed :
+    on_text_delta:(string -> unit) ->
+    messages:Context.message list -> tools:Yojson.Basic.t list ->
+    (response, string) result;
+}
+
 let ( let* ) = Result.bind
 
 
@@ -521,7 +530,7 @@ let resolve_api_key = function
 
 
 
-let complete_detailed ~on_text_delta config ~messages ~tools =
+let complete_detailed_with_config ~on_text_delta config ~messages ~tools =
   let request_path = Filename.temp_file "ocaml-agent-request" ".json" in
   let headers_path = Filename.temp_file "ocaml-agent-headers" ".txt" in
   let error_path = Filename.temp_file "ocaml-agent-error" ".txt" in
@@ -627,8 +636,24 @@ let complete_detailed ~on_text_delta config ~messages ~tools =
               parse_stream_response ~on_text_delta body
             else parse_response body))
 
-let complete config ~messages =
+let complete_with_config config ~messages =
   let* response =
-    complete_detailed ~on_text_delta:(fun _ -> ()) config ~messages ~tools:[]
+    complete_detailed_with_config ~on_text_delta:(fun _ -> ()) config ~messages ~tools:[]
   in
   Ok response.text
+
+let complete_detailed ~on_text_delta config ~messages ~tools =
+  complete_detailed_with_config ~on_text_delta config ~messages ~tools
+
+let make_openai_compatible config =
+  { config;
+    complete = complete_with_config config;
+    complete_detailed =
+      (fun ~on_text_delta ~messages ~tools ->
+        complete_detailed_with_config ~on_text_delta config ~messages ~tools) }
+
+let complete config ~messages = complete_with_config config ~messages
+
+let load_capability ~path ~provider_model =
+  let* config = load ~path ~provider_model in
+  Ok (make_openai_compatible config)

@@ -5,7 +5,7 @@ let remove path = try Sys.remove path with Sys_error _ -> ()
 let random_state = Random.State.make_self_init ()
 
 let run_chat ~session_dir ~id ~provider_model ~models_path ~prompt =
-  let* config = Model.load ~path:models_path ~provider_model in
+  let* capability = Model.load_capability ~path:models_path ~provider_model in
   Store.with_run_lock ~session_dir ~id (fun () ->
       let* session = Store.read ~session_dir ~id in
       let* messages = Context.messages session in
@@ -13,7 +13,7 @@ let run_chat ~session_dir ~id ~provider_model ~models_path ~prompt =
         { Context.role = "user"; content = `String prompt;
           tool_call_id = None; tool_name = None; tool_calls = []; details = None }
       in
-      let* reply = Model.complete config ~messages:(messages @ [user_message]) in
+      let* reply = capability.Model.complete ~messages:(messages @ [user_message]) in
       let* _ = Store.append_turn_unlocked ~session_dir ~id ~prompt ~reply in
       Ok reply)
 

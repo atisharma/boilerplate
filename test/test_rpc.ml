@@ -1,6 +1,8 @@
 module Store = Ocaml_agent.Store
 module Rpc = Ocaml_agent.Rpc
 module Runner = Ocaml_agent.Runner
+module Context = Ocaml_agent.Context
+module Session = Ocaml_agent.Session
 
 let ok = function
   | Ok value -> value
@@ -32,6 +34,10 @@ let read_all channel =
      done
    with End_of_file -> ());
   Buffer.contents buffer
+
+let read_file path =
+  let channel = open_in_bin path in
+  Fun.protect ~finally:(fun () -> close_in channel) (fun () -> read_all channel)
 
 let contains text fragment =
   let length = String.length fragment in
@@ -1277,6 +1283,147 @@ let test_rpc_prompt_context_failure_resets_streaming () =
           assert (contains output "\"isStreaming\":false");
           assert (not (Sys.file_exists counter))))
 
+let test_rpc_durable_live_event_boundary () =
+  (* Live envelopes are emitted during the prompt, but only durable messages
+     and tool results are stored and projected back to the model. *)
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let counter = Filename.concat directory "curl-count" in
+      let stream_reply =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"durable \"}}]}\n\n"
+        ^ "data: {\"choices\":[{\"delta\":{\"content\":\"reply\"}}]}\n\n"
+        ^ "data: [DONE]\n"
+      in
+      let curl = write_sequence_curl directory [shell_true_response "call-1"; stream_reply] in
+      let fake_sandbox = Filename.concat directory "fake-sandbox" in
+      write fake_sandbox
+        "#!/bin/sh\nworkspace=$2\nshift 2\ncd \"$workspace\"\nexec \"$@\"\n";
+      Unix.chmod fake_sandbox 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_CALL_COUNT" counter;
+      Unix.putenv "CURL_CORRUPT_ON" "";
+      Unix.putenv "OCAML_AGENT_SANDBOX" fake_sandbox;
+      Unix.putenv "OCAML_AGENT_MAX_TURNS" "20";
+      let id = "boundary" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let _ =
+        ok (Store.append_message ~session_dir:directory ~id ~role:"user" ~text:"before")
+      in
+      let session_file = Store.session_path directory id in
+      let before = read_file session_file in
+      let output, errors, status =
+        run_rpc_commands ~id ~directory ~config
+          ~commands:["{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"go\"}"]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      List.iter
+        (fun kind -> assert (contains output ("\"type\":\"" ^ kind ^ "\"")))
+        ["message_start"; "message_update"; "tool_result"; "message_end";
+         "agent_settled"; "response"];
+      assert (occurrences output "\"type\":\"agent_settled\"" = 1);
+      let after = read_file session_file in
+      assert (String.starts_with ~prefix:before after);
+      List.iter
+        (fun kind ->
+          assert (not (contains after ("\"type\":\"" ^ kind ^ "\""))))
+        ["message_start"; "message_update"; "tool_result"; "message_end";
+         "agent_settled"; "response"];
+      let session = ok (Store.read ~session_dir:directory ~id) in
+      assert (List.length session.Session.entries = 5);
+      let messages = ok (Context.messages session) in
+      assert
+        (List.map (fun message -> message.Context.role) messages
+         = ["user"; "user"; "assistant"; "toolResult"; "assistant"]);
+      let replay, replay_errors, replay_status =
+        run_rpc_commands ~id ~directory ~config
+          ~commands:["{\"id\":\"2\",\"type\":\"get_messages\"}"]
+      in
+      assert_clean_exit replay_status;
+      assert (replay_errors = "");
+      assert (contains replay "\"role\":\"toolResult\"");
+      assert (contains replay "\"text\":\"durable reply\"");
+      assert (occurrences replay "\"type\":\"response\"" = 1);
+      List.iter
+        (fun kind -> assert (not (contains replay ("\"type\":\"" ^ kind ^ "\""))))
+        ["message_start"; "message_update"; "tool_result"; "message_end";
+         "agent_settled"];
+      ())
+
+let test_rpc_live_event_failure_preserves_durable_history () =
+  (* Close the RPC output pipe after message_start. The model update, final
+     message, and settlement writes then fail, but durable history must remain
+     valid and retain the completed assistant turn. *)
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let release = Filename.concat directory "release-model" in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        ("#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\n"
+         ^ "while [ ! -f \"$CURL_RELEASE\" ]; do sleep 0.01; done\n"
+         ^ "printf '%s' 'data: {\"choices\":[{\"delta\":{\"content\":\"durable reply\"}}]}\n\n"
+         ^ "data: [DONE]\n' > \"$out\"\n");
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_RELEASE" release;
+      Unix.putenv "OCAML_AGENT_MAX_TURNS" "20";
+      let id = "live-failure" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let _ =
+        ok (Store.append_message ~session_dir:directory ~id ~role:"user" ~text:"before")
+      in
+      let session_file = Store.session_path directory id in
+      let before = read_file session_file in
+      let in_read, in_write = Unix.pipe () in
+      let out_read, out_write = Unix.pipe () in
+      match Unix.fork () with
+      | 0 ->
+        (try
+           Unix.close out_read;
+           Unix.close in_write;
+           Unix.dup2 out_write Unix.stdout;
+           Unix.close out_write;
+           Unix.dup2 in_read Unix.stdin;
+           Unix.close in_read;
+           Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
+           match
+             Rpc.serve ~session_dir:directory ~id
+               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+           with
+           | Ok () -> Unix._exit 0
+           | Error _ -> Unix._exit 4
+         with _ -> Unix._exit 5)
+      | pid ->
+        Unix.close in_read;
+        Unix.close out_write;
+        let input = Unix.out_channel_of_descr in_write in
+        output_string input "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"go\"}\n";
+        flush input;
+        close_out input;
+        let channel = Unix.in_channel_of_descr out_read in
+        let first = input_line channel in
+        let second = input_line channel in
+        assert (contains first "\"type\":\"response\"");
+        assert (contains second "\"type\":\"message_start\"");
+        close_in channel;
+        write release "";
+        let _, status = Test_support.wait_for pid in
+        assert_clean_exit status;
+        let after = read_file session_file in
+        assert (String.starts_with ~prefix:before after);
+        let session = ok (Store.read ~session_dir:directory ~id) in
+        assert (List.length session.Session.entries = 3);
+        let messages = ok (Context.messages session) in
+        assert
+          (List.map (fun message -> message.Context.role) messages
+           = ["user"; "user"; "assistant"]);
+        List.iter
+          (fun kind ->
+            assert (not (contains after ("\"type\":\"" ^ kind ^ "\""))))
+          ["message_start"; "message_update"; "tool_result"; "message_end";
+           "agent_settled"; "response"];
+        ())
+
 let test_rpc_tool_loop_partial_session () =
   (* Loop exhaustion leaves the partial turn in the session: one user
      message, 19 tool-call messages and 19 tool results, no assistant reply. *)
@@ -1729,6 +1876,8 @@ let () =
       test_run_tools_detailed_unknown_tool_reports_error;
       test_rpc_prompt_model_exit_failure_resets_streaming;
       test_rpc_prompt_context_failure_resets_streaming;
+      test_rpc_durable_live_event_boundary;
+      test_rpc_live_event_failure_preserves_durable_history;
       test_rpc_tool_loop_partial_session;
       test_rpc_max_turns_env;
       test_rpc_max_turns_invalid;
