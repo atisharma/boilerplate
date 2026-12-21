@@ -73,3 +73,7 @@
 (test
  (name test_service_context)
  (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_profile)
+ (libraries ocaml_agent yojson unix))

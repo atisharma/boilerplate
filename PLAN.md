@@ -154,8 +154,10 @@ Define the target component semantics in `SPEC.md` before implementing them.
 Make model, persistence, tools, sandbox, and agent loop replaceable without
 changing behaviour, verifying each seam before the next.
 
-1. [ ] Wrap the model capability behind an interface while preserving endpoint
+1. [x] Wrap the model capability behind an interface while preserving endpoint
    validation, config-driven `provider/model` selection, and streaming.
+   - **Verified:** Commit `0a19f0a`, freshly reviewed and merged at `9205aed`;
+     focused and worker-reported full verification pass.
 2. [ ] Wrap session persistence (`session`, `store`, `jsonl`) while keeping the
    JSONL file authoritative.
 3. [ ] Wrap tool execution while preserving the web/search/fetch/rerank pipeline.
@@ -169,7 +171,8 @@ changing behaviour, verifying each seam before the next.
 - [ ] Add pure configuration data structures for named profiles, bundles, and
   ordered patches over existing `OCAML_AGENT_*` settings.
 - [ ] Define and test ordering, duplicate-key conflict handling, idempotence,
-  and resolution against environment defaults.
+  sorted first-source provenance, and resolution against a caller-supplied base
+  already merged from defaults and environment.
 - **Constraint:** No hot reload, reconciliation, or plugin loading in this
   phase; output is a resolved configuration value consumed once at startup.
 
