@@ -179,6 +179,17 @@ let test_fetch_content () =
 
 let test_fetch_url_validation () =
   with_temp_dir (fun directory ->
+      let response = Filename.concat directory "response.html" in
+      write response "<html><body><p>Hello</p></body></html>";
+      let invoked = Filename.concat directory "curl-invoked" in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        "#!/bin/sh\n: > \"$CURL_INVOKED\"\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"$CURL_RESPONSE_FILE\" \"$out\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_RESPONSE_FILE" response;
+      Unix.putenv "CURL_INVOKED" invoked;
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
       let expect_error url fragment =
         match Fetch.execute ~url with
         | Error error ->
@@ -200,20 +211,12 @@ let test_fetch_url_validation () =
          "http://192.168.1.1/"; "http://169.254.169.254/"; "http://100.64.0.1/";
          "http://224.0.0.1/"; "http://192.0.2.1/"; "http://198.51.100.1/";
          "http://203.0.113.1/"];
+      assert (not (Sys.file_exists invoked));
       (* A public address passes validation and reaches curl. *)
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
-      let response = Filename.concat directory "response.html" in
-      write response "<html><body><p>Hello</p></body></html>";
-      let curl = Filename.concat directory "fake-curl" in
-      write curl
-        "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"$CURL_RESPONSE_FILE\" \"$out\"\n";
-      Unix.chmod curl 0o755;
-      Unix.putenv "CURL" curl;
-      Unix.putenv "CURL_RESPONSE_FILE" response;
       let output = ok (Fetch.execute ~url:"https://93.184.216.34:8443/") in
-      assert (contains output.Tool.stdout "Hello"))
+      assert (contains output.Tool.stdout "Hello");
+      assert (Sys.file_exists invoked))
 
 let () =
-  test_fetch_content ();
-  test_fetch_url_validation ();
+  Test_support.run_tests [test_fetch_content; test_fetch_url_validation];
   print_endline "test_fetch: ok"

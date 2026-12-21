@@ -132,7 +132,7 @@ let test_import_pi_error_paths () =
 let test_append_validation () =
   with_temp_dir (fun directory ->
       let _ = ok (Store.create ~session_dir:directory ~id:"demo" ~cwd:"/tmp/work") in
-      let _first_id =
+      let first_id =
         ok (Store.append_message ~session_dir:directory ~id:"demo" ~role:"user"
               ~text:"first")
       in
@@ -140,8 +140,8 @@ let test_append_validation () =
         (Store.compact ~session_dir:directory ~id:"demo" ~first_kept_entry_id:""
            ~summary:"summary");
       expect_store_error "compaction summary is empty"
-        (Store.compact ~session_dir:directory ~id:"demo" ~first_kept_entry_id:"a"
-           ~summary:"");
+        (Store.compact ~session_dir:directory ~id:"demo"
+           ~first_kept_entry_id:first_id ~summary:"");
       expect_store_error "compaction target missing is not on the active path"
         (Store.compact ~session_dir:directory ~id:"demo" ~first_kept_entry_id:"missing"
            ~summary:"summary");

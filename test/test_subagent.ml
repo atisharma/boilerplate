@@ -185,20 +185,23 @@ let test_subagent_child_model_load_failure () =
      the parent reports the child's error detail. *)
   with_temp_dir (fun directory ->
       let config = write_config directory in
+      let invoked = Filename.concat directory "curl-invoked" in
       let _ =
         write_curl directory "ok-curl"
-          "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}' > \"$out\"\n"
+          "#!/bin/sh\n: > \"$CURL_INVOKED\"\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}' > \"$out\"\n"
       in
+      Unix.putenv "CURL_INVOKED" invoked;
       Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
-      expect_error "model is not in the configured local allowlist"
+      expect_error "subagent exited with status 1: model is not in the configured local allowlist"
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
            ~provider_model:"mistral/mistral-large" ~models_path:config
            ~tasks:[ "x" ]);
-      expect_error (Unix.error_message Unix.ENOENT)
+      expect_error ("subagent exited with status 1: " ^ Filename.concat directory "missing.json")
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
            ~provider_model:"ninfer-jupiter/nemochonk-nano"
            ~models_path:(Filename.concat directory "missing.json")
-           ~tasks:[ "x" ]))
+           ~tasks:[ "x" ]);
+      assert (not (Sys.file_exists invoked)))
 
 let () =
   Test_support.run_tests

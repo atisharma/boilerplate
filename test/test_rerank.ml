@@ -35,6 +35,46 @@ let contains text fragment =
   in
   loop 0
 
+let find_on_path name =
+  let path =
+    match Sys.getenv_opt "PATH" with
+    | Some value -> value
+    | None -> "/usr/bin:/bin"
+  in
+  let rec search = function
+    | [] -> failwith ("executable not found on PATH: " ^ name)
+    | directory :: rest ->
+      let candidate = Filename.concat directory name in
+      let executable =
+        try
+          Unix.access candidate [Unix.X_OK];
+          true
+        with Unix.Unix_error _ -> false
+      in
+      if executable then candidate else search rest
+  in
+  search (String.split_on_char ':' path)
+
+let python =
+  match Sys.getenv_opt "OCAML_AGENT_PYTHON" with
+  | Some value when value <> "" -> value
+  | _ -> find_on_path "python3"
+
+let configure_python directory =
+  (* Fake rerankers do not need torch. Empty import stubs keep runtime
+     validation hermetic while using the configured or discovered Python. *)
+  let stubs = Filename.concat directory "python-stubs" in
+  Unix.mkdir stubs 0o755;
+  write (Filename.concat stubs "torch.py") "";
+  write (Filename.concat stubs "transformers.py") "";
+  let pythonpath =
+    match Sys.getenv_opt "PYTHONPATH" with
+    | Some value when value <> "" -> stubs ^ ":" ^ value
+    | _ -> stubs
+  in
+  Unix.putenv "PYTHONPATH" pythonpath;
+  Unix.putenv "OCAML_AGENT_PYTHON" python
+
 let result position url score =
   { Rerank.position; title = "title " ^ string_of_int position; url;
     content = "content " ^ string_of_int position; score }
@@ -42,7 +82,7 @@ let result position url score =
 let fake_reranker directory =
   let path = Filename.concat directory "fake_reranker.py" in
   write path
-    "#!/pi/venvs/omnivoice/bin/python\n\
+    "#!/usr/bin/env python3\n\
      import json, os, sys, time\n\
      request = json.load(sys.stdin)\n\
      handle = open(os.environ['RERANK_REQUEST_LOG'], 'w')\n\
@@ -63,7 +103,7 @@ let configure directory =
   let script = fake_reranker directory in
   let request_log = Filename.concat directory "request.json" in
   Unix.putenv "OCAML_AGENT_RERANK" script;
-  Unix.putenv "OCAML_AGENT_PYTHON" "/pi/venvs/omnivoice/bin/python";
+  configure_python directory;
   Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
   Unix.putenv "RERANK_MODE" "normal";
   Unix.putenv "OCAML_AGENT_RERANKER_MODEL" "/srv/models/cross-encoder/ms-marco-MiniLM-L6-v2";
@@ -142,10 +182,10 @@ let hermetic_configure directory =
      validate_model_path without the sol-only model weights. *)
   let script = Filename.concat directory "fake_reranker.py" in
   write script
-    "#!/pi/venvs/omnivoice/bin/python\nimport json, os, sys\nrequest = json.load(sys.stdin)\nmode = os.environ.get('RERANK_MODE', 'normal')\nif mode == 'bad_json': sys.stdout.write('not json'); sys.exit(0)\nif mode == 'no_scores': json.dump({'other': []}, sys.stdout); sys.exit(0)\nif mode == 'non_object': json.dump({'scores': ['x']}, sys.stdout); sys.exit(0)\nif mode == 'negative': json.dump({'scores': [{'position': -1, 'score': 0.5}]}, sys.stdout); sys.exit(0)\nif mode == 'unexpected': json.dump({'scores': [{'position': 99, 'score': 0.5}]}, sys.stdout); sys.exit(0)\nif mode == 'int_score': json.dump({'scores': [{'position': r['position'], 'score': 1} for r in request['results']]}, sys.stdout); sys.exit(0)\njson.dump({'scores': [{'position': r['position'], 'score': 0.1 * r['position']} for r in request['results']]}, sys.stdout)\n";
+    "#!/usr/bin/env python3\nimport json, os, sys\nrequest = json.load(sys.stdin)\nmode = os.environ.get('RERANK_MODE', 'normal')\nif mode == 'bad_json': sys.stdout.write('not json'); sys.exit(0)\nif mode == 'no_scores': json.dump({'other': []}, sys.stdout); sys.exit(0)\nif mode == 'non_object': json.dump({'scores': ['x']}, sys.stdout); sys.exit(0)\nif mode == 'negative': json.dump({'scores': [{'position': -1, 'score': 0.5}]}, sys.stdout); sys.exit(0)\nif mode == 'unexpected': json.dump({'scores': [{'position': 99, 'score': 0.5}]}, sys.stdout); sys.exit(0)\nif mode == 'int_score': json.dump({'scores': [{'position': r['position'], 'score': 1} for r in request['results']]}, sys.stdout); sys.exit(0)\njson.dump({'scores': [{'position': r['position'], 'score': 0.1 * r['position']} for r in request['results']]}, sys.stdout)\n";
   Unix.chmod script 0o755;
   Unix.putenv "OCAML_AGENT_RERANK" script;
-  Unix.putenv "OCAML_AGENT_PYTHON" "/pi/venvs/omnivoice/bin/python";
+  configure_python directory;
   Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
   Unix.putenv "RERANK_MODE" "normal";
   let model_dir = Filename.concat directory "model" in
@@ -208,22 +248,24 @@ let test_required_env_empty () =
         | Error error -> assert (contains error fragment)
         | Ok _ -> failwith ("empty environment value accepted: " ^ fragment)
       in
+      let python = Sys.getenv "OCAML_AGENT_PYTHON" in
       Unix.putenv "OCAML_AGENT_PYTHON" "";
       expect_error "OCAML_AGENT_PYTHON must be set";
-      Unix.putenv "OCAML_AGENT_PYTHON" "/pi/venvs/omnivoice/bin/python";
+      Unix.putenv "OCAML_AGENT_PYTHON" python;
       Unix.putenv "OCAML_AGENT_RERANK" "";
       expect_error "OCAML_AGENT_RERANK must be set")
 
 (* Hermetic tests run first so they are exercised even where the
    sol-only reranker model directory is unavailable. *)
 let () =
-  test_dedup_and_int_scores ();
-  test_model_path_validation ();
-  test_score_parsing_errors ();
-  test_required_env_empty ();
-  test_score_order_and_request_shape ();
-  test_empty_results_skip_python ();
-  test_reranker_failures ();
-  test_noncontiguous_positions ();
-  test_timeout_and_model_validation ();
+  Test_support.run_tests
+    [ test_dedup_and_int_scores;
+      test_model_path_validation;
+      test_score_parsing_errors;
+      test_required_env_empty;
+      test_score_order_and_request_shape;
+      test_empty_results_skip_python;
+      test_reranker_failures;
+      test_noncontiguous_positions;
+      test_timeout_and_model_validation ];
   print_endline "test_rerank: ok"

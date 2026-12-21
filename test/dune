@@ -28,11 +28,11 @@
 
 (test
  (name test_rerank)
- (libraries ocaml_agent yojson unix))
+ (libraries ocaml_agent yojson unix test_support))
 
 (test
  (name test_fetch)
- (libraries ocaml_agent yojson unix))
+ (libraries ocaml_agent yojson unix test_support))
 
 (test
  (name test_search_store)

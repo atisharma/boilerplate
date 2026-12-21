@@ -85,7 +85,88 @@ let test_fetch_retention_and_truncation () =
       in
       assert (String.length (ok (Search_store.load_fetch ~id:large_id)) = 500000))
 
+let expect_load_error fragment result =
+  match result with
+  | Error error -> assert (contains error fragment)
+  | Ok _ -> failwith ("expected Error containing: " ^ fragment)
+
+let write_entry directory id json =
+  let path = Filename.concat (Filename.concat directory "cache") (id ^ ".json") in
+  let channel = open_out_bin path in
+  output_string channel json;
+  close_out channel
+
+let test_load_validation () =
+  with_temp_dir (fun directory ->
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      let search_id = ok (Search_store.save_search ~query:"q" ~text:"hello") in
+      let fetch_id = ok (Search_store.save_fetch ~url:"https://example.com" ~text:"body") in
+      expect_load_error "invalid cache ID" (Search_store.load_search ~id:"");
+      expect_load_error "invalid cache ID" (Search_store.load_search ~id:"a/b");
+      expect_load_error "invalid cache ID" (Search_store.load_search ~id:"a.b");
+      expect_load_error "cache entry kind, ID, or text is invalid"
+        (Search_store.load_fetch ~id:search_id);
+      expect_load_error "cache entry kind, ID, or text is invalid"
+        (Search_store.load_search ~id:fetch_id);
+      write_entry directory "wrong-id"
+        "{\"id\":\"other\",\"kind\":\"search\",\"query\":\"q\",\"text\":\"x\"}";
+      expect_load_error "cache entry kind, ID, or text is invalid"
+        (Search_store.load_search ~id:"wrong-id");
+      write_entry directory "no-query"
+        "{\"id\":\"no-query\",\"kind\":\"search\",\"text\":\"x\"}";
+      expect_load_error "cache entry metadata is invalid"
+        (Search_store.load_search ~id:"no-query");
+      write_entry directory "no-url"
+        "{\"id\":\"no-url\",\"kind\":\"fetch\",\"text\":\"x\"}";
+      expect_load_error "cache entry metadata is invalid"
+        (Search_store.load_fetch ~id:"no-url");
+      write_entry directory "not-object" "42";
+      expect_load_error "cache entry must be an object"
+        (Search_store.load_search ~id:"not-object");
+      write_entry directory "broken" "not json";
+      expect_load_error "Invalid token" (Search_store.load_search ~id:"broken"))
+
+let test_slice_and_find_edges () =
+  (* Offsets beyond the end and negative offsets clamp instead of failing. *)
+  assert (Search_store.slice ~text:"abc" ~offset:10 ~limit:None = "");
+  assert (Search_store.slice ~text:"abc" ~offset:(-1) ~limit:(Some 2) = "ab");
+  assert (Search_store.slice ~text:"abc" ~offset:3 ~limit:(Some 5) = "");
+  (* UTF-8 boundaries are not split: a limit landing on a continuation
+     byte backs up to the character boundary. *)
+  let text = "\xc3\xa9x" in
+  assert (String.length text = 3);
+  assert (Search_store.slice ~text ~offset:0 ~limit:(Some 1) = "");
+  assert (Search_store.slice ~text ~offset:0 ~limit:(Some 2) = "\xc3\xa9");
+  (* Empty needles never match. *)
+  assert (Search_store.find ~text:"abc" ~needle:"" ~case_insensitive:true ~offset:0
+            ~limit:None = "Content not found.");
+  (* Matches return a window around the hit, not the whole text. *)
+  let long_text = String.make 1000 'x' ^ "needle" ^ String.make 1000 'y' in
+  let window =
+    Search_store.find ~text:long_text ~needle:"needle" ~case_insensitive:false
+      ~offset:0 ~limit:None
+  in
+  assert (String.length window = 700);
+  assert (contains window "needle")
+
+let test_prune_keeps_search_entries () =
+  with_temp_dir (fun directory ->
+      let cache = Filename.concat directory "cache" in
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" cache;
+      let search_id = ok (Search_store.save_search ~query:"keep" ~text:"search body") in
+      for index = 1 to 65 do
+        let _ =
+          ok (Search_store.save_fetch ~url:("https://example.com/" ^ string_of_int index)
+                ~text:"x")
+        in
+        ()
+      done;
+      assert (ok (Search_store.load_search ~id:search_id) = "search body"))
+
 let () =
   test_cache_round_trip_and_views ();
   test_fetch_retention_and_truncation ();
+  test_load_validation ();
+  test_slice_and_find_edges ();
+  test_prune_keeps_search_entries ();
   print_endline "test_search_store: ok"
