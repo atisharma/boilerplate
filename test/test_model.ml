@@ -742,6 +742,43 @@ let test_load_default_ports () =
       assert (config.Model.host = "::1");
       assert (config.Model.port = 9))
 
+let complete_streaming_body body =
+  with_temp_dir (fun directory ->
+      let config =
+        ok (Model.load ~path:(config_path directory)
+              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"$CURL_RESPONSE_FILE\" \"$out\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      let response_file = Filename.concat directory "response.sse" in
+      write response_file body;
+      Unix.putenv "CURL_RESPONSE_FILE" response_file;
+      Model.complete_detailed ~on_text_delta:(fun _ -> ()) config ~messages:[] ~tools:[])
+
+let test_stream_ignores_metadata_before_data () =
+  let body =
+    "event: message\n"
+    ^ "id: event-1\n"
+    ^ "retry: 1000\n"
+    ^ ": keepalive\n"
+    ^ "data: {\"choices\":[{\"delta\":{\"content\":\"metadata\"}}]}\n\n"
+    ^ "data: [DONE]\n"
+  in
+  let response = ok (complete_streaming_body body) in
+  assert (response.Model.text = "metadata")
+
+let test_stream_joins_multiline_data_events () =
+  let body =
+    "data: {\"choices\":[{\"delta\":{\n"
+    ^ "data: \"content\":\"joined\"}}]}\n\n"
+    ^ "data: [DONE]\n"
+  in
+  let response = ok (complete_streaming_body body) in
+  assert (response.Model.text = "joined")
+
 let test_complete_detailed_parses_streaming_responses () =
   (* Streaming responses are SSE data: chunks. Text deltas accumulate and
      report through on_text_delta; tool call fragments assemble by index. *)
@@ -834,6 +871,8 @@ let () =
       test_complete_detailed_timeouts_and_headers;
       test_complete_detailed_serializes_requests;
       test_complete_detailed_parses_responses;
+      test_stream_joins_multiline_data_events;
+      test_stream_ignores_metadata_before_data;
       test_complete_detailed_parses_streaming_responses;
       test_load_rejects_bad_provider_model;
       test_load_rejects_bad_config_shapes;

@@ -32,9 +32,11 @@ Make the repository documentation and transient state match the absorbed
 architecture and the sole-writing-session workflow.
 
 - [x] Create `PLAN.md` and file the verified defects in `bugs/`.
-- [ ] Absorb the remaining `DESIGN.md` rationale, judgement limits, gated
+- [x] Absorb the remaining `DESIGN.md` rationale, judgement limits, gated
   targets, and sources into `SPEC.md` and `README.md`.
-- [ ] Delete `DESIGN.md` after absorption and remove stale references.
+- [x] Delete `DESIGN.md` after absorption and remove stale references.
+- **Verified:** Commits `1a38b22` and `bbf3688`; strict spec lint reports zero
+  errors and warnings.
 - [ ] Delete the ignored `HANDOFF.md` after the plan and defect records are
   merged into main.
 
@@ -45,17 +47,19 @@ architecture and the sole-writing-session workflow.
 Integrate main with B's branch, preserve the directed fixes, and resolve the
 blocking defects with regression tests.
 
-- [ ] Commit the main-to-B integration merge after validation.
+- [x] Commit the main-to-B integration merge after validation.
+- **Verified:** Merge commit `1a38b22`; the full suite passed after the
+  runtime-safe reranker test correction.
 - [ ] `BUG-2026-12-21-1`: deliver SSE deltas incrementally and add a delayed-chunk
   timing test.
 - [ ] `BUG-2026-12-21-2`: handle SSE metadata, event boundaries, and multi-line
   data with tests.
 - [ ] `BUG-2026-12-21-3`: correct process signal-status conversion and add a
   direct regression test.
-- [ ] `BUG-2026-12-21-4`: restore non-streaming compatibility and test an
-  endpoint that rejects `stream: true`.
 - [ ] Verify the `!command` credential shell-builtin behaviour and file a defect
   if the regression is confirmed.
+- [ ] Resolve `ISSUE-2026-12-21-1` before merging B's reranker provisioning
+  commits; the download helper needs an explicit network-contract decision.
 
 ## Phase 3: Review and merge (P0) — NOT STARTED
 

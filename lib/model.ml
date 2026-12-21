@@ -312,8 +312,8 @@ let is_stream_body body =
     | [] -> false
     | line :: rest ->
       let line = String.trim line in
-      if line = "" || line.[0] = ':' then loop rest
-      else String.starts_with ~prefix:"data:" line
+      if String.starts_with ~prefix:"data:" line then true
+      else loop rest
   in
   loop (String.split_on_char '\n' body)
 
@@ -321,75 +321,96 @@ let parse_stream_response ~on_text_delta body =
   let text = Buffer.create 256 in
   let fragments_ref = ref [] in
   let done_seen = ref false in
-  let rec process_lines = function
+  let data_lines = ref [] in
+  let process_event () =
+    match List.rev !data_lines with
     | [] -> Ok ()
-    | line :: rest ->
-      let line =
-        if String.length line > 0 && line.[String.length line - 1] = '\r' then
-          String.sub line 0 (String.length line - 1)
-        else line
-      in
-      if line = "" || line.[0] = ':' then process_lines rest
-      else if String.starts_with ~prefix:"data:" line then (
-        let payload = String.trim (String.sub line 5 (String.length line - 5)) in
-        if payload = "[DONE]" then (done_seen := true; Ok ())
-        else
-          let* document = parse_document payload in
-          match Util.field "choices" document with
-          | Some (`List (choice :: _)) -> (
-            match Util.field "delta" choice with
-            | Some delta -> (
-              let* () =
-                match Util.field "content" delta with
-                | None | Some `Null -> Ok ()
-                | Some (`String chunk) ->
-                  Buffer.add_string text chunk;
-                  if chunk <> "" then on_text_delta chunk;
-                  Ok ()
-                | Some _ -> Error "streaming chunk delta content must be a string"
-              in
-              let* () =
-                match Util.field "tool_calls" delta with
-                | None | Some `Null -> Ok ()
-                | Some (`List calls) ->
-                  List.fold_left
-                    (fun acc call ->
-                      match Util.field "index" call with
-                      | Some (`Int index) ->
-                        let function_ = Util.field "function" call in
-                        let id = match Util.string_field "id" call with Some id -> id | None -> "" in
-                        let name =
-                          match function_ with
-                          | Some function_ ->
-                            (match Util.string_field "name" function_ with
-                             | Some name -> name
-                             | None -> "")
-                          | None -> ""
-                        in
-                        let arguments =
-                          match function_ with
-                          | Some function_ ->
-                            (match Util.field "arguments" function_ with
-                             | Some (`String arguments) -> arguments
-                             | _ -> "")
-                          | None -> ""
-                        in
-                        (match acc with
-                         | Ok fragments ->
-                           Ok (merge_tool_call_fragment fragments { index; id; name; arguments })
-                         | Error _ as acc -> acc)
-                      | _ -> Error "streaming tool call fragment has no index")
-                    (Ok !fragments_ref) calls
-                  |> (fun result ->
-                        match result with
-                        | Ok fragments -> fragments_ref := fragments; Ok ()
-                        | Error _ as error -> error)
-                | Some _ -> Error "streaming chunk delta tool_calls must be an array"
-              in
-              process_lines rest)
-            | None -> Error "streaming chunk choice has no delta")
-          | _ -> Error "streaming chunk has no choices")
-      else process_lines rest
+    | lines ->
+      data_lines := [];
+      let payload = String.concat "\n" lines in
+      if String.trim payload = "[DONE]" then (done_seen := true; Ok ())
+      else
+        let* document = parse_document payload in
+        match Util.field "choices" document with
+        | Some (`List (choice :: _)) -> (
+          match Util.field "delta" choice with
+          | Some delta -> (
+            let* () =
+              match Util.field "content" delta with
+              | None | Some `Null -> Ok ()
+              | Some (`String chunk) ->
+                Buffer.add_string text chunk;
+                if chunk <> "" then on_text_delta chunk;
+                Ok ()
+              | Some _ -> Error "streaming chunk delta content must be a string"
+            in
+            let* () =
+              match Util.field "tool_calls" delta with
+              | None | Some `Null -> Ok ()
+              | Some (`List calls) ->
+                List.fold_left
+                  (fun acc call ->
+                    match Util.field "index" call with
+                    | Some (`Int index) ->
+                      let function_ = Util.field "function" call in
+                      let id = match Util.string_field "id" call with Some id -> id | None -> "" in
+                      let name =
+                        match function_ with
+                        | Some function_ ->
+                          (match Util.string_field "name" function_ with
+                           | Some name -> name
+                           | None -> "")
+                        | None -> ""
+                      in
+                      let arguments =
+                        match function_ with
+                        | Some function_ ->
+                          (match Util.field "arguments" function_ with
+                           | Some (`String arguments) -> arguments
+                           | _ -> "")
+                        | None -> ""
+                      in
+                      (match acc with
+                       | Ok fragments ->
+                         Ok (merge_tool_call_fragment fragments { index; id; name; arguments })
+                       | Error _ as acc -> acc)
+                    | _ -> Error "streaming tool call fragment has no index")
+                  (Ok !fragments_ref) calls
+                |> (fun result ->
+                      match result with
+                      | Ok fragments -> fragments_ref := fragments; Ok ()
+                      | Error _ as error -> error)
+              | Some _ -> Error "streaming chunk delta tool_calls must be an array"
+            in
+            Ok ())
+          | None -> Error "streaming chunk choice has no delta")
+        | _ -> Error "streaming chunk has no choices"
+  in
+  let rec process_lines lines =
+    if !done_seen then Ok ()
+    else
+      match lines with
+      | [] -> process_event ()
+      | line :: rest ->
+        let line =
+          if String.length line > 0 && line.[String.length line - 1] = '\r' then
+            String.sub line 0 (String.length line - 1)
+          else line
+        in
+        if line = "" then (
+          let* () = process_event () in
+          process_lines rest)
+        else if line.[0] = ':' then process_lines rest
+        else if String.starts_with ~prefix:"data:" line then (
+          let payload = String.sub line 5 (String.length line - 5) in
+          let payload =
+            if String.length payload > 0 && payload.[0] = ' ' then
+              String.sub payload 1 (String.length payload - 1)
+            else payload
+          in
+          data_lines := payload :: !data_lines;
+          process_lines rest)
+        else process_lines rest
   in
   let* () = process_lines (String.split_on_char '\n' body) in
   let* () =

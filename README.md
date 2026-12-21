@@ -152,7 +152,7 @@ Planned, not yet implemented:
 
 - Full pi v1/v2 migration and complete branch/context-edit semantics.
 - Terminal and web clients beyond the current CLI and JSONL RPC client.
-- Incremental model-output streaming with a non-streaming compatibility path.
+- Incremental model-output streaming.
 - Cordis-style component architecture: explicit lifecycle, named-service context with declared dependencies, owned disposers, durable and live events, and declarative profiles, bundles, and patches. Configuration reconciliation and hot reload remain gated; untrusted plugins are not enabled.
 
 The sandbox provides filesystem containment, not a hard security boundary. It does not

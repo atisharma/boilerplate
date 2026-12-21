@@ -2,7 +2,7 @@
 **Severity**: High — previously compatible non-streaming endpoints fail
 **Component**: `lib/model.ml`
 **Discovered**: 2026-12-21 — fresh-eyes integration review
-**Status**: OPEN
+**Status**: CLOSED 2026-12-21
 
 **Symptom**
 Every model request includes `stream: true`. An endpoint that rejects streaming returns an immediate curl error, and there is no explicit non-streaming mode or fallback using the previous request shape.
@@ -15,3 +15,9 @@ Restore a tested non-streaming compatibility path. Cover an endpoint that reject
 
 **Where**
 `request_json` and `Model.complete_detailed` in `lib/model.ml`.
+
+**Resolution**
+Closed as misdiagnosed at Ati's direction. No provider example was verified, and the compatibility premise was withdrawn as a canard.
+
+**Verification**
+Ati confirmed on 2026-12-21 that there was no such provider example and that the concern was hypothetical.
