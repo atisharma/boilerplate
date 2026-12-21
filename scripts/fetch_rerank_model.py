@@ -1,28 +1,41 @@
-#!/pi/venvs/omnivoice/bin/python
+#!/usr/bin/env python3
 """Provision the reranker weights into the configured weights location.
 
 Run once per machine, before reranking is used. The runtime reranker
 loads weights only from this local directory; it never downloads.
 
 The destination is OCAML_AGENT_RERANKER_MODEL, defaulting to
-./models/cross-encoder/ms-marco-MiniLM-L6-v2. An existing weights file
-makes the run a no-op.
+./models/cross-encoder/ms-marco-MiniLM-L6-v2. A complete set of weights,
+config, and tokenizer files makes the run a no-op.
 """
 
 import os
 import sys
 
-from huggingface_hub import snapshot_download
-
 REPO_ID = "cross-encoder/ms-marco-MiniLM-L6-v2"
 DEFAULT_PATH = "./models/cross-encoder/ms-marco-MiniLM-L6-v2"
 
 
+def snapshot_download(*args, **kwargs):
+    from huggingface_hub import snapshot_download as download
+
+    return download(*args, **kwargs)
+
+
+def weights_present(destination):
+    has_weights = os.path.exists(
+        os.path.join(destination, "pytorch_model.bin")
+    ) or os.path.exists(os.path.join(destination, "model.safetensors"))
+    has_config = os.path.exists(os.path.join(destination, "config.json"))
+    has_tokenizer = os.path.exists(
+        os.path.join(destination, "tokenizer.json")
+    ) or os.path.exists(os.path.join(destination, "tokenizer_config.json"))
+    return has_weights and has_config and has_tokenizer
+
+
 def main():
     destination = os.environ.get("OCAML_AGENT_RERANKER_MODEL", "") or DEFAULT_PATH
-    if os.path.exists(
-        os.path.join(destination, "pytorch_model.bin")
-    ) or os.path.exists(os.path.join(destination, "model.safetensors")):
+    if weights_present(destination):
         print(f"weights already present at {destination}")
         return
     snapshot_download(REPO_ID, local_dir=destination)

@@ -6,6 +6,7 @@ sessions/
 *.jsonl
 *.workspace/
 models.json
-HANDOFF.md
+models/
 search-cache/
 tags
+__pycache__/

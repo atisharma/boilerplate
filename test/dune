@@ -65,3 +65,11 @@
 (test
  (name test_process)
  (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_component)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_service_context)
+ (libraries ocaml_agent yojson unix))

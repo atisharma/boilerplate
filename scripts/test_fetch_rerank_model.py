@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Mocked checks for fetch_rerank_model.py.
 
-Run with a Python that has huggingface_hub installed, e.g.:
-  /pi/venvs/omnivoice/bin/python -m unittest discover -s scripts -p 'test_*.py'
+Run with:
+  python3 -m unittest discover -s scripts -p 'test_*.py'
 """
 
 import importlib.util
@@ -42,9 +42,17 @@ class FetchRerankModelTest(unittest.TestCase):
     def test_existing_weights_are_a_no_op(self):
         target = os.path.join(self.tmp.name, "weights")
         os.makedirs(target)
-        open(os.path.join(target, "model.safetensors"), "w").close()
+        for name in ("model.safetensors", "config.json", "tokenizer_config.json"):
+            open(os.path.join(target, name), "w").close()
         download = self.run_main(target)
         download.assert_not_called()
+
+    def test_partial_weights_trigger_download(self):
+        target = os.path.join(self.tmp.name, "weights")
+        os.makedirs(target)
+        open(os.path.join(target, "model.safetensors"), "w").close()
+        download = self.run_main(target)
+        download.assert_called_once_with(fetch.REPO_ID, local_dir=target)
 
     def test_download_failure_propagates(self):
         target = os.path.join(self.tmp.name, "weights")

@@ -780,6 +780,42 @@ let test_stream_joins_multiline_data_events () =
   let response = ok (complete_streaming_body body) in
   assert (response.Model.text = "joined")
 
+let test_stream_handles_split_chunks () =
+  with_temp_dir (fun directory ->
+      let config =
+        ok (Model.load ~path:(config_path directory)
+              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let curl = Filename.concat directory "fake-curl" in
+      let pieces =
+        [ "da";
+          "ta: {\"choices\":[{\"delta\":{\"content\":\"h\xc3";
+          "\xa9\"}}]}\r";
+          "\n\r\ndata: [DO";
+          "NE]\n\n" ]
+      in
+      let script =
+        "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\n"
+        ^ String.concat ""
+            (List.mapi
+               (fun index piece ->
+                 Printf.sprintf "printf '%%s' '%s' %s \"$out\"; sleep 0.1\n"
+                   piece (if index = 0 then ">" else ">>"))
+               pieces)
+      in
+      write curl script;
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      let deltas = ref [] in
+      let response =
+        ok
+          (Model.complete_detailed
+             ~on_text_delta:(fun delta -> deltas := delta :: !deltas)
+             config ~messages:[] ~tools:[])
+      in
+      assert (response.Model.text = "h\xc3\xa9");
+      assert (List.rev !deltas = ["h\xc3\xa9"]))
+
 let test_complete_detailed_parses_streaming_responses () =
   (* Streaming responses are SSE data: chunks. Text deltas accumulate and
      report through on_text_delta; tool call fragments assemble by index. *)
@@ -913,6 +949,7 @@ let () =
       test_complete_detailed_serializes_requests;
       test_complete_detailed_parses_responses;
       test_stream_joins_multiline_data_events;
+      test_stream_handles_split_chunks;
       test_stream_ignores_metadata_before_data;
       test_complete_detailed_parses_streaming_responses;
       test_stream_delivers_first_delta_before_process_exits;

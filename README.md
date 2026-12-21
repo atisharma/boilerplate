@@ -14,6 +14,7 @@ does not write to pi's session store.
 opam exec --switch=default -- dune build @all
 opam exec --switch=default -- dune runtest --force
 ./test/sandbox_test.sh
+python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 
 The JSON dependency is `yojson` 3.0.0 (BSD-3-Clause), and URL parsing uses
@@ -93,7 +94,8 @@ HTML is parsed by `scripts/ddg_search.py` using `OCAML_AGENT_DDG_PYTHON` and
 only from that directory and never downloads. Provision it once per machine
 with the separate manual script `<python> scripts/fetch_rerank_model.py`,
 which is allowed to download weights into the configured location and is a
-no-op when they are already present.
+no-op when they are already present. Set `OCAML_AGENT_RERANKER_MODEL` to an
+existing weights directory to override the working-directory default.
 `web_search` accepts `includeContent: true` for single or multiple queries and
 single or multiple providers. It fetches the selected result URLs through
 `fetch_content` and appends their retained content, with per-query and
@@ -149,13 +151,12 @@ Implemented:
 - A session-scoped bubblewrap wrapper with no shared network or host environment, plus
   captured shell execution with timeout and output limits.
 - Parallel model subagents with bounded task execution and result aggregation.
-- A JSONL RPC server and client with correlated errors and streaming tool-result events.
+- A JSONL RPC server and client with correlated errors and streaming tool-result events. Model output streams incrementally as `message_update` text deltas; `message_end` carries the final reply text and `agent_settled` ends the prompt.
 
 Planned, not yet implemented:
 
 - Full pi v1/v2 migration and complete branch/context-edit semantics.
 - Terminal and web clients beyond the current CLI and JSONL RPC client.
-- Incremental model-output streaming.
 - Cordis-style component architecture: explicit lifecycle, named-service context with declared dependencies, owned disposers, durable and live events, and declarative profiles, bundles, and patches. Configuration reconciliation and hot reload remain gated; untrusted plugins are not enabled.
 
 The sandbox provides filesystem containment, not a hard security boundary. It does not
