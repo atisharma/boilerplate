@@ -177,6 +177,43 @@ let test_fetch_content () =
       let output = ok (Fetch.execute ~url:"https://93.184.216.34") in
       assert (not (contains output.Tool.stdout "Response ID:")))
 
+let test_fetch_url_validation () =
+  with_temp_dir (fun directory ->
+      let expect_error url fragment =
+        match Fetch.execute ~url with
+        | Error error ->
+          assert (contains error fragment)
+        | Ok _ -> failwith ("fetch accepted URL: " ^ url)
+      in
+      expect_error "" "fetch URL must use http or https";
+      expect_error "ftp://93.184.216.34/" "fetch URL must use http or https";
+      expect_error "93.184.216.34" "fetch URL must use http or https";
+      expect_error "http:///path" "fetch URL must use http or https";
+      expect_error "http://user@93.184.216.34/" "fetch URL must use http or https";
+      expect_error "http://[::1]/" "IPv6 fetch URLs are not supported";
+      expect_error "http://93.184.216.34:0/" "fetch URL must use http or https";
+      expect_error "http://93.184.216.34:65536/" "fetch URL must use http or https";
+      List.iter
+        (fun url ->
+          expect_error url "fetch host resolves to a non-public address")
+        ["http://127.0.0.1/"; "http://10.0.0.1/"; "http://172.16.0.1/";
+         "http://192.168.1.1/"; "http://169.254.169.254/"; "http://100.64.0.1/";
+         "http://224.0.0.1/"; "http://192.0.2.1/"; "http://198.51.100.1/";
+         "http://203.0.113.1/"];
+      (* A public address passes validation and reaches curl. *)
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      let response = Filename.concat directory "response.html" in
+      write response "<html><body><p>Hello</p></body></html>";
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"$CURL_RESPONSE_FILE\" \"$out\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_RESPONSE_FILE" response;
+      let output = ok (Fetch.execute ~url:"https://93.184.216.34:8443/") in
+      assert (contains output.Tool.stdout "Hello"))
+
 let () =
   test_fetch_content ();
+  test_fetch_url_validation ();
   print_endline "test_fetch: ok"

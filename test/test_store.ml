@@ -70,6 +70,98 @@ let test_import_pi_preserves_input () =
       let markdown = ok (View.render_markdown imported) in
       assert (contains markdown "from pi"))
 
+let expect_store_error fragment result =
+  match result with
+  | Error error -> assert (contains error fragment)
+  | Ok _ -> failwith ("expected Error containing: " ^ fragment)
+
+let write_version_one_session path id =
+  let channel = open_out_bin path in
+  output_string channel
+    ("{\"type\":\"session\",\"version\":1,\"id\":\"" ^ id ^ "\","
+     ^ "\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp/work\"}\n"
+     ^ "{\"type\":\"message\",\"id\":\"a\",\"parentId\":null,"
+     ^ "\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":0}}\n");
+  close_out channel
+
+let test_fork_error_paths () =
+  with_temp_dir (fun directory ->
+      let _ = ok (Store.create ~session_dir:directory ~id:"source" ~cwd:"/tmp/work") in
+      let first_id =
+        ok (Store.append_message ~session_dir:directory ~id:"source" ~role:"user"
+              ~text:"first")
+      in
+      expect_store_error "invalid source session id ../bad"
+        (Store.fork ~session_dir:directory ~source_id:"../bad" ~entry_id:first_id
+           ~new_id:"fork");
+      expect_store_error "invalid new session id ../bad"
+        (Store.fork ~session_dir:directory ~source_id:"source" ~entry_id:first_id
+           ~new_id:"../bad");
+      expect_store_error "entry missing not found"
+        (Store.fork ~session_dir:directory ~source_id:"source" ~entry_id:"missing"
+           ~new_id:"fork");
+      expect_store_error "File exists"
+        (Store.fork ~session_dir:directory ~source_id:"source" ~entry_id:first_id
+           ~new_id:"source");
+      let _ = ok (Store.create ~session_dir:directory ~id:"v1" ~cwd:"/tmp/work") in
+      write_version_one_session (Store.session_path directory "v1") "v1";
+      expect_store_error "forking version 1 sessions is not supported yet"
+        (Store.fork ~session_dir:directory ~source_id:"v1" ~entry_id:"a"
+           ~new_id:"fork-v1"))
+
+let test_import_pi_error_paths () =
+  with_temp_dir (fun directory ->
+      let pi_dir = Filename.concat directory "pi" in
+      let imported_dir = Filename.concat directory "imported" in
+      let source_path = ok (Store.create ~session_dir:pi_dir ~id:"pi" ~cwd:"/tmp/pi-work") in
+      expect_store_error "invalid new session id ../bad"
+        (Store.import_pi ~session_dir:imported_dir ~source_path ~new_id:"../bad");
+      expect_store_error (Unix.error_message Unix.ENOENT)
+        (Store.import_pi ~session_dir:imported_dir
+           ~source_path:(Filename.concat directory "missing.jsonl") ~new_id:"imported");
+      expect_store_error "refusing to overwrite the pi input"
+        (Store.import_pi ~session_dir:pi_dir ~source_path ~new_id:"pi");
+      let _ = ok (Store.create ~session_dir:imported_dir ~id:"imported" ~cwd:"/tmp/work") in
+      expect_store_error "File exists"
+        (Store.import_pi ~session_dir:imported_dir ~source_path ~new_id:"imported");
+      let v1_path = Filename.concat pi_dir "v1.jsonl" in
+      write_version_one_session v1_path "v1";
+      expect_store_error "importing version 1 sessions is not supported yet"
+        (Store.import_pi ~session_dir:imported_dir ~source_path:v1_path ~new_id:"imported-v1"))
+
+let test_append_validation () =
+  with_temp_dir (fun directory ->
+      let _ = ok (Store.create ~session_dir:directory ~id:"demo" ~cwd:"/tmp/work") in
+      let _first_id =
+        ok (Store.append_message ~session_dir:directory ~id:"demo" ~role:"user"
+              ~text:"first")
+      in
+      expect_store_error "compaction target is empty"
+        (Store.compact ~session_dir:directory ~id:"demo" ~first_kept_entry_id:""
+           ~summary:"summary");
+      expect_store_error "compaction summary is empty"
+        (Store.compact ~session_dir:directory ~id:"demo" ~first_kept_entry_id:"a"
+           ~summary:"");
+      expect_store_error "compaction target missing is not on the active path"
+        (Store.compact ~session_dir:directory ~id:"demo" ~first_kept_entry_id:"missing"
+           ~summary:"summary");
+      expect_store_error "rollback target is empty"
+        (Store.rollback ~session_dir:directory ~id:"demo" ~target_id:"");
+      expect_store_error "rollback target missing is not on the active path"
+        (Store.rollback ~session_dir:directory ~id:"demo" ~target_id:"missing");
+      expect_store_error "tool call id and name must be non-empty"
+        (Store.append_tool_call ~session_dir:directory ~id:"demo" ~text:""
+           ~calls:["", "shell", `Assoc []]);
+      expect_store_error "duplicate tool call id c1"
+        (Store.append_tool_call ~session_dir:directory ~id:"demo" ~text:""
+           ~calls:["c1", "shell", `Assoc []; "c1", "shell", `Assoc []]);
+      expect_store_error "tool result id and name must be non-empty"
+        (Store.append_tool_result ~session_dir:directory ~id:"demo" ~tool_call_id:""
+           ~tool_name:"shell" ~text:"out" ~is_error:false);
+      expect_store_error "tool result id and name must be non-empty"
+        (Store.append_tool_result ~session_dir:directory ~id:"demo" ~tool_call_id:"c1"
+           ~tool_name:"" ~text:"out" ~is_error:false))
+
 let test_invalid_role_is_rejected () =
   with_temp_dir (fun directory ->
       let path = ok (Store.create ~session_dir:directory ~id:"demo" ~cwd:"/tmp/work") in
@@ -213,6 +305,9 @@ let () =
   test_fork_preserves_source ();
   test_import_pi_preserves_input ();
   test_invalid_role_is_rejected ();
+  test_append_validation ();
+  test_fork_error_paths ();
+  test_import_pi_error_paths ();
   test_rollback_preserves_history_and_restores_parent ();
   test_compaction_appends_checkpoint ();
   test_compact_auto_reduces_context ();

@@ -137,7 +137,90 @@ let test_timeout_and_model_validation () =
       | Error _ -> ()
       | Ok _ -> failwith "invalid model path was accepted")
 
+let hermetic_configure directory =
+  (* A temp model directory with an empty weights file satisfies
+     validate_model_path without the sol-only model weights. *)
+  let script = Filename.concat directory "fake_reranker.py" in
+  write script
+    "#!/pi/venvs/omnivoice/bin/python\nimport json, os, sys\nrequest = json.load(sys.stdin)\nmode = os.environ.get('RERANK_MODE', 'normal')\nif mode == 'bad_json': sys.stdout.write('not json'); sys.exit(0)\nif mode == 'no_scores': json.dump({'other': []}, sys.stdout); sys.exit(0)\nif mode == 'non_object': json.dump({'scores': ['x']}, sys.stdout); sys.exit(0)\nif mode == 'negative': json.dump({'scores': [{'position': -1, 'score': 0.5}]}, sys.stdout); sys.exit(0)\nif mode == 'unexpected': json.dump({'scores': [{'position': 99, 'score': 0.5}]}, sys.stdout); sys.exit(0)\nif mode == 'int_score': json.dump({'scores': [{'position': r['position'], 'score': 1} for r in request['results']]}, sys.stdout); sys.exit(0)\njson.dump({'scores': [{'position': r['position'], 'score': 0.1 * r['position']} for r in request['results']]}, sys.stdout)\n";
+  Unix.chmod script 0o755;
+  Unix.putenv "OCAML_AGENT_RERANK" script;
+  Unix.putenv "OCAML_AGENT_PYTHON" "/pi/venvs/omnivoice/bin/python";
+  Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
+  Unix.putenv "RERANK_MODE" "normal";
+  let model_dir = Filename.concat directory "model" in
+  Unix.mkdir model_dir 0o755;
+  write (Filename.concat model_dir "model.safetensors") "";
+  Unix.putenv "OCAML_AGENT_RERANKER_MODEL" model_dir
+
+let test_dedup_and_int_scores () =
+  with_temp_dir (fun directory ->
+      hermetic_configure directory;
+      let results =
+        [result 0 "https://a.example" 0.0; result 1 "https://a.example" 0.0;
+         result 2 "https://b.example" 0.0]
+      in
+      let ranked = ok (Rerank.rank_with_python ~query:"test" results) in
+      assert (List.map (fun result -> result.Rerank.position) ranked = [2; 0]);
+      Unix.putenv "RERANK_MODE" "int_score";
+      let ranked = ok (Rerank.rank_with_python ~query:"test" results) in
+      (* Integer scores are accepted; ties break by position. *)
+      assert (List.map (fun result -> result.Rerank.position) ranked = [0; 2]))
+
+let test_model_path_validation () =
+  with_temp_dir (fun directory ->
+      hermetic_configure directory;
+      let results = [result 0 "https://a.example" 0.0] in
+      let expect_error fragment =
+        match Rerank.rank_with_python ~query:"test" results with
+        | Error error -> assert (contains error fragment)
+        | Ok _ -> failwith ("invalid model path accepted: " ^ fragment)
+      in
+      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" "relative/model";
+      expect_error "reranker model path must be absolute";
+      let empty_dir = Filename.concat directory "empty-model" in
+      Unix.mkdir empty_dir 0o755;
+      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" empty_dir;
+      expect_error "reranker model weights are missing")
+
+let test_score_parsing_errors () =
+  with_temp_dir (fun directory ->
+      hermetic_configure directory;
+      let results = [result 0 "https://a.example" 0.0; result 1 "https://b.example" 0.0] in
+      let expect_error mode fragment =
+        Unix.putenv "RERANK_MODE" mode;
+        match Rerank.rank_with_python ~query:"test" results with
+        | Error error -> assert (contains error fragment)
+        | Ok _ -> failwith ("invalid reranker response accepted: " ^ mode)
+      in
+      expect_error "bad_json" "Invalid token";
+      expect_error "no_scores" "reranker response has no scores array";
+      expect_error "non_object" "reranker score entry must be an object";
+      expect_error "negative" "reranker returned an invalid position or score";
+      expect_error "unexpected" "reranker returned an unexpected position")
+
+let test_required_env_empty () =
+  with_temp_dir (fun directory ->
+      hermetic_configure directory;
+      let results = [result 0 "https://a.example" 0.0] in
+      let expect_error fragment =
+        match Rerank.rank_with_python ~query:"test" results with
+        | Error error -> assert (contains error fragment)
+        | Ok _ -> failwith ("empty environment value accepted: " ^ fragment)
+      in
+      Unix.putenv "OCAML_AGENT_PYTHON" "";
+      expect_error "OCAML_AGENT_PYTHON must be set";
+      Unix.putenv "OCAML_AGENT_PYTHON" "/pi/venvs/omnivoice/bin/python";
+      Unix.putenv "OCAML_AGENT_RERANK" "";
+      expect_error "OCAML_AGENT_RERANK must be set")
+
+(* Hermetic tests run first so they are exercised even where the
+   sol-only reranker model directory is unavailable. *)
 let () =
+  test_dedup_and_int_scores ();
+  test_model_path_validation ();
+  test_score_parsing_errors ();
+  test_required_env_empty ();
   test_score_order_and_request_shape ();
   test_empty_results_skip_python ();
   test_reranker_failures ();

@@ -342,7 +342,8 @@ let test_complete_detailed_default_curl_and_file_modes () =
             not
               (List.exists
                  (fun prefix -> String.starts_with ~prefix entry)
-                 ["CURL="; "PATH="; "MODE_LOG="; "OCAML_AGENT_MODELS="]))
+                 ["CURL="; "PATH="; "MODE_LOG="; "OCAML_AGENT_MODELS=";
+                  "OCAML_AGENT_MODEL_CONNECT_TIMEOUT="; "OCAML_AGENT_MODEL_TIMEOUT="]))
           (Array.to_list (Unix.environment ()))
         |> List.cons ("PATH=" ^ path)
         |> List.cons ("MODE_LOG=" ^ mode_log)
@@ -380,6 +381,11 @@ let test_complete_detailed_default_curl_and_file_modes () =
       assert (contains modes "request:600");
       assert (contains modes "header:600"))
 
+
+let test_default_curl_ignores_inherited_timeouts () =
+  Unix.putenv "OCAML_AGENT_MODEL_CONNECT_TIMEOUT" "abc";
+  Unix.putenv "OCAML_AGENT_MODEL_TIMEOUT" "abc";
+  test_complete_detailed_default_curl_and_file_modes ()
 
 let test_complete_detailed_timeouts_and_headers () =
   with_temp_dir (fun directory ->
@@ -729,6 +735,7 @@ let () =
       test_credential_command_failures;
       test_credential_key_forms;
       test_complete_detailed_default_curl_and_file_modes;
+      test_default_curl_ignores_inherited_timeouts;
       test_complete_detailed_timeouts_and_headers;
       test_complete_detailed_serializes_requests;
       test_complete_detailed_parses_responses;

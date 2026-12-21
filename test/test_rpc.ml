@@ -1283,6 +1283,119 @@ let test_rpc_tool_loop_partial_session () =
           assert (occurrences output "\"toolCall\"" = 19);
           assert (occurrences output "\"content\":\"search\"" = 1)))
 
+let run_main arguments =
+  let exe = main_exe () in
+  let server_out, server_in, server_err =
+    Unix.open_process_args_full exe (Array.of_list (exe :: arguments))
+      (Unix.environment ())
+  in
+  close_out server_in;
+  let output = read_all server_out in
+  let errors = read_all server_err in
+  let status = Unix.close_process_full (server_out, server_in, server_err) in
+  status, output, errors
+
+let expect_main_exit arguments expected_code fragment =
+  let status, _output, errors = run_main arguments in
+  assert (match status with Unix.WEXITED code -> code = expected_code | _ -> false);
+  assert (contains errors fragment)
+
+let test_main_cli_argument_parsing () =
+  (* Usage errors exit 2; handler errors exit 1. *)
+  expect_main_exit ["get-search-content"; "id"; "0"; "1"; "text"; "mode"; "extra"] 1
+    "get-search-content accepts ID, offset, limit, find text, and optional find mode";
+  expect_main_exit ["get-search-content"; "id"; "-1"] 1
+    "expected a non-negative integer";
+  expect_main_exit ["get-search-content"; "id"; "abc"] 1
+    "expected a non-negative integer";
+  expect_main_exit ["compact-auto"; "id"; "-1"] 2 "keep must be a non-negative integer";
+  expect_main_exit ["compact-auto"; "id"; "1"; "2"] 2
+    "compact-auto accepts at most one keep count";
+  expect_main_exit ["--session-dir"] 2 "--session-dir requires a directory";
+  expect_main_exit ["bogus-command"] 2 "invalid command or arguments"
+
+let expect_main_ok arguments fragment =
+  let status, output, errors = run_main arguments in
+  assert (match status with Unix.WEXITED 0 -> true | _ -> false);
+  assert (errors = "");
+  assert (contains output fragment)
+
+let expect_main_exit_zero arguments =
+  let status, _output, errors = run_main arguments in
+  assert (match status with Unix.WEXITED 0 -> true | _ -> false);
+  assert (errors = "")
+
+let test_main_cli_session_commands () =
+  with_temp_dir (fun directory ->
+      expect_main_ok ["--session-dir"; directory; "new"; "cli"]
+        (Filename.concat directory "cli.jsonl");
+      expect_main_exit_zero ["--session-dir"; directory; "append"; "cli"; "user"; "hello"; "world"];
+      expect_main_exit_zero ["--session-dir"; directory; "continue"; "cli"; "again"];
+      expect_main_ok ["--session-dir"; directory; "show"; "cli"] "## user";
+      expect_main_ok ["--session-dir"; directory; "show"; "cli"] "hello world";
+      expect_main_ok ["--session-dir"; directory; "show"; "--context"; "cli"]
+        "# Context cli";
+      expect_main_ok ["--session-dir"; directory; "list"] "cli";
+      let status, _output, _errors =
+        run_main ["--session-dir"; directory; "show"; "missing"]
+      in
+      assert (match status with Unix.WEXITED 1 -> true | _ -> false);
+      let _ = ok (Store.create ~session_dir:directory ~id:"cli-fork" ~cwd:"/tmp/work") in
+      let first_id =
+        ok (Store.append_message ~session_dir:directory ~id:"cli-fork" ~role:"user"
+              ~text:"first")
+      in
+      let _second_id =
+        ok (Store.append_message ~session_dir:directory ~id:"cli-fork" ~role:"user"
+              ~text:"second")
+      in
+      let _third_id =
+        ok (Store.append_message ~session_dir:directory ~id:"cli-fork" ~role:"assistant"
+              ~text:"reply")
+      in
+      expect_main_ok
+        ["--session-dir"; directory; "fork"; "cli-fork"; first_id; "cli-forked"]
+        (Filename.concat directory "cli-forked.jsonl");
+      expect_main_exit_zero ["--session-dir"; directory; "rollback"; "cli-forked"; first_id];
+      expect_main_exit_zero ["--session-dir"; directory; "compact"; "cli-forked"; first_id; "summary"];
+      expect_main_exit_zero ["--session-dir"; directory; "compact-auto"; "cli-fork"])
+
+let test_main_cli_skills_memory_import () =
+  with_temp_dir (fun directory ->
+      let skills = Filename.concat directory "skills" in
+      Unix.mkdir skills 0o755;
+      let demo = Filename.concat skills "demo" in
+      Unix.mkdir demo 0o755;
+      let channel = open_out_bin (Filename.concat demo "SKILL.md") in
+      output_string channel "skill text";
+      close_out channel;
+      let memory = Filename.concat directory "memory" in
+      Unix.mkdir memory 0o755;
+      let channel = open_out_bin (Filename.concat memory "MEMORY.md") in
+      output_string channel "memory text";
+      close_out channel;
+      Unix.putenv "OCAML_AGENT_SKILLS" skills;
+      Unix.putenv "OCAML_AGENT_PI_MEM" memory;
+      expect_main_ok ["skills-list"] "demo";
+      expect_main_ok ["skill"; "demo"] "skill text";
+      let status, _output, _errors = run_main ["skill"; "missing"] in
+      assert (match status with Unix.WEXITED 1 -> true | _ -> false);
+      expect_main_ok ["memory"; "MEMORY.md"] "memory text";
+      let status, _output, _errors = run_main ["memory"; "../secret"] in
+      assert (match status with Unix.WEXITED 1 -> true | _ -> false);
+      let pi_dir = Filename.concat directory "pi" in
+      let imported_dir = Filename.concat directory "imported" in
+      let source_path =
+        ok (Store.create ~session_dir:pi_dir ~id:"pi" ~cwd:"/tmp/pi-work")
+      in
+      let _ =
+        ok (Store.append_message ~session_dir:pi_dir ~id:"pi" ~role:"user"
+              ~text:"from pi")
+      in
+      expect_main_ok
+        ["--session-dir"; imported_dir; "import-pi"; source_path; "imported"]
+        (Filename.concat imported_dir "imported.jsonl"))
+
 let test_rpc_prompt_tool_loop_exhaustion_resets_streaming () =
   (* A model that always requests a tool call must hit the 20-turn guard;
      the prompt settles once with aborted:true and clears prompt_active. *)
@@ -1454,6 +1567,9 @@ let () =
       test_rpc_prompt_context_failure_resets_streaming;
       test_rpc_tool_loop_partial_session;
       test_rpc_prompt_tool_loop_exhaustion_resets_streaming;
+      test_main_cli_argument_parsing;
+      test_main_cli_session_commands;
+      test_main_cli_skills_memory_import;
       test_rpc_get_messages_invalid_entry;
       test_rpc_get_state_provider_model_fallback;
       test_rpc_client_allowlist_error;

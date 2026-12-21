@@ -677,6 +677,139 @@ let test_version_one_session_behaviour () =
   assert (List.map (fun entry -> entry.Session.kind) context_entries
           = ["message"; "message"; "note"])
 
+let expect_jsonl_error path fragment =
+  match Jsonl.read_file path with
+  | Error error -> assert (contains error fragment)
+  | Ok _ -> failwith ("Jsonl.read_file accepted input expected to fail with: " ^ fragment)
+
+let rec remove_tree path =
+  if Sys.is_directory path then (
+    Array.iter (fun name -> remove_tree (Filename.concat path name)) (Sys.readdir path);
+    Unix.rmdir path)
+  else Sys.remove path
+
+let with_temp_dir f =
+  let path = Filename.temp_file "ocaml-agent-session" "" in
+  Sys.remove path;
+  Unix.mkdir path 0o755;
+  Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
+
+let test_jsonl_read_file_errors () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "records.jsonl" in
+      expect_jsonl_error path "No such file";
+      let write_file text =
+        let channel = open_out_bin path in
+        output_string channel text;
+        close_out channel
+      in
+      write_file "{\"type\":\"session\"}";
+      expect_jsonl_error path "unterminated final line";
+      write_file "not json\n";
+      let expect_parse_file_error = function
+        | Error error -> assert (contains error "JSONL line 1")
+        | Ok _ -> failwith "parse_file accepted malformed JSON"
+      in
+      expect_parse_file_error (Jsonl.parse_file path);
+      write_file (String.make (16 * 1024 * 1024 + 1) 'x' ^ "\n");
+      expect_jsonl_error path "line exceeds 16777216 bytes";
+      write_file "{\"type\":\"session\"}\r\n";
+      match Jsonl.parse_file path with
+      | Error error -> failwith ("CRLF record was rejected: " ^ error)
+      | Ok values -> assert (List.length values = 1))
+
+let test_context_projection_shapes () =
+  (* Compaction and branch summaries become wrapped user messages;
+     custom messages keep their content; missing content defaults. *)
+  let session =
+    parse
+      [ header "s"; message_entry "a" None "user" "first";
+        value
+          (`Assoc
+            ["type", `String "compaction"; "id", `String "c"; "parentId", `String "a";
+             "timestamp", `String "2026-01-01T00:00:00Z"; "summary", `String "old summary";
+             "firstKeptEntryId", `String ""]);
+        message_entry "b" (Some "c") "assistant" "answer";
+        value
+          (`Assoc
+            ["type", `String "branch_summary"; "id", `String "d";
+             "parentId", `String "b"; "timestamp", `String "2026-01-01T00:00:00Z";
+             "summary", `String "branch summary"]);
+        value
+          (`Assoc
+            ["type", `String "custom_message"; "id", `String "e";
+             "parentId", `String "d"; "timestamp", `String "2026-01-01T00:00:00Z";
+             "content", `String "custom text"]);
+        value
+          (`Assoc
+            ["type", `String "custom_message"; "id", `String "f";
+             "parentId", `String "e"; "timestamp", `String "2026-01-01T00:00:00Z"]);
+        value
+          (`Assoc
+            ["type", `String "message"; "id", `String "g"; "parentId", `String "f";
+             "timestamp", `String "2026-01-01T00:00:00Z";
+             "message", `Assoc ["role", `String "user"; "timestamp", `Int 0]]);
+        value
+          (`Assoc
+            ["type", `String "message"; "id", `String "h"; "parentId", `String "g";
+             "timestamp", `String "2026-01-01T00:00:00Z";
+             "message", `Assoc ["role", `String "system"; "timestamp", `Int 0]]) ]
+  in
+  let messages = ok (Context.messages session) in
+  assert (List.length messages = 7);
+  let at index = List.nth messages index in
+  let compaction = at 0 in
+  let _assistant = at 1 in
+  let branch = at 2 in
+  let custom = at 3 in
+  let custom_empty = at 4 in
+  let user = at 5 in
+  let system = at 6 in
+  assert (compaction.Context.role = "user");
+  assert
+    (Yojson.Basic.to_string compaction.Context.content
+     = "[{\"type\":\"text\",\"text\":\"The conversation history before this point was compacted into the following summary:\\n\\n<summary>\\nold summary\\n</summary>\"}]");
+  assert (branch.Context.role = "user");
+  assert
+    (Yojson.Basic.to_string branch.Context.content
+     = "[{\"type\":\"text\",\"text\":\"The following is a summary of a branch that this conversation came back from:\\n\\n<summary>\\nbranch summary\\n</summary>\"}]");
+  assert (custom.Context.role = "user");
+  assert (custom.Context.content = `String "custom text");
+  assert (custom_empty.Context.content = `List []);
+  assert (user.Context.content = `List []);
+  assert (system.Context.role = "system");
+  assert (system.Context.content = `String "")
+
+let test_context_projection_tool_results () =
+  (* Tool results keep their id, name, and details; non-message kinds are
+     skipped. *)
+  let session =
+    parse
+      [ header "s";
+        value
+          (`Assoc
+            ["type", `String "message"; "id", `String "a"; "parentId", `Null;
+             "timestamp", `String "2026-01-01T00:00:00Z";
+             "message",
+             `Assoc
+               ["role", `String "toolResult"; "toolCallId", `String "c1";
+                "toolName", `String "web_search";
+                "content", `List [`Assoc ["type", `String "text"; "text", `String "hit"]];
+                "isError", `Bool false; "timestamp", `Int 0;
+                "details", `Assoc ["responseId", `String "abc"]]]);
+        entry "b" (Some "a") "note" ]
+  in
+  let messages = ok (Context.messages session) in
+  assert (List.length messages = 1);
+  let message = List.hd messages in
+  assert (message.Context.role = "toolResult");
+  assert (message.Context.tool_call_id = Some "c1");
+  assert (message.Context.tool_name = Some "web_search");
+  assert (message.Context.details = Some (`Assoc ["responseId", `String "abc"]));
+  assert
+    (Yojson.Basic.to_string message.Context.content
+     = "[{\"type\":\"text\",\"text\":\"hit\"}]")
+
 let () =
   test_reads_one_jsonl_record ();
   test_blank_jsonl_lines_are_ignored ();
@@ -711,4 +844,7 @@ let () =
   test_tool_message_constructors ();
   test_session_accessors ();
   test_version_one_session_behaviour ();
+  test_jsonl_read_file_errors ();
+  test_context_projection_shapes ();
+  test_context_projection_tool_results ();
   print_endline "test_session: ok"
