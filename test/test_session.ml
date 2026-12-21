@@ -1,0 +1,541 @@
+module Jsonl = Ocaml_agent.Jsonl
+module Session = Ocaml_agent.Session
+module Context = Ocaml_agent.Context
+module Compaction = Ocaml_agent.Compaction
+module Content = Ocaml_agent.Content
+
+let value json = { Jsonl.json = json; raw = ""; line = 1; offset = 0 }
+
+let header ?(version = 3) id =
+  value
+    (`Assoc
+      ["type", `String "session"; "id", `String id; "version", `Int version])
+
+let entry id parent kind =
+  value
+    (`Assoc
+      ["type", `String kind; "id", `String id;
+       "parentId", (match parent with Some parent -> `String parent | None -> `Null);
+       "timestamp", `String "2026-01-01T00:00:00Z"])
+
+let message_entry id parent role text =
+  value
+    (`Assoc
+      ["type", `String "message"; "id", `String id;
+       "parentId", (match parent with Some parent -> `String parent | None -> `Null);
+       "timestamp", `String "2026-01-01T00:00:00Z";
+       "message", `Assoc ["role", `String role; "content", `String text; "timestamp", `Int 0]])
+
+let context_edit id parent target replacement =
+  value
+    (`Assoc
+      ["type", `String "context_edit"; "id", `String id;
+       "parentId", (match parent with Some parent -> `String parent | None -> `Null);
+       "timestamp", `String "2026-01-01T00:00:00Z"; "targetId", `String target;
+       "replacement", replacement])
+
+let rollback_entry id parent target =
+  value
+    (`Assoc
+      ["type", `String "custom"; "id", `String id;
+       "parentId", (match parent with Some parent -> `String parent | None -> `Null);
+       "timestamp", `String "2026-01-01T00:00:00Z";
+       "customType", `String "ocaml-agent.rollback";
+       "data", `Assoc ["targetId", `String target]])
+
+let compaction id parent first_kept =
+  value
+    (`Assoc
+      ["type", `String "compaction"; "id", `String id;
+       "parentId", (match parent with Some parent -> `String parent | None -> `Null);
+       "timestamp", `String "2026-01-01T00:00:00Z"; "summary", `String "summary";
+       "firstKeptEntryId", `String first_kept])
+
+let parse values =
+  match Session.parse_values values with
+  | Error error -> failwith error
+  | Ok session -> session
+
+let ok = function
+  | Ok value -> value
+  | Error error -> failwith error
+
+let contains text fragment =
+  let length = String.length fragment in
+  let rec loop index =
+    index + length <= String.length text
+    && (String.sub text index length = fragment || loop (index + 1))
+  in
+  loop 0
+
+let ids (entries : Session.entry list) =
+  List.map
+    (fun entry ->
+      match entry.Session.id with
+      | Some id -> id
+      | None -> assert false)
+    entries
+
+let test_reads_one_jsonl_record () =
+  let path = Filename.temp_file "ocaml-agent-jsonl" ".jsonl" in
+  Fun.protect
+    ~finally:(fun () -> try Sys.remove path with Sys_error _ -> ())
+    (fun () ->
+      let channel = open_out_bin path in
+      output_string channel "{\"type\":\"session\"}\n";
+      close_out channel;
+      match Jsonl.read_file path with
+      | Error error -> failwith error
+      | Ok records ->
+        assert (List.length records = 1);
+        assert ((List.hd records).text = "{\"type\":\"session\"}"))
+
+let test_blank_jsonl_lines_are_ignored () =
+  let path = Filename.temp_file "ocaml-agent-blank" ".jsonl" in
+  Fun.protect
+    ~finally:(fun () -> try Sys.remove path with Sys_error _ -> ())
+    (fun () ->
+      let channel = open_out_bin path in
+      output_string channel "{\"type\":\"session\"}\n\n";
+      close_out channel;
+      match Jsonl.parse_file path with
+      | Error error -> failwith error
+      | Ok values -> assert (List.length values = 1))
+
+let test_non_string_header_cwd_is_rejected () =
+  let invalid_header =
+    value
+      (`Assoc
+        ["type", `String "session"; "id", `String "s"; "version", `Int 3;
+         "cwd", `Int 1])
+  in
+  match Session.parse_values [invalid_header] with
+  | Error _ -> ()
+  | Ok _ -> failwith "non-string cwd was accepted"
+
+let test_header_only_session_has_empty_active_path () =
+  let session = parse [header "empty"] in
+  match Session.active_path session with
+  | Error error -> failwith error
+  | Ok path -> assert (path = [])
+
+let test_active_path_uses_last_entry_as_leaf () =
+  let session =
+    parse
+      [header "s"; entry "a" None "message"; entry "b" (Some "a") "message";
+       entry "c" (Some "b") "message"; entry "d" (Some "a") "message"]
+  in
+  match Session.active_path session with
+  | Error error -> failwith error
+  | Ok path -> assert (ids path = ["a"; "d"])
+
+let test_path_to_follows_parent_links () =
+  let session =
+    parse
+      [header "s"; entry "a" None "message"; entry "b" (Some "a") "message";
+       entry "c" (Some "b") "message"]
+  in
+  match Session.path_to session "c" with
+  | Error error -> failwith error
+  | Ok path -> assert (ids path = ["a"; "b"; "c"])
+
+let test_unknown_entry_type_is_preserved () =
+  let session = parse [header "s"; entry "x" None "future_entry"] in
+  match session.Session.entries with
+  | [entry] -> assert (entry.Session.kind = "future_entry")
+  | _ -> assert false
+
+let test_duplicate_entry_ids_are_rejected () =
+  match
+    Session.parse_values
+      [header "s"; entry "x" None "message"; entry "x" None "message"]
+  with
+  | Error _ -> ()
+  | Ok _ -> failwith "duplicate entry id was accepted"
+
+let test_context_entries_apply_compaction () =
+  let session =
+    parse
+      [header "s"; entry "a" None "message"; entry "b" (Some "a") "message";
+       entry "c" (Some "b") "message"; compaction "d" (Some "c") "b";
+       entry "e" (Some "d") "message"]
+  in
+  let raw = ok (Session.active_path session) in
+  assert (ids raw = ["a"; "b"; "c"; "d"; "e"]);
+  let context = ok (Session.context_entries session) in
+  assert (ids context = ["d"; "b"; "c"; "e"])
+
+let test_compact_all_context_keeps_only_checkpoint_and_tail () =
+  let session =
+    parse
+      [header "s"; entry "a" None "message"; entry "b" (Some "a") "message";
+       compaction "c" (Some "b") ""; entry "d" (Some "c") "message"]
+  in
+  let context = ok (Session.context_entries session) in
+  assert (ids context = ["c"; "d"])
+
+let test_context_edit_null_omits_target_from_model_context () =
+  let session =
+    parse
+      [header "s"; message_entry "a" None "user" "original";
+       context_edit "b" (Some "a") "a" `Null]
+  in
+  let messages = ok (Context.messages session) in
+  assert (messages = [])
+
+let test_context_edit_replaces_projected_content () =
+  let replacement = `Assoc ["content", `String "edited"] in
+  let session =
+    parse
+      [header "s"; message_entry "a" None "user" "original";
+       context_edit "b" (Some "a") "a" replacement]
+  in
+  let messages = ok (Context.messages session) in
+  assert (List.length messages = 1);
+  let content = Yojson.Basic.to_string (List.hd messages).Context.content in
+  assert (contains content "edited");
+  assert (not (contains content "original"))
+
+let test_rollback_ignores_unrelated_trailing_branch () =
+  let session =
+    parse
+      [header "s"; entry "a" None "message"; entry "b" (Some "a") "message";
+       rollback_entry "r" (Some "b") "a"; entry "c" (Some "b") "message"]
+  in
+  let path = ok (Session.active_path session) in
+  assert (ids path = ["a"])
+
+let test_compaction_summary_collapses_whitespace () =
+  let session =
+    parse
+      [header "s"; message_entry "a" None "user" "first\nsecond";
+       message_entry "b" (Some "a") "assistant" "answer";
+       message_entry "c" (Some "b") "user" "last"]
+  in
+  let plan = ok (Compaction.plan session ~keep_user_turns:1) in
+  assert (contains plan.summary "first second")
+
+let test_tool_call_text_preserves_name_and_arguments () =
+  let message =
+    `Assoc
+      ["role", `String "assistant";
+       "content", `List [`Assoc ["type", `String "toolCall"; "name", `String "shell";
+                                  "arguments", `Assoc ["command", `String "ls"]]]]
+  in
+  let text = ok (Content.text message) in
+  assert (contains text "shell");
+  assert (contains text "ls")
+
+let test_context_edit_dangling_target_is_rejected () =
+  let session = parse [header "s"; context_edit "a" None "missing" `Null] in
+  match Session.context_entries session with
+  | Error _ -> ()
+  | Ok _ -> failwith "dangling context_edit target was accepted"
+
+let test_context_edit_dropped_by_compaction_is_rejected () =
+  let session =
+    parse
+      [header "s"; message_entry "a" None "user" "a";
+       message_entry "b" (Some "a") "user" "b"; compaction "c" (Some "b") "b";
+       context_edit "d" (Some "c") "a" `Null]
+  in
+  match Session.context_entries session with
+  | Error _ -> ()
+  | Ok _ -> failwith "compaction-dropped edit target was accepted"
+
+let test_context_edit_forward_reference_is_rejected () =
+  let session =
+    parse [header "s"; context_edit "a" None "b" `Null; message_entry "b" (Some "a") "user" "b"]
+  in
+  match Session.context_entries session with
+  | Error _ -> ()
+  | Ok _ -> failwith "forward context_edit reference was accepted"
+
+let expect_parse_error values fragment =
+  match Session.parse_values values with
+  | Error error -> assert (contains error fragment)
+  | Ok _ -> failwith ("parse_values accepted input expected to fail with: " ^ fragment)
+
+let test_parse_values_rejects_malformed_input () =
+  expect_parse_error [] "session has no header";
+  expect_parse_error [ value (`Assoc []) ] "first JSONL record must be a session header";
+  expect_parse_error [ header ~version:4 "s" ] "unsupported session header version";
+  expect_parse_error
+    [ value (`Assoc ["type", `String "session"; "version", `Int 3]) ]
+    "session header requires string id and integer version";
+  expect_parse_error [ header "s"; value (`Assoc []) ] "has no entry type";
+  expect_parse_error
+    [ header "s";
+      value
+        (`Assoc
+          ["type", `String "message"; "id", `Int 1; "parentId", `Null;
+           "timestamp", `String "2026-01-01T00:00:00Z"]) ]
+    "field id must be a string or null";
+  expect_parse_error
+    [ header "s";
+      value
+        (`Assoc
+          ["type", `String "message"; "id", `String "a"; "parentId", `Int 1;
+           "timestamp", `String "2026-01-01T00:00:00Z"]) ]
+    "field parentId must be a string or null";
+  expect_parse_error
+    [ header ~version:2 "s";
+      value
+        (`Assoc
+          ["type", `String "message"; "parentId", `Null;
+           "timestamp", `String "2026-01-01T00:00:00Z"]) ]
+    "has no entry id";
+  expect_parse_error [ header "s"; entry "s" None "message" ] "duplicate entry id s"
+
+let expect_active_path_error values fragment =
+  let session = parse values in
+  match Session.active_path session with
+  | Error error -> assert (contains error fragment)
+  | Ok _ -> failwith ("active_path accepted input expected to fail with: " ^ fragment)
+
+let test_active_path_rejects_bad_parent_links () =
+  expect_active_path_error [ header "s"; entry "a" (Some "missing") "message" ]
+    "missing parent entry missing";
+  expect_active_path_error
+    [ header "s"; entry "a" (Some "b") "message"; entry "b" (Some "a") "message" ]
+    "entry parent cycle at";
+  let session = parse [ header "s"; entry "a" None "message" ] in
+  match Session.path_to session "missing" with
+  | Error error -> assert (contains error "entry missing not found")
+  | Ok _ -> failwith "path_to accepted an unknown entry id"
+
+let test_rollback_selection_edges () =
+  (* A non-rollback custom entry is an ordinary leaf. *)
+  let session =
+    parse
+      [ header "s"; entry "a" None "message";
+        value
+          (`Assoc
+            ["type", `String "custom"; "id", `String "c"; "parentId", `String "a";
+             "timestamp", `String "2026-01-01T00:00:00Z";
+             "customType", `String "other"; "data", `Assoc []]) ]
+  in
+  assert (ids (ok (Session.active_path session)) = [ "a"; "c" ]);
+  (* A child of the rollback target joins the active path. *)
+  let session =
+    parse
+      [ header "s"; entry "a" None "message"; rollback_entry "r" (Some "a") "a";
+        entry "c" (Some "a") "message" ]
+  in
+  assert (ids (ok (Session.active_path session)) = [ "a"; "c" ]);
+  (* Malformed rollback entries and missing targets are errors. *)
+  expect_active_path_error
+    [ header "s"; entry "a" None "message";
+      value
+        (`Assoc
+          ["type", `String "custom"; "id", `String "r"; "parentId", `String "a";
+           "timestamp", `String "2026-01-01T00:00:00Z";
+           "customType", `String "ocaml-agent.rollback"]) ]
+    "rollback entry has no data object";
+  expect_active_path_error
+    [ header "s"; entry "a" None "message";
+      value
+        (`Assoc
+          ["type", `String "custom"; "id", `String "r"; "parentId", `String "a";
+           "timestamp", `String "2026-01-01T00:00:00Z";
+           "customType", `String "ocaml-agent.rollback"; "data", `Assoc []]) ]
+    "rollback entry has no targetId";
+  expect_active_path_error
+    [ header "s"; entry "a" None "message"; rollback_entry "r" (Some "a") "missing" ]
+    "rollback target missing not found"
+
+let test_session_read_file () =
+  let path = Filename.temp_file "ocaml-agent-session" ".jsonl" in
+  Fun.protect
+    ~finally:(fun () -> try Sys.remove path with Sys_error _ -> ())
+    (fun () ->
+      let channel = open_out_bin path in
+      output_string channel
+        "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"cwd\":\"/tmp/work\"}\n";
+      close_out channel;
+      let session = ok (Session.read_file path) in
+      assert (Session.header_id session = "s");
+      assert (Session.cwd session = Some "/tmp/work");
+      assert (Session.header_version session = 3);
+      let expect_read_file_error path =
+        match Session.read_file path with
+        | Error _ -> ()
+        | Ok _ -> failwith "read_file accepted input expected to fail"
+      in
+      let channel = open_out_bin path in
+      output_string channel "not json\n";
+      close_out channel;
+      expect_read_file_error path;
+      expect_read_file_error (path ^ ".missing"))
+
+let expect_context_error values fragment =
+  match Session.context_entries (parse values) with
+  | Error error -> assert (contains error fragment)
+  | Ok _ -> failwith ("context_entries accepted input expected to fail with: " ^ fragment)
+
+let expect_context_ids values expected =
+  assert (ids (ok (Session.context_entries (parse values))) = expected)
+
+let test_compaction_error_edges () =
+  expect_context_error
+    [ header "s"; entry "a" None "message";
+      value
+        (`Assoc
+          ["type", `String "compaction"; "id", `String "c"; "parentId", `String "a";
+           "timestamp", `String "2026-01-01T00:00:00Z"; "summary", `String "s"]) ]
+    "compaction entry has no firstKeptEntryId";
+  expect_context_error
+    [ header "s"; entry "a" None "message";
+      value
+        (`Assoc
+          ["type", `String "compaction"; "id", `String "c"; "parentId", `String "a";
+           "timestamp", `String "2026-01-01T00:00:00Z"; "summary", `String "s";
+           "firstKeptEntryId", `Int 1]) ]
+    "compaction entry has no firstKeptEntryId";
+  (* A first-kept target that is not before the compaction is rejected. *)
+  expect_context_error
+    [ header "s"; entry "a" None "message"; compaction "c" (Some "a") "b";
+      entry "b" (Some "c") "message" ]
+    "compaction firstKeptEntryId is not before the compaction";
+  expect_context_error
+    [ header "s"; entry "a" None "message"; compaction "c" (Some "a") "missing" ]
+    "compaction firstKeptEntryId is not before the compaction"
+
+let test_compaction_selection_edges () =
+  expect_context_ids
+    [ header "s"; entry "a" None "message"; compaction "c" (Some "a") "" ] [ "c" ];
+  (* A self-checkpoint keeps only the checkpoint and the tail. *)
+  expect_context_ids
+    [ header "s"; entry "a" None "message"; compaction "c" (Some "a") "c";
+      entry "b" (Some "c") "message" ]
+    [ "c"; "b" ];
+  (* The last compaction wins; earlier entries are retained. *)
+  expect_context_ids
+    [ header "s"; entry "a" None "message"; entry "b" (Some "a") "message";
+      compaction "c1" (Some "b") "a"; entry "d" (Some "c1") "message";
+      compaction "c2" (Some "d") "b" ]
+    [ "c2"; "b"; "c1"; "d" ];
+  (* System messages are filtered from the retained range. *)
+  expect_context_ids
+    [ header "s"; message_entry "a" None "user" "one";
+      message_entry "sys" (Some "a") "system" "sys";
+      message_entry "b" (Some "sys") "user" "two";
+      compaction "c" (Some "b") "a" ]
+    [ "c"; "a"; "b" ]
+
+let test_context_edit_error_edges () =
+  expect_context_error
+    [ header "s"; entry "a" None "message";
+      value
+        (`Assoc
+          ["type", `String "context_edit"; "id", `String "e"; "parentId", `String "a";
+           "timestamp", `String "2026-01-01T00:00:00Z";
+           "replacement", `Assoc ["content", `String "new"]]) ]
+    "context_edit entry has no targetId";
+  expect_context_error
+    [ header "s"; entry "a" None "message";
+      value
+        (`Assoc
+          ["type", `String "context_edit"; "id", `String "e"; "parentId", `String "a";
+           "timestamp", `String "2026-01-01T00:00:00Z"; "targetId", `String "a"]) ]
+    "context_edit entry has no replacement";
+  expect_context_error
+    [ header "s"; entry "a" None "message";
+      context_edit "e" (Some "a") "a" (`String "scalar") ]
+    "context_edit replacement must be an object or null";
+  expect_context_error
+    [ header "s"; entry "a" None "message";
+      context_edit "e" (Some "a") "a" (`Assoc []) ]
+    "context_edit replacement has no content";
+  (* A message entry without a message object cannot be replaced. *)
+  expect_context_error
+    [ header "s";
+      value
+        (`Assoc
+          ["type", `String "message"; "id", `String "a"; "parentId", `Null;
+           "timestamp", `String "2026-01-01T00:00:00Z"]);
+      context_edit "e" (Some "a") "a" (`Assoc ["content", `String "new"]) ]
+    "message entry has no message object"
+
+let test_context_edit_content_wrapping () =
+  let session =
+    parse
+      [ header "s"; message_entry "a" None "assistant" "old";
+        context_edit "e" (Some "a") "a" (`Assoc ["content", `String "new"]) ]
+  in
+  let entry = List.hd (ok (Session.context_entries session)) in
+  (match Session.json entry with
+   | `Assoc fields ->
+     (match List.assoc_opt "message" fields with
+      | Some (`Assoc message_fields) ->
+        assert
+          (List.assoc_opt "content" message_fields
+           = Some (`List [`Assoc ["type", `String "text"; "text", `String "new"]]))
+      | _ -> failwith "assistant edit lost the message object")
+   | _ -> failwith "assistant edit produced a non-object entry");
+  let session =
+    parse
+      [ header "s"; message_entry "a" None "user" "old";
+        context_edit "e" (Some "a") "a" (`Assoc ["content", `String "new"]) ]
+  in
+  let entry = List.hd (ok (Session.context_entries session)) in
+  (match Session.json entry with
+   | `Assoc fields ->
+     (match List.assoc_opt "message" fields with
+      | Some (`Assoc message_fields) ->
+        assert (List.assoc_opt "content" message_fields = Some (`String "new"))
+      | _ -> failwith "user edit lost the message object")
+   | _ -> failwith "user edit produced a non-object entry");
+  (* Custom messages are replaced at the top level. *)
+  let session =
+    parse
+      [ header "s";
+        value
+          (`Assoc
+            ["type", `String "custom_message"; "id", `String "a"; "parentId", `Null;
+             "timestamp", `String "2026-01-01T00:00:00Z"; "content", `String "old"]);
+        context_edit "e" (Some "a") "a" (`Assoc ["content", `String "new"]) ]
+  in
+  let entry = List.hd (ok (Session.context_entries session)) in
+  (match Session.json entry with
+   | `Assoc fields ->
+     assert (List.assoc_opt "content" fields = Some (`String "new"))
+   | _ -> failwith "custom_message edit produced a non-object entry")
+
+let test_context_edit_null_rejects_unsupported_kind () =
+  let session =
+    parse [header "s"; compaction "a" None "a"; context_edit "b" (Some "a") "a" `Null]
+  in
+  match Session.context_entries session with
+  | Error _ -> ()
+  | Ok _ -> failwith "null edit deleted an unsupported entry kind"
+
+let () =
+  test_reads_one_jsonl_record ();
+  test_blank_jsonl_lines_are_ignored ();
+  test_non_string_header_cwd_is_rejected ();
+  test_header_only_session_has_empty_active_path ();
+  test_active_path_uses_last_entry_as_leaf ();
+  test_path_to_follows_parent_links ();
+  test_unknown_entry_type_is_preserved ();
+  test_duplicate_entry_ids_are_rejected ();
+  test_context_entries_apply_compaction ();
+  test_compact_all_context_keeps_only_checkpoint_and_tail ();
+  test_context_edit_null_omits_target_from_model_context ();
+  test_context_edit_replaces_projected_content ();
+  test_rollback_ignores_unrelated_trailing_branch ();
+  test_compaction_summary_collapses_whitespace ();
+  test_tool_call_text_preserves_name_and_arguments ();
+  test_context_edit_dangling_target_is_rejected ();
+  test_context_edit_dropped_by_compaction_is_rejected ();
+  test_context_edit_forward_reference_is_rejected ();
+  test_context_edit_null_rejects_unsupported_kind ();
+  test_parse_values_rejects_malformed_input ();
+  test_active_path_rejects_bad_parent_links ();
+  test_rollback_selection_edges ();
+  test_session_read_file ();
+  test_compaction_error_edges ();
+  test_compaction_selection_edges ();
+  test_context_edit_error_edges ();
+  test_context_edit_content_wrapping ();
+  print_endline "test_session: ok"

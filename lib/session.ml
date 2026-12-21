@@ -1,0 +1,409 @@
+type header = {
+  raw : Jsonl.value;
+  id : string;
+  version : int;
+  cwd : string option;
+}
+
+type entry = {
+  raw : Jsonl.value;
+  id : string option;
+  parent_id : string option;
+  kind : string;
+}
+
+type t = {
+  header : header;
+  entries : entry list;
+}
+
+let ( let* ) = Result.bind
+
+let field name json =
+  match json with
+  | `Assoc fields -> List.assoc_opt name fields
+  | _ -> None
+
+let string_field name json =
+  match field name json with
+  | Some (`String value) -> Some value
+  | _ -> None
+
+let int_field name json =
+  match field name json with
+  | Some (`Int value) -> Some value
+  | _ -> None
+
+let optional_string_field name json =
+  match field name json with
+  | None | Some `Null -> Ok None
+  | Some (`String value) -> Ok (Some value)
+  | _ -> Error (Printf.sprintf "field %s must be a string or null" name)
+
+let parse_header (value : Jsonl.value) =
+  match string_field "type" value.json with
+  | Some "session" -> (
+    match string_field "id" value.json, int_field "version" value.json with
+    | Some id, Some version when List.mem version [1; 2; 3] -> (
+      match optional_string_field "cwd" value.json with
+      | Ok cwd -> Ok { raw = value; id; version; cwd }
+      | Error error -> Error ("invalid session header cwd: " ^ error))
+    | Some _, Some _ -> Error "unsupported session header version"
+    | _ -> Error "session header requires string id and integer version")
+  | _ -> Error "first JSONL record must be a session header"
+
+let parse_entry (value : Jsonl.value) =
+  match string_field "type" value.json with
+  | None -> Error (Printf.sprintf "JSONL line %d has no entry type" value.line)
+  | Some kind -> (
+    match optional_string_field "id" value.json with
+    | Error error -> Error error
+    | Ok id -> (
+      match optional_string_field "parentId" value.json with
+      | Error error -> Error error
+      | Ok parent_id -> Ok { raw = value; id; parent_id; kind }))
+
+let parse_values values =
+  match values with
+  | [] -> Error "session has no header"
+  | header_value :: rest -> (
+    match parse_header header_value with
+    | Error error -> Error error
+    | Ok header ->
+      let rec loop acc seen = function
+        | [] -> Ok { header; entries = List.rev acc }
+        | value :: remaining -> (
+          match parse_entry value with
+          | Error error -> Error error
+          | Ok entry -> (
+            match entry.id with
+            | None when header.version >= 2 ->
+              Error (Printf.sprintf "JSONL line %d has no entry id" value.line)
+            | Some id when List.mem id seen ->
+              Error (Printf.sprintf "duplicate entry id %s" id)
+            | _ ->
+              let seen = match entry.id with Some id -> id :: seen | None -> seen in
+              loop (entry :: acc) seen remaining))
+      in
+      loop [] [header.id] rest)
+
+let read_file path =
+  match Jsonl.parse_file path with
+  | Error error -> Error error
+  | Ok values -> parse_values values
+
+let find_entry id entries =
+  List.find_opt (fun entry -> entry.id = Some id) entries
+
+let rec walk entries seen entry acc =
+  match entry.id with
+  | None -> Error "cannot walk an entry without an id"
+  | Some id when List.mem id seen -> Error (Printf.sprintf "entry parent cycle at %s" id)
+  | Some id ->
+    let acc = entry :: acc in
+    (match entry.parent_id with
+     | None -> Ok acc
+     | Some parent -> (
+       match find_entry parent entries with
+       | Some parent_entry -> walk entries (id :: seen) parent_entry acc
+       | None -> Error (Printf.sprintf "missing parent entry %s" parent)))
+
+let json (entry : entry) = entry.raw.json
+
+let rollback_target entry =
+  if entry.kind <> "custom" then Ok None
+  else
+    match field "customType" (json entry) with
+    | Some (`String "ocaml-agent.rollback") -> (
+      match field "data" (json entry) with
+      | Some (`Assoc data) -> (
+        match List.assoc_opt "targetId" data with
+        | Some (`String target) -> Ok (Some target)
+        | _ -> Error "rollback entry has no targetId")
+      | _ -> Error "rollback entry has no data object")
+    | _ -> Ok None
+
+let active_path session =
+  if session.header.version = 1 then Ok session.entries
+  else
+    let rec choose_leaf state = function
+      | [] -> Ok (fst state)
+      | entry :: rest -> (
+        match rollback_target entry with
+        | Error error -> Error error
+        | Ok (Some target) -> (
+          match find_entry target session.entries with
+          | Some target_entry -> choose_leaf (Some target_entry, true) rest
+          | None -> Error (Printf.sprintf "rollback target %s not found" target))
+        | Ok None ->
+          let current, rollback_active = state in
+          let next =
+            match current, rollback_active with
+            | Some leaf, true when entry.parent_id = leaf.id -> (Some entry, true)
+            | Some _, true -> state
+            | _ -> (
+              match entry.id with
+              | Some _ -> (Some entry, false)
+              | None -> state)
+          in
+          choose_leaf next rest)
+    in
+    let* leaf = choose_leaf (None, false) session.entries in
+    match leaf with
+    | None -> Ok []
+    | Some entry -> walk session.entries [] entry []
+
+let message_role entry =
+  if entry.kind <> "message" then None
+  else
+    match field "message" (json entry) with
+    | Some message -> (
+      match field "role" message with
+      | Some (`String role) -> Some role
+      | _ -> None)
+    | None -> None
+
+let is_system_message entry = message_role entry = Some "system"
+
+let compaction_first_kept entry =
+  if entry.kind <> "compaction" then Ok None
+  else
+    match field "firstKeptEntryId" (json entry) with
+    | Some (`String id) -> Ok (Some id)
+    | _ -> Error "compaction entry has no firstKeptEntryId"
+
+let rec drop count entries =
+  if count <= 0 then entries
+  else
+    match entries with
+    | [] -> []
+    | _ :: rest -> drop (count - 1) rest
+
+let rec take count entries =
+  if count <= 0 then []
+  else
+    match entries with
+    | [] -> []
+    | entry :: rest -> entry :: take (count - 1) rest
+
+let rec find_index target index = function
+  | [] -> None
+  | entry :: _ when entry.id = Some target -> Some index
+  | _ :: rest -> find_index target (index + 1) rest
+
+let rec find_last_compaction index current = function
+  | [] -> Ok current
+  | entry :: rest -> (
+    match compaction_first_kept entry with
+    | Error error -> Error error
+    | Ok None -> find_last_compaction (index + 1) current rest
+    | Ok (Some first_kept) ->
+      find_last_compaction (index + 1) (Some (index, entry, first_kept)) rest)
+
+let replace_field name value json =
+  match json with
+  | `Assoc fields ->
+    let rec replace = function
+      | [] -> [name, value]
+      | (key, _) :: rest when key = name -> (key, value) :: rest
+      | field :: rest -> field :: replace rest
+    in
+    `Assoc (replace fields)
+  | _ -> json
+
+let apply_replacement (entry : entry) replacement =
+  if entry.kind <> "message" && entry.kind <> "custom_message" then
+    Error "context_edit target kind is not supported"
+  else
+    match replacement with
+  | `Null -> Ok None
+  | `Assoc fields -> (
+    match List.assoc_opt "content" fields with
+    | None -> Error "context_edit replacement has no content"
+    | Some content ->
+      let content =
+        if message_role entry = Some "assistant" || message_role entry = Some "toolResult" then
+          match content with
+          | `String text ->
+            `List [`Assoc ["type", `String "text"; "text", `String text]]
+          | _ -> content
+        else content
+      in
+      let* updated =
+        if entry.kind = "message" then (
+          match field "message" (json entry) with
+          | Some message ->
+            Ok
+              (replace_field "message"
+                 (replace_field "content" content message)
+                 (json entry))
+          | None -> Error "message entry has no message object")
+        else if entry.kind = "custom_message" then
+          Ok (replace_field "content" content (json entry))
+        else Error "context_edit target kind is not supported"
+      in
+      Ok (Some { entry with raw = { entry.raw with json = updated } }))
+  | _ -> Error "context_edit replacement must be an object or null"
+
+let rec collect_edits seen acc = function
+  | [] -> Ok acc
+  | entry :: rest when entry.kind = "context_edit" -> (
+    match string_field "targetId" (json entry) with
+    | None -> Error "context_edit entry has no targetId"
+    | Some target ->
+      if not (List.mem target seen) then
+        Error "context_edit target does not precede the edit"
+      else (
+        match field "replacement" (json entry) with
+        | None -> Error "context_edit entry has no replacement"
+        | Some replacement ->
+          let seen = match entry.id with Some id -> id :: seen | None -> seen in
+          collect_edits seen ((target, replacement) :: acc) rest))
+  | entry :: rest ->
+    let seen = match entry.id with Some id -> id :: seen | None -> seen in
+    collect_edits seen acc rest
+
+let rec apply_edits acc entries edits =
+  match entries with
+  | [] -> Ok (List.rev acc)
+  | entry :: rest -> (
+    match entry.id with
+    | Some id -> (
+      match List.assoc_opt id edits with
+      | None -> apply_edits (entry :: acc) rest edits
+      | Some replacement -> (
+        match apply_replacement entry replacement with
+        | Error error -> Error error
+        | Ok None -> apply_edits acc rest edits
+        | Ok (Some updated) -> apply_edits (updated :: acc) rest edits))
+    | None -> apply_edits (entry :: acc) rest edits)
+
+let selected_context path =
+  let* last = find_last_compaction 0 None path in
+  match last with
+  | None -> Ok path
+  | Some (index, compaction, first_kept) ->
+    let after = drop (index + 1) path in
+    if first_kept = "" || compaction.id = Some first_kept then
+      Ok (compaction :: after)
+    else
+      let* start =
+        match find_index first_kept 0 path with
+        | Some start when start < index -> Ok start
+        | _ -> Error "compaction firstKeptEntryId is not before the compaction"
+      in
+      let retained =
+        take (index - start) (drop start path)
+        |> List.filter (fun entry -> not (is_system_message entry))
+      in
+      Ok (compaction :: retained @ after)
+
+let rec validate_edit_targets path = function
+  | [] -> Ok ()
+  | (target, _) :: rest ->
+    if List.exists (fun entry -> entry.id = Some target) path then
+      validate_edit_targets path rest
+    else Error (Printf.sprintf "context_edit target %s does not exist" target)
+
+let context_entries session =
+  let* path = active_path session in
+  let* selected = selected_context path in
+  let* edits = collect_edits [] [] selected in
+  let* () = validate_edit_targets selected edits in
+  apply_edits [] selected edits
+
+let path_to session id =
+  if session.header.version = 1 then
+    let rec prefix acc = function
+      | [] -> Error (Printf.sprintf "entry %s not found" id)
+      | entry :: _ when entry.id = Some id -> Ok (List.rev (entry :: acc))
+      | entry :: rest -> prefix (entry :: acc) rest
+    in
+    prefix [] session.entries
+  else
+    match find_entry id session.entries with
+    | Some entry -> walk session.entries [] entry []
+    | None -> Error (Printf.sprintf "entry %s not found" id)
+
+let raw_line (entry : entry) = entry.raw.raw
+let header_id session = session.header.id
+let cwd session = session.header.cwd
+let header_version session = session.header.version
+
+let header_json ~id ~cwd ~timestamp ?parent_session () =
+  let parent =
+    match parent_session with
+    | None -> []
+    | Some path -> ["parentSession", `String path]
+  in
+  `Assoc
+    (["type", `String "session"; "version", `Int 3; "id", `String id;
+      "timestamp", `String timestamp; "cwd", `String cwd]
+     @ parent)
+
+let message_json ~id ~parent_id ~timestamp ~role ~text ~message_timestamp =
+  let content =
+    if role = "assistant" then
+      `List [`Assoc ["type", `String "text"; "text", `String text]]
+    else `String text
+  in
+  `Assoc
+    ["type", `String "message"; "id", `String id;
+     "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
+     "timestamp", `String timestamp;
+     "message", `Assoc ["role", `String role; "content", content;
+                        "timestamp", `Int message_timestamp]]
+
+let compaction_json ~id ~parent_id ~timestamp ~summary ~first_kept_entry_id =
+  `Assoc
+    ["type", `String "compaction"; "id", `String id;
+     "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
+     "timestamp", `String timestamp; "summary", `String summary;
+     "firstKeptEntryId", `String first_kept_entry_id]
+
+let rollback_json ~id ~parent_id ~timestamp ~target_id =
+  `Assoc
+    ["type", `String "custom"; "id", `String id;
+     "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
+     "timestamp", `String timestamp; "customType", `String "ocaml-agent.rollback";
+     "data", `Assoc ["targetId", `String target_id]]
+
+let tool_call_message_json ~id ~parent_id ~timestamp ~text ~calls ~message_timestamp =
+  let text_blocks =
+    if text = "" then []
+    else [`Assoc ["type", `String "text"; "text", `String text]]
+  in
+  let call_blocks =
+    List.map
+      (fun (call_id, name, arguments) ->
+        `Assoc
+          ["type", `String "toolCall"; "id", `String call_id; "name", `String name;
+           "arguments", arguments])
+      calls
+  in
+  `Assoc
+    ["type", `String "message"; "id", `String id;
+     "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
+     "timestamp", `String timestamp;
+     "message", `Assoc ["role", `String "assistant";
+                        "content", `List (text_blocks @ call_blocks);
+                        "timestamp", `Int message_timestamp]]
+
+let tool_result_json ~id ~parent_id ~timestamp ~tool_call_id ~tool_name ~text ~is_error
+    ~message_timestamp ~details =
+  let details_fields =
+    match details with
+    | Some details -> ["details", details]
+    | None -> []
+  in
+  `Assoc
+    ["type", `String "message"; "id", `String id;
+     "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
+     "timestamp", `String timestamp;
+     "message",
+     `Assoc
+       (["role", `String "toolResult"; "toolCallId", `String tool_call_id;
+         "toolName", `String tool_name;
+         "content", `List [`Assoc ["type", `String "text"; "text", `String text]];
+         "isError", `Bool is_error; "timestamp", `Int message_timestamp]
+        @ details_fields)]

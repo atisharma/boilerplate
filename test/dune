@@ -1,0 +1,51 @@
+(test
+ (name test_session)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_store)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_model)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_tool)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_inputs)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_tools)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_web)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_rerank)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_fetch)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_search_store)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_subagent)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_rpc)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_search_stats)
+ (libraries ocaml_agent yojson unix))

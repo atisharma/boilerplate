@@ -1,0 +1,91 @@
+module Search_store = Ocaml_agent.Search_store
+
+let ok = function
+  | Ok value -> value
+  | Error error -> failwith error
+
+let rec remove_tree path =
+  if (Unix.lstat path).Unix.st_kind = Unix.S_DIR then (
+    Array.iter (fun name -> remove_tree (Filename.concat path name)) (Sys.readdir path);
+    Unix.rmdir path)
+  else Sys.remove path
+
+let with_temp_dir f =
+  let path = Filename.temp_file "ocaml-agent-search-store" "" in
+  Sys.remove path;
+  Unix.mkdir path 0o755;
+  Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
+
+let contains text fragment =
+  let length = String.length fragment in
+  let rec loop index =
+    index + length <= String.length text
+    && (String.sub text index length = fragment || loop (index + 1))
+  in
+  loop 0
+
+let test_cache_round_trip_and_views () =
+  with_temp_dir (fun directory ->
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      let search_id = ok (Search_store.save_search ~query:"q" ~text:"hello") in
+      assert (ok (Search_store.load_search ~id:search_id) = "hello");
+      let fetch_id = ok (Search_store.save_fetch ~url:"https://example.com" ~text:"alpha beta gamma") in
+      assert (ok (Search_store.load_fetch ~id:fetch_id) = "alpha beta gamma");
+      let temporary_files =
+        Sys.readdir (Filename.concat directory "cache")
+        |> Array.to_list
+        |> List.filter (fun name -> Filename.check_suffix name ".tmp")
+      in
+      assert (temporary_files = []);
+      assert (Search_store.slice ~text:"alpha beta gamma" ~offset:1 ~limit:(Some 3) = "lph");
+      assert (Search_store.slice ~text:"alpha beta gamma" ~offset:0 ~limit:(Some 0)
+              = "alpha beta gamma");
+      assert (Search_store.slice ~text:"alpha beta gamma" ~offset:6 ~limit:(Some 0)
+              = "beta gamma");
+      assert (contains
+                (Search_store.find ~text:"alpha beta gamma" ~needle:"BETA"
+                   ~case_insensitive:true ~offset:0 ~limit:None)
+                "beta");
+      assert (contains
+                (Search_store.find ~text:"alpha beta gamma" ~needle:"BETA"
+                   ~case_insensitive:true ~offset:0 ~limit:(Some 0))
+                "beta");
+      assert (Search_store.find ~text:"alpha beta gamma" ~needle:"BETA"
+                ~case_insensitive:false ~offset:0 ~limit:None = "Content not found.");
+      assert (Search_store.find ~text:"alpha beta gamma" ~needle:"beta"
+                ~case_insensitive:true ~offset:10 ~limit:(Some 5) = "Content not found.");
+      assert (ok (Search_store.case_insensitive_of_mode (Some "exact")) = false);
+      assert (ok (Search_store.case_insensitive_of_mode None) = true);
+      (match Search_store.case_insensitive_of_mode (Some "invalid") with
+       | Error _ -> ()
+       | Ok _ -> failwith "invalid findMode was accepted");
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE"
+        (Filename.concat directory "missing/parents/cache");
+      let nested_id = ok (Search_store.save_search ~query:"nested" ~text:"nested text") in
+      assert (ok (Search_store.load_search ~id:nested_id) = "nested text");
+      match Search_store.load_search ~id:"../secret" with
+      | Error _ -> ()
+      | Ok _ -> failwith "cache traversal was accepted")
+
+let test_fetch_retention_and_truncation () =
+  with_temp_dir (fun directory ->
+      let cache = Filename.concat directory "cache" in
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" cache;
+      let first_id = ok (Search_store.save_fetch ~url:"https://first.example" ~text:"first") in
+      for index = 1 to 64 do
+        let _ = ok (Search_store.save_fetch ~url:("https://example.com/" ^ string_of_int index) ~text:"x") in
+        ()
+      done;
+      assert (Array.length (Sys.readdir cache) = 64);
+      (match Search_store.load_fetch ~id:first_id with
+       | Error _ -> ()
+       | Ok _ -> failwith "oldest fetch entry was retained");
+      let large_id =
+        ok (Search_store.save_fetch ~url:"https://large.example" ~text:(String.make 500001 'a'))
+      in
+      assert (String.length (ok (Search_store.load_fetch ~id:large_id)) = 500000))
+
+let () =
+  test_cache_round_trip_and_views ();
+  test_fetch_retention_and_truncation ();
+  print_endline "test_search_store: ok"

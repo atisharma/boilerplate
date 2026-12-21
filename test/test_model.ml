@@ -1,0 +1,544 @@
+module Model = Ocaml_agent.Model
+module Context = Ocaml_agent.Context
+module Store = Ocaml_agent.Store
+module Session = Ocaml_agent.Session
+module Runner = Ocaml_agent.Runner
+
+let ok = function
+  | Ok value -> value
+  | Error error -> failwith error
+
+let rec remove_tree path =
+  if Sys.is_directory path then (
+    Array.iter (fun name -> remove_tree (Filename.concat path name)) (Sys.readdir path);
+    Unix.rmdir path)
+  else Sys.remove path
+
+let with_temp_dir f =
+  let path = Filename.temp_file "ocaml-agent-model" "" in
+  Sys.remove path;
+  Unix.mkdir path 0o755;
+  Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
+
+let write path text =
+  let channel = open_out_bin path in
+  output_string channel text;
+  close_out channel
+
+let read path =
+  let channel = open_in_bin path in
+  Fun.protect
+    ~finally:(fun () -> close_in channel)
+    (fun () -> really_input_string channel (in_channel_length channel))
+
+let contains text fragment =
+  let length = String.length fragment in
+  let rec loop index =
+    index + length <= String.length text
+    && (String.sub text index length = fragment || loop (index + 1))
+  in
+  loop 0
+
+let config_path directory =
+  let path = Filename.concat directory "models.json" in
+  write path
+    "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"secret\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}";
+  path
+
+let test_load_and_allowlist () =
+  with_temp_dir (fun directory ->
+      let path = config_path directory in
+      let config = ok (Model.load ~path ~provider_model:"ninfer-jupiter/nemochonk-nano") in
+      assert (config.Model.base_url = "http://127.0.0.1:9/v1");
+      assert (config.Model.api_key = Some "secret");
+      match Model.load ~path ~provider_model:"mistral/mistral-large" with
+      | Error _ -> ()
+      | Ok _ -> failwith "cloud model was allowed")
+
+let test_model_and_runner_use_local_curl_without_exposing_key () =
+  with_temp_dir (fun directory ->
+      let config_path = config_path directory in
+      let config = ok (Model.load ~path:config_path ~provider_model:"ninfer-jupiter/nemochonk-nano") in
+      let config = { config with Model.api_key = Some "!printf command-key" } in
+      let curl = Filename.concat directory "fake-curl" in
+      let args_log = Filename.concat directory "args.log" in
+      let request_log = Filename.concat directory "request.log" in
+      let header_log = Filename.concat directory "header.log" in
+      write curl
+        "#!/bin/sh\n\
+         if [ \"${CURL_FAIL:-0}\" = \"1\" ]; then\n\
+           printf 'simulated failure\\n' >&2\n\
+           exit 22\n\
+         fi\n\
+         out=\n\
+         request=\n\
+         header=\n\
+         : > \"$CURL_ARGS_LOG\"\n\
+         for arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"$CURL_ARGS_LOG\"; done\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             --output) out=$2; shift 2 ;;\n\
+             --config) header=$2; shift 2 ;;\n\
+             --data-binary) request=$2; shift 2 ;;\n\
+             *) shift ;;\n\
+           esac\n\
+         done\n\
+         request=${request#@}\n\
+         cp \"$request\" \"$CURL_REQUEST_LOG\"\n\
+         header=${header#@}\n\
+         cp \"$header\" \"$CURL_HEADER_LOG\"\n\
+         if [ -n \"${CURL_SEQUENCE_DIR:-}\" ]; then\n\
+           count=0\n\
+           if [ -f \"$CURL_SEQUENCE_DIR/count\" ]; then count=$(cat \"$CURL_SEQUENCE_DIR/count\"); fi\n\
+           count=$((count + 1))\n\
+           printf '%s' \"$count\" > \"$CURL_SEQUENCE_DIR/count\"\n\
+           cp \"$CURL_SEQUENCE_DIR/response-$count.json\" \"$out\"\n\
+         elif [ -n \"${CURL_RESPONSE_FILE:-}\" ]; then\n\
+           cp \"$CURL_RESPONSE_FILE\" \"$out\"\n\
+         else\n\
+           printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"fake reply\"}}]}' > \"$out\"\n\
+         fi\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_ARGS_LOG" args_log;
+      Unix.putenv "CURL_REQUEST_LOG" request_log;
+      Unix.putenv "CURL_HEADER_LOG" header_log;
+      let messages =
+        [{ Context.role = "user"; content = `String "hello";
+           tool_call_id = None; tool_name = None; tool_calls = []; details = None }]
+      in
+      let reply = ok (Model.complete config ~messages) in
+      assert (reply = "fake reply");
+      let args = read args_log in
+      assert (not (contains args "secret"));
+      let request = read request_log in
+      assert (contains request "nemochonk-nano");
+      assert (contains request "hello");
+      let header = read header_log in
+      assert (contains header "Bearer command-key");
+      assert (not (contains args "command-key"));
+      assert (contains args "--resolve");
+      assert (contains args "127.0.0.1:9:127.0.0.1");
+      assert (contains args "--max-time");
+      let response_path = Filename.concat directory "tool-response.json" in
+      write response_path
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"printf tool-output\\\"}\"}}]}}]}";
+      Unix.putenv "CURL_RESPONSE_FILE" response_path;
+      let detailed = ok (Model.complete_detailed config ~messages ~tools:[]) in
+      assert (List.length detailed.Model.tool_calls = 1);
+      let call = List.hd detailed.Model.tool_calls in
+      assert (call.Model.name = "shell");
+      assert (contains (Yojson.Basic.to_string call.Model.arguments) "tool-output");
+      Unix.putenv "CURL_RESPONSE_FILE" "";
+      let session_dir = Filename.concat directory "sessions" in
+      let _ = ok (Store.create ~session_dir ~id:"demo" ~cwd:"/tmp/work") in
+      let reply =
+        ok
+          (Runner.run ~session_dir ~id:"demo"
+             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config_path
+             ~prompt:"hello runner")
+      in
+      assert (reply = "fake reply");
+      let session = ok (Store.read ~session_dir ~id:"demo") in
+      assert (List.length session.Session.entries = 2);
+      let sequence_dir = Filename.concat directory "sequence" in
+      Unix.mkdir sequence_dir 0o755;
+      write (Filename.concat sequence_dir "response-1.json")
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"printf tool-output > tool-result.txt\\\"}\"}}]}}]}";
+      write (Filename.concat sequence_dir "response-2.json")
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"done\"}}]}";
+      let fake_sandbox = Filename.concat directory "fake-sandbox" in
+      write fake_sandbox
+        "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\ncd \"$workspace\"\nexec \"$@\"\n";
+      Unix.chmod fake_sandbox 0o755;
+      Unix.putenv "OCAML_AGENT_SANDBOX" fake_sandbox;
+      Unix.putenv "CURL_SEQUENCE_DIR" sequence_dir;
+      let tools_dir = Filename.concat directory "tools" in
+      let _ = ok (Store.create ~session_dir:tools_dir ~id:"demo" ~cwd:"/tmp/work") in
+      let tool_reply =
+        ok
+          (Runner.run_tools ~session_dir:tools_dir ~id:"demo"
+             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config_path
+             ~prompt:"use shell")
+      in
+      assert (tool_reply = "done");
+      let tool_session = ok (Store.read ~session_dir:tools_dir ~id:"demo") in
+      assert (List.length tool_session.Session.entries = 4);
+      let tool_output =
+        Filename.concat (Store.workspace_path tools_dir "demo") "tool-result.txt"
+      in
+      assert (read tool_output = "tool-output");
+      let final_request = read request_log in
+      assert (contains final_request "tool_call_id");
+      assert (contains final_request "\"role\":\"tool\",\"content\":\"");
+      Unix.putenv "CURL_SEQUENCE_DIR" "";
+      let failure_dir = Filename.concat directory "failure" in
+      let failure_path = ok (Store.create ~session_dir:failure_dir ~id:"demo" ~cwd:"/tmp/work") in
+      let before = read failure_path in
+      Unix.putenv "CURL_FAIL" "1";
+      (match
+         Runner.run ~session_dir:failure_dir ~id:"demo"
+           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config_path
+           ~prompt:"must not persist"
+       with
+       | Error _ -> assert (read failure_path = before)
+       | Ok _ -> failwith "failed model call persisted a prompt");
+      let tools_failure_dir = Filename.concat directory "tools-failure" in
+      let tools_failure_path = ok (Store.create ~session_dir:tools_failure_dir ~id:"demo" ~cwd:"/tmp/work") in
+      let tools_before = read tools_failure_path in
+      (match
+         Runner.run_tools ~session_dir:tools_failure_dir ~id:"demo"
+           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config_path
+           ~prompt:"must not persist tools"
+       with
+       | Error _ -> assert (read tools_failure_path = tools_before)
+       | Ok _ -> failwith "failed tool model call persisted a prompt");
+      Unix.putenv "CURL_FAIL" "0";
+      let hard_dir = Filename.concat directory "hard-tool" in
+      let _ = ok (Store.create ~session_dir:hard_dir ~id:"demo" ~cwd:"/tmp/work") in
+      let hard_sequence = Filename.concat directory "hard-sequence" in
+      Unix.mkdir hard_sequence 0o755;
+      write (Filename.concat hard_sequence "response-1.json")
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"bad-call\",\"type\":\"function\",\"function\":{\"name\":\"unknown\",\"arguments\":\"{}\"}}]}}]}";
+      Unix.putenv "CURL_SEQUENCE_DIR" hard_sequence;
+      (match
+         Runner.run_tools ~session_dir:hard_dir ~id:"demo"
+           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config_path
+           ~prompt:"trigger tool failure"
+       with
+       | Error _ ->
+         let session = ok (Store.read ~session_dir:hard_dir ~id:"demo") in
+         assert (List.length session.Session.entries = 3);
+         let last = List.hd (List.rev session.Session.entries) in
+         assert (contains (Yojson.Basic.to_string (Session.json last)) "\"isError\":true")
+       | Ok _ -> failwith "hard tool failure was not reported");
+      Unix.putenv "CURL_SEQUENCE_DIR" "")
+
+let test_base_url_validation () =
+  ok (Model.validate_base_url "http://127.0.0.1:9/v1");
+  ok (Model.validate_base_url "http://jupiter.wg.letterbox.pw:7003/v1");
+  ok (Model.validate_base_url "http://[::1]/v1");
+  (match Model.validate_base_url "http://169.254.169.254/latest" with
+   | Error _ -> ()
+   | Ok () -> failwith "link-local metadata address was accepted");
+  (match Model.validate_base_url "http://192.0.2.1/v1" with
+   | Error _ -> ()
+   | Ok () -> failwith "cloud URL was accepted");
+  (match Model.validate_base_url "http://user@127.0.0.1/v1" with
+   | Error _ -> ()
+   | Ok () -> failwith "URL userinfo was accepted");
+  match Model.validate_base_url "http://[::1]junk/v1" with
+  | Error _ -> ()
+  | Ok () -> failwith "IPv6 trailing junk was accepted"
+
+let test_credential_command_failures () =
+  with_temp_dir (fun directory ->
+      let path = config_path directory in
+      let config = ok (Model.load ~path ~provider_model:"ninfer-jupiter/nemochonk-nano") in
+      let failing = { config with Model.api_key = Some "!/bin/false" } in
+      (match Model.complete failing ~messages:[] with
+       | Error error -> assert (contains error "status 1")
+       | Ok _ -> failwith "failed credential command was accepted");
+      let marker = Filename.concat directory "injected" in
+      let injected =
+        { config with Model.api_key = Some ("!printf safe; touch " ^ marker) }
+      in
+      match Model.complete injected ~messages:[] with
+      | Error error ->
+        assert (contains error "unsupported shell syntax");
+        assert (not (Sys.file_exists marker))
+      | Ok _ -> failwith "shell metacharacters were accepted")
+
+let test_model_base_url_override () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "models.json" in
+      write path
+        "{\"providers\":{\"llamacpp-eos\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"qwen4-35b-a3b\",\"baseUrl\":\"http://127.0.0.1:10/v1\"}]}}}";
+      let config = ok (Model.load ~path ~provider_model:"llamacpp-eos/qwen4-35b-a3b") in
+      assert (config.Model.base_url = "http://127.0.0.1:10/v1"))
+
+let expect_load_error path provider_model fragment =
+  match Model.load ~path ~provider_model with
+  | Error error -> assert (contains error fragment)
+  | Ok _ -> failwith ("load accepted " ^ provider_model ^ " expected to fail with: " ^ fragment)
+
+let test_complete_detailed_serializes_requests () =
+  (* api_message is exercised through complete_detailed with a fake curl
+     that captures the --data-binary request and returns a plain reply. *)
+  with_temp_dir (fun directory ->
+      let config =
+        ok (Model.load ~path:(config_path directory)
+              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let request_log = Filename.concat directory "request.log" in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ncp \"$request\" \"$CURL_REQUEST_LOG\"\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}' > \"$out\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_REQUEST_LOG" request_log;
+      let message role content tool_call_id tool_name tool_calls =
+        { Context.role; content; tool_call_id; tool_name; tool_calls; details = None }
+      in
+      let complete messages =
+        let result = Model.complete_detailed config ~messages ~tools:[] in
+        result, read request_log
+      in
+      let expect_request messages check =
+        match complete messages with
+        | Ok _, request -> check request
+        | Error error, _ -> failwith ("complete_detailed rejected messages: " ^ error)
+      in
+      let expect_error messages fragment =
+        match complete messages with
+        | Error error, _ -> assert (contains error fragment)
+        | Ok _, _ ->
+          failwith
+            ("complete_detailed accepted messages expected to fail with: " ^ fragment)
+      in
+      let text_block text =
+        `Assoc ["type", `String "text"; "text", `String text]
+      in
+      let tool_block id name arguments =
+        `Assoc
+          ["type", `String "toolCall"; "id", `String id; "name", `String name;
+           "arguments", arguments]
+      in
+      (* Tool results become role tool with text content and a name when set. *)
+      expect_request
+        [ message "toolResult" (`List [text_block "result text"]) (Some "c1")
+            (Some "web_search") [] ]
+        (fun request ->
+          assert (contains request "\"role\":\"tool\"");
+          assert (contains request "\"content\":\"result text\"");
+          assert (contains request "\"tool_call_id\":\"c1\"");
+          assert (contains request "\"name\":\"web_search\""));
+      expect_request
+        [ message "toolResult" (`String "plain") (Some "c2") None [] ]
+        (fun request ->
+          assert (contains request "\"role\":\"tool\"");
+          assert (not (contains request "\"name\":")));
+      (* A message with both a tool result id and tool calls is rejected. *)
+      expect_error
+        [ message "assistant" (`String "") (Some "c1") None [tool_block "c1" "t" (`Assoc [])] ]
+        "message has both a tool result id and tool calls";
+      (* Tool-call blocks are filtered from content; calls are re-encoded. *)
+      expect_request
+        [ message "assistant"
+            (`List [text_block "thinking";
+                    tool_block "c1" "shell" (`Assoc ["command", `String "true"])])
+            None None
+            [tool_block "c1" "shell" (`Assoc ["command", `String "true"])] ]
+        (fun request ->
+          let expected =
+            "\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}}]"
+          in
+          assert (contains request "\"role\":\"assistant\"");
+          assert (contains request "\"thinking\"");
+          assert (contains request expected);
+          assert (not (contains request "\"toolCall\"")));
+      (* Empty list content with tool calls becomes an empty string. *)
+      expect_request
+        [ message "assistant" (`List []) None None
+            [tool_block "c1" "shell" (`String "{}")] ]
+        (fun request -> assert (contains request "\"content\":\"\""));
+      (* String-encoded arguments are parsed and re-encoded. *)
+      expect_request
+        [ message "assistant" (`String "") None None
+            [tool_block "c1" "shell" (`String "{\"a\":1}")] ]
+        (fun request -> assert (contains request "\"arguments\":\"{\\\"a\\\":1}\""));
+      expect_error
+        [ message "assistant" (`String "") None None
+            [tool_block "c1" "shell" (`String "not json")] ]
+        "Invalid token";
+      expect_error
+        [ message "assistant" (`String "") None None
+            [ `Assoc ["type", `String "toolCall"; "name", `String "shell";
+                      "arguments", `Assoc []] ] ]
+        "missing string field id";
+      expect_error
+        [ message "assistant" (`String "") None None
+            [tool_block "" "shell" (`Assoc [])] ]
+        "tool call id and name must be non-empty";
+      expect_error
+        [ message "assistant" (`String "") None None
+            [tool_block "c1" "shell" (`Assoc []);
+             tool_block "c1" "shell" (`Assoc [])] ]
+        "duplicate tool call id c1";
+      expect_error
+        [ message "assistant" (`String "") None None
+            [ `Assoc ["type", `String "toolCall"; "id", `String "c1";
+                      "name", `String "shell"] ] ]
+        "tool call block has no arguments";
+      (* A bad later message fails the whole request. *)
+      expect_error
+        [ message "user" (`String "hello") None None [];
+          message "assistant" (`String "") None None
+            [ `Assoc ["type", `String "toolCall"; "name", `String "shell";
+                      "arguments", `Assoc []] ] ]
+        "missing string field id")
+
+let test_complete_detailed_parses_responses () =
+  (* parse_response is exercised through complete_detailed with a fake
+     curl that copies a response file to --output. *)
+  with_temp_dir (fun directory ->
+      let config =
+        ok (Model.load ~path:(config_path directory)
+              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"$CURL_RESPONSE_FILE\" \"$out\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      let response_file = Filename.concat directory "response.json" in
+      Unix.putenv "CURL_RESPONSE_FILE" response_file;
+      let messages =
+        [{ Context.role = "user"; content = `String "hello";
+           tool_call_id = None; tool_name = None; tool_calls = []; details = None }]
+      in
+      let complete text =
+        write response_file text;
+        Model.complete_detailed config ~messages ~tools:[]
+      in
+      let expect_error text fragment =
+        match complete text with
+        | Error error -> assert (contains error fragment)
+        | Ok _ -> failwith ("complete_detailed accepted response expected to fail: " ^ text)
+      in
+      let expect_ok text check =
+        match complete text with
+        | Ok response -> check response
+        | Error error -> failwith ("complete_detailed rejected response: " ^ error)
+      in
+      expect_error "not json" "Invalid token";
+      expect_error "{}" "model response has no choices";
+      expect_error "{\"choices\":[]}" "model response has no choices";
+      expect_error "{\"choices\":[{}]}" "model response choice has no message";
+      expect_error
+        "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":\"x\"}}]}"
+        "model response tool_calls must be an array";
+      expect_error
+        "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"t\",\"arguments\":{}}}]}}]}"
+        "missing string field id";
+      expect_error
+        "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\"}]}}]}"
+        "tool call has no function object";
+      expect_error
+        "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"arguments\":{}}}]}}]}"
+        "missing string field name";
+      expect_error
+        "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"t\"}}]}}]}"
+        "tool call has no arguments";
+      expect_error
+        "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"t\",\"arguments\":\"not json\"}}]}}]}"
+        "Invalid token";
+      expect_error
+        "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"\",\"function\":{\"name\":\"t\",\"arguments\":{}}}]}}]}"
+        "tool call id and name must be non-empty";
+      expect_error
+        "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"t\",\"arguments\":{}}},{\"id\":\"c1\",\"function\":{\"name\":\"u\",\"arguments\":{}}}]}}]}"
+        "duplicate tool call id c1";
+      expect_ok "{\"choices\":[{\"message\":{\"content\":null}}]}" (fun response ->
+          assert (response.Model.text = "");
+          assert (response.Model.tool_calls = []));
+      expect_ok
+        "{\"choices\":[{\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"tool_calls\":null}}]}"
+        (fun response ->
+          assert (response.Model.text = "hi");
+          assert (response.Model.tool_calls = []));
+      expect_ok
+        "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"t\",\"arguments\":{\"a\":1}}}]}}]}"
+        (fun response ->
+          assert (List.length response.Model.tool_calls = 1);
+          let call = List.hd response.Model.tool_calls in
+          assert (call.Model.id = "c1");
+          assert (call.Model.name = "t");
+          assert (Yojson.Basic.to_string call.Model.arguments = "{\"a\":1}")))
+
+let test_load_rejects_bad_provider_model () =
+  with_temp_dir (fun directory ->
+      let path = config_path directory in
+      List.iter
+        (fun provider_model ->
+          expect_load_error path provider_model "model must be written as provider/model")
+        [ "ninfer-jupiter"; "/model"; "provider/"; "a/b/c"; "" ])
+
+let test_load_rejects_bad_config_shapes () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "models.json" in
+      let check text fragment =
+        write path text;
+        expect_load_error path "ninfer-jupiter/nemochonk-nano" fragment
+      in
+      expect_load_error (Filename.concat directory "missing.json")
+        "ninfer-jupiter/nemochonk-nano" (Unix.error_message Unix.ENOENT);
+      check "not json" "Invalid token";
+      check "{}" "models.json has no providers object";
+      check "{\"providers\":[]}" "models.json has no providers object";
+      check
+        "{\"providers\":{\"other\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"x\"}]}}}"
+        "model provider is not present in models.json";
+      check
+        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\"}}}"
+        "model provider has no models array";
+      check
+        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"other\"}]}}}"
+        "model is not present in the provider configuration";
+      check
+        "{\"providers\":{\"ninfer-jupiter\":{\"models\":[{\"id\":\"nemochonk-nano\"}]}}}"
+        "missing string field baseUrl";
+      check
+        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":42,\"models\":[{\"id\":\"nemochonk-nano\"}]}}}"
+        "missing string field baseUrl")
+
+let test_validate_base_url_private_ranges () =
+  List.iter
+    (fun url ->
+      match Model.validate_base_url url with
+      | Ok () -> ()
+      | Error error -> failwith ("validate_base_url rejected " ^ url ^ ": " ^ error))
+    [ "http://10.0.0.1/v1"; "http://172.16.0.1/v1"; "http://172.31.255.255/v1";
+      "http://192.168.1.1/v1"; "http://127.0.0.1/v1"; "http://[::1]:9/v1" ];
+  let expect_url_error url fragment =
+    match Model.validate_base_url url with
+    | Error error -> assert (contains error fragment)
+    | Ok () -> failwith ("validate_base_url accepted " ^ url)
+  in
+  expect_url_error "ftp://127.0.0.1/v1" "must use http or https";
+  expect_url_error "http:///v1" "empty host or userinfo";
+  expect_url_error "http://[::1/v1" "unterminated IPv6 host";
+  expect_url_error "http://::1/v1" "requires brackets around IPv6 hosts";
+  expect_url_error "http://127.0.0.1:0/v1" "invalid port";
+  expect_url_error "http://127.0.0.1:65536/v1" "invalid port";
+  expect_url_error "http://172.32.0.1/v1" "loopback or private-network";
+  expect_url_error "http://[::2]/v1" "loopback or private-network"
+
+let test_load_default_ports () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "models.json" in
+      let load_with base_url =
+        write path
+          ("{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"" ^ base_url
+           ^ "\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}");
+        ok (Model.load ~path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      assert ((load_with "http://127.0.0.1/v1").Model.port = 80);
+      assert ((load_with "https://127.0.0.1/v1").Model.port = 443);
+      let config = load_with "http://[::1]:9/v1" in
+      assert (config.Model.host = "::1");
+      assert (config.Model.port = 9))
+
+let () =
+  test_load_and_allowlist ();
+  test_model_base_url_override ();
+  test_model_and_runner_use_local_curl_without_exposing_key ();
+  test_base_url_validation ();
+  test_credential_command_failures ();
+  test_complete_detailed_serializes_requests ();
+  test_complete_detailed_parses_responses ();
+  test_load_rejects_bad_provider_model ();
+  test_load_rejects_bad_config_shapes ();
+  test_validate_base_url_private_ranges ();
+  test_load_default_ports ();
+  print_endline "test_model: ok"

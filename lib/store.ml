@@ -1,0 +1,379 @@
+let ( let* ) = Result.bind
+
+let errorf format = Printf.ksprintf (fun message -> Error message) format
+
+let valid_id id =
+  let length = String.length id in
+  let rec check index =
+    if index = length then true
+    else
+      match id.[index] with
+      | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '_' | '.' -> check (index + 1)
+      | _ -> false
+  in
+  length > 0 && id <> "." && id <> ".." && check 0
+
+let session_path session_dir id = Filename.concat session_dir (id ^ ".jsonl")
+let workspace_path session_dir id = Filename.concat session_dir (id ^ ".workspace")
+
+let ensure_dir directory =
+  try
+    Unix.mkdir directory 0o755;
+    Ok ()
+  with
+  | Unix.Unix_error (Unix.EEXIST, _, _) -> Ok ()
+  | Unix.Unix_error (error, operation, argument) ->
+    errorf "%s: %s %s: %s" directory operation argument (Unix.error_message error)
+
+let rec write_all fd bytes offset =
+  if offset < Bytes.length bytes then
+    let written = Unix.write fd bytes offset (Bytes.length bytes - offset) in
+    if written = 0 then raise (Unix.Unix_error (Unix.EIO, "write", ""))
+    else write_all fd bytes (offset + written)
+
+let write_new_file path text =
+  let created = ref false in
+  try
+    let fd = Unix.openfile path [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL] 0o600 in
+    created := true;
+    Fun.protect
+      ~finally:(fun () -> Unix.close fd)
+      (fun () ->
+        write_all fd (Bytes.of_string text) 0;
+        Unix.fsync fd);
+    Ok ()
+  with
+  | Unix.Unix_error (error, operation, argument) ->
+    if !created then (try Sys.remove path with Sys_error _ -> ());
+    errorf "%s: %s %s: %s" path operation argument (Unix.error_message error)
+  | Sys_error message ->
+    if !created then (try Sys.remove path with Sys_error _ -> ());
+    Error message
+
+let append_file path text =
+  try
+    let fd = Unix.openfile path [Unix.O_WRONLY; Unix.O_APPEND] 0 in
+    Fun.protect
+      ~finally:(fun () -> Unix.close fd)
+      (fun () ->
+        write_all fd (Bytes.of_string text) 0;
+        Unix.fsync fd);
+    Ok ()
+  with Unix.Unix_error (error, operation, argument) ->
+    errorf "%s: %s %s: %s" path operation argument (Unix.error_message error)
+
+let with_lock path f =
+  let lock_path = path ^ ".lock" in
+  try
+    let fd = Unix.openfile lock_path [Unix.O_RDWR; Unix.O_CREAT] 0o600 in
+    Fun.protect
+      ~finally:(fun () -> Unix.close fd)
+      (fun () ->
+        Unix.lockf fd Unix.F_LOCK 0;
+        Fun.protect
+          ~finally:(fun () -> Unix.lockf fd Unix.F_ULOCK 0)
+          f)
+  with Unix.Unix_error (error, operation, argument) ->
+    errorf "%s: %s %s: %s" lock_path operation argument (Unix.error_message error)
+
+let random_state = Random.State.make_self_init ()
+
+let random_hex length =
+  let byte_count = (length + 1) / 2 in
+  let bytes = Bytes.init byte_count (fun _ -> Char.chr (Random.State.int random_state 256)) in
+  let digits = "0123456789abcdef" in
+  let hex =
+    Bytes.init (byte_count * 2) (fun index ->
+        let byte = Char.code (Bytes.get bytes (index / 2)) in
+        if index mod 2 = 0 then digits.[byte lsr 4] else digits.[byte land 15])
+    |> Bytes.to_string
+  in
+  String.sub hex 0 length
+
+let entry_id () = random_hex 8
+
+let timestamp () =
+  let now = Unix.gettimeofday () in
+  let seconds = int_of_float now in
+  let microseconds = int_of_float ((now -. float_of_int seconds) *. 1_000_000.) in
+  let time = Unix.gmtime (float_of_int seconds) in
+  Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ"
+    (time.tm_year + 1900) (time.tm_mon + 1) time.tm_mday time.tm_hour time.tm_min
+    time.tm_sec (microseconds / 1000)
+
+let unix_milliseconds () = int_of_float (Unix.gettimeofday () *. 1000.)
+
+let fresh_entry_id session =
+  let rec generate () =
+    let id = entry_id () in
+    if List.exists (fun entry -> entry.Session.id = Some id) session.Session.entries then
+      generate ()
+    else id
+  in
+  generate ()
+
+let create ~session_dir ~id ~cwd =
+  if not (valid_id id) then errorf "invalid session id %s" id
+  else
+    let* () = ensure_dir session_dir in
+    let path = session_path session_dir id in
+    let header = Session.header_json ~id ~cwd ~timestamp:(timestamp ()) () in
+    let* () = write_new_file path (Jsonl.encode header) in
+    let* () = ensure_dir (workspace_path session_dir id) in
+    Ok path
+
+let with_run_lock ~session_dir ~id f =
+  if not (valid_id id) then errorf "invalid session id %s" id
+  else with_lock (session_path session_dir id) f
+
+let read_checked ~session_dir ~id =
+  if not (valid_id id) then errorf "invalid session id %s" id
+  else
+    let* session = Session.read_file (session_path session_dir id) in
+    if Session.header_id session <> id then
+      errorf "session header id %s does not match requested id %s"
+        (Session.header_id session) id
+    else Ok session
+
+let read ~session_dir ~id = read_checked ~session_dir ~id
+
+let target_on_path active id =
+  List.exists (fun entry -> entry.Session.id = Some id) active
+
+let append_with ?(locked = false) ~session_dir ~id ~validate make_json =
+  if not (valid_id id) then errorf "invalid session id %s" id
+  else
+    let path = session_path session_dir id in
+    let body () =
+      let* session = read_checked ~session_dir ~id in
+      let* active = Session.active_path session in
+      let* () = validate session active in
+      let parent_id =
+        match List.rev active with
+        | [] -> None
+        | entry :: _ -> entry.Session.id
+      in
+      let new_id = fresh_entry_id session in
+      let* json = make_json session active new_id parent_id (timestamp ()) in
+      let* () = append_file path (Jsonl.encode json) in
+      Ok new_id
+    in
+    if locked then body () else with_lock path body
+
+let append_message_impl ~locked ~session_dir ~id ~role ~text =
+  if not (List.mem role ["user"; "assistant"; "system"]) then
+    errorf "unsupported message role %s" role
+  else
+    append_with ~locked ~session_dir ~id ~validate:(fun _ _ -> Ok ())
+      (fun _ _ new_id parent_id timestamp ->
+        Ok
+          (Session.message_json ~id:new_id ~parent_id ~timestamp ~role ~text
+             ~message_timestamp:(unix_milliseconds ())))
+
+let append_turn_impl ~locked ~session_dir ~id ~prompt ~reply =
+  if not (valid_id id) then errorf "invalid session id %s" id
+  else
+    let path = session_path session_dir id in
+    let body () =
+      let* session = read_checked ~session_dir ~id in
+      let* active = Session.active_path session in
+      let parent_id =
+        match List.rev active with
+        | [] -> None
+        | entry :: _ -> entry.Session.id
+      in
+      let user_id = fresh_entry_id session in
+      let rec fresh_assistant_id () =
+        let candidate = fresh_entry_id session in
+        if candidate = user_id then fresh_assistant_id () else candidate
+      in
+      let assistant_id = fresh_assistant_id () in
+      let user_json =
+        Session.message_json ~id:user_id ~parent_id ~timestamp:(timestamp ())
+          ~role:"user" ~text:prompt ~message_timestamp:(unix_milliseconds ())
+      in
+      let assistant_json =
+        Session.message_json ~id:assistant_id ~parent_id:(Some user_id)
+          ~timestamp:(timestamp ()) ~role:"assistant" ~text:reply
+          ~message_timestamp:(unix_milliseconds ())
+      in
+      let* () =
+        append_file path (Jsonl.encode user_json ^ Jsonl.encode assistant_json)
+      in
+      Ok (user_id, assistant_id)
+    in
+    if locked then body () else with_lock path body
+
+let append_message ~session_dir ~id ~role ~text =
+  append_message_impl ~locked:false ~session_dir ~id ~role ~text
+
+let append_message_unlocked ~session_dir ~id ~role ~text =
+  append_message_impl ~locked:true ~session_dir ~id ~role ~text
+
+let append_turn ~session_dir ~id ~prompt ~reply =
+  append_turn_impl ~locked:false ~session_dir ~id ~prompt ~reply
+
+let append_turn_unlocked ~session_dir ~id ~prompt ~reply =
+  append_turn_impl ~locked:true ~session_dir ~id ~prompt ~reply
+
+let compact ~session_dir ~id ~first_kept_entry_id ~summary =
+  if first_kept_entry_id = "" then errorf "compaction target is empty"
+  else if summary = "" then errorf "compaction summary is empty"
+  else
+    append_with ~session_dir ~id
+      ~validate:(fun _ active ->
+        if target_on_path active first_kept_entry_id then Ok ()
+        else errorf "compaction target %s is not on the active path" first_kept_entry_id)
+      (fun _ _ new_id parent_id timestamp ->
+        Ok
+          (Session.compaction_json ~id:new_id ~parent_id ~timestamp ~summary
+             ~first_kept_entry_id))
+
+let compact_auto ~session_dir ~id ~keep_user_turns =
+  append_with ~session_dir ~id ~validate:(fun _ _ -> Ok ())
+    (fun session _active new_id parent_id timestamp ->
+      let* plan = Compaction.plan session ~keep_user_turns in
+      Ok
+        (Session.compaction_json ~id:new_id ~parent_id ~timestamp
+           ~summary:plan.Compaction.summary
+           ~first_kept_entry_id:plan.Compaction.first_kept_entry_id))
+
+let rollback ~session_dir ~id ~target_id =
+  if target_id = "" then errorf "rollback target is empty"
+  else
+    append_with ~session_dir ~id
+      ~validate:(fun _ active ->
+        if target_on_path active target_id then Ok ()
+        else errorf "rollback target %s is not on the active path" target_id)
+      (fun _ _ new_id parent_id timestamp ->
+        Ok (Session.rollback_json ~id:new_id ~parent_id ~timestamp ~target_id))
+
+let validate_tool_calls calls =
+  let rec loop seen = function
+    | [] -> Ok ()
+    | (id, name, _) :: rest ->
+      if id = "" || name = "" then Error "tool call id and name must be non-empty"
+      else if List.mem id seen then Error (Printf.sprintf "duplicate tool call id %s" id)
+      else loop (id :: seen) rest
+  in
+  loop [] calls
+
+let append_tool_call_impl ~locked ~session_dir ~id ~text ~calls =
+  append_with ~locked ~session_dir ~id ~validate:(fun _ _ -> validate_tool_calls calls)
+    (fun _ _ new_id parent_id timestamp ->
+      Ok (Session.tool_call_message_json ~id:new_id ~parent_id ~timestamp ~text ~calls
+            ~message_timestamp:(unix_milliseconds ())))
+
+let append_tool_call ~session_dir ~id ~text ~calls =
+  append_tool_call_impl ~locked:false ~session_dir ~id ~text ~calls
+
+let append_tool_call_unlocked ~session_dir ~id ~text ~calls =
+  append_tool_call_impl ~locked:true ~session_dir ~id ~text ~calls
+
+let append_tool_result_impl ~locked ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error
+    ~details =
+  append_with ~locked ~session_dir ~id
+    ~validate:(fun _ _ ->
+      if tool_call_id = "" || tool_name = "" then
+        Error "tool result id and name must be non-empty"
+      else Ok ())
+    (fun _ _ new_id parent_id timestamp ->
+      Ok
+        (Session.tool_result_json ~id:new_id ~parent_id ~timestamp ~tool_call_id ~tool_name
+           ~text ~is_error ~message_timestamp:(unix_milliseconds ()) ~details))
+
+let append_tool_result_with_details ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error
+    ~details =
+  append_tool_result_impl ~locked:false ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error
+    ~details
+
+let append_tool_result_with_details_unlocked ~session_dir ~id ~tool_call_id ~tool_name ~text
+    ~is_error ~details =
+  append_tool_result_impl ~locked:true ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error
+    ~details
+
+let append_tool_result ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error =
+  append_tool_result_with_details ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error
+    ~details:None
+
+let append_tool_result_unlocked ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error =
+  append_tool_result_with_details_unlocked ~session_dir ~id ~tool_call_id ~tool_name ~text
+    ~is_error ~details:None
+
+let copy_lines lines = String.concat "" (List.map (fun line -> line ^ "\n") lines)
+
+let source_cwd session =
+  match Session.cwd session with
+  | Some cwd -> cwd
+  | None -> Sys.getcwd ()
+
+let fork ~session_dir ~source_id ~entry_id ~new_id =
+  if not (valid_id source_id) then errorf "invalid source session id %s" source_id
+  else if not (valid_id new_id) then errorf "invalid new session id %s" new_id
+  else
+    let source_path = session_path session_dir source_id in
+    with_lock source_path (fun () ->
+        let* source = Session.read_file source_path in
+        if Session.header_version source = 1 then
+          Error "forking version 1 sessions is not supported yet"
+        else
+          let* path = Session.path_to source entry_id in
+          if path = [] then Error "cannot fork an empty session"
+          else
+            let* () = ensure_dir session_dir in
+            let new_path = session_path session_dir new_id in
+            let header =
+              Session.header_json ~id:new_id ~cwd:(source_cwd source)
+                ~timestamp:(timestamp ()) ~parent_session:source_path ()
+            in
+            let contents =
+              Jsonl.encode header ^ copy_lines (List.map Session.raw_line path)
+            in
+            let* () = write_new_file new_path contents in
+            let* () = ensure_dir (workspace_path session_dir new_id) in
+            Ok new_path)
+
+let file_signature path =
+  try
+    let stat = Unix.stat path in
+    Ok (stat.Unix.st_dev, stat.st_ino, stat.st_size, stat.st_mtime, stat.st_ctime)
+  with Unix.Unix_error (error, operation, argument) ->
+    errorf "%s: %s %s: %s" path operation argument (Unix.error_message error)
+
+let same_file first second =
+  try
+    let a = Unix.stat first in
+    let b = Unix.stat second in
+    a.st_dev = b.st_dev && a.st_ino = b.st_ino
+  with Unix.Unix_error _ -> false
+
+let import_pi ~session_dir ~source_path ~new_id =
+  if not (valid_id new_id) then errorf "invalid new session id %s" new_id
+  else
+    let* before = file_signature source_path in
+    let* source = Session.read_file source_path in
+    let* after = file_signature source_path in
+    if before <> after then Error "pi input changed while it was being imported"
+    else if Session.header_version source = 1 then
+      Error "importing version 1 sessions is not supported yet"
+    else
+      let* () = ensure_dir session_dir in
+      let new_path = session_path session_dir new_id in
+      if new_path = source_path || (Sys.file_exists new_path && same_file source_path new_path) then
+        Error "refusing to overwrite the pi input"
+      else
+        let header =
+          Session.header_json ~id:new_id ~cwd:(source_cwd source)
+            ~timestamp:(timestamp ()) ~parent_session:source_path ()
+        in
+        let contents =
+          Jsonl.encode header ^ copy_lines (List.map Session.raw_line source.Session.entries)
+        in
+        let* () =
+          let* current = file_signature source_path in
+          if before <> current then Error "pi input changed before the import write"
+          else Ok ()
+        in
+        let* () = write_new_file new_path contents in
+        let* () = ensure_dir (workspace_path session_dir new_id) in
+        Ok new_path

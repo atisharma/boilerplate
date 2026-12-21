@@ -1,0 +1,11 @@
+_build/
+.opam/
+.sessions/
+sessions/
+*.lock
+*.jsonl
+*.workspace/
+models.json
+HANDOFF.md
+search-cache/
+tags

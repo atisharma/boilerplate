@@ -1,0 +1,63 @@
+val session_path : string -> string -> string
+val workspace_path : string -> string -> string
+
+val create :
+  session_dir:string -> id:string -> cwd:string -> (string, string) result
+
+val with_run_lock :
+  session_dir:string -> id:string -> (unit -> ('a, string) result) -> ('a, string) result
+
+val read : session_dir:string -> id:string -> (Session.t, string) result
+
+val append_message :
+  session_dir:string -> id:string -> role:string -> text:string -> (string, string) result
+
+val append_message_unlocked :
+  session_dir:string -> id:string -> role:string -> text:string -> (string, string) result
+
+val append_turn :
+  session_dir:string -> id:string -> prompt:string -> reply:string ->
+  (string * string, string) result
+
+val append_turn_unlocked :
+  session_dir:string -> id:string -> prompt:string -> reply:string ->
+  (string * string, string) result
+
+val compact :
+  session_dir:string -> id:string -> first_kept_entry_id:string -> summary:string ->
+  (string, string) result
+
+val compact_auto :
+  session_dir:string -> id:string -> keep_user_turns:int -> (string, string) result
+
+val rollback :
+  session_dir:string -> id:string -> target_id:string -> (string, string) result
+
+val append_tool_call :
+  session_dir:string -> id:string -> text:string ->
+  calls:(string * string * Yojson.Basic.t) list -> (string, string) result
+
+val append_tool_call_unlocked :
+  session_dir:string -> id:string -> text:string ->
+  calls:(string * string * Yojson.Basic.t) list -> (string, string) result
+
+val append_tool_result :
+  session_dir:string -> id:string -> tool_call_id:string -> tool_name:string -> text:string ->
+  is_error:bool -> (string, string) result
+
+val append_tool_result_unlocked :
+  session_dir:string -> id:string -> tool_call_id:string -> tool_name:string -> text:string ->
+  is_error:bool -> (string, string) result
+val append_tool_result_with_details :
+  session_dir:string -> id:string -> tool_call_id:string -> tool_name:string -> text:string ->
+  is_error:bool -> details:Yojson.Basic.t option -> (string, string) result
+val append_tool_result_with_details_unlocked :
+  session_dir:string -> id:string -> tool_call_id:string -> tool_name:string -> text:string ->
+  is_error:bool -> details:Yojson.Basic.t option -> (string, string) result
+
+val fork :
+  session_dir:string -> source_id:string -> entry_id:string -> new_id:string ->
+  (string, string) result
+
+val import_pi :
+  session_dir:string -> source_path:string -> new_id:string -> (string, string) result

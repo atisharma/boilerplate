@@ -1,0 +1,182 @@
+module Fetch = Ocaml_agent.Fetch
+module Tools = Ocaml_agent.Tools
+module Model = Ocaml_agent.Model
+module Tool = Ocaml_agent.Tool
+
+let ok = function
+  | Ok value -> value
+  | Error error -> failwith error
+
+let rec remove_tree path =
+  if (Unix.lstat path).Unix.st_kind = Unix.S_DIR then (
+    Array.iter (fun name -> remove_tree (Filename.concat path name)) (Sys.readdir path);
+    Unix.rmdir path)
+  else Sys.remove path
+
+let with_temp_dir f =
+  let path = Filename.temp_file "ocaml-agent-fetch-test" "" in
+  Sys.remove path;
+  Unix.mkdir path 0o755;
+  Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
+
+let write path text =
+  let channel = open_out_bin path in
+  output_string channel text;
+  close_out channel
+
+let read path =
+  let channel = open_in_bin path in
+  Fun.protect
+    ~finally:(fun () -> close_in channel)
+    (fun () -> really_input_string channel (in_channel_length channel))
+
+let contains text fragment =
+  let length = String.length fragment in
+  let rec loop index =
+    index + length <= String.length text
+    && (String.sub text index length = fragment || loop (index + 1))
+  in
+  loop 0
+
+let test_fetch_content () =
+  with_temp_dir (fun directory ->
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      let response = Filename.concat directory "response.html" in
+      write response "<html><body><h1>Example</h1><p>Hello world</p></body></html>";
+      let curl = Filename.concat directory "fake-curl" in
+      let args_log = Filename.concat directory "args.log" in
+      write curl
+        "#!/bin/sh\nout=\nargs=\"$@\"\n: > \"$CURL_ARGS_LOG\"\nfor arg in \"$args\"; do printf '%s\\n' \"$arg\" >> \"$CURL_ARGS_LOG\"; done\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"$CURL_RESPONSE_FILE\" \"$out\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_RESPONSE_FILE" response;
+      Unix.putenv "CURL_ARGS_LOG" args_log;
+      let output = ok (Fetch.execute ~url:"https://93.184.216.34") in
+      assert (contains output.Tool.stdout "Example");
+      assert (contains output.Tool.stdout "Hello world");
+      assert (contains output.Tool.stdout "Response ID:");
+      let args = read args_log in
+      assert (contains args "--resolve");
+      assert (contains args "--max-redirs");
+      assert (not (contains output.Tool.stdout "<html>"));
+      let detailed = ok (Fetch.execute_detailed ~url:"https://93.184.216.34") in
+      assert (contains detailed.output.Tool.stdout "Response ID:");
+      assert (contains detailed.text "Hello world");
+      (match detailed.response_id with
+       | Some _ -> ()
+       | None -> failwith "detailed fetch result has no response ID");
+      let details = Yojson.Basic.to_string (Fetch.details detailed) in
+      assert (contains details "\"responseId\"");
+      assert (contains details "\"urls\"");
+      assert (contains details "Hello world");
+      let detailed_many =
+        Fetch.execute_many_detailed
+          ~urls:["https://93.184.216.34"; "file:///etc/passwd"]
+      in
+      assert (List.length detailed_many = 2);
+      (match (List.nth detailed_many 0).output with
+       | Ok detailed -> (
+         match detailed.response_id with
+         | Some _ -> ()
+         | None -> failwith "multi detailed fetch has no response ID")
+       | Error _ -> failwith "valid detailed fetch failed");
+      (match (List.nth detailed_many 1).output with
+       | Error _ -> ()
+       | Ok _ -> failwith "invalid detailed fetch was accepted");
+      let many_details = Yojson.Basic.to_string (Fetch.details_for_results detailed_many) in
+      assert (contains many_details "file:///etc/passwd");
+      assert (contains many_details "\"error\"");
+      let combined =
+        Yojson.Basic.to_string
+          (Fetch.combined_details_for_results ~query:"combined" detailed_many)
+      in
+      assert (contains combined "\"responseId\":\"");
+      assert (not (contains combined "\"responseId\":null"));
+      assert (contains combined "Hello world");
+      let multi =
+        ok
+          (Tools.execute ~session_dir:directory ~id:"demo"
+             ~call:{ Model.id = "multi-fetch"; name = "fetch_content";
+                     arguments =
+                       `Assoc
+                         ["urls",
+                          `List
+                            [`String "https://93.184.216.34";
+                             `String "https://93.184.216.35"]] })
+      in
+      assert (contains multi.Tool.stdout "URL: https://93.184.216.34");
+      assert (contains multi.Tool.stdout "URL: https://93.184.216.35");
+      assert (contains multi.Tool.stdout "Example");
+      let string_multi =
+        ok
+          (Tools.execute ~session_dir:directory ~id:"demo"
+             ~call:{ Model.id = "string-fetch"; name = "fetch_content";
+                     arguments =
+                       `Assoc
+                         ["urls",
+                          `String
+                            "[\"https://93.184.216.34\",\"https://93.184.216.35\"]"] })
+      in
+      assert (contains string_multi.Tool.stdout "URL: https://93.184.216.35");
+      let url_array =
+        ok
+          (Tools.execute ~session_dir:directory ~id:"demo"
+             ~call:{ Model.id = "url-array"; name = "fetch_content";
+                     arguments =
+                       `Assoc
+                         ["url",
+                          `String
+                            "[\"https://93.184.216.34\",\"https://93.184.216.35\"]"] })
+      in
+      assert (contains url_array.Tool.stdout "URL: https://93.184.216.34");
+      assert (contains url_array.Tool.stdout "URL: https://93.184.216.35");
+      (match Fetch.execute_many ~urls:[] with
+       | Error _ -> ()
+       | Ok _ -> failwith "empty URL list was accepted");
+      (match Fetch.execute ~url:"file:///etc/passwd" with
+       | Error _ -> ()
+       | Ok _ -> failwith "non-HTTP fetch URL was accepted");
+      (match Fetch.execute ~url:"http://127.0.0.1/" with
+       | Error _ -> ()
+       | Ok _ -> failwith "loopback fetch URL was accepted");
+      (match Fetch.execute ~url:"http://169.254.169.254/" with
+       | Error _ -> ()
+       | Ok _ -> failwith "link-local fetch URL was accepted");
+      (match Fetch.execute ~url:"http://93.184.216.34:abc/" with
+       | Error _ -> ()
+       | Ok _ -> failwith "non-numeric fetch port was accepted");
+      (match Fetch.execute ~url:"http://93.184.216.34:/" with
+       | Error _ -> ()
+       | Ok _ -> failwith "empty fetch port was accepted");
+      (match Fetch.execute ~url:"http://93.184.216.34:99999/" with
+       | Error _ -> ()
+       | Ok _ -> failwith "out-of-range fetch port was accepted");
+      (match Fetch.execute ~url:"http://93.184.216.34:0/" with
+       | Error _ -> ()
+       | Ok _ -> failwith "zero fetch port was accepted");
+      (match Fetch.execute ~url:"http://93.184.216.34:-1/" with
+       | Error _ -> ()
+       | Ok _ -> failwith "negative fetch port was accepted");
+      (match Fetch.execute ~url:"http://::1:80/" with
+       | Error _ -> ()
+       | Ok _ -> failwith "unbracketed IPv6 fetch URL was accepted");
+      (match Fetch.execute ~url:"http://user@93.184.216.34/" with
+       | Error _ -> ()
+       | Ok _ -> failwith "fetch userinfo was accepted");
+      (match Fetch.execute ~url:"http://[::1]:80/" with
+       | Error _ -> ()
+       | Ok _ -> failwith "IPv6 fetch URL was accepted");
+      write response (String.make 5_242_881 ' ');
+      (match Fetch.execute ~url:"https://93.184.216.34" with
+       | Error _ -> ()
+       | Ok _ -> failwith "oversized fetch was accepted");
+      write response "<html><body><h1>Example</h1><p>Hello world</p></body></html>";
+      let cache_file = Filename.concat directory "not-a-directory" in
+      write cache_file "x";
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" cache_file;
+      let output = ok (Fetch.execute ~url:"https://93.184.216.34") in
+      assert (not (contains output.Tool.stdout "Response ID:")))
+
+let () =
+  test_fetch_content ();
+  print_endline "test_fetch: ok"
