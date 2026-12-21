@@ -215,6 +215,73 @@ let test_compaction_summary_collapses_whitespace () =
   let plan = ok (Compaction.plan session ~keep_user_turns:1) in
   assert (contains plan.summary "first second")
 
+let expect_plan_error values keep_user_turns fragment =
+  match Compaction.plan (parse values) ~keep_user_turns with
+  | Error error -> assert (contains error fragment)
+  | Ok _ -> failwith ("Compaction.plan accepted input expected to fail with: " ^ fragment)
+
+let test_compaction_plan_keep_edges () =
+  (* Negative keep clamps to compact-all: no entry is kept. *)
+  let session =
+    parse
+      [ header "s"; message_entry "a" None "user" "first";
+        message_entry "b" (Some "a") "assistant" "answer";
+        message_entry "c" (Some "b") "user" "last" ]
+  in
+  let plan = ok (Compaction.plan session ~keep_user_turns:(-1)) in
+  assert (plan.first_kept_entry_id = "");
+  assert (contains plan.summary "last");
+  (* Keeping more user turns than exist is nothing to compact. *)
+  expect_plan_error
+    [ header "s"; message_entry "a" None "user" "first";
+      message_entry "b" (Some "a") "assistant" "answer";
+      message_entry "c" (Some "b") "user" "last" ]
+    5 "nothing to compact";
+  (* Sessions without user messages cannot compact either. *)
+  expect_plan_error
+    [ header "s"; message_entry "a" None "assistant" "one";
+      message_entry "b" (Some "a") "assistant" "two";
+      message_entry "c" (Some "b") "assistant" "three" ]
+    1 "nothing to compact"
+
+let test_compaction_plan_previous_summary_and_caps () =
+  (* A previous compaction summary is carried into the new plan. *)
+  let session =
+    parse
+      [ header "s"; message_entry "a" None "user" "first";
+        compaction "k" (Some "a") "";
+        message_entry "b" (Some "k") "assistant" "answer";
+        message_entry "c" (Some "b") "user" "last";
+        message_entry "d" (Some "c") "assistant" "again";
+        message_entry "e" (Some "d") "user" "final" ]
+  in
+  let plan = ok (Compaction.plan session ~keep_user_turns:1) in
+  assert (String.starts_with ~prefix:"summary\n\n" plan.summary);
+  (* The user-message section keeps only the last 15 user lines. *)
+  let entries =
+    List.mapi
+      (fun index parent ->
+        message_entry (Printf.sprintf "m%d" (index + 1)) parent "user"
+          (Printf.sprintf "user %d" (index + 1)))
+      (None :: List.init 19 (fun index -> Some (Printf.sprintf "m%d" (index + 1))))
+  in
+  let plan = ok (Compaction.plan (parse (header "s" :: entries)) ~keep_user_turns:1) in
+  assert (contains plan.summary "- user 5");
+  assert (not (contains plan.summary "- user 4"));
+  (* Long lines are truncated with an ellipsis. *)
+  let long = String.make 400 'x' in
+  let plan =
+    ok
+      (Compaction.plan
+         (parse
+            [ header "s"; message_entry "a" None "user" long;
+              message_entry "b" (Some "a") "assistant" "answer";
+              message_entry "c" (Some "b") "user" "last" ])
+         ~keep_user_turns:1)
+  in
+  assert (contains plan.summary "...");
+  assert (not (contains plan.summary long))
+
 let test_tool_call_text_preserves_name_and_arguments () =
   let message =
     `Assoc
@@ -510,6 +577,106 @@ let test_context_edit_null_rejects_unsupported_kind () =
   | Error _ -> ()
   | Ok _ -> failwith "null edit deleted an unsupported entry kind"
 
+let test_session_constructors () =
+  let json = Yojson.Basic.to_string in
+  assert
+    (json (Session.header_json ~id:"s" ~cwd:"/tmp/work" ~timestamp:"T" ())
+     = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"T\",\"cwd\":\"/tmp/work\"}");
+  assert
+    (json
+       (Session.header_json ~id:"s" ~cwd:"/tmp/work" ~timestamp:"T"
+          ~parent_session:"parent.jsonl" ())
+     = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"T\",\"cwd\":\"/tmp/work\",\"parentSession\":\"parent.jsonl\"}");
+  assert
+    (json
+       (Session.message_json ~id:"m1" ~parent_id:None ~timestamp:"T" ~role:"user"
+          ~text:"hello" ~message_timestamp:7)
+     = "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"timestamp\":\"T\",\"message\":{\"role\":\"user\",\"content\":\"hello\",\"timestamp\":7}}");
+  assert
+    (json
+       (Session.message_json ~id:"m2" ~parent_id:(Some "m1") ~timestamp:"T"
+          ~role:"assistant" ~text:"hi" ~message_timestamp:8)
+     = "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"timestamp\":\"T\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"timestamp\":8}}");
+  assert
+    (json
+       (Session.compaction_json ~id:"c" ~parent_id:(Some "a") ~timestamp:"T"
+          ~summary:"sum" ~first_kept_entry_id:"a")
+     = "{\"type\":\"compaction\",\"id\":\"c\",\"parentId\":\"a\",\"timestamp\":\"T\",\"summary\":\"sum\",\"firstKeptEntryId\":\"a\"}");
+  assert
+    (json
+       (Session.rollback_json ~id:"r" ~parent_id:(Some "a") ~timestamp:"T"
+          ~target_id:"a")
+     = "{\"type\":\"custom\",\"id\":\"r\",\"parentId\":\"a\",\"timestamp\":\"T\",\"customType\":\"ocaml-agent.rollback\",\"data\":{\"targetId\":\"a\"}}")
+
+let test_tool_message_constructors () =
+  let json = Yojson.Basic.to_string in
+  let calls = ["c1", "shell", `Assoc ["command", `String "true"]] in
+  assert
+    (json
+       (Session.tool_call_message_json ~id:"m" ~parent_id:None ~timestamp:"T"
+          ~text:"" ~calls ~message_timestamp:9)
+     = "{\"type\":\"message\",\"id\":\"m\",\"parentId\":null,\"timestamp\":\"T\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"shell\",\"arguments\":{\"command\":\"true\"}}],\"timestamp\":9}}");
+  assert
+    (json
+       (Session.tool_call_message_json ~id:"m" ~parent_id:(Some "p") ~timestamp:"T"
+          ~text:"looking" ~calls ~message_timestamp:9)
+     = "{\"type\":\"message\",\"id\":\"m\",\"parentId\":\"p\",\"timestamp\":\"T\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"looking\"},{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"shell\",\"arguments\":{\"command\":\"true\"}}],\"timestamp\":9}}");
+  assert
+    (json
+       (Session.tool_result_json ~id:"r" ~parent_id:(Some "m") ~timestamp:"T"
+          ~tool_call_id:"c1" ~tool_name:"shell" ~text:"out" ~is_error:false
+          ~message_timestamp:10 ~details:None)
+     = "{\"type\":\"message\",\"id\":\"r\",\"parentId\":\"m\",\"timestamp\":\"T\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"c1\",\"toolName\":\"shell\",\"content\":[{\"type\":\"text\",\"text\":\"out\"}],\"isError\":false,\"timestamp\":10}}");
+  assert
+    (json
+       (Session.tool_result_json ~id:"r" ~parent_id:(Some "m") ~timestamp:"T"
+          ~tool_call_id:"c1" ~tool_name:"shell" ~text:"out" ~is_error:true
+          ~message_timestamp:10 ~details:(Some (`Assoc ["k", `Int 1])))
+     = "{\"type\":\"message\",\"id\":\"r\",\"parentId\":\"m\",\"timestamp\":\"T\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"c1\",\"toolName\":\"shell\",\"content\":[{\"type\":\"text\",\"text\":\"out\"}],\"isError\":true,\"timestamp\":10,\"details\":{\"k\":1}}}")
+
+let test_session_accessors () =
+  let entry_value = entry "a" None "message" in
+  let session =
+    parse
+      [ value
+          (`Assoc
+            ["type", `String "session"; "id", `String "s"; "version", `Int 2;
+             "cwd", `String "/tmp/work"]);
+        { entry_value with raw = "raw-line" } ]
+  in
+  assert (Session.header_id session = "s");
+  assert (Session.cwd session = Some "/tmp/work");
+  assert (Session.header_version session = 2);
+  let entry = List.hd session.Session.entries in
+  assert (Session.raw_line entry = "raw-line");
+  assert (Session.json entry = entry.Session.raw.Jsonl.json)
+
+let test_version_one_session_behaviour () =
+  (* Version 1 sessions keep every entry in file order, including id-less
+     ones, and path_to searches by prefix instead of walking parents. *)
+  let id_less =
+    value
+      (`Assoc
+        ["type", `String "message"; "parentId", `Null;
+         "timestamp", `String "2026-01-01T00:00:00Z";
+         "message", `Assoc ["role", `String "user"; "content", `String "one";
+                            "timestamp", `Int 0]])
+  in
+  let session =
+    parse [ header ~version:1 "s"; id_less; message_entry "b" None "user" "two";
+            entry "c" (Some "b") "note" ]
+  in
+  assert (List.length (ok (Session.active_path session)) = 3);
+  assert (List.length (ok (Session.path_to session "b")) = 2);
+  let expect_path_error = function
+    | Error error -> assert (contains error "entry missing not found")
+    | Ok _ -> failwith "v1 path_to accepted an unknown entry id"
+  in
+  expect_path_error (Session.path_to session "missing");
+  let context_entries = ok (Session.context_entries session) in
+  assert (List.map (fun entry -> entry.Session.kind) context_entries
+          = ["message"; "message"; "note"])
+
 let () =
   test_reads_one_jsonl_record ();
   test_blank_jsonl_lines_are_ignored ();
@@ -538,4 +705,10 @@ let () =
   test_compaction_selection_edges ();
   test_context_edit_error_edges ();
   test_context_edit_content_wrapping ();
+  test_compaction_plan_keep_edges ();
+  test_compaction_plan_previous_summary_and_caps ();
+  test_session_constructors ();
+  test_tool_message_constructors ();
+  test_session_accessors ();
+  test_version_one_session_behaviour ();
   print_endline "test_session: ok"

@@ -181,10 +181,11 @@ let test_subagent_child_create_failure () =
            ~tasks:[ "x" ]))
 
 let () =
-  test_parallel_subagents ();
-  test_subagent_timeout_kills_child ();
-  test_subagent_signal_kill ();
-  test_subagent_invalid_timeout_values ();
-  test_subagent_first_error_aborts_later_batches ();
-  test_subagent_child_create_failure ();
+  Test_support.run_tests
+    [ test_parallel_subagents;
+      test_subagent_timeout_kills_child;
+      test_subagent_signal_kill;
+      test_subagent_invalid_timeout_values;
+      test_subagent_first_error_aborts_later_batches;
+      test_subagent_child_create_failure ];
   print_endline "test_subagent: ok"

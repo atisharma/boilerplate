@@ -8,7 +8,7 @@
 
 (test
  (name test_model)
- (libraries ocaml_agent yojson unix))
+ (libraries ocaml_agent yojson unix test_support))
 
 (test
  (name test_tool)
@@ -40,12 +40,20 @@
 
 (test
  (name test_subagent)
- (libraries ocaml_agent yojson unix))
+ (libraries ocaml_agent yojson unix test_support))
 
 (test
  (name test_rpc)
- (libraries ocaml_agent yojson unix))
+ (libraries ocaml_agent yojson unix test_support))
 
 (test
  (name test_search_stats)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_content)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_view)
  (libraries ocaml_agent yojson unix))

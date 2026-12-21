@@ -262,6 +262,197 @@ let expect_load_error path provider_model fragment =
   | Error error -> assert (contains error fragment)
   | Ok _ -> failwith ("load accepted " ^ provider_model ^ " expected to fail with: " ^ fragment)
 
+let test_credential_key_forms () =
+  (* A None key sends no Authorization header; literal keys do (including
+     an empty string, which sends an empty bearer); command keys are
+     validated before any curl runs. *)
+  with_temp_dir (fun directory ->
+      let config =
+        ok (Model.load ~path:(config_path directory)
+              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let header_log = Filename.concat directory "header.log" in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        "#!/bin/sh\nout=\nheader=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --config) header=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nheader=${header#@}\ncp \"$header\" \"$CURL_HEADER_LOG\"\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}' > \"$out\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_HEADER_LOG" header_log;
+      let messages =
+        [{ Context.role = "user"; content = `String "hello";
+           tool_call_id = None; tool_name = None; tool_calls = []; details = None }]
+      in
+      let complete_with key =
+        Model.complete { config with Model.api_key = key } ~messages
+      in
+      let header_for key =
+        match complete_with key with
+        | Ok _ -> read header_log
+        | Error error -> failwith ("complete failed for key: " ^ error)
+      in
+      assert (not (contains (header_for None) "Authorization"));
+      (* An empty string is a literal key, not absence: it sends an empty bearer. *)
+      assert (contains (header_for (Some "")) "Authorization: Bearer \"");
+      assert (contains (header_for (Some "literal")) "Authorization: Bearer literal");
+      let expect_error key fragment =
+        match complete_with key with
+        | Error error -> assert (error = fragment)
+        | Ok _ -> failwith "credential command was accepted"
+      in
+      expect_error (Some "!") "credential command is empty";
+      expect_error (Some "!   ") "credential command is empty";
+      expect_error (Some "!true") "credential command returned an empty key";
+      List.iter
+        (fun character ->
+          expect_error (Some ("!printf safe" ^ String.make 1 character))
+            "credential command contains unsupported shell syntax")
+        [';'; '&'; '|'; '<'; '>'; '`'; '$'; '('; ')'; '{'; '}'; '['; ']'; '*'; '?'; '~'; '#'; '\\'; '\''; '"'; '\n'; '\r'])
+
+let test_complete_detailed_default_curl_and_file_modes () =
+  (* With CURL unset, complete_detailed uses curl from PATH; the request
+     and header temp files are created mode 0600. The check runs in a
+     child process with a filtered environment, so no variable has to be
+     unset in this process. *)
+  with_temp_dir (fun directory ->
+      let config = Filename.concat directory "models.json" in
+      write config
+        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}";
+      let bindir = Filename.concat directory "bin" in
+      Unix.mkdir bindir 0o755;
+      let mode_log = Filename.concat directory "modes.log" in
+      let curl = Filename.concat bindir "curl" in
+      write curl
+        "#!/bin/sh\nout=\nrequest=\nheader=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    --config) header=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\nheader=${header#@}\nprintf '%s\\n' \"request:$(stat -c %a \"$request\")\" \"header:$(stat -c %a \"$header\")\" > \"$MODE_LOG\"\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}' > \"$out\"\n";
+      Unix.chmod curl 0o755;
+      let _ =
+        ok (Store.create ~session_dir:directory ~id:"default-curl" ~cwd:"/tmp/work")
+      in
+      let exe =
+        Unix.realpath
+          (Filename.concat (Filename.dirname Sys.executable_name) "../bin/main.exe")
+      in
+      let path =
+        match Sys.getenv_opt "PATH" with
+        | Some value -> bindir ^ ":" ^ value
+        | None -> bindir
+      in
+      let env =
+        List.filter
+          (fun entry ->
+            not
+              (List.exists
+                 (fun prefix -> String.starts_with ~prefix entry)
+                 ["CURL="; "PATH="; "MODE_LOG="; "OCAML_AGENT_MODELS="]))
+          (Array.to_list (Unix.environment ()))
+        |> List.cons ("PATH=" ^ path)
+        |> List.cons ("MODE_LOG=" ^ mode_log)
+        |> List.cons ("OCAML_AGENT_MODELS=" ^ config)
+        |> Array.of_list
+      in
+      let arguments =
+        [| exe; "--session-dir"; directory; "run"; "default-curl";
+           "ninfer-jupiter/nemochonk-nano"; "hello" |]
+      in
+      let server_out, server_in, server_err =
+        Unix.open_process_args_full exe arguments env
+      in
+      close_out server_in;
+      let read_channel channel =
+        let fd = Unix.descr_of_in_channel channel in
+        let buffer = Buffer.create 4096 in
+        let chunk = Bytes.create 4096 in
+        let rec loop () =
+          let count = Unix.read fd chunk 0 (Bytes.length chunk) in
+          if count > 0 then (
+            Buffer.add_subbytes buffer chunk 0 count;
+            loop ())
+        in
+        loop ();
+        Buffer.contents buffer
+      in
+      let output = read_channel server_out in
+      let errors = read_channel server_err in
+      let status = Unix.close_process_full (server_out, server_in, server_err) in
+      assert (match status with Unix.WEXITED 0 -> true | _ -> false);
+      assert (errors = "");
+      assert (output = "ok\n");
+      let modes = read mode_log in
+      assert (contains modes "request:600");
+      assert (contains modes "header:600"))
+
+
+let test_complete_detailed_timeouts_and_headers () =
+  with_temp_dir (fun directory ->
+      let config =
+        ok (Model.load ~path:(config_path directory)
+              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let args_log = Filename.concat directory "args.log" in
+      let header_log = Filename.concat directory "header.log" in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        "#!/bin/sh\nout=\nheader=\n: > \"$CURL_ARGS_LOG\"\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"$CURL_ARGS_LOG\"; done\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --config) header=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nheader=${header#@}\ncp \"$header\" \"$CURL_HEADER_LOG\"\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}' > \"$out\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_ARGS_LOG" args_log;
+      Unix.putenv "CURL_HEADER_LOG" header_log;
+      let messages =
+        [{ Context.role = "user"; content = `String "hello";
+           tool_call_id = None; tool_name = None; tool_calls = []; details = None }]
+      in
+      let previous = List.map (fun name -> name, Sys.getenv_opt name)
+          ["OCAML_AGENT_MODEL_CONNECT_TIMEOUT"; "OCAML_AGENT_MODEL_TIMEOUT"] in
+      (* Restoring to "" would itself be an invalid timeout, so fall back
+         to a valid default when the variable was previously unset. *)
+      let restore () =
+        List.iter
+          (fun (name, value) ->
+            match value with
+            | Some value -> Unix.putenv name value
+            | None -> Unix.putenv name "10")
+          previous
+      in
+      Fun.protect ~finally:restore (fun () ->
+          let complete_with key =
+            Model.complete { config with Model.api_key = key } ~messages
+          in
+          let set name value = Unix.putenv name value in
+          (* Invalid timeout values are rejected before curl runs. *)
+          List.iter
+            (fun (name, value) ->
+              set "OCAML_AGENT_MODEL_CONNECT_TIMEOUT"
+                (if name = "OCAML_AGENT_MODEL_CONNECT_TIMEOUT" then value else "10");
+              set "OCAML_AGENT_MODEL_TIMEOUT"
+                (if name = "OCAML_AGENT_MODEL_TIMEOUT" then value else "10");
+              match complete_with None with
+              | Error error ->
+                assert (contains error (name ^ " must be a positive integer"))
+              | Ok _ -> failwith ("invalid timeout accepted: " ^ name))
+            [ ("OCAML_AGENT_MODEL_CONNECT_TIMEOUT", "abc");
+              ("OCAML_AGENT_MODEL_CONNECT_TIMEOUT", "0");
+              ("OCAML_AGENT_MODEL_TIMEOUT", "-1") ];
+          (* Valid timeouts reach curl as --connect-timeout and --max-time. *)
+          set "OCAML_AGENT_MODEL_CONNECT_TIMEOUT" "3";
+          set "OCAML_AGENT_MODEL_TIMEOUT" "4";
+          assert (ok (complete_with None) = "ok");
+          assert (contains (read args_log) "--connect-timeout\n3");
+          assert (contains (read args_log) "--max-time\n4");
+          (* Header values are escaped for the curl config file. *)
+          assert (ok (complete_with (Some "a\"b\\c\nd\re")) = "ok");
+          assert (contains (read header_log) "Authorization: Bearer a\\\"b\\\\c\\nd\\re");
+          (* IPv6 hosts and addresses are bracketed in --resolve. *)
+          let path = Filename.concat directory "models6.json" in
+          write path
+            "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://[::1]:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}";
+          let ipv6_config =
+            ok (Model.load ~path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+          in
+          assert (ok (Model.complete ipv6_config ~messages) = "ok");
+          assert (contains (read args_log) "--resolve");
+          assert (contains (read args_log) "[::1]:9:[::1]"))
+    )
+
+
 let test_complete_detailed_serializes_requests () =
   (* api_message is exercised through complete_detailed with a fake curl
      that captures the --data-binary request and returns a plain reply. *)
@@ -530,15 +721,19 @@ let test_load_default_ports () =
       assert (config.Model.port = 9))
 
 let () =
-  test_load_and_allowlist ();
-  test_model_base_url_override ();
-  test_model_and_runner_use_local_curl_without_exposing_key ();
-  test_base_url_validation ();
-  test_credential_command_failures ();
-  test_complete_detailed_serializes_requests ();
-  test_complete_detailed_parses_responses ();
-  test_load_rejects_bad_provider_model ();
-  test_load_rejects_bad_config_shapes ();
-  test_validate_base_url_private_ranges ();
-  test_load_default_ports ();
+  Test_support.run_tests
+    [ test_load_and_allowlist;
+      test_model_base_url_override;
+      test_model_and_runner_use_local_curl_without_exposing_key;
+      test_base_url_validation;
+      test_credential_command_failures;
+      test_credential_key_forms;
+      test_complete_detailed_default_curl_and_file_modes;
+      test_complete_detailed_timeouts_and_headers;
+      test_complete_detailed_serializes_requests;
+      test_complete_detailed_parses_responses;
+      test_load_rejects_bad_provider_model;
+      test_load_rejects_bad_config_shapes;
+      test_validate_base_url_private_ranges;
+      test_load_default_ports ];
   print_endline "test_model: ok"

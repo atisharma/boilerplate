@@ -568,39 +568,20 @@ let test_rpc_corrupt_session_recovers () =
       assert (errors = "");
       assert (contains output "\"command\":\"get_state\",\"success\":true"))
 
-(* This OCaml runtime has no Unix.unsetenv. Reset an originally absent
-   variable to the test default instead of claiming to restore its absence. *)
-let reset_default = function
-  | "OCAML_AGENT_BIN" -> main_exe ()
-  | "CURL" -> "curl"
-  | _ -> ""
-
-let reset_env name previous =
-  match previous with
-  | Some value -> Unix.putenv name value
-  | None -> Unix.putenv name (reset_default name)
-
 let with_fake_server path f =
-  let previous = Sys.getenv_opt "OCAML_AGENT_BIN" in
-  Unix.putenv "OCAML_AGENT_BIN" path;
-  Fun.protect ~finally:(fun () -> reset_env "OCAML_AGENT_BIN" previous) f
+  Test_support.run_isolated (fun () ->
+    Unix.putenv "OCAML_AGENT_BIN" path;
+    f ())
 
 let with_env values f =
-  let previous =
-    List.map (fun (name, _) -> name, Sys.getenv_opt name) values
-  in
-  let apply values =
+  Test_support.run_isolated (fun () ->
     List.iter
       (fun (name, value) ->
         match value with
         | Some value -> Unix.putenv name value
-        | None -> Unix.putenv name "")
-      values
-  in
-  apply values;
-  Fun.protect
-    ~finally:(fun () -> List.iter (fun (name, value) -> reset_env name value) previous)
-    f
+        | None -> failwith ("cannot unset " ^ name ^ " on this runtime"))
+      values;
+    f ())
 
 let write_fake_server directory script =
   let path = Filename.concat directory "fake-server" in
@@ -1325,11 +1306,7 @@ let test_rpc_prompt_tool_loop_exhaustion_resets_streaming () =
       write fake_sandbox
         "#!/bin/sh\nworkspace=$2\nshift 2\ncd \"$workspace\"\nexec \"$@\"\n";
       Unix.chmod fake_sandbox 0o755;
-      let previous_sandbox = Sys.getenv_opt "OCAML_AGENT_SANDBOX" in
-      Unix.putenv "OCAML_AGENT_SANDBOX" fake_sandbox;
-      Fun.protect
-        ~finally:(fun () -> reset_env "OCAML_AGENT_SANDBOX" previous_sandbox)
-        (fun () ->
+      with_env [("OCAML_AGENT_SANDBOX", Some fake_sandbox)] (fun () ->
           let _ =
             ok (Store.create ~session_dir:directory ~id:"loop" ~cwd:"/tmp/work")
           in
@@ -1445,41 +1422,42 @@ let test_rpc_client_missing_models_error () =
 
 
 let () =
-  test_read_all_bounds_output ();
-  test_tool_result_event ();
-  test_rpc_process ();
-  test_rpc_prompt_success_resets_streaming ();
-  test_rpc_prompt_model_load_failure_resets_streaming ();
-  test_rpc_prompt_model_parse_failure_resets_streaming ();
-  test_rpc_command_errors_continue ();
-  test_rpc_missing_session_prompt_continues ();
-  test_rpc_corrupt_session_recovers ();
-  test_rpc_client_check_response ();
-  test_rpc_client_nonzero_exit ();
-  test_rpc_client_spawn_failure ();
-  test_rpc_client_rejects_missing_option_values ();
-  test_rpc_prompt_run_lock_failure_resets_streaming ();
-  test_rpc_invalid_session_id ();
-  test_rpc_get_state_metadata ();
-  test_rpc_prompt_multiple_tool_failures_keep_first_error ();
-  test_rpc_prompt_tool_failure_then_recovery ();
-  test_rpc_get_messages_details_serialization ();
-  test_rpc_prompt_empty_message_and_id_handling ();
-  test_rpc_client_without_ocaml_agent_bin ();
-  test_rpc_prompt_tool_result_append_failure ();
-  test_run_tools_loop_exhaustion_exits_one ();
-  test_rpc_prompt_first_turn_append_failure ();
-  test_rpc_prompt_later_append_failure ();
-  test_run_tools_detailed_result_ordering ();
-  test_run_tools_detailed_unknown_tool_reports_error ();
-  test_rpc_prompt_model_exit_failure_resets_streaming ();
-  test_rpc_prompt_context_failure_resets_streaming ();
-  test_rpc_tool_loop_partial_session ();
-  test_rpc_prompt_tool_loop_exhaustion_resets_streaming ();
-  test_rpc_get_messages_invalid_entry ();
-  test_rpc_get_state_provider_model_fallback ();
-  test_rpc_client_allowlist_error ();
-  test_rpc_client_missing_models_error ();
-  test_rpc_tool_prompt ();
-  test_rpc_provider_model_slashes ();
+  Test_support.run_tests
+    [ test_read_all_bounds_output;
+      test_tool_result_event;
+      test_rpc_process;
+      test_rpc_prompt_success_resets_streaming;
+      test_rpc_prompt_model_load_failure_resets_streaming;
+      test_rpc_prompt_model_parse_failure_resets_streaming;
+      test_rpc_command_errors_continue;
+      test_rpc_missing_session_prompt_continues;
+      test_rpc_corrupt_session_recovers;
+      test_rpc_client_check_response;
+      test_rpc_client_nonzero_exit;
+      test_rpc_client_spawn_failure;
+      test_rpc_client_rejects_missing_option_values;
+      test_rpc_prompt_run_lock_failure_resets_streaming;
+      test_rpc_invalid_session_id;
+      test_rpc_get_state_metadata;
+      test_rpc_prompt_multiple_tool_failures_keep_first_error;
+      test_rpc_prompt_tool_failure_then_recovery;
+      test_rpc_get_messages_details_serialization;
+      test_rpc_prompt_empty_message_and_id_handling;
+      test_rpc_client_without_ocaml_agent_bin;
+      test_rpc_prompt_tool_result_append_failure;
+      test_run_tools_loop_exhaustion_exits_one;
+      test_rpc_prompt_first_turn_append_failure;
+      test_rpc_prompt_later_append_failure;
+      test_run_tools_detailed_result_ordering;
+      test_run_tools_detailed_unknown_tool_reports_error;
+      test_rpc_prompt_model_exit_failure_resets_streaming;
+      test_rpc_prompt_context_failure_resets_streaming;
+      test_rpc_tool_loop_partial_session;
+      test_rpc_prompt_tool_loop_exhaustion_resets_streaming;
+      test_rpc_get_messages_invalid_entry;
+      test_rpc_get_state_provider_model_fallback;
+      test_rpc_client_allowlist_error;
+      test_rpc_client_missing_models_error;
+      test_rpc_tool_prompt;
+      test_rpc_provider_model_slashes ];
   print_endline "test_rpc: ok"

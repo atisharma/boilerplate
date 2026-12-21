@@ -250,8 +250,8 @@ let client ~session_dir ~id ~provider_model ~models_path ~prompt =
     close_out server_in;
     let output = read_all server_out in
     let errors = read_all server_err in
-    spawned := None;
     let status = Unix.close_process_full (server_out, server_in, server_err) in
+    spawned := None;
     match status with
     | Unix.WEXITED 0 -> (
       match check_response output with
