@@ -24,11 +24,38 @@ let write_all fd data =
     offset := !offset + written
   done
 
-let run ?stdin ?stdout ?stderr argv =
+let rec wait_for_pid pid =
+  try Unix.waitpid [] pid
+  with Unix.Unix_error (Unix.EINTR, _, _) -> wait_for_pid pid
+
+let status_code status =
+  match status with
+  | Unix.WEXITED code -> code
+  (* Sys.command uses 255 for signal termination on this runtime. *)
+  | Unix.WSIGNALED _ -> 255
+  | Unix.WSTOPPED signal -> signal
+
+let close_noerr fd = try Unix.close fd with _ -> ()
+
+let run ?stdin ?stdout ?stderr ?on_stdout argv =
   if argv = [] then Error "no command supplied"
+  else if stdout <> None && on_stdout <> None then
+    Error "stdout file and on_stdout cannot be combined"
   else
     try
-      let pid = Unix.fork () in
+      let pipe =
+        match on_stdout with
+        | Some _ -> Some (Unix.pipe ())
+        | None -> None
+      in
+      let pid =
+        try Unix.fork ()
+        with exn ->
+          (match pipe with
+           | Some (read_fd, write_fd) -> close_noerr read_fd; close_noerr write_fd
+           | None -> ());
+          raise exn
+      in
       if pid = 0 then (
         let attempt : unit -> unit =
           fun () ->
@@ -36,9 +63,16 @@ let run ?stdin ?stdout ?stderr argv =
               (match stdin with
                | Some path -> redirect_to_file Unix.stdin path 0o644
                | None -> ());
-              (match stdout with
-               | Some path -> redirect_to_file Unix.stdout path 0o600
-               | None -> ());
+              (match pipe with
+               | Some (read_fd, write_fd) ->
+                 Unix.close read_fd;
+                 Unix.dup2 write_fd Unix.stdout;
+                 if write_fd <> Unix.stdout then Unix.close write_fd
+               | None ->
+                 (match stdout with
+                  | Some path -> redirect_to_file Unix.stdout path 0o600
+                  | None -> ())
+              );
               (match stderr with
                | Some path -> redirect_to_file Unix.stderr path 0o600
                | None -> ());
@@ -51,17 +85,34 @@ let run ?stdin ?stdout ?stderr argv =
         attempt ();
         exit 127)
       else
-        let rec wait () =
-          try Unix.waitpid [] pid
-          with Unix.Unix_error (Unix.EINTR, _, _) -> wait ()
-        in
-        let _, status = wait () in
-        let status =
-          match status with
-          | Unix.WEXITED code -> code
-          (* Sys.command uses 255 for signal termination on this runtime. *)
-          | Unix.WSIGNALED _ -> 255
-          | Unix.WSTOPPED signal -> signal
-        in
-        Ok status
+        match pipe with
+        | Some (read_fd, write_fd) ->
+          close_noerr write_fd;
+          let read_result =
+            try
+              let buffer = Bytes.create 4096 in
+              let rec read_some () =
+                try Unix.read read_fd buffer 0 (Bytes.length buffer)
+                with Unix.Unix_error (Unix.EINTR, _, _) -> read_some ()
+              in
+              let rec loop () =
+                let count = read_some () in
+                if count > 0 then (
+                  (match on_stdout with
+                   | Some callback -> callback (Bytes.sub_string buffer 0 count)
+                   | None -> ());
+                  loop ())
+              in
+              loop ();
+              Ok ()
+            with exn -> Error (Printexc.to_string exn)
+          in
+          close_noerr read_fd;
+          let _, status = wait_for_pid pid in
+          (match read_result with
+           | Error error -> Error error
+           | Ok () -> Ok (status_code status))
+        | None ->
+          let _, status = wait_for_pid pid in
+          Ok (status_code status)
     with Unix.Unix_error (error, _, _) -> Error (Unix.error_message error)

@@ -91,8 +91,9 @@ HTML is parsed by `scripts/ddg_search.py` using `OCAML_AGENT_DDG_PYTHON` and
 `OCAML_AGENT_RERANKER_MODEL` names the local weights directory, defaulting to
 `./models/cross-encoder/ms-marco-MiniLM-L6-v2`. The runtime loads weights
 only from that directory and never downloads. Provision it once per machine
-with `<python> scripts/fetch_rerank_model.py`, which downloads the weights
-into the configured location and is a no-op when they are already present.
+with the separate manual script `<python> scripts/fetch_rerank_model.py`,
+which is allowed to download weights into the configured location and is a
+no-op when they are already present.
 `web_search` accepts `includeContent: true` for single or multiple queries and
 single or multiple providers. It fetches the selected result URLs through
 `fetch_content` and appends their retained content, with per-query and
@@ -122,7 +123,9 @@ Standalone search-attempt usage records include a UTC timestamp; aggregate
 search records retain their attempt details.
 The interpreter, script, and model directory are validated when reranking is
 invoked and remain configurable. Web search and fetching have an explicit network exception with query-only egress
-and no workspace data; shell and file tools remain no-network. Fetching accepts
+and no workspace data; shell and file tools remain no-network. Reranker weight
+provisioning is an explicit manual setup step through `scripts/fetch_rerank_model.py`;
+runtime search and reranking use the provisioned local directory only. Fetching accepts
 only public IPv4 destinations, pins curl to validated addresses, and does not
 follow redirects in this checkpoint. Malformed search
 entries are skipped with engine notes while raw JSONL is preserved.

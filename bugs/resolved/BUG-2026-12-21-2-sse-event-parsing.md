@@ -2,7 +2,7 @@
 **Severity**: High — valid model streams can be rejected
 **Component**: `lib/model.ml`
 **Discovered**: 2026-12-21 — fresh-eyes integration review
-**Status**: OPEN
+**Status**: RESOLVED 2026-12-21
 
 **Symptom**
 A stream beginning with `event:` or `id:` metadata is treated as a non-stream response. Multi-line SSE event data is also parsed one line at a time instead of as one event payload.
@@ -15,3 +15,9 @@ Implement SSE event framing, including metadata and blank-line boundaries and mu
 
 **Where**
 `is_stream_body` and `parse_stream_response` in `lib/model.ml`.
+
+**Resolution**
+Implemented SSE event framing in commit `bafdebb`, including metadata skipping, blank-line event boundaries, and multi-line data joining.
+
+**Verification**
+`test_model` covers metadata-first streams and multi-line data events; focused test failed before the fix and passed after it. Full build, unit tests, sandbox tests, and diff checks pass on merged main integration `f84ebbf`.

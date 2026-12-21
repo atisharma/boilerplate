@@ -5,12 +5,12 @@ in parallel and keep fresh-eyes review with a different local model family.
 
 ## Current State
 
-**Working:** Main `bc884b9` passes the full build, unit tests, sandbox tests,
-and diff checks. Directed model, turn-limit, and skills/memory configuration
-changes are integrated.
+**Working:** The integration branch at `f84ebbf` passes the full build, unit
+tests, sandbox tests, and diff checks. Directed configuration changes and the
+SSE parser and process signal-status fixes are integrated.
 
-**Known broken:** The B integration candidate was blocked by the four defects
-in `bugs/`. B's branch also contains reranker changes that have not been merged.
+**Known broken:** Incremental SSE delivery (`BUG-2026-12-21-1`) remains open.
+The reranker provisioning decision (`ISSUE-2026-12-21-1`) remains open.
 
 **Tests:** Use the commands in `README.md`; do not maintain test-count indexes.
 
@@ -52,14 +52,16 @@ blocking defects with regression tests.
   runtime-safe reranker test correction.
 - [ ] `BUG-2026-12-21-1`: deliver SSE deltas incrementally and add a delayed-chunk
   timing test.
-- [ ] `BUG-2026-12-21-2`: handle SSE metadata, event boundaries, and multi-line
-  data with tests.
-- [ ] `BUG-2026-12-21-3`: correct process signal-status conversion and add a
-  direct regression test.
-- [ ] Verify the `!command` credential shell-builtin behaviour and file a defect
-  if the regression is confirmed.
-- [ ] Resolve `ISSUE-2026-12-21-1` before merging B's reranker provisioning
-  commits; the download helper needs an explicit network-contract decision.
+- [x] `BUG-2026-12-21-2`: handle SSE metadata, event boundaries, and multi-line
+  data with tests. Committed `bafdebb`.
+- [x] `BUG-2026-12-21-3`: correct process signal-status conversion and add a
+  direct regression test. Committed `81bde95` and `09e2c65`.
+- [x] Verify the `!command` credential shell-builtin behaviour. The pre-streaming
+  code already ran credentials through `timeout`, so no shell-builtin regression
+  was found; external binary execution is the documented existing behaviour.
+- [x] Resolve `ISSUE-2026-12-21-1`: Ati decided explicit reranker weight
+  provisioning through `scripts/fetch_rerank_model.py` is an allowed manual
+  setup operation, while runtime search and reranking remain local.
 
 ## Phase 3: Review and merge (P0) — NOT STARTED
 

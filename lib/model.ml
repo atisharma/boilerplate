@@ -317,11 +317,17 @@ let is_stream_body body =
   in
   loop (String.split_on_char '\n' body)
 
-let parse_stream_response ~on_text_delta body =
+type stream_parser = {
+  feed_chunk : string -> (unit, string) result;
+  finish : unit -> (response, string) result;
+}
+
+let make_stream_parser ~on_text_delta =
   let text = Buffer.create 256 in
   let fragments_ref = ref [] in
   let done_seen = ref false in
   let data_lines = ref [] in
+  let pending_line = Buffer.create 256 in
   let process_event () =
     match List.rev !data_lines with
     | [] -> Ok ()
@@ -386,57 +392,86 @@ let parse_stream_response ~on_text_delta body =
           | None -> Error "streaming chunk choice has no delta")
         | _ -> Error "streaming chunk has no choices"
   in
-  let rec process_lines lines =
+  let process_line line =
+    let line =
+      if String.length line > 0 && line.[String.length line - 1] = '\r' then
+        String.sub line 0 (String.length line - 1)
+      else line
+    in
+    if line = "" then process_event ()
+    else if line.[0] = ':' then Ok ()
+    else if String.starts_with ~prefix:"data:" line then (
+      let payload = String.sub line 5 (String.length line - 5) in
+      let payload =
+        if String.length payload > 0 && payload.[0] = ' ' then
+          String.sub payload 1 (String.length payload - 1)
+        else payload
+      in
+      data_lines := payload :: !data_lines;
+      Ok ())
+    else Ok ()
+  in
+  let feed_chunk chunk =
     if !done_seen then Ok ()
     else
-      match lines with
-      | [] -> process_event ()
-      | line :: rest ->
-        let line =
-          if String.length line > 0 && line.[String.length line - 1] = '\r' then
-            String.sub line 0 (String.length line - 1)
-          else line
-        in
-        if line = "" then (
-          let* () = process_event () in
-          process_lines rest)
-        else if line.[0] = ':' then process_lines rest
-        else if String.starts_with ~prefix:"data:" line then (
-          let payload = String.sub line 5 (String.length line - 5) in
-          let payload =
-            if String.length payload > 0 && payload.[0] = ' ' then
-              String.sub payload 1 (String.length payload - 1)
-            else payload
-          in
-          data_lines := payload :: !data_lines;
-          process_lines rest)
-        else process_lines rest
+      let rec loop offset =
+        if !done_seen || offset >= String.length chunk then Ok ()
+        else
+          match String.index_from_opt chunk offset '\n' with
+          | None ->
+            Buffer.add_substring pending_line chunk offset
+              (String.length chunk - offset);
+            Ok ()
+          | Some newline ->
+            Buffer.add_substring pending_line chunk offset (newline - offset);
+            let line = Buffer.contents pending_line in
+            Buffer.clear pending_line;
+            let* () = process_line line in
+            loop (newline + 1)
+      in
+      loop 0
   in
-  let* () = process_lines (String.split_on_char '\n' body) in
-  let* () =
-    if !done_seen then Ok () else Error "streaming response ended without [DONE]"
+  let finish () =
+    let* () =
+      if !done_seen then Ok ()
+      else if Buffer.length pending_line > 0 then (
+        let line = Buffer.contents pending_line in
+        Buffer.clear pending_line;
+        process_line line)
+      else Ok ()
+    in
+    let* () = if !done_seen then Ok () else process_event () in
+    let* () =
+      if !done_seen then Ok () else Error "streaming response ended without [DONE]"
+    in
+    let fragments =
+      List.sort (fun a b -> compare a.index b.index) !fragments_ref
+    in
+    let* calls =
+      List.fold_left
+        (fun acc fragment ->
+          match acc with
+          | Error _ as acc -> acc
+          | Ok calls ->
+            if fragment.id = "" || fragment.name = "" then
+              Error "streamed tool call id and name must be non-empty"
+            else
+              let* arguments = parse_document fragment.arguments in
+              Ok
+                ({ id = fragment.id; name = fragment.name; arguments }
+                 :: calls))
+        (Ok []) fragments
+      |> Result.map List.rev
+    in
+    let* () = validate_tool_calls calls in
+    Ok { text = Buffer.contents text; tool_calls = calls }
   in
-  let fragments =
-    List.sort (fun a b -> compare a.index b.index) !fragments_ref
-  in
-  let* calls =
-    List.fold_left
-      (fun acc fragment ->
-        match acc with
-        | Error _ as acc -> acc
-        | Ok calls ->
-          if fragment.id = "" || fragment.name = "" then
-            Error "streamed tool call id and name must be non-empty"
-          else
-            let* arguments = parse_document fragment.arguments in
-            Ok
-              ({ id = fragment.id; name = fragment.name; arguments }
-               :: calls))
-      (Ok []) fragments
-    |> Result.map List.rev
-  in
-  let* () = validate_tool_calls calls in
-  Ok { text = Buffer.contents text; tool_calls = calls }
+  { feed_chunk; finish }
+
+let parse_stream_response ~on_text_delta body =
+  let parser = make_stream_parser ~on_text_delta in
+  let* () = parser.feed_chunk body in
+  parser.finish ()
 
 let remove path = try Sys.remove path with Sys_error _ -> ()
 
@@ -489,12 +524,33 @@ let resolve_api_key = function
 let complete_detailed ~on_text_delta config ~messages ~tools =
   let request_path = Filename.temp_file "ocaml-agent-request" ".json" in
   let headers_path = Filename.temp_file "ocaml-agent-headers" ".txt" in
-  let response_path = Filename.temp_file "ocaml-agent-response" ".json" in
   let error_path = Filename.temp_file "ocaml-agent-error" ".txt" in
-  let paths = [request_path; headers_path; response_path; error_path] in
+  let paths = [request_path; headers_path; error_path] in
   Fun.protect
     ~finally:(fun () -> List.iter remove paths)
     (fun () ->
+      let response = Buffer.create 256 in
+      let stream_parser = ref None in
+      let parse_error = ref None in
+      let feed_parser parser chunk =
+        match !parse_error with
+        | Some _ -> ()
+        | None -> (
+          match parser.feed_chunk chunk with
+          | Ok () -> ()
+          | Error error -> parse_error := Some error)
+      in
+      let on_stdout chunk =
+        Buffer.add_string response chunk;
+        match !stream_parser with
+        | Some parser -> feed_parser parser chunk
+        | None ->
+          let body = Buffer.contents response in
+          if is_stream_body body then (
+            let parser = make_stream_parser ~on_text_delta in
+            stream_parser := Some parser;
+            feed_parser parser body)
+      in
       let* request = request_json config messages tools in
       let* () = Util.write_text ~chmod:0o600 request_path (Yojson.Basic.to_string request) in
       let* api_key = resolve_api_key config.api_key in
@@ -546,24 +602,30 @@ let complete_detailed ~on_text_delta config ~messages ~tools =
              config.addresses)
       in
       let arguments =
-        [curl; "--silent"; "--show-error"; "--fail"; "--request"; "POST";
+        [curl; "--silent"; "--show-error"; "--fail"; "--no-buffer"; "--request"; "POST";
          "--connect-timeout"; string_of_int connect_timeout;
          "--max-time"; string_of_int total_timeout;
          "--config"; headers_path;
          "--data-binary"; "@" ^ request_path;
-         "--output"; response_path]
+         "--output"; "/dev/stdout"]
         @ resolve_args
         @ [config.base_url ^ "/chat/completions"]
       in
-      let* status = Process.run ~stderr:error_path arguments in
+      let* status = Process.run ~stderr:error_path ~on_stdout arguments in
       if status <> 0 then
         let* error = Util.read_text error_path in
         Error (Printf.sprintf "model request failed with status %d: %s" status error)
       else
-        let* response = Util.read_text response_path in
-        if is_stream_body response then
-          parse_stream_response ~on_text_delta response
-        else parse_response response)
+        match !parse_error with
+        | Some error -> Error error
+        | None -> (
+          match !stream_parser with
+          | Some parser -> parser.finish ()
+          | None ->
+            let body = Buffer.contents response in
+            if is_stream_body body then
+              parse_stream_response ~on_text_delta body
+            else parse_response body))
 
 let complete config ~messages =
   let* response =

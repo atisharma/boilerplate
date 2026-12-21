@@ -457,6 +457,7 @@ let test_complete_detailed_timeouts_and_headers () =
           assert (ok (complete_with None) = "ok");
           assert (contains (read args_log) "--connect-timeout\n3");
           assert (contains (read args_log) "--max-time\n4");
+          assert (contains (read args_log) "--no-buffer");
           (* Header values are escaped for the curl config file. *)
           assert (ok (complete_with (Some "a\"b\\c\nd\re")) = "ok");
           assert (contains (read header_log) "Authorization: Bearer a\\\"b\\\\c\\nd\\re");
@@ -858,6 +859,46 @@ let test_complete_detailed_parses_streaming_responses () =
       let response = ok (complete commented (ref [])) in
       assert (response.Model.text = "ok"))
 
+let test_stream_delivers_first_delta_before_process_exits () =
+  with_temp_dir (fun directory ->
+      let config =
+        ok (Model.load ~path:(config_path directory)
+              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let curl = Filename.concat directory "fake-curl" in
+      let finished = Filename.concat directory "curl-finished" in
+      write curl
+        "#!/bin/sh\n\
+         out=\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             --output) out=$2; shift 2 ;;\n\
+             *) shift ;;\n\
+           esac\n\
+         done\n\
+         printf '%s' 'data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n' > \"$out\"\n\
+         sleep 1\n\
+         printf '%s' 'data: {\"choices\":[{\"delta\":{\"content\":\"second\"}}]}\n\n\
+         data: [DONE]\n' >> \"$out\"\n\
+         : > \"$CURL_FINISHED\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_FINISHED" finished;
+      let deltas = ref [] in
+      let response =
+        ok
+          (Model.complete_detailed
+             ~on_text_delta:(fun delta ->
+               deltas := (delta, Sys.file_exists finished) :: !deltas)
+             config ~messages:[] ~tools:[])
+      in
+      assert (response.Model.text = "firstsecond");
+      let deltas = List.rev !deltas in
+      assert (List.map fst deltas = ["first"; "second"]);
+      match deltas with
+      | ("first", false) :: _ -> ()
+      | _ -> failwith "first text delta was delivered only after curl exited")
+
 let () =
   Test_support.run_tests
     [ test_load_requires_configured_model;
@@ -874,6 +915,7 @@ let () =
       test_stream_joins_multiline_data_events;
       test_stream_ignores_metadata_before_data;
       test_complete_detailed_parses_streaming_responses;
+      test_stream_delivers_first_delta_before_process_exits;
       test_load_rejects_bad_provider_model;
       test_load_rejects_bad_config_shapes;
       test_validate_base_url_private_ranges;
