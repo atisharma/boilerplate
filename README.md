@@ -913,7 +913,7 @@ The early-context prompt directory and memory tools are implemented. Automatic
 pi-mem daily-log/`contextMode` injection is intentionally not part of the target;
 no folder auto-scan parity with Pi core is claimed.
 
-Planned, not yet implemented:
+Deferred, decided, or skipped:
 
 - Line-terminal Markdown rendering remains deferred; the separate full-screen
   TUI renders Markdown.
@@ -921,7 +921,7 @@ Planned, not yet implemented:
   and OCR remain outside the current scope.
 - Web client beyond the CLI, terminal, and JSONL RPC client remains deferred
   until an individual specification requirement exists.
-- Integration/wiring of the pure component, service-context, and profile-patch modules into the runtime; configuration reconciliation and hot reload remain gated; untrusted plugins are not enabled. Named model/thinking profiles are implemented separately.
+- Wiring of the pure component, service-context, and profile-patch modules into the runtime, configuration reconciliation, and hot reload are deliberately not pursued: process restart is the reload mechanism, and the pure modules remain tested prototypes. Hot reload and untrusted plugins remain gated unless a concrete long-lived or plugin requirement appears. Named model/thinking profiles are implemented separately.
 - Memory retention and audit policies, including automated pruning and dedicated
   audit records, remain deferred pending the TTL design.
 - Skill resource restoration remains deferred; current skill reads are read-only

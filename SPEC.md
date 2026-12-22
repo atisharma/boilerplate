@@ -24,7 +24,7 @@ The from-scratch direction, adopted on 2026-12-21, uses a Cordis-style component
 
 Model, tool, session persistence, sandbox, and agent-loop capabilities are intended to be replaceable through capability interfaces. This is a target direction, not a claim that the current modules already provide lifecycle or composition mechanisms. The current JSONL session, derived context, and separate model, tool, storage, and sandbox modules remain the implementation baseline until a separately reviewed architecture change lands.
 
-Agents may choose among these design features while preserving the invariants and recording every contract change in this specification. Configuration reconciliation is a gated target alongside hot reload; neither is enabled until lifecycle and security requirements are defined. Implementation uses the worktree, review, and commit process.
+Agents may choose among these design features while preserving the invariants and recording every contract change in this specification. Configuration reconciliation and hot reload are not pursued for the current process-restart architecture (2026-12-22): restart is the reload mechanism, and the pure component, service-context, and profile-patch modules remain tested design prototypes. Hot reload and untrusted plugins remain blocked unless a concrete long-lived or plugin requirement defines lifecycle, provenance, isolation, approval, active-run coordination, and failure recovery. Implementation uses the worktree, review, and commit process.
 
 ### Sources
 
@@ -798,7 +798,7 @@ These rules define the target component contract before implementation; the curr
 
 These rules define the target pure configuration layer; they do not add hot reload, configuration reconciliation, plugin loading, or process environment mutation.
 
-- Profiles and bundles are pure declarative configuration data over environment-style key/value assignments. The module performs no process environment reads or writes and no I/O; a resolved configuration value is consumed once at startup by a later wiring phase.
+- Profiles and bundles are pure declarative configuration data over environment-style key/value assignments. The module performs no process environment reads or writes and no I/O. It remains a tested design prototype with no runtime integration, as decided on 2026-12-22.
 - A profile is a named ordered patch of assignments. A bundle is a named ordered list of definition names referring to profiles or bundles. Profiles and bundles share one namespace. Names and profile patch keys are validated at definition time: empty or whitespace-only names, duplicate names, and keys that are empty, contain whitespace or control characters, or contain `=` MUST return explicit errors; defining a duplicate MUST leave the input registry unchanged. Within one profile, repeated assignments to the same key with identical values are allowed, while differing values MUST be rejected at definition time naming the key and profile without echoing values.
 - Resolution takes a caller-supplied base assignment list, already merged from defaults and environment by the caller, and selected definition names. The layer does not own defaults or empty-string semantics. Base keys are validated before expansion; identical duplicate base entries deduplicate, while differing base values for one key MUST error naming the key without echoing values.
 - Selection expands depth-first in declared order. Unknown definition names MUST error. Ancestor-stack cycles MUST error with the cycle path; diamond references are allowed and re-expand the shared definition. Each profile patch is applied in its validated assignment order without silently collapsing differing duplicate keys.
@@ -1100,8 +1100,13 @@ session recall are not repeated here.
 
 #### Configuration lifecycle
 
-- [ ] Integrate the pure component, service-context, and profile-patch modules
-  into the runtime. Configuration reconciliation and hot reload remain gated.
+- **Decision (2026-12-22):** Do not integrate the pure component,
+  service-context, and profile-patch modules into the runtime, and do not add
+  configuration reconciliation or hot reload. Process restart is cheap and is
+  the reload mechanism; the pure modules remain tested design prototypes.
+- [ ] Untrusted plugins or hot reload remain blocked unless provenance,
+  isolation, approval, active-run coordination, and failure-recovery
+  requirements are defined for a concrete long-lived or plugin requirement.
 
 #### Deferred and optional work
 
@@ -1286,3 +1291,8 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
   project-relative staging, and real session switching. Memory retention and
   audit remain pending TTL design; skill resource restoration, `@file` expansion,
   and prompt templates remain deferred or skipped as recorded in the roadmap.
+- 2026-12-22: Decided not to pursue pure component, service-context, and
+  profile-patch wiring or configuration hot reload. Process restart is the
+  reload mechanism; the pure modules remain tested design prototypes, and hot
+  reload or plugins require a concrete requirement and the gated lifecycle and
+  security contract.

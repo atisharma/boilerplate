@@ -51,7 +51,9 @@ awaits an individual specification requirement. `@file` expansion and prompt
 templates are skipped. Line-terminal Markdown rendering is future/deferred and
 is not implemented; the line terminal currently renders text, readable
 state/messages, and defensive JSON. The separate TUI renders Markdown. Pure
-module wiring and configuration hot reload remain gated.
+module wiring, configuration reconciliation, and hot reload are deliberately not
+pursued: process restart is the reload mechanism, and the pure modules remain
+tested prototypes.
 
 **Tests:** Use the commands in `README.md`; do not maintain test-count indexes.
 
@@ -78,8 +80,13 @@ no folder auto-scan parity with Pi core is claimed.
 
 ### Configuration lifecycle
 
-- [ ] Integrate the pure component, service-context, and profile-patch modules
-  into the runtime. Configuration reconciliation and hot reload remain gated.
+- **Decision (2026-12-22):** Do not integrate the pure component,
+  service-context, and profile-patch modules into the runtime, and do not add
+  configuration reconciliation or hot reload. Process restart is already cheap
+  and is the reload mechanism. The pure modules remain tested design prototypes;
+  hot reload and untrusted plugins stay gated unless a concrete long-lived or
+  plugin requirement defines provenance, isolation, approval, active-run
+  coordination, and failure recovery.
 
 ### Deferred and optional work
 
@@ -509,9 +516,11 @@ changing behaviour, verifying each seam before the next.
 
 ## Gated / do-not-build list
 
-- Hot reload and configuration reconciliation remain blocked until lifecycle,
-  security, provenance, isolation, approval, and active-run requirements are
-  defined.
+- Pure module wiring, configuration reconciliation, and hot reload are
+  deliberately not pursued for the current process-restart architecture
+  (2026-12-22). Hot reload remains blocked unless a concrete long-lived or
+  plugin requirement defines lifecycle, security, provenance, isolation,
+  approval, active-run coordination, and failure recovery.
 - Untrusted plugins remain blocked without a trust and isolation model.
 - No DeepSeek Harness or TypeScript Cordis runtime dependency without a separate
   runtime decision.
