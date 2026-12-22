@@ -70,6 +70,24 @@ duplicate keys, invalid TOML, and invalid value types fail closed. See the file 
 (`curl`, `pager`), `[inputs]` (`skills`, `memory`), `[subagent]`, `[rpc]`, and
 `[terminal]` (`color`) keys.
 
+`[subagent] max_depth` / `OCAML_AGENT_SUBAGENT_MAX_DEPTH` is a positive
+integer and defaults to `1`. The root has depth `0`, and the internal
+`OCAML_AGENT_SUBAGENT_DEPTH` defaults to `0`. An invocation requires current
+depth below the maximum. An allowlist may include `subagent` only when
+`current_depth + 1 < max_depth`; the default therefore preserves non-nested
+children. Each forked child receives the next depth and a comma-separated full
+lineage in `OCAML_AGENT_SUBAGENT_LINEAGE`. The root has an empty lineage; at
+positive depth it contains exactly `depth + 1` ids and ends at the current
+parent. Malformed or cyclic lineages are rejected before forking.
+
+The configured subagent timeout is a fresh per-invocation bound at each nesting
+level, not a global budget shared with ancestors. On timeout or abort, Linux
+procfs descendant discovery signals the process tree leaf-first with TERM then
+KILL, with a `kill -pid` fallback when procfs discovery is unavailable. Children
+retain `setsid` isolation. A timeout does not abort unrelated siblings. Result
+details record depth, lineage, parent, allowed tools, maximum depth, and
+timeout; summaries include current and maximum depth.
+
 System prompts are assembled after configuration by `Prompt_runtime`. The
 `[agent] system_prompt_file` / `OCAML_AGENT_SYSTEM_PROMPT_FILE` setting replaces
 the built-in base prompt. `[agent] append_system_prompt_file` /
@@ -345,9 +363,10 @@ Implemented:
 - A session-scoped bubblewrap wrapper with no shared network or host environment, plus
   captured shell execution with timeout and output limits.
 - Parallel model subagents with bounded task execution, result aggregation,
-  per-invocation tool allowlists with default deny, filtered schemas covering
-  skills, memory, recall, files, shell, and web tools, selected model/thinking
-  profiles, system prompts, and capability/usage metadata.
+  bounded nested delegation with depth and lineage controls, per-invocation
+  tool allowlists with default deny, filtered schemas covering skills, memory,
+  recall, files, shell, web, and permitted nested subagent tools, selected
+  model/thinking profiles, system prompts, and capability/usage metadata.
 - Agentskills.io-compliant skill discovery and validation, sorted catalogues
   with diagnostics, confined instruction/resource reads, and the read-only
   `skill_list` and `skill_read` model tools. The stable catalogue is included in
@@ -366,13 +385,16 @@ Implemented:
   cache hit rate multiplies the numeric ratio by 100 and uses one decimal with a
   percent sign (`0.176` becomes `17.6%`); null renders as `n/a`.
 
+The early-context prompt directory and memory tools are implemented. Automatic
+pi-mem daily-log/`contextMode` injection is intentionally not part of the target;
+no folder auto-scan parity with Pi core is claimed.
+
 Planned, not yet implemented:
 
 - Terminal Markdown rendering (deferred).
 - Web client beyond the CLI, terminal, and JSONL RPC client (requires an individual specification requirement).
 - Integration/wiring of the pure component, service-context, and profile-patch modules into the runtime; configuration reconciliation and hot reload remain gated; untrusted plugins are not enabled. Named model/thinking profiles are implemented separately.
-- Replacing pi-mem's explicit ordered `contextFiles` array and its automatic daily-log/`contextMode` injection blocks remains planned. The implemented memory, notes, scratchpad, and session recall tools remain separate from automatic prompt expansion; no folder auto-scan parity with Pi core is claimed.
-- Nested subagent delegation with explicit depth, cycle, and timeout limits. Tool-capable subagents without nested delegation are implemented.
+- Explicit project attachment/mount with `--project DIR` or a configuration policy attaching a real project root consistently for all tools, including sandbox and `edit_file`. Record read-only/write policy and allowed roots in session metadata. The isolated default is preserved; this is planned, not implemented.
 
 The sandbox provides filesystem containment, not a hard security boundary. A fatal store,
 model, usage-record, or tool-loop failure can leave a partial turn for inspection and resume.

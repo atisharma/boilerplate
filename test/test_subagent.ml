@@ -3,6 +3,8 @@ module Tool = Ocaml_agent.Tool
 module Tools = Ocaml_agent.Tools
 module Store = Ocaml_agent.Store
 module Model = Ocaml_agent.Model
+module Subagent_depth = Ocaml_agent.Subagent_depth
+module Agent_loop = Ocaml_agent.Agent_loop
 
 let ok = function
   | Ok value -> value
@@ -143,6 +145,33 @@ let write_sequence_curl directory responses =
   Unix.putenv "CURL" curl;
   Unix.putenv "CURL_SEQUENCE_DIR" sequence_dir;
   sequence_dir
+
+let write_nested_curl ?(grandchild_action = "") directory =
+  let count_dir = Filename.concat directory "nested-count" in
+  Unix.mkdir count_dir 0o755;
+  let log = Filename.concat directory "nested-env.log" in
+  let nested_call =
+    model_response ""
+      [ "nested-call", "subagent",
+        `Assoc
+          ["tasks", `List [`String "grandchild task"];
+           "tools", `List [`String "read_file"]] ]
+    |> Yojson.Basic.to_string
+  in
+  let grandchild_reply =
+    model_response "grandchild done" [] |> Yojson.Basic.to_string
+  in
+  let child_reply = model_response "child done" [] |> Yojson.Basic.to_string in
+  let curl = Filename.concat directory "nested-curl" in
+  let script =
+    "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ndepth=${OCAML_AGENT_SUBAGENT_DEPTH:-0}\nlineage=${OCAML_AGENT_SUBAGENT_LINEAGE:-}\nmax_depth=${OCAML_AGENT_SUBAGENT_MAX_DEPTH:-}\ntimeout=${OCAML_AGENT_SUBAGENT_TIMEOUT:-}\nprintf 'depth=%s lineage=%s max=%s timeout=%s\\n' \"$depth\" \"$lineage\" \"$max_depth\" \"$timeout\" >> \"$NESTED_LOG\"\ncount_file=\"$NESTED_COUNT_DIR/count-$depth\"\ncount=0\nif [ -f \"$count_file\" ]; then count=$(cat \"$count_file\"); fi\ncount=$((count + 1))\nprintf '%s' \"$count\" > \"$count_file\"\ncp \"$request\" \"$NESTED_COUNT_DIR/request-$depth-$count.json\"\nif [ \"$depth\" = \"2\" ]; then\n" ^ grandchild_action ^ "  printf '%s' '" ^ grandchild_reply ^ "' > \"$out\"\nelif [ \"$depth\" = \"1\" ] && [ \"$count\" = \"1\" ]; then\n  printf '%s' '" ^ nested_call ^ "' > \"$out\"\nelse\n  printf '%s' '" ^ child_reply ^ "' > \"$out\"\nfi\n"
+  in
+  write curl script;
+  Unix.chmod curl 0o755;
+  Unix.putenv "CURL" curl;
+  Unix.putenv "NESTED_COUNT_DIR" count_dir;
+  Unix.putenv "NESTED_LOG" log;
+  count_dir, log
 
 let use_fake_sandbox directory =
   let sandbox = Filename.concat directory "fake-sandbox" in
@@ -746,6 +775,364 @@ let test_subagent_direct_provider_details_use_effective_off () =
       assert (json_field "profile" child = Some `Null);
       assert (json_field "thinking" child = Some (`String "off")))
 
+let test_subagent_default_depth_rejects_nested_allowlist () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let config = write_config directory in
+          let marker = Filename.concat directory "must-not-spawn" in
+          let _ =
+            write_curl directory "nested-default-curl"
+              ("#!/bin/sh\n: > " ^ marker ^ "\n")
+          in
+          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "1";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          let call =
+            { Model.id = "parent-call"; name = "subagent";
+              arguments =
+                `Assoc
+                  ["tasks", `List [`String "work"];
+                   "tools", `List [`String "subagent"]] }
+          in
+          expect_error "nested subagent delegation is not allowed"
+            (Tools.execute_with_models_detailed
+               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~session_dir:directory ~id:"parent" ~call);
+          assert (not (Sys.file_exists marker))))
+
+let test_subagent_depth_exhaustion_rejects_before_spawn () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let config = write_config directory in
+          let marker = Filename.concat directory "must-not-spawn" in
+          let _ =
+            write_curl directory "depth-exhausted-curl"
+              ("#!/bin/sh\n: > " ^ marker ^ "\n")
+          in
+          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          List.iter
+            (fun (max_depth, depth, lineage, parent_id) ->
+              Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" max_depth;
+              Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" depth;
+              Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" lineage;
+              expect_error "subagent depth limit reached"
+                (Subagent.execute ~session_dir:directory ~parent_id
+                   ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                   ["work"]);
+              assert (not (Sys.file_exists marker)))
+            [("1", "1", "parent,child", "child");
+             ("2", "2", "root,child,grandchild", "grandchild")];
+          let sessions =
+            Sys.readdir directory
+            |> Array.to_list
+            |> List.filter (fun name -> Filename.check_suffix name ".jsonl")
+          in
+          assert (sessions = [])))
+
+let test_subagent_cycle_and_environment_validation () =
+  Test_support.run_isolated (fun () ->
+      expect_error "cycle/re-entry"
+        (Subagent_depth.child_context ~parent_id:"root" ~child_id:"root"
+           ~depth:0 ~lineage:[]);
+      expect_error "cycle/re-entry"
+        (Subagent_depth.child_context ~parent_id:"root" ~child_id:"ancestor"
+           ~depth:1 ~lineage:["root"; "ancestor"]);
+      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
+      Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "1";
+      Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "child,root";
+      expect_error "cycle/re-entry"
+        (Subagent_depth.current_context ~parent_id:"child");
+      Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "child,child";
+      expect_error "cycle/re-entry"
+        (Subagent_depth.current_context ~parent_id:"child");
+      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "0";
+      expect_error "OCAML_AGENT_SUBAGENT_MAX_DEPTH must be a positive integer"
+        (Subagent_depth.max_depth ());
+      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
+      Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "-1";
+      expect_error "OCAML_AGENT_SUBAGENT_DEPTH must be a non-negative integer"
+        (Subagent_depth.current_depth ());
+      Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
+      Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "root,,child";
+      expect_error "OCAML_AGENT_SUBAGENT_LINEAGE must be a comma-separated list"
+        (Subagent_depth.current_lineage ()))
+
+let test_subagent_lineage_invariant_validation () =
+  Test_support.run_isolated (fun () ->
+      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
+      Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "1";
+      Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+      expect_error "lineage invariant"
+        (Subagent_depth.current_context ~parent_id:"child");
+      expect_error "lineage invariant"
+        (Subagent_depth.child_context ~parent_id:"child" ~child_id:"grandchild"
+           ~depth:1 ~lineage:[]);
+      Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "root,other,child";
+      expect_error "lineage invariant"
+        (Subagent_depth.current_context ~parent_id:"child");
+      Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
+      Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "root";
+      expect_error "root lineage must be empty"
+        (Subagent_depth.current_context ~parent_id:"root");
+      Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+      assert
+        (Subagent_depth.current_context ~parent_id:"root" = Ok (0, 2, [])))
+
+let test_subagent_nested_depth_lineage_and_metadata () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let config = write_config directory in
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let count_dir, log = write_nested_curl directory in
+          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "5";
+          Unix.putenv "OCAML_AGENT_PROFILE" "";
+          Unix.putenv "OCAML_AGENT_PROFILES" "";
+          let call =
+            { Model.id = "parent-call"; name = "subagent";
+              arguments =
+                `Assoc
+                  ["tasks", `List [`String "root task"];
+                   "tools", `List [`String "subagent"]] }
+          in
+          let output, details =
+            ok
+              (Tools.execute_with_models_detailed
+                 ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                 ~session_dir:directory ~id:"parent" ~call)
+          in
+          assert (output.Tool.stdout = "[Task 1]\nchild done");
+          let details = match details with Some value -> value | None -> failwith "details missing" in
+          assert (json_field "depth" details = Some (`Int 0));
+          assert (json_field "max_depth" details = Some (`Int 2));
+          assert (json_field "lineage" details = Some (`List []));
+          assert (json_field "parent" details = Some (`String "parent"));
+          assert
+            (json_field "allowed_tools" details = Some (`List [`String "subagent"]));
+          assert (json_field "timeout_seconds" details = Some (`Int 10));
+          let child =
+            match json_field "children" details with
+            | Some (`List [child]) -> child
+            | _ -> failwith "expected one root child"
+          in
+          let child_id =
+            match json_field "id" child with
+            | Some (`String id) -> id
+            | _ -> failwith "child id missing"
+          in
+          assert (json_field "depth" child = Some (`Int 1));
+          assert (json_field "parent" child = Some (`String "parent"));
+          assert
+            (json_field "lineage" child
+             = Some (`List [`String "parent"; `String child_id]));
+          assert
+            (json_field "capabilities" child = Some (`List [`String "subagent"]));
+          assert (json_field "timeout_seconds" child = Some (`Int 10));
+          let child_session = read (Store.session_path directory child_id) in
+          assert (contains child_session "\"depth\":2");
+          assert (contains child_session ("\"parent\":\"" ^ child_id ^ "\""));
+          assert (contains child_session "\"capabilities\":[\"read_file\"]");
+          assert (contains child_session "\"timeout_seconds\":10");
+          let session_ids =
+            Sys.readdir directory
+            |> Array.to_list
+            |> List.filter_map (fun name ->
+                   if Filename.check_suffix name ".jsonl" then
+                     Some (Filename.chop_suffix name ".jsonl")
+                   else None)
+          in
+          assert (List.length session_ids = 3);
+          let grandchild_id =
+            List.find (fun id -> id <> "parent" && id <> child_id) session_ids
+          in
+          let environment_log = read log in
+          assert
+            (contains environment_log
+               ("depth=1 lineage=parent," ^ child_id ^ " max=2 timeout=10"));
+          assert
+            (contains environment_log
+               ("depth=2 lineage=parent," ^ child_id ^ "," ^ grandchild_id
+                ^ " max=2 timeout=10"));
+          let grandchild_request =
+            Yojson.Basic.from_string
+              (read (Filename.concat count_dir "request-2-1.json"))
+            |> Yojson.Basic.to_string
+          in
+          assert (contains grandchild_request "\"name\":\"read_file\"");
+          assert (not (contains grandchild_request "\"name\":\"subagent\""))))
+
+let read_proc_line path =
+  try
+    let channel = open_in_bin path in
+    Fun.protect
+      ~finally:(fun () -> close_in channel)
+      (fun () -> Some (input_line channel))
+  with Sys_error _ | End_of_file -> None
+
+let test_subagent_grandchild_depth_exhaustion_through_tools () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let config = write_config directory in
+          let marker = Filename.concat directory "must-not-spawn" in
+          let _ =
+            write_curl directory "grandchild-tools-curl"
+              ("#!/bin/sh\n: > " ^ marker ^ "\n")
+          in
+          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "2";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "root,child,grandchild";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          let call =
+            { Model.id = "grandchild-call"; name = "subagent";
+              arguments = `Assoc ["tasks", `List [`String "work"]] }
+          in
+          expect_error "subagent depth limit reached"
+            (Tools.execute_with_models_detailed
+               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~session_dir:directory ~id:"grandchild" ~call);
+          assert (not (Sys.file_exists marker))))
+
+let test_subagent_child_summary_depth () =
+  Test_support.run_isolated (fun () ->
+      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
+      Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "1";
+      let call =
+        { Model.id = "child-call"; name = "subagent";
+          arguments = `Assoc ["tasks", `List [`String "work"]] }
+      in
+      let output =
+        { Tool.stdout = ""; stderr = ""; exit_code = 0; truncated = false }
+      in
+      assert
+        (Ocaml_agent.Agent_loop.tool_result_summary call output
+         = Some "subagent tasks=1 depth=1 max_depth=2 (ok)"))
+
+let test_subagent_custom_capability_preserves_nested_guard () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let config = write_config directory in
+          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "5";
+          Unix.putenv "OCAML_AGENT_PROFILE" "";
+          Unix.putenv "OCAML_AGENT_PROFILES" "";
+          let _ =
+            write_sequence_curl directory
+              [ model_response ""
+                  [ "nested", "subagent",
+                    `Assoc ["tasks", `List [`String "must-not-spawn"]] ];
+                model_response "custom guard recovered" [] ]
+          in
+          let base = ok (Tools.subagent_capability ~tools:["subagent"]) in
+          let custom =
+            { Agent_loop.schemas = base.Agent_loop.schemas;
+              execute_detailed =
+                (fun ~provider_model ~models_path ~session_dir ~id ~call ->
+                  ignore (provider_model, models_path, session_dir, id, call);
+                  Error "custom nested guard");
+              output_text = base.Agent_loop.output_text }
+          in
+          let output, _ =
+            ok
+              (Subagent.execute_detailed ~tools:["subagent"]
+                 ~tool_capability:custom ~session_dir:directory ~parent_id:"parent"
+                 ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                 ["work"])
+          in
+          assert (contains output.Tool.stdout "custom guard recovered");
+          let sessions =
+            Sys.readdir directory
+            |> Array.to_list
+            |> List.filter (fun name -> Filename.check_suffix name ".jsonl")
+          in
+          assert (List.length sessions = 1);
+          let session = read (Filename.concat directory (List.hd sessions)) in
+          assert (contains session "custom nested guard")))
+
+let process_is_live pid =
+  let path = Printf.sprintf "/proc/%d/stat" pid in
+  match read_proc_line path with
+  | None -> false
+  | Some stat -> (
+    match String.rindex_opt stat ')' with
+    | None -> true
+    | Some close ->
+      let rest =
+        String.sub stat (close + 1) (String.length stat - close - 1)
+        |> String.trim
+      in
+      if rest = "" then true
+      else
+        match rest.[0] with
+        | 'Z' | 'X' | 'x' -> false
+        | _ -> true)
+
+let read_pid path = int_of_string (String.trim (read path))
+
+let cleanup_pid_file path =
+  if Sys.file_exists path then (
+    let pid = read_pid path in
+    if process_is_live pid then (
+      (try Unix.kill (-pid) Sys.sigkill with Unix.Unix_error _ -> ());
+      (try Unix.kill pid Sys.sigkill with Unix.Unix_error _ -> ())))
+
+let test_subagent_nested_timeout_kills_grandchild () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          assert (Sys.file_exists "/proc/self/stat");
+          let config = write_config directory in
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let grandchild_action =
+            "printf '%s' \"$$\" > \"$NESTED_COUNT_DIR/curl.pid\"\n\
+             printf '%s' \"$PPID\" > \"$NESTED_COUNT_DIR/grandchild.pid\"\n\
+             sleep 10\n\
+             printf survived > \"$NESTED_COUNT_DIR/survived\"\n"
+          in
+          let _ = write_nested_curl ~grandchild_action directory in
+          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "2";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "5";
+          Unix.putenv "OCAML_AGENT_PROFILE" "";
+          Unix.putenv "OCAML_AGENT_PROFILES" "";
+          let curl_pid_path = Filename.concat directory "nested-count/curl.pid" in
+          let grandchild_pid_path =
+            Filename.concat directory "nested-count/grandchild.pid"
+          in
+          Fun.protect
+            ~finally:(fun () ->
+              cleanup_pid_file curl_pid_path;
+              cleanup_pid_file grandchild_pid_path)
+            (fun () ->
+              let call =
+                { Model.id = "parent-call"; name = "subagent";
+                  arguments =
+                    `Assoc
+                      ["tasks", `List [`String "root task"];
+                       "tools", `List [`String "subagent"]] }
+              in
+              expect_error "subagent timed out"
+                (Tools.execute_with_models_detailed
+                   ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                   ~session_dir:directory ~id:"parent" ~call);
+              assert (Sys.file_exists curl_pid_path);
+              assert (Sys.file_exists grandchild_pid_path);
+              let curl_pid = read_pid curl_pid_path in
+              let grandchild_pid = read_pid grandchild_pid_path in
+              assert (not (process_is_live curl_pid));
+              assert (not (process_is_live grandchild_pid));
+              assert (
+                not
+                  (Sys.file_exists
+                     (Filename.concat directory "nested-count/survived"))))))
+
 let () =
   Test_support.run_tests
     [ test_subagent_child_model_load_failure;
@@ -764,5 +1151,14 @@ let () =
       test_subagent_default_has_no_tool_schemas;
       test_subagent_allowed_tools_metadata_and_isolation;
       test_subagent_disallowed_call_is_returned_to_child;
-      test_subagent_tool_turn_limit_and_validation ];
+      test_subagent_tool_turn_limit_and_validation;
+      test_subagent_default_depth_rejects_nested_allowlist;
+      test_subagent_depth_exhaustion_rejects_before_spawn;
+      test_subagent_cycle_and_environment_validation;
+      test_subagent_lineage_invariant_validation;
+      test_subagent_nested_depth_lineage_and_metadata;
+      test_subagent_grandchild_depth_exhaustion_through_tools;
+      test_subagent_child_summary_depth;
+      test_subagent_custom_capability_preserves_nested_guard;
+      test_subagent_nested_timeout_kills_grandchild ];
   print_endline "test_subagent: ok"

@@ -236,14 +236,16 @@ let parse_subagent_tools arguments =
   | Some _ -> Error "subagent tools must be an array of strings"
 
 let validate_subagent_tools tools =
+  let* depth = Subagent_depth.current_depth () in
+  let* max_depth = Subagent_depth.max_depth () in
   let rec validate = function
     | [] -> Ok ()
-    | "subagent" :: _ -> Error "nested subagent delegation is not allowed"
     | name :: rest ->
-      if List.mem name subagent_tool_names then validate rest
+      if List.mem name ("subagent" :: subagent_tool_names) then validate rest
       else Error ("unknown subagent tool: " ^ name)
   in
-  validate tools
+  let* () = validate tools in
+  Subagent_depth.validate_allowlist ~depth ~max_depth ~tools
 
 let required_string name arguments =
   match Util.field name arguments with
@@ -1129,6 +1131,9 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
     let* text = Skills.read ~name ?path () in
     Ok { Tool.stdout = text; stderr = ""; exit_code = 0; truncated = false })
   | "subagent" -> (
+    let* depth = Subagent_depth.current_depth () in
+    let* max_depth = Subagent_depth.max_depth () in
+    let* () = Subagent_depth.validate_invocation ~depth ~max_depth in
     let* profile = optional_string "profile" call.Model.arguments in
     let* thinking = optional_string "thinking" call.Model.arguments in
     let* () =
@@ -1227,9 +1232,7 @@ and subagent_capability ~tools =
       schemas
   in
   let execute_detailed ~provider_model ~models_path ~session_dir ~id ~call =
-    if call.Model.name = "subagent" then
-      Error "nested subagent delegation is not allowed"
-    else if List.mem call.Model.name tools then
+    if List.mem call.Model.name tools then
       execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~call
     else Error ("subagent tool is not allowed: " ^ call.Model.name)
   in

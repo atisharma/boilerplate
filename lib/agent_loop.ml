@@ -368,7 +368,8 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
       if List.for_all (function `String _ -> true | _ -> false) tasks then
         with_status
           (Printf.sprintf "tasks=%d" (List.length tasks)
-           :: (subagent_tools_summary arguments @ subagent_selection_summary arguments))
+           :: (subagent_tools_summary arguments @ Subagent_depth.summary_fields ()
+               @ subagent_selection_summary arguments))
       else None
     | _ -> None)
   | _ -> None

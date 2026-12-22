@@ -997,7 +997,7 @@ let test_subagent_schema_allowlist_and_summary () =
           (read_only.Agent_loop.execute_detailed ~provider_model:"p/m"
              ~models_path:"unused" ~session_dir:directory ~id:"child"
              ~call:shell_call);
-        expect_error "nested subagent delegation is not allowed"
+        expect_error "subagent tool is not allowed: subagent"
           (read_only.Agent_loop.execute_detailed ~provider_model:"p/m"
              ~models_path:"unused" ~session_dir:directory ~id:"child"
              ~call:(call "subagent" (`Assoc [])));
@@ -1013,18 +1013,18 @@ let test_subagent_schema_allowlist_and_summary () =
     assert
       (Agent_loop.tool_result_summary
          (subagent_call [`String "read_file"; `String "edit_file"]) output
-       = Some "subagent tasks=2 tools=read_file,edit_file (ok)");
+       = Some "subagent tasks=2 tools=read_file,edit_file depth=0 max_depth=1 (ok)");
     assert
       (Agent_loop.tool_result_summary (subagent_call []) output
-       = Some "subagent tasks=2 tools=0 (ok)");
+       = Some "subagent tasks=2 tools=0 depth=0 max_depth=1 (ok)");
     assert
       (Agent_loop.tool_result_summary
          (subagent_call [`String "bad\\nname"]) output
-       = Some "subagent tasks=2 tools=invalid (ok)");
+       = Some "subagent tasks=2 tools=invalid depth=0 max_depth=1 (ok)");
     assert
       (Agent_loop.tool_result_summary
          (subagent_call (List.init 20 (fun _ -> `String "shell"))) output
-       = Some "subagent tasks=2 tools=invalid (ok)");
+       = Some "subagent tasks=2 tools=invalid depth=0 max_depth=1 (ok)");
     with_temp_dir (fun directory ->
         let execute tools =
           Tools.execute_with_models_detailed ~provider_model:""

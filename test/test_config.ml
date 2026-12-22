@@ -1,6 +1,7 @@
 module Config = Ocaml_agent.Config
 module Model_profile = Ocaml_agent.Model_profile
 module Terminal_style = Ocaml_agent.Terminal_style
+module Subagent_depth = Ocaml_agent.Subagent_depth
 
 let ok = function
   | Ok value -> value
@@ -28,7 +29,9 @@ let config_env_names =
     "OCAML_AGENT_PYTHON"; "OCAML_AGENT_RERANK"; "OCAML_AGENT_RERANKER_MODEL";
     "OCAML_AGENT_RERANK_TIMEOUT"; "OCAML_AGENT_RERANK_THREADS"; "CURL";
     "PAGER"; "OCAML_AGENT_SKILLS"; "OCAML_AGENT_MEMORY";
-    "OCAML_AGENT_SUBAGENT_TIMEOUT"; "OCAML_AGENT_BIN"; "OCAML_AGENT_COLOR" ]
+    "OCAML_AGENT_SUBAGENT_TIMEOUT"; "OCAML_AGENT_SUBAGENT_MAX_DEPTH";
+    "OCAML_AGENT_SUBAGENT_DEPTH"; "OCAML_AGENT_SUBAGENT_LINEAGE";
+    "OCAML_AGENT_BIN"; "OCAML_AGENT_COLOR" ]
 
 let environment_without names =
   let prefixes = List.map (fun name -> name ^ "=") names in
@@ -145,6 +148,7 @@ skills = "./skills"
 memory = "./memory"
 [subagent]
 timeout_seconds = 8
+max_depth = 2
 [rpc]
 binary = "./ocaml-agent"
 [terminal]
@@ -199,6 +203,7 @@ thinking = "medium"
   check "OCAML_AGENT_SKILLS" "./skills";
   check "OCAML_AGENT_MEMORY" "./memory";
   check "OCAML_AGENT_SUBAGENT_TIMEOUT" "8";
+  check "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
   check "OCAML_AGENT_BIN" "./ocaml-agent";
   check "OCAML_AGENT_COLOR" "always";
   assert
@@ -212,6 +217,14 @@ thinking = "medium"
   assert
     (match Config.mappings [ ("agent.max_turns", Config.Integer 0) ] with
     | Error error -> contains error "must be a positive integer"
+    | Ok _ -> false);
+  assert
+    (match Config.mappings [ ("subagent.max_depth", Config.Integer 0) ] with
+    | Error error -> contains error "subagent.max_depth must be a positive integer"
+    | Ok _ -> false);
+  assert
+    (match Config.mappings [ ("subagent.max_depth", Config.String "2") ] with
+    | Error error -> contains error "subagent.max_depth must be an integer"
     | Ok _ -> false);
   assert
     (match Config.mappings [ ("terminal.color", Config.String "off") ] with
@@ -515,6 +528,20 @@ let test_default_path_precedence () =
         (Config.default_path ()
         = Some (Filename.concat (Filename.concat home ".config/ocaml-agent") "config.toml")))
 
+let test_subagent_depth_defaults () =
+  let env = environment_without config_env_names in
+  let status, out, err = run_test_child ["--depth-default-child"] env in
+  assert (status = Unix.WEXITED 0);
+  assert (err = "");
+  assert (contains out "max_depth=1 depth=0")
+
+let test_example_subagent_defaults () =
+  let path = Test_support.project_file "ocaml-agent.example.toml" in
+  let document = ok (Config.parse_file path) in
+  let mappings = ok (Config.mappings document) in
+  assert (List.assoc_opt "OCAML_AGENT_SUBAGENT_MAX_DEPTH" mappings = Some "1");
+  assert (List.assoc_opt "OCAML_AGENT_SUBAGENT_TIMEOUT" mappings = Some "60")
+
 let test_example_terminal_color () =
   let path = Test_support.project_file "ocaml-agent.example.toml" in
   let document = ok (Config.parse_file path) in
@@ -570,6 +597,14 @@ let () =
     config_child Sys.argv.(2)
   else if Array.length Sys.argv = 2 && Sys.argv.(1) = "--env-child" then
     env_child ()
+  else if Array.length Sys.argv = 2 && Sys.argv.(1) = "--depth-default-child" then (
+    match Subagent_depth.max_depth (), Subagent_depth.current_depth () with
+    | Ok max_depth, Ok depth ->
+      Printf.printf "max_depth=%d depth=%d\n" max_depth depth;
+      exit 0
+    | Error error, _ | _, Error error ->
+      prerr_endline error;
+      exit 1)
   else begin
     test_parse_valid ();
     test_parse_errors ();
@@ -584,6 +619,8 @@ let () =
     test_config_path_selection ();
     test_load_error_path ();
     test_example_terminal_color ();
+    test_example_subagent_defaults ();
+    test_subagent_depth_defaults ();
     test_example_prompt_settings_are_commented ();
     test_terminal_style_color_decision ();
     Test_support.run_isolated test_default_path_precedence;

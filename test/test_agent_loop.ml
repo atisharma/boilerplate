@@ -530,19 +530,20 @@ let test_tool_result_summary_arguments () =
     "get_search_content responseId=\"response-1\" (ok)";
   check "subagent"
     ["tasks", `List [`String "one"; `String "two"]] (output ())
-    "subagent tasks=2 (ok)";
-  check "subagent" ["tasks", `List []] (output ()) "subagent tasks=0 (ok)";
+    "subagent tasks=2 depth=0 max_depth=1 (ok)";
+  check "subagent" ["tasks", `List []] (output ())
+    "subagent tasks=0 depth=0 max_depth=1 (ok)";
   check "subagent"
     ["tasks", `List [`String "one"];
      "tools", `List [`String "skill_list"; `String "read_file"];
      "profile", `String "routine"; "thinking", `String "high"]
     (output ())
-    "subagent tasks=1 tools=skill_list,read_file profile=routine thinking=high (ok)";
+    "subagent tasks=1 tools=skill_list,read_file depth=0 max_depth=1 profile=routine thinking=high (ok)";
   check "subagent"
     ["tasks", `List [`String "one"]; "profile", `String "BAD!!";
      "thinking", `String "HIGH"]
     (output ())
-    "subagent tasks=1 profile=invalid thinking=invalid (ok)";
+    "subagent tasks=1 depth=0 max_depth=1 profile=invalid thinking=invalid (ok)";
   check "skill_list" []
     (output ~stdout:"## Skills\n- one: First\n- two: Second\nDiagnostics:\nbad: invalid\n" ())
     "skill_list count=2 (ok)";

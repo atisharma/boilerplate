@@ -14,10 +14,11 @@ capability seams, profile patches, bounded tool output, multi-item search
 metadata, pi migration/context-edit semantics, persistent RPC, terminal client,
 durable usage metrics, terminal colour/state labels, recoverable tool errors,
 atomic `edit_file` writes with summaries, system prompts and early-context
-directories, named model/thinking profiles, tool-capable subagents with
-allowlists and metadata, the agentskills.io-compliant read-only skill catalogue,
-and confined model-facing memory tools with read-only session recall. The stable
-skill catalogue is injected into CLI, RPC, and subagent system prompts.
+directories, named model/thinking profiles, bounded nested subagents with
+depth/lineage controls and capability metadata, the agentskills.io-compliant
+read-only skill catalogue, and confined model-facing memory tools with read-only
+session recall. The stable skill catalogue is injected into CLI, RPC, and
+subagent system prompts.
 
 **Known broken:** None.
 
@@ -32,20 +33,26 @@ terminal currently renders text, readable state/messages, and defensive JSON.
 ## Roadmap — planned, not implemented
 
 The following items remain future work. Implemented system prompts, model and
-thinking profiles, subagent tool allowlists, skills, memory, and session recall
+thinking profiles, bounded nested subagents, skills, memory, and session recall
 are not repeated here.
 
-### Context and continuity
-
-- [ ] Replace pi-mem's explicit ordered `contextFiles` array and avoid its
-  multiple automatic daily-log and `contextMode` injection blocks. Dynamic
-  memory, notes, scratchpad, and session recall are available through the
-  implemented model-facing tools; automatic prompt expansion remains separate.
+The early-context prompt directory and memory tools are implemented. Automatic
+pi-mem daily-log and `contextMode` injection is intentionally outside the target;
+no folder auto-scan parity with Pi core is claimed.
 
 ### Orchestration
 
-- [ ] If nested delegation is enabled, retain explicit depth, cycle, and timeout
-  limits. Tool-capable subagents without nested delegation are implemented.
+- [ ] Add explicit project attachment/mount with `--project DIR` or a
+  configuration policy attaching a real project root consistently for all
+  tools, including sandbox and `edit_file`. Record read-only/write policy and
+  allowed roots in session metadata. Preserve the isolated default; this item
+  is planned, not implemented.
+
+### Clients
+
+- [ ] Terminal Markdown rendering remains deferred.
+- [ ] Add a web client only after an individual requirement is recorded in
+  `SPEC.md`.
 
 ### Configuration lifecycle
 
@@ -63,6 +70,10 @@ are not repeated here.
   strict registry thinking mapping, and durable effective usage/state metadata.
 - [x] Add per-invocation subagent tool allowlists with default deny, filtered
   schemas, selected profiles, system prompts, and capability metadata.
+- [x] Implement bounded nested subagent delegation with `max_depth`, strict
+  lineage invariants, cycle rejection, fresh per-invocation timeout bounds at
+  every level, descendant-tree TERM/KILL cleanup with process-group fallback,
+  additive metadata, and depth-aware summaries.
 - [x] Implement validated direct-directory and shared-tree symlink discovery,
   sorted catalogue entries with diagnostics, confined `SKILL.md` and resource
   reads, size bounds, and read-only `skill_list`/`skill_read` tools. The stable

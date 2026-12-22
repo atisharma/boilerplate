@@ -66,7 +66,7 @@ Commands include session creation, append/continue, model run and tool run, disp
 ### Configuration
 
 - Settings are loaded from an optional TOML file selected by `--config FILE`, `OCAML_AGENT_CONFIG`, or the standard user path `$XDG_CONFIG_HOME/ocaml-agent/config.toml` (falling back to `$HOME/.config/ocaml-agent/config.toml`). An explicitly selected missing file is an error; an absent default file is allowed.
-- Supported tables are `[agent]` (`session_dir`, `max_turns`, `system_prompt_file`, `append_system_prompt_file`, `context_dir`), `[models]` (`registry`, `default`, `profile`, `connect_timeout_seconds`, `timeout_seconds`), named `[profiles.<name>]` (`provider`, `model`, `thinking`), `[sandbox]` (`wrapper`, `tool_timeout_seconds`), `[search]` (`url`, `cache_dir`, `stats_path`, `ddg_python`, `ddg_script`, `ddg_timeout_seconds`, `kagi_api_key`, `mojeek_api_key`), `[rerank]` (`python`, `script`, `model_dir`, `timeout_seconds`, `threads`), `[runtime]` (`curl`, `pager`), `[inputs]` (`skills`, `memory`), `[subagent]` (`timeout_seconds`), `[rpc]` (`binary`), and `[terminal]` (`color`). Unknown keys, duplicate keys, malformed TOML, and wrong types or non-positive integers fail closed without echoing values.
+- Supported tables are `[agent]` (`session_dir`, `max_turns`, `system_prompt_file`, `append_system_prompt_file`, `context_dir`), `[models]` (`registry`, `default`, `profile`, `connect_timeout_seconds`, `timeout_seconds`), named `[profiles.<name>]` (`provider`, `model`, `thinking`), `[sandbox]` (`wrapper`, `tool_timeout_seconds`), `[search]` (`url`, `cache_dir`, `stats_path`, `ddg_python`, `ddg_script`, `ddg_timeout_seconds`, `kagi_api_key`, `mojeek_api_key`), `[rerank]` (`python`, `script`, `model_dir`, `timeout_seconds`, `threads`), `[runtime]` (`curl`, `pager`), `[inputs]` (`skills`, `memory`), `[subagent]` (`timeout_seconds`, `max_depth`), `[rpc]` (`binary`), and `[terminal]` (`color`). Unknown keys, duplicate keys, malformed TOML, and wrong types or non-positive integers fail closed without echoing values.
 - `[terminal] color` maps to `OCAML_AGENT_COLOR` and accepts `auto` (the default), `always`, and `never`; `true`/`on`/`yes` and `false`/`off`/`no` are accepted aliases. `always` enables ANSI styling, `never` disables it, and `auto` enables it only when stdout is a TTY, `TERM` is not `dumb`, and `NO_COLOR` is absent or empty. Non-TTY output remains plain in the default mode.
 - The TOML parser accepts a restricted, line-based subset with backslash, quote,
   newline, carriage-return, and tab escapes; multiline strings and quoted keys
@@ -168,11 +168,145 @@ Commands include session creation, append/continue, model run and tool run, disp
 
 ### Subagent tool capabilities
 
-- The `subagent` tool accepts a required `tasks` array of strings and optional `tools`, `profile`, and `thinking` fields. If `tools` is omitted or empty, the public `Subagent.execute` compatibility path retains its tool-less default.
-- The allowlist is derived from the current tool schemas, so skill, memory, recall, file, shell, and web tools can be granted while `subagent` itself is rejected. Unknown names and nested delegation return explicit errors. A non-empty child request contains only the allowed schemas, and the dispatch wrapper rejects any call outside the allowlist.
-- Profile and thinking selection uses the same validation as parent model selection, including invalid or unknown profiles when `provider_model` is non-empty. The child uses the selected model and thinking settings and records effective provider/model/profile/thinking metadata in its durable usage entry.
-- Each child loads `Prompt_runtime`, including the stable skill catalogue, and receives one ephemeral system message on every model turn. Tool-capable children use the bounded tool loop and retain distinct sessions and workspaces.
-- A successful subagent result includes a `children` details array with child ids, capability arrays, and effective profile/thinking metadata. Existing `[Task N]` aggregation, callbacks, streaming, and tool-result summaries remain compatible. Nested delegation remains planned and is not enabled.
+- The `subagent` tool accepts a required `tasks` array of strings and optional
+  `tools`, `profile`, and `thinking` fields. If `tools` is omitted or empty, the
+  public `Subagent.execute` compatibility path retains its tool-less default.
+- `[subagent] max_depth` / `OCAML_AGENT_SUBAGENT_MAX_DEPTH` is a positive
+  integer and defaults to `1`. The root has depth `0`; the internal
+  `OCAML_AGENT_SUBAGENT_DEPTH` defaults to `0`.
+- An allowlist is derived from the current tool schemas. Skill, memory, recall,
+  file, shell, web, and bounded nested `subagent` tools can be granted when the
+  depth rule permits them. Unknown names return explicit errors. A non-empty
+  child request contains only the allowed schemas, and dispatch rejects calls
+  outside the allowlist.
+- A tool allowlist may include `subagent` only when `current_depth + 1 <
+  max_depth`. Invocation is allowed only when `current_depth < max_depth`.
+  Exhausted depths return a depth-limit error before model loading or spawning.
+- Each forked child receives `depth + 1` in `OCAML_AGENT_SUBAGENT_DEPTH` and a
+  comma-separated full ancestry in `OCAML_AGENT_SUBAGENT_LINEAGE`, including
+  the child session. Each invocation and nesting level applies the configured
+  timeout independently to its child batch; deadlines are not shared with
+  ancestors and are not a global tree budget.
+- On timeout or abort, Linux procfs descendant discovery walks the process tree
+  leaf-first, sends TERM then KILL, and falls back to signalling `-pid` when
+  procfs discovery is unavailable. Children retain `setsid` isolation. A
+  timeout does not abort unrelated siblings; spawn-failure cleanup uses the
+  same tree termination for already-started siblings.
+- The root has depth zero and an empty lineage. At positive depth, lineage
+  contains exactly `depth + 1` ids and ends at the current parent. The root's
+  first child transition explicitly adds the parent and child ids. Empty or
+  wrong-length positive-depth lineages, duplicate ids, non-leaf parents, and
+  child re-entry are rejected before `Unix.fork`.
+- Profile and thinking selection uses the same validation as parent model
+  selection. Each child loads `Prompt_runtime`, including the stable skill
+  catalogue, and retains distinct sessions and workspaces.
+- A successful result preserves the existing `children` details array and adds
+  depth, full lineage, parent, allowed tools, maximum depth, and timeout
+  metadata. Tool-result summaries include bounded tool names plus current and
+  maximum depth.
+
+Requirement R1 [ubiquitous]:
+  The subagent configuration shall use a maximum depth of one when the setting is absent.
+  Because the default preserves non-nested delegation.
+
+  Verify default-depth:
+    Given no maximum depth environment value.
+    When the subagent policy is loaded.
+    Expect the maximum depth to be one.
+
+Requirement R2 [event]:
+  When an allowlist includes subagent, the dispatcher shall require current depth plus one to be below max_depth.
+  Because nested capabilities need a strict depth bound.
+
+  Verify nested-allowlist-accepted:
+    Given current depth zero and maximum depth two.
+    When an allowlist includes subagent.
+    Expect the allowlist to be accepted.
+
+  Verify nested-allowlist-rejected:
+    Given current depth zero and maximum depth one.
+    When an allowlist includes subagent.
+    Expect the allowlist to be rejected.
+
+Requirement R3 [unwanted]:
+  If current depth is greater than or equal to max_depth, then the dispatcher shall reject invocation before spawning.
+  Because exhausted depths must not create another process.
+
+  Verify exhausted-depth:
+    Given current depth two and maximum depth two.
+    When a subagent invocation is requested.
+    Expect the invocation to be rejected.
+    Expect no child process to be spawned.
+
+Requirement R4 [event]:
+  When a child process is forked, the child environment shall receive depth, lineage, and timeout settings.
+  Because every nesting level needs the same bounded policy.
+
+  Verify child-environment:
+    Given a parent session at depth zero and a configured timeout of ten seconds.
+    When a child session is forked.
+    Expect the child depth to be one.
+    Expect the child lineage to contain the parent.
+    Expect the child environment to retain ten seconds.
+
+Requirement R5 [unwanted]:
+  If a child id or parent lineage indicates re-entry, then the dispatcher shall reject the cycle.
+  Because generated session ids must not re-enter an ancestor.
+
+  Verify cycle-rejection:
+    Given a proposed child id equal to its parent.
+    When child context is validated.
+    Expect the cycle to be rejected.
+
+Requirement R6 [event]:
+  When a subagent result is produced, the details shall record child depth, parent, lineage, and allowed tools.
+  Because callers need bounded capability metadata.
+
+  Verify result-metadata:
+    Given a child at depth one with read_file allowed.
+    When the subagent result is produced.
+    Expect the child details to record depth one.
+    Expect the child details to record its parent.
+    Expect the child details to record its lineage.
+    Expect the child details to record allowed tools.
+
+Requirement R7 [event]:
+  When a subagent result summary is emitted, the summary shall include current depth and maximum depth.
+  Because summaries expose the active nesting bound.
+
+  Verify summary-limits:
+    Given current depth zero and maximum depth two.
+    When a subagent result summary is emitted.
+    Expect the summary to include depth zero.
+    Expect the summary to include maximum depth two.
+
+Requirement R8 [event]:
+  When a nested invocation starts, the dispatcher shall apply a fresh timeout bound at that level.
+  Because each level has an independent per-invocation budget.
+
+  Verify per-level-timeout:
+    Given a parent invocation with a configured timeout.
+    When a grandchild invocation starts.
+    Expect the grandchild to receive a fresh timeout bound.
+
+Requirement R9 [event]:
+  When a child times out or is aborted, the dispatcher shall terminate its descendant process tree.
+  Because nested processes must not survive their parent.
+
+  Verify kill-tree:
+    Given a child with a living grandchild.
+    When the child times out.
+    Expect the grandchild to be terminated.
+    Expect no descendant process to survive.
+
+Requirement R10 [state]:
+  While a subagent context is validated, the dispatcher shall require lineage length to match the current depth.
+  Because malformed ancestry must fail before spawning.
+
+  Verify lineage-invariant:
+    Given positive depth with an empty lineage.
+    When the context is validated.
+    Expect the malformed lineage to be rejected.
 
 ### Component lifecycle and ownership
 
@@ -296,6 +430,10 @@ Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, 
 - Prompt and skill configuration keys coexist with named profile keys. The assembled prompt and stable skill catalogue reach the model as one ephemeral system message without durable persistence.
 - CLI and RPC selected-profile runs carry the same prompt snapshot and catalogue as effective model/thinking metadata in durable usage records and state.
 - A subagent with an allowlist, selected profile/thinking, system prompt, and skill catalogue uses only the granted schemas and records capability and usage metadata; legacy tool-less subagent calls remain unchanged.
+- Bounded nested delegation passes scripted root, child, and grandchild tests
+  with Tools-level depth exhaustion, strict lineage validation, cycle rejection,
+  real descendant timeout termination, custom capability guards, capability
+  metadata, and summary checks; the default maximum depth remains one.
 
 ### Target architecture acceptance criteria (planned)
 
@@ -318,24 +456,31 @@ Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, 
 - [ ] Given external side effects, when temporal composition is required, then explicit compensation or undo semantics are specified.
 - [ ] Given untrusted plugins or hot reload, when provenance, isolation, approval, or active-run coordination is missing, then they are not enabled.
 
+### Decided continuity scope
+
+The early-context prompt directory and memory tools are implemented. Automatic
+pi-mem daily-log/`contextMode` injection is intentionally not part of the target;
+no folder auto-scan parity with Pi core is claimed.
+
 ### Planned roadmap (not implemented)
 
 These checklists describe proposed future behaviour only. Implemented system
-prompts, model/thinking profiles, subagent tool allowlists, skills, memory, and
+prompts, model/thinking profiles, bounded nested subagents, skills, memory, and
 session recall are not repeated here.
-
-#### Context and continuity
-
-- [ ] Replace pi-mem's explicit ordered `contextFiles` array and avoid its
-  multiple automatic daily-log/`contextMode` injection blocks. Dynamic memory,
-  notes, scratchpad, and session recall are available through the implemented
-  model-facing tools; automatic prompt expansion remains separate. Do not claim
-  folder auto-scan parity with Pi core.
 
 #### Orchestration
 
-- [ ] If nested delegation is enabled, enforce explicit depth, cycle, and timeout
-  limits. Tool-capable subagents without nested delegation are implemented.
+- [ ] Add explicit project attachment/mount: `--project DIR` or a configuration
+  policy attaching a real project root consistently for all tools, including
+  sandbox and `edit_file`. Record the read-only/write policy and allowed roots
+  in session metadata. Preserve the isolated default; this item is planned,
+  not implemented.
+
+#### Clients
+
+- [ ] Terminal Markdown rendering remains deferred.
+- [ ] Add a web client only after an individual requirement is recorded in this
+  specification.
 
 #### Configuration lifecycle
 
@@ -408,11 +553,19 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
   catalogue, memory, and session recall into the CLI, RPC, and subagent paths.
   Prompt snapshots, selected model metadata, filtered tool capabilities, and
   durable usage metadata compose across those paths. Terminal Markdown,
-  additional web clients, pure architecture wiring, hot reload, and nested
-  delegation remain planned.
+  additional web clients, pure architecture wiring, and hot reload remain
+  planned.
 - 2026-12-22: Fixed duplicate persisted system messages, selected-model metadata
   in legacy-named system-prompt runner variants, effective subagent thinking,
   and profile-name validation; aligned skills, memory, and roadmap documentation.
 - 2026-12-22: Filtered persisted system entries for every model call while
   preserving durable projections, documented capability metadata exceptions,
   and added empty-prompt, capability-usage, and validator regressions.
+- 2026-12-22: Implemented bounded nested subagent delegation with `max_depth`,
+  depth and lineage environment propagation, cycle rejection, per-child
+  timeout inheritance, additive capability metadata, and depth-aware summaries.
+- 2026-12-22: Recorded the pi-mem automatic-injection decision and added explicit
+  project attachment as a planned, unimplemented roadmap item.
+- 2026-12-22: Fixed nested timeout and abort cleanup to terminate procfs
+  descendant trees leaf-first with a process-group fallback, enforced strict
+  lineage invariants, and clarified per-level timeout and kill-tree semantics.

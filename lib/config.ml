@@ -297,6 +297,7 @@ let schema =
     ("inputs.skills", "OCAML_AGENT_SKILLS", `String);
     ("inputs.memory", "OCAML_AGENT_MEMORY", `String);
     ("subagent.timeout_seconds", "OCAML_AGENT_SUBAGENT_TIMEOUT", `Positive_int);
+    ("subagent.max_depth", "OCAML_AGENT_SUBAGENT_MAX_DEPTH", `Positive_int);
     ("rpc.binary", "OCAML_AGENT_BIN", `String);
     ("terminal.color", "OCAML_AGENT_COLOR", `Color);
   ]

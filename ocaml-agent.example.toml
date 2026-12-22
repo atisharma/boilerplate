@@ -82,6 +82,14 @@ threads = 2
 # memory = "./memory"
 
 [subagent]
+# Maximum delegation depth. The root is depth 0 and the default is 1, which
+# permits root children but rejects nested subagent tools in child allowlists.
+# OCAML_AGENT_SUBAGENT_MAX_DEPTH overrides this value. The internal
+# OCAML_AGENT_SUBAGENT_DEPTH and OCAML_AGENT_SUBAGENT_LINEAGE variables carry
+# the current depth and comma-separated ancestry to each forked child.
+max_depth = 1
+# Each nesting level gets a fresh per-invocation timeout bound. Timeout and
+# abort terminate the descendant tree with TERM then KILL and a group fallback.
 timeout_seconds = 60
 
 [rpc]
