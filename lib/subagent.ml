@@ -103,102 +103,39 @@ type child_process = {
   pid : int;
   result_path : string;
   error_path : string;
+  untrack : unit -> unit;
 }
 
 type child_result = { spec : child_spec; reply : string }
 
-let read_proc_line path =
-  try
-    let channel = open_in_bin path in
-    Fun.protect
-      ~finally:(fun () -> close_in channel)
-      (fun () -> Some (input_line channel))
-  with Sys_error _ | End_of_file -> None
-
-let child_pids pid =
-  let path = Printf.sprintf "/proc/%d/task/%d/children" pid pid in
-  match read_proc_line path with
-  | None -> []
-  | Some line ->
-    String.split_on_char ' ' line
-    |> List.filter_map (fun token ->
-           let token = String.trim token in
-           match int_of_string_opt token with
-           | Some child when child > 0 -> Some child
-           | _ -> None)
-
-let rec collect_process_tree pid visited acc =
-  if List.mem pid visited then acc
-  else
-    let visited = pid :: visited in
-    let acc =
-      List.fold_left
-        (fun acc child -> collect_process_tree child visited acc)
-        acc (child_pids pid)
-    in
-    pid :: acc
-
-let process_tree_leaf_first pid = List.rev (collect_process_tree pid [] [])
-
-let signal_pid pid signal =
-  try Unix.kill pid signal with Unix.Unix_error _ -> ()
-
-let signal_process_group pid signal =
-  try Unix.kill (-pid) signal with Unix.Unix_error _ -> ()
-
-let process_is_live pid =
-  let path = Printf.sprintf "/proc/%d/stat" pid in
-  match read_proc_line path with
-  | None -> false
-  | Some stat -> (
-    match String.rindex_opt stat ')' with
-    | None -> true
-    | Some close ->
-      let rest =
-        String.sub stat (close + 1) (String.length stat - close - 1)
-        |> String.trim
-      in
-      if rest = "" then true
-      else
-        match rest.[0] with
-        | 'Z' | 'X' | 'x' -> false
-        | _ -> true)
-
-let rec wait_for_processes pids deadline =
-  let live = List.filter process_is_live pids in
-  if live <> [] && Unix.gettimeofday () < deadline then (
-    ignore (Unix.select [] [] [] 0.01);
-    wait_for_processes live deadline)
-
 let terminate_process_tree pid =
-  let pids = process_tree_leaf_first pid in
-  List.iter (fun pid -> signal_pid pid Sys.sigterm) pids;
-  signal_process_group pid Sys.sigterm;
-  ignore (Unix.select [] [] [] 0.1);
-  List.iter (fun pid -> signal_pid pid Sys.sigkill) pids;
-  signal_process_group pid Sys.sigkill;
-  wait_for_processes pids (Unix.gettimeofday () +. 1.0)
+  Cancel.terminate_process_tree ~group_fallback:true pid
 
 let rec reap_child pid =
   try ignore (Unix.waitpid [] pid) with
   | Unix.Unix_error (Unix.EINTR, _, _) -> reap_child pid
 
 let rec wait_child pid deadline =
-  if Unix.gettimeofday () >= deadline then (
-    terminate_process_tree pid;
-    reap_child pid;
-    Error "subagent timed out")
-  else
-    let waited, status = Unix.waitpid [Unix.WNOHANG] pid in
-    if waited = 0 then (
-      Unix.sleep 1;
-      wait_child pid deadline)
+  try
+    if Unix.gettimeofday () >= deadline then (
+      terminate_process_tree pid;
+      reap_child pid;
+      Error "subagent timed out")
     else
-      match status with
-      | Unix.WEXITED 0 -> Ok ()
-      | Unix.WEXITED code -> Error (Printf.sprintf "subagent exited with status %d" code)
-      | Unix.WSIGNALED signal -> Error (Printf.sprintf "subagent killed by signal %d" signal)
-      | Unix.WSTOPPED signal -> Error (Printf.sprintf "subagent stopped by signal %d" signal)
+      let waited, status = Unix.waitpid [Unix.WNOHANG] pid in
+      if waited = 0 then (
+        (try ignore (Unix.select [] [] [] 0.05) with Unix.Unix_error _ -> ());
+        wait_child pid deadline)
+      else
+        match status with
+        | Unix.WEXITED 0 -> Ok ()
+        | Unix.WEXITED code ->
+          Error (Printf.sprintf "subagent exited with status %d" code)
+        | Unix.WSIGNALED signal ->
+          Error (Printf.sprintf "subagent killed by signal %d" signal)
+        | Unix.WSTOPPED signal ->
+          Error (Printf.sprintf "subagent stopped by signal %d" signal)
+  with Unix.Unix_error (Unix.EINTR, _, _) -> wait_child pid deadline
 
 let prepare_child parent_id index ~depth ~lineage =
   let id =
@@ -222,7 +159,9 @@ let spawn_child session_dir provider_model models_path ~profile ~thinking spec p
     let pid = Unix.fork () in
     if pid = 0 then (
       in_child := true;
+      Cancel.clear_active ();
       (try ignore (Unix.setsid ()) with Unix.Unix_error _ -> ());
+      (try Sys.set_signal Sys.sigint Sys.Signal_default with _ -> ());
       child_main session_dir spec.id provider_model models_path ~profile ~thinking prompt
         (Option.get !result_path) (Option.get !error_path) ~tools ~tool_capability
         ~max_turns ~child_depth:spec.depth ~child_lineage:spec.lineage)
@@ -231,9 +170,18 @@ let spawn_child session_dir provider_model models_path ~profile ~thinking spec p
       remove (Option.get !error_path);
       Error "subagent fork failed")
     else
-      Ok
-        { spec; pid; result_path = Option.get !result_path;
-          error_path = Option.get !error_path }
+      let untrack = Cancel.track_pid ~group_fallback:true pid in
+      if Cancel.cancel_requested () then (
+        terminate_process_tree pid;
+        reap_child pid;
+        untrack ();
+        remove (Option.get !result_path);
+        remove (Option.get !error_path);
+        Error Cancel.cancellation_message)
+      else
+        Ok
+          { spec; pid; result_path = Option.get !result_path;
+            error_path = Option.get !error_path; untrack }
   with exn ->
     if !in_child then (
       (match !error_path with
@@ -248,27 +196,29 @@ let spawn_child session_dir provider_model models_path ~profile ~thinking spec p
 let abort_child child =
   terminate_process_tree child.pid;
   reap_child child.pid;
+  child.untrack ();
   remove child.result_path;
   remove child.error_path
 
 let wait_child_result child deadline =
-  let result =
-    match wait_child child.pid deadline with
-    | Error error ->
-      let detail =
-        match Util.read_text child.error_path with
-        | Ok text -> String.trim text
-        | Error _ -> ""
-      in
-      if detail = "" then Error error else Error (error ^ ": " ^ detail)
-    | Ok () -> (
-      match Util.read_text child.result_path with
-      | Ok reply -> Ok { spec = child.spec; reply }
-      | Error error -> Error error)
-  in
-  remove child.result_path;
-  remove child.error_path;
-  result
+  Fun.protect
+    ~finally:(fun () ->
+      child.untrack ();
+      remove child.result_path;
+      remove child.error_path)
+    (fun () ->
+      match wait_child child.pid deadline with
+      | Error error ->
+        let detail =
+          match Util.read_text child.error_path with
+          | Ok text -> String.trim text
+          | Error _ -> ""
+        in
+        if detail = "" then Error error else Error (error ^ ": " ^ detail)
+      | Ok () -> (
+        match Util.read_text child.result_path with
+        | Ok reply -> Ok { spec = child.spec; reply }
+        | Error error -> Error error))
 
 let run_batch session_dir parent_id provider_model models_path ~profile ~thinking ~tools
     ~tool_capability ~max_turns ~depth ~lineage tasks deadline =
@@ -283,6 +233,10 @@ let run_batch session_dir parent_id provider_model models_path ~profile ~thinkin
   let rec spawn acc = function
     | [] -> Ok (List.rev acc)
     | (spec, prompt) :: rest -> (
+      if Cancel.cancel_requested () then (
+        List.iter abort_child acc;
+        Error Cancel.cancellation_message)
+      else
       match
         spawn_child session_dir provider_model models_path ~profile ~thinking spec prompt
           ~tools ~tool_capability ~max_turns
@@ -310,6 +264,8 @@ let run_batch session_dir parent_id provider_model models_path ~profile ~thinkin
 
 let rec run_batches session_dir parent_id provider_model models_path ~profile ~thinking ~tools
     ~tool_capability ~max_turns ~depth ~lineage timeout tasks acc =
+  if Cancel.cancel_requested () then Error Cancel.cancellation_message
+  else
   match tasks with
   | [] -> Ok (List.concat (List.rev acc))
   | _ ->
@@ -341,10 +297,16 @@ let subagent_max_turns () =
   in
   Util.timeout_seconds ~env ~default:20
 
-let execute_detailed_with_options ?(tools = []) ?tool_capability ~profile ~thinking
-    ~session_dir ~parent_id ~provider_model ~models_path tasks =
+let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds
+    ~profile ~thinking ~session_dir ~parent_id ~provider_model ~models_path tasks =
   if tasks = [] then Error "subagent requires at least one task"
   else
+    let* timeout =
+      match timeout_seconds with
+      | Some seconds when seconds > 0 -> Ok seconds
+      | Some _ -> Error "timeout_seconds must be a positive integer"
+      | None -> Util.timeout_seconds ~env:"OCAML_AGENT_SUBAGENT_TIMEOUT" ~default:60
+    in
     let* depth, max_depth, lineage =
       Subagent_depth.current_context ~parent_id
     in
@@ -373,9 +335,6 @@ let execute_detailed_with_options ?(tools = []) ?tool_capability ~profile ~think
       | _ :: _, Some capability ->
         Result.map (fun capability -> Some capability)
           (prepare_capability ~depth ~max_depth ~tools capability)
-    in
-    let* timeout =
-      Util.timeout_seconds ~env:"OCAML_AGENT_SUBAGENT_TIMEOUT" ~default:60
     in
     let* max_turns = if tools = [] then Ok 20 else subagent_max_turns () in
     let* results =
@@ -433,18 +392,19 @@ let execute_detailed_with_options ?(tools = []) ?tool_capability ~profile ~think
     Ok
       ({ Tool.stdout = output; stderr = ""; exit_code = 0; truncated = false }, details)
 
-let execute_detailed ?tools ?tool_capability ~session_dir ~parent_id ~provider_model
-    ~models_path tasks =
-  execute_detailed_with_options ?tools ?tool_capability ~profile:None ~thinking:None
-    ~session_dir ~parent_id ~provider_model ~models_path tasks
+let execute_detailed ?tools ?tool_capability ?timeout_seconds ~session_dir ~parent_id
+    ~provider_model ~models_path tasks =
+  execute_detailed_with_options ?tools ?tool_capability ?timeout_seconds ~profile:None
+    ~thinking:None ~session_dir ~parent_id ~provider_model ~models_path tasks
 
-let execute_with_options ~profile ~thinking ~session_dir ~parent_id ~provider_model ~models_path
-    ~tasks =
+let execute_with_options ~profile ~thinking ~session_dir ~parent_id ~provider_model
+    ~models_path ~tasks =
   Result.map fst
     (execute_detailed_with_options ~tools:[] ~profile ~thinking ~session_dir ~parent_id
        ~provider_model ~models_path tasks)
 
-let execute ?tools ?tool_capability ~session_dir ~parent_id ~provider_model ~models_path tasks =
+let execute ?tools ?tool_capability ?timeout_seconds ~session_dir ~parent_id
+    ~provider_model ~models_path tasks =
   Result.map fst
-    (execute_detailed ?tools ?tool_capability ~session_dir ~parent_id ~provider_model
-       ~models_path tasks)
+    (execute_detailed ?tools ?tool_capability ?timeout_seconds ~session_dir ~parent_id
+       ~provider_model ~models_path tasks)

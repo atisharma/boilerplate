@@ -125,7 +125,7 @@ let save_fetch ~url ~text =
   prune_fetch_cache directory;
   Ok id
 
-let load kind id =
+let read_entry id =
   if not (valid_id id) then Error "invalid cache ID"
   else
     let* directory = directory () in
@@ -135,19 +135,37 @@ let load kind id =
       try Ok (Yojson.Basic.from_string text) with Yojson.Json_error message -> Error message
     in
     match document with
-    | `Assoc fields -> (
-      match
-        List.assoc_opt "id" fields, List.assoc_opt "kind" fields,
-        List.assoc_opt "text" fields
-      with
-      | Some (`String actual_id), Some (`String actual_kind), Some (`String content)
-        when actual_id = id && actual_kind = kind -> (
-        match kind, List.assoc_opt "query" fields, List.assoc_opt "url" fields with
-        | "search", Some (`String _), _ -> Ok content
-        | "fetch", _, Some (`String _) -> Ok content
-        | _ -> Error "cache entry metadata is invalid")
-      | _ -> Error "cache entry kind, ID, or text is invalid")
+    | `Assoc fields -> Ok fields
     | _ -> Error "cache entry must be an object"
+
+let entry_text ~id fields =
+  match
+    List.assoc_opt "id" fields, List.assoc_opt "kind" fields,
+    List.assoc_opt "text" fields
+  with
+  | Some (`String actual_id), Some (`String actual_kind), Some (`String content)
+    when actual_id = id ->
+    Ok (actual_kind, content, fields)
+  | _ -> Error "cache entry kind, ID, or text is invalid"
+
+let load kind id =
+  let* fields = read_entry id in
+  let* actual_kind, content, fields = entry_text ~id fields in
+  if actual_kind <> kind then Error "cache entry kind, ID, or text is invalid"
+  else
+    match kind, List.assoc_opt "query" fields, List.assoc_opt "url" fields with
+    | "search", Some (`String _), _ -> Ok content
+    | "fetch", _, Some (`String _) -> Ok content
+    | _ -> Error "cache entry metadata is invalid"
+
+let load_retained ~id =
+  let* fields = read_entry id in
+  let* kind, content, fields = entry_text ~id fields in
+  match kind, List.assoc_opt "query" fields, List.assoc_opt "url" fields with
+  | "search", Some (`String _), _ -> Ok content
+  | "fetch", _, Some (`String _) -> Ok content
+  | ("search" | "fetch"), _, _ -> Error "cache entry metadata is invalid"
+  | _ -> Error "cache entry kind, ID, or text is invalid"
 
 let load_search ~id = load "search" id
 let load_fetch ~id = load "fetch" id

@@ -6,6 +6,7 @@ module Session = Ocaml_agent.Session
 module Model = Ocaml_agent.Model
 module Tool = Ocaml_agent.Tool
 module Tools = Ocaml_agent.Tools
+module Search_store = Ocaml_agent.Search_store
 
 let ok = function
   | Ok value -> value
@@ -221,6 +222,16 @@ let test_tool_result_event () =
   assert (not (contains without_details "\"details\""));
   assert (not (contains without_details "\"summary\""))
 
+let test_context_compacted_event () =
+  let event =
+    Rpc.context_compacted_event ~entry_id:"compact-1" ~keep_user_turns:2
+      ~before_messages:9 ~after_messages:4
+    |> Yojson.Basic.to_string
+  in
+  assert
+    (event =
+       "{\"type\":\"context_compacted\",\"entryId\":\"compact-1\",\"keepUserTurns\":2,\"beforeMessages\":9,\"afterMessages\":4}")
+
 let test_rpc_tool_prompt () =
   with_temp_dir (fun directory ->
       let config = Filename.concat directory "models.json" in
@@ -387,6 +398,64 @@ let test_read_all_bounds_output () =
 let main_exe () =
   Unix.realpath
     (Filename.concat (Filename.dirname Sys.executable_name) "../bin/main.exe")
+
+let read_line_deadline fd deadline =
+  let buffer = Buffer.create 128 in
+  let byte = Bytes.create 1 in
+  let rec loop () =
+    let remaining = deadline -. Unix.gettimeofday () in
+    if remaining <= 0. then failwith "timed out waiting for RPC output";
+    let ready, _, _ = Unix.select [fd] [] [] remaining in
+    if ready = [] then failwith "timed out waiting for RPC output";
+    let count = Unix.read fd byte 0 1 in
+    if count = 0 then raise End_of_file;
+    let character = Bytes.get byte 0 in
+    if character = '\n' then Buffer.contents buffer
+    else (
+      Buffer.add_char buffer character;
+      loop ())
+  in
+  loop ()
+
+let wait_for_file path =
+  let deadline = Unix.gettimeofday () +. 10. in
+  let rec loop () =
+    if Sys.file_exists path && Unix.((stat path).st_size > 0) then ()
+    else if Unix.gettimeofday () >= deadline then
+      failwith ("timed out waiting for file " ^ path)
+    else (
+      ignore (Unix.select [] [] [] 0.02);
+      loop ())
+  in
+  loop ()
+
+let read_pid_file path = int_of_string (String.trim (read_file path))
+
+let rpc_process_is_live pid =
+  let path = Printf.sprintf "/proc/%d/stat" pid in
+  if not (Sys.file_exists path) then false
+  else
+    let stat = read_file path in
+    match String.rindex_opt stat ')' with
+    | None -> true
+    | Some close ->
+      let rest =
+        String.sub stat (close + 1) (String.length stat - close - 1)
+        |> String.trim
+      in
+      rest = "" || (rest.[0] <> 'Z' && rest.[0] <> 'X' && rest.[0] <> 'x')
+
+let assert_run_lock_released ~session_dir ~id =
+  let path = Store.session_path session_dir id ^ ".lock" in
+  let fd = Unix.openfile path [Unix.O_RDWR] 0 in
+  Fun.protect
+    ~finally:(fun () -> Unix.close fd)
+    (fun () ->
+      try
+        Unix.lockf fd Unix.F_TLOCK 0;
+        Unix.lockf fd Unix.F_ULOCK 0
+      with Unix.Unix_error (error, _, _) ->
+        failwith ("run lock is still held: " ^ Unix.error_message error))
 
 let assert_clean_exit = function
   | Unix.WEXITED 0 -> ()
@@ -1138,6 +1207,69 @@ let test_rpc_get_state_metadata () =
       check "provider/" "\"provider\":\"unknown\",\"modelId\":\"unknown\"";
       check "/model" "\"provider\":\"unknown\",\"modelId\":\"unknown\"")
 
+let test_rpc_get_state_prompt_sources () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let replacement = Filename.concat directory "replacement.md" in
+      let append = Filename.concat directory "append.md" in
+      let context = Filename.concat directory "context" in
+      let skills = Filename.concat directory "skills" in
+      let demo = Filename.concat skills "demo" in
+      Unix.mkdir context 0o755;
+      Unix.mkdir skills 0o755;
+      Unix.mkdir demo 0o755;
+      write replacement "replacement instructions";
+      write append "append instructions";
+      write (Filename.concat context "early.md") "early context";
+      write (Filename.concat demo "SKILL.md")
+        "---\nname: demo\ndescription: Demo skill\n---\nDemo instructions.\n";
+      let env =
+        environment_with
+          [ ("OCAML_AGENT_SYSTEM_PROMPT_FILE", Some replacement);
+            ("OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE", Some append);
+            ("OCAML_AGENT_CONTEXT_DIR", Some context);
+            ("OCAML_AGENT_SKILLS", Some skills) ]
+      in
+      let output, errors, status =
+        run_rpc_commands_with_env ~env ~id:"prompt-sources" ~directory ~config
+          ~commands:
+            [ "{\"id\":\"1\",\"type\":\"get_state\"}";
+              "{\"id\":\"2\",\"type\":\"get_state\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      let state_lines =
+        String.split_on_char '\n' output
+        |> List.filter (fun line -> contains line "\"command\":\"get_state\"")
+      in
+      assert (List.length state_lines = 2);
+      let first = get_state_data (List.hd state_lines) in
+      let second = get_state_data (List.nth state_lines 1) in
+      assert (json_field "systemPromptSource" first =
+              json_field "systemPromptSource" second);
+      assert (json_field "systemPromptDetails" first =
+              json_field "systemPromptDetails" second);
+      let source =
+        match json_field "systemPromptSource" first with
+        | Some (`String source) -> source
+        | _ -> failwith "get_state has no systemPromptSource string"
+      in
+      assert (contains source ("replacement=" ^ replacement));
+      assert (contains source ("append=" ^ append));
+      assert (contains source ("context=" ^ Filename.concat context "early.md"));
+      assert (contains source ("skills=" ^ skills));
+      assert (not (contains source "replacement instructions"));
+      assert (not (contains source "early context"));
+      let details =
+        match json_field "systemPromptDetails" first with
+        | Some details -> Yojson.Basic.to_string details
+        | None -> failwith "get_state has no systemPromptDetails"
+      in
+      assert (contains details "\"kind\":\"replacement\"");
+      assert (contains details "\"kind\":\"append\"");
+      assert (contains details "\"kind\":\"context\"");
+      assert (contains details "\"kind\":\"skills\""))
+
 let test_rpc_get_state_empty_metrics () =
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
@@ -1675,22 +1807,33 @@ let injected_model_config : Model.config =
     host = "127.0.0.1";
     port = 9;
     addresses = ["127.0.0.1"];
-    api_key = None }
+    api_key = None;
+    context_window = None }
 
 let injected_model_capability ~responses ~completions ~received_schemas :
     Model.capability =
+  let complete_detailed ~on_text_delta ~messages:_ ~tools =
+    completions := !completions + 1;
+    received_schemas := tools :: !received_schemas;
+    match !responses with
+    | [] -> failwith "unexpected second model turn"
+    | response :: rest ->
+      responses := rest;
+      if response.Model.text <> "" then on_text_delta response.Model.text;
+      Ok response
+  in
+  let complete_detailed_with_thinking ~on_thinking_delta ~on_text_delta ~messages ~tools =
+    match complete_detailed ~on_text_delta ~messages ~tools with
+    | Error error -> Error error
+    | Ok response ->
+      (match response.Model.thinking with
+       | Some thinking when thinking <> "" -> on_thinking_delta thinking
+       | _ -> ());
+      Ok response
+  in
   { Model.config = injected_model_config;
     complete = (fun ~messages:_ -> Error "unexpected complete");
-    complete_detailed =
-      (fun ~on_text_delta ~messages:_ ~tools ->
-        completions := !completions + 1;
-        received_schemas := tools :: !received_schemas;
-        match !responses with
-        | [] -> failwith "unexpected second model turn"
-        | response :: rest ->
-          responses := rest;
-          if response.Model.text <> "" then on_text_delta response.Model.text;
-          Ok response) }
+    complete_detailed; complete_detailed_with_thinking }
 
 let injected_tool_schema = `Assoc ["name", `String "injected"]
 
@@ -1709,8 +1852,10 @@ let test_run_tools_injected_capabilities () =
       in
       let responses =
         ref
-          [ { Model.text = ""; tool_calls = [tool_call]; usage = Model.empty_usage };
-            { Model.text = "final reply"; tool_calls = []; usage = Model.empty_usage } ]
+          [ { Model.text = ""; thinking = None; tool_calls = [tool_call];
+              usage = Model.empty_usage };
+            { Model.text = "final reply"; thinking = None; tool_calls = [];
+              usage = Model.empty_usage } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -1774,9 +1919,10 @@ let test_run_tools_injected_tool_error_allows_retry () =
       in
       let responses =
         ref
-          [ { Model.text = ""; tool_calls = [tool_call];
+          [ { Model.text = ""; thinking = None; tool_calls = [tool_call];
               usage = Model.empty_usage };
-            { Model.text = "recovered"; tool_calls = []; usage = Model.empty_usage } ]
+            { Model.text = "recovered"; thinking = None; tool_calls = [];
+              usage = Model.empty_usage } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -1885,7 +2031,8 @@ let test_rpc_prompt_context_failure_resets_streaming () =
           assert (contains output "\"aborted\":true");
           assert (contains output "\"error\":\"message entry has no role\"");
           assert (not (contains output "\"type\":\"message_end\""));
-          assert (contains output "\"isStreaming\":false");
+          assert (contains output "\"command\":\"get_state\",\"success\":false");
+          assert (contains output "\"error\":\"message entry has no role\"");
           assert (not (Sys.file_exists counter))))
 
 let test_rpc_durable_live_event_boundary () =
@@ -2259,6 +2406,41 @@ let run_main_filtered ~exclude arguments =
   let status = Unix.close_process_full (server_out, server_in, server_err) in
   status, output, errors
 
+let test_main_cli_retained_content () =
+  with_temp_dir (fun directory ->
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      let search_id =
+        ok (Search_store.save_search ~query:"q" ~text:"retained search body")
+      in
+      let fetch_id =
+        ok
+          (Search_store.save_fetch ~url:"https://example.com"
+             ~text:"alpha beta gamma")
+      in
+      let status, output, errors = run_main ["get-search-results"; search_id] in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (contains output "retained search body");
+      let status, output, errors =
+        run_main ["get-search-content"; fetch_id; "1"; "3"]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (output = "lph\n");
+      let status, output, errors =
+        run_main ["get-search-content"; fetch_id; "0"; "0"; "BETA"]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (contains output "beta");
+      let status, output, errors =
+        run_main
+          ["get-search-content"; fetch_id; "0"; "0"; "BETA"; "exact"]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (output = "Content not found.\n"))
+
 let test_main_cli_required_model_errors () =
   with_temp_dir (fun directory ->
       Unix.putenv "OCAML_AGENT_CONFIG" "";
@@ -2496,7 +2678,7 @@ let test_rpc_prompt_tool_loop_exhaustion_resets_streaming () =
 
 let test_rpc_get_messages_invalid_entry () =
   (* A session file that parses but holds a message with a non-string role
-     must fail get_messages while get_state still succeeds. *)
+     must fail both get_state and get_messages because context projection is invalid. *)
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
       let _ =
@@ -2516,7 +2698,7 @@ let test_rpc_get_messages_invalid_entry () =
       in
       assert_clean_exit status;
       assert (errors = "");
-      assert (contains output "\"command\":\"get_state\",\"success\":true");
+      assert (contains output "\"command\":\"get_state\",\"success\":false");
       assert (contains output "\"command\":\"get_messages\",\"success\":false");
       assert (contains output "\"error\":\"message entry has no role\""))
 
@@ -2944,6 +3126,93 @@ let test_rpc_rollback_and_context_edit_commands () =
       assert (List.mem "context_edit" kinds);
       assert (List.mem "custom" kinds))
 
+let test_rpc_compact_command () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let id = "rpc-compact" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      List.iter
+        (fun (role, text) ->
+          let _ =
+            ok (Store.append_message ~session_dir:directory ~id ~role ~text)
+          in
+          ())
+        ["user", "first"; "assistant", "answer one"; "user", "second";
+         "assistant", "answer two"; "user", "third"];
+      let output, errors, status =
+        run_rpc_commands ~id ~directory ~config
+          ~commands:
+            [ "{\"id\":\"bad\",\"type\":\"compact\",\"keepUserTurns\":-1}";
+              "{\"id\":\"null\",\"type\":\"compact\",\"keepUserTurns\":null}";
+              "{\"id\":\"string\",\"type\":\"compact\",\"keepUserTurns\":\"1\"}";
+              "{\"id\":\"float\",\"type\":\"compact\",\"keepUserTurns\":1.5}";
+              "{\"id\":\"good\",\"type\":\"compact\",\"keepUserTurns\":1}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert
+        (occurrences output "\"command\":\"compact\",\"success\":false" = 4);
+      assert (contains output "non-negative integer keepUserTurns");
+      assert (contains output "\"command\":\"compact\",\"success\":true");
+      assert (contains output "\"entryId\":");
+      let session = ok (Store.read ~session_dir:directory ~id) in
+      assert
+        (List.exists (fun entry -> entry.Session.kind = "compaction")
+           session.Session.entries))
+
+let test_rpc_automatic_compaction_event () =
+  with_temp_dir (fun directory ->
+      let config = Filename.concat directory "auto-compact-models.json" in
+      write config
+        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\",\"contextWindow\":100}]}}}";
+      let _ =
+        write_fake_curl directory
+          "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok reply\",\"reasoning_content\":\"rpc reasoning\"}}]}"
+          0
+      in
+      let curl = Filename.concat directory "fake-curl" in
+      let id = "rpc-auto-compact" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      List.iteri
+        (fun index (role, text) ->
+          let _ =
+            ok
+              (Store.append_message ~session_dir:directory ~id ~role
+                 ~text:(text ^ String.make 240 (Char.chr (Char.code 'a' + index))))
+          in
+          ())
+        ["user", "first"; "assistant", "answer one"; "user", "second";
+         "assistant", "answer two"; "user", "third"];
+      let env =
+        environment_with
+          [ "CURL", Some curl;
+            "OCAML_AGENT_AUTO_COMPACT", Some "true";
+            "OCAML_AGENT_AUTO_COMPACT_PERCENT", Some "50";
+            "OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS", Some "1" ]
+      in
+      let output, errors, status =
+        run_rpc_commands_with_env ~env ~id ~directory ~config
+          ~commands:[ "{\"id\":\"prompt\",\"type\":\"prompt\",\"message\":\"go\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (contains output "\"type\":\"context_compacted\"");
+      assert (contains output "\"keepUserTurns\":1");
+      assert (contains output "\"beforeMessages\":");
+      assert (contains output "\"afterMessages\":");
+      assert (contains output "\"type\":\"thinking_update\"");
+      assert (contains output "rpc reasoning");
+      let compacted = index_of output "\"type\":\"context_compacted\"" in
+      let thinking = index_of output "\"type\":\"thinking_update\"" in
+      let settled = index_of output "\"type\":\"agent_settled\"" in
+      assert (compacted >= 0 && thinking >= 0 && settled > compacted && settled > thinking);
+      let raw = read_file (Store.session_path directory id) in
+      assert (contains raw "\"reasoning_content\":\"rpc reasoning\"");
+      let session = ok (Store.read ~session_dir:directory ~id) in
+      assert
+        (List.exists (fun entry -> entry.Session.kind = "compaction")
+           session.Session.entries))
+
 let test_rpc_prompt_rejects_version_one_before_start () =
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
@@ -2957,7 +3226,8 @@ let test_rpc_prompt_rejects_version_one_before_start () =
           let output, errors, status =
             run_rpc_commands ~id:"v1" ~directory ~config
               ~commands:
-                [ "{\"id\":\"p\",\"type\":\"prompt\",\"message\":\"hello\"}" ]
+                [ "{\"id\":\"p\",\"type\":\"prompt\",\"message\":\"hello\"}";
+                  "{\"id\":\"compact-v1\",\"type\":\"compact\",\"keepUserTurns\":null}" ]
           in
           assert_clean_exit status;
           assert (errors = "");
@@ -2965,6 +3235,7 @@ let test_rpc_prompt_rejects_version_one_before_start () =
             (contains output
                "version 1 sessions must be migrated with import-pi before mutation");
           assert (contains output "\"command\":\"prompt\",\"success\":false");
+          assert (contains output "\"command\":\"compact\",\"success\":false");
           assert (not (contains output "disposition"));
           assert (not (contains output "message_start"));
           assert (not (contains output "agent_settled"));
@@ -3046,6 +3317,7 @@ let test_terminal_repl_commands_and_delta_display () =
           assert (contains output "rollback-id");
           assert (occurrences output "edit-id" = 2);
           assert (contains output "/context-edit");
+          assert (contains output "Ctrl-C - cancel the current generation");
           assert (occurrences output "Hello" = 1);
           assert (contains errors "unknown terminal command");
           assert (contains errors "invalid arguments");
@@ -3061,7 +3333,7 @@ let test_terminal_readable_state_and_messages () =
       let config = write_models_config directory in
       let server =
         write_fake_server directory
-          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"demo\",\"sessionFile\":\"/tmp/demo.jsonl\",\"model\":{\"provider\":\"local\",\"modelId\":\"model\",\"profile\":\"routine\",\"thinking\":\"medium\"},\"profile\":\"routine\",\"thinking\":\"medium\",\"lastModel\":{\"provider\":\"local\",\"modelId\":\"model\",\"profile\":\"routine\",\"thinking\":\"high\"},\"isStreaming\":false,\"tokenStreaming\":true,\"promptTokens\":10,\"completionTokens\":4,\"totalTokens\":14,\"cachedPromptTokens\":2,\"cacheCreationTokens\":1,\"cacheHitRate\":0.2,\"modelCalls\":3,\"contextMessages\":2,\"sessionEntries\":5,\"usageRecords\":1,\"count\":2,\"extra\":{\"nested\":true}}}'\n      ;;\n    *get_messages*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_messages\",\"success\":true,\"data\":{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"},{\"type\":\"toolCall\",\"id\":\"call-1\",\"name\":\"shell\",\"arguments\":{\"command\":\"true\"}},{\"type\":\"toolResult\",\"toolCallId\":\"call-1\",\"content\":\"done\"},{\"type\":\"unknown\",\"value\":1}]}]}}'\n      ;;\n  esac\ndone\n"
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"demo\",\"sessionFile\":\"/tmp/demo.jsonl\",\"systemPromptSource\":\"replacement=/tmp/system.md\",\"systemPromptDetails\":[{\"kind\":\"replacement\",\"path\":\"/tmp/system.md\"}],\"model\":{\"provider\":\"local\",\"modelId\":\"model\",\"profile\":\"routine\",\"thinking\":\"medium\"},\"profile\":\"routine\",\"thinking\":\"medium\",\"lastModel\":{\"provider\":\"local\",\"modelId\":\"model\",\"profile\":\"routine\",\"thinking\":\"high\"},\"isStreaming\":false,\"tokenStreaming\":true,\"promptTokens\":10,\"completionTokens\":4,\"totalTokens\":14,\"cachedPromptTokens\":2,\"cacheCreationTokens\":1,\"cacheHitRate\":0.2,\"modelCalls\":3,\"contextMessages\":2,\"sessionEntries\":5,\"usageRecords\":1,\"count\":2,\"extra\":{\"nested\":true}}}'\n      ;;\n    *get_messages*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_messages\",\"success\":true,\"data\":{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"},{\"type\":\"toolCall\",\"id\":\"call-1\",\"name\":\"shell\",\"arguments\":{\"command\":\"true\"}},{\"type\":\"toolResult\",\"toolCallId\":\"call-1\",\"content\":\"done\"},{\"type\":\"unknown\",\"value\":1}]}]}}'\n      ;;\n  esac\ndone\n"
       in
       with_fake_server server (fun () ->
           let status, output, errors =
@@ -3074,6 +3346,8 @@ let test_terminal_readable_state_and_messages () =
           assert (errors = "");
           assert (contains output "session: demo");
           assert (contains output "file: /tmp/demo.jsonl");
+          assert (contains output "system prompt source: replacement=/tmp/system.md");
+          assert (contains output "system prompt details:");
           assert (contains output "model: local/model profile=routine thinking=medium");
           assert (contains output "profile: routine");
           assert (contains output "thinking: medium");
@@ -3177,7 +3451,7 @@ let test_terminal_tool_result_notices () =
             (output
              = "working\ntool_result: shell command=\"printf hello\" (ok)\ntool_result: web_search query=\"bad\\nline\" (ok)\ntool_result: legacy\ndone\n\n")))
 
-let run_terminal_color_script color input script =
+let run_terminal_color_script ?(extra_env=[]) color input script =
   (* Pass fixture variables only to the child process; the test environment is
      never mutated, so colour settings cannot leak into another test. *)
   with_temp_dir (fun directory ->
@@ -3185,18 +3459,19 @@ let run_terminal_color_script color input script =
       let server = write_fake_server directory script in
       let env =
         environment_with
-          [ ("OCAML_AGENT_COLOR", Some color);
-            ("OCAML_AGENT_BIN", Some server);
-            ("TERM", Some "xterm-256color");
-            ("NO_COLOR", None) ]
+          ([ ("OCAML_AGENT_COLOR", Some color);
+             ("OCAML_AGENT_BIN", Some server);
+             ("TERM", Some "xterm-256color");
+             ("NO_COLOR", None) ]
+           @ extra_env)
       in
       run_main_with_input ~env input
         ["--session-dir"; directory; "terminal"; "--id"; "terminal";
          "--provider-model"; "ninfer-jupiter/nemochonk-nano";
          "--models-path"; config])
 
-let run_terminal_color_fixture color =
-  run_terminal_color_script color "hello\n/quit\n"
+let run_terminal_color_fixture ?extra_env color =
+  run_terminal_color_script ?extra_env color "hello\n/quit\n"
     "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\",\"summary\":\"shell command=\\\"printf hello\\\" (ok)\"}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
 
 let test_terminal_color_always () =
@@ -3205,12 +3480,55 @@ let test_terminal_color_always () =
   assert (errors = "");
   assert
     (output
-     = "\027[1;36magent> \027[0mworking\n"
+     = "working\n"
        ^ "\027[36mtool_result:\027[0m shell command=\"printf hello\" \027[32m(ok)\027[0m\n"
-       ^ "\027[1;36magent> \027[0mdone\n\n");
+       ^ "done\n\n");
   assert (occurrences output "working" = 1);
   assert (occurrences output "done" = 1);
-  assert (not (contains output "you> "))
+  assert (not (contains output "you> "));
+  assert (not (contains output "agent> "))
+
+let test_terminal_special_events_respect_agent_prefix () =
+  let script =
+    "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"thinking_update\",\"text\":\"reason\"}'\n      printf '%s\\n' '{\"type\":\"context_compacted\",\"entryId\":\"compact-id\",\"keepUserTurns\":1,\"beforeMessages\":2,\"afterMessages\":1}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+  in
+  let status, output, errors =
+    run_terminal_color_script
+      ~extra_env:
+        [ ("OCAML_AGENT_SHOW_THINKING", Some "true");
+          ("OCAML_AGENT_AGENT_PREFIX", Some "") ]
+      "always" "hello\n/quit\n" script
+  in
+  assert_clean_exit status;
+  assert (errors = "");
+  assert (contains output "thinking> reason");
+  assert (contains output "context_compacted: compact-id");
+  assert (contains output "answer");
+  assert (not (contains output "\027[1;36m"));
+  assert (not (contains output "agent> "));
+  let status, output, errors =
+    run_terminal_color_script
+      ~extra_env:
+        [ ("OCAML_AGENT_SHOW_THINKING", Some "true");
+          ("OCAML_AGENT_AGENT_PREFIX", Some "agent> ") ]
+      "always" "hello\n/quit\n" script
+  in
+  assert_clean_exit status;
+  assert (errors = "");
+  assert (contains output "\027[1;36magent> \027[0manswer")
+
+let test_terminal_color_custom_agent_prefix () =
+  let status, output, errors =
+    run_terminal_color_fixture ~extra_env:[("OCAML_AGENT_AGENT_PREFIX", Some "agent> ")]
+      "always"
+  in
+  assert_clean_exit status;
+  assert (errors = "");
+  assert
+    (output
+     = "\027[1;36magent> \027[0mworking\n"
+       ^ "\027[36mtool_result:\027[0m shell command=\"printf hello\" \027[32m(ok)\027[0m\n"
+       ^ "\027[1;36magent> \027[0mdone\n\n")
 
 let test_terminal_color_tool_exit () =
   let status, output, errors =
@@ -3222,7 +3540,7 @@ let test_terminal_color_tool_exit () =
   assert
     (output
      = "\027[36mtool_result:\027[0m shell command=\"false\" \027[31m(exit 7)\027[0m\n"
-       ^ "\027[1;36magent> \027[0mdone\n\n")
+       ^ "done\n\n")
 
 let test_terminal_color_state_and_messages () =
   let status, output, errors =
@@ -3266,6 +3584,62 @@ let test_terminal_color_never () =
   assert (not (contains output "agent> "));
   assert (output
           = "working\ntool_result: shell command=\"printf hello\" (ok)\ndone\n\n")
+
+let test_terminal_multiline_input () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let request_log = Filename.concat directory "multiline-requests.jsonl" in
+      let server =
+        write_fake_server directory
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\n  case \"$line\" in\n    *prompt*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}' ;;\n  esac\n  case \"$line\" in\n    *prompt*) printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}' ;;\n  esac\ndone\n"
+      in
+      with_fake_server server (fun () ->
+          Unix.putenv "RPC_REQUEST_LOG" request_log;
+          let status, output, errors =
+            run_main_with_input
+              "first\\\nsecond\n\nthird\\\n\n/help\n/quit\n"
+              ["--session-dir"; directory; "terminal"; "--id"; "terminal";
+               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--models-path"; config]
+          in
+          assert_clean_exit status;
+          assert (errors = "");
+          assert (contains output "Multi-line");
+          let requests = read_file request_log in
+          let messages =
+            String.split_on_char '\n' requests
+            |> List.filter_map (fun line ->
+                   if line = "" then None
+                   else
+                     let request = Yojson.Basic.from_string line in
+                     match json_field "type" request with
+                     | Some (`String "prompt") -> json_field "message" request
+                     | _ -> None)
+          in
+          assert
+            (messages =
+               [`String "first\nsecond"; `String "third\n"])))
+
+let test_terminal_multiline_eof () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let request_log = Filename.concat directory "multiline-eof-requests.jsonl" in
+      let server =
+        write_fake_server directory
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\ndone\n"
+      in
+      with_fake_server server (fun () ->
+          Unix.putenv "RPC_REQUEST_LOG" request_log;
+          let status, _output, errors =
+            run_main_with_input "unfinished\\\n"
+              ["--session-dir"; directory; "terminal"; "--id"; "terminal";
+               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--models-path"; config]
+          in
+          assert (match status with Unix.WEXITED 0 -> false | _ -> true);
+          assert (contains errors "unterminated multi-line input");
+          assert (not (Sys.file_exists request_log)
+                  || read_file request_log = "")))
 
 let test_terminal_empty_prompt_has_no_extra_spacing () =
   with_temp_dir (fun directory ->
@@ -3417,10 +3791,456 @@ let test_main_cli_profile_prompt_skill_and_usage () =
       assert (contains session "\"profile\":\"routine\"");
       assert (contains session "\"thinking\":\"medium\""))
 
+let test_rpc_sigint_cancels_and_continues () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let id = "rpc-sigint-cancel" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let count = Filename.concat directory "curl-count" in
+      let curl_pid = Filename.concat directory "curl.pid" in
+      let curl_child_pid = Filename.concat directory "curl-child.pid" in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        ("#!/bin/sh\ncount=0\n"
+         ^ "if [ -f \"$CURL_COUNT\" ]; then count=$(cat \"$CURL_COUNT\"); fi\n"
+         ^ "count=$((count + 1))\nprintf '%s' \"$count\" > \"$CURL_COUNT\"\n"
+         ^ "out=\nwhile [ $# -gt 0 ]; do\n"
+         ^ "  case \"$1\" in --output) out=$2; shift 2 ;; *) shift ;; esac\n"
+         ^ "done\n"
+         ^ "if [ \"$count\" -eq 1 ]; then\n"
+         ^ "  echo $$ > \"$CURL_PID\"\n"
+         ^ "  printf '%s\\n\\n' 'data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"cancel reasoning\"}}]}' > \"$out\"\n"
+         ^ "  sleep 30 &\n"
+         ^ "  echo $! > \"$CURL_CHILD_PID\"\n"
+         ^ "  wait\n"
+         ^ "else\n"
+         ^ "  printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok reply\"}}]}' > \"$out\"\n"
+         ^ "fi\n");
+      Unix.chmod curl 0o755;
+      let env =
+        environment_with
+          [ ("CURL", Some curl); ("CURL_COUNT", Some count);
+            ("CURL_PID", Some curl_pid); ("CURL_CHILD_PID", Some curl_child_pid) ]
+      in
+      let exe = main_exe () in
+      let arguments =
+        [| exe; "rpc"; "--session-dir"; directory; "--id"; id;
+           "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+           "--models-path"; config |]
+      in
+      let server_out, server_in, server_err =
+        Unix.open_process_args_full exe arguments env
+      in
+      let server_pid = Unix.process_full_pid (server_out, server_in, server_err) in
+      let finished = ref false in
+      Fun.protect
+        ~finally:(fun () ->
+          if not !finished then (
+            (try Unix.kill server_pid Sys.sigkill with _ -> ());
+            (try close_out server_in with _ -> ());
+            (try close_in server_out with _ -> ());
+            (try close_in server_err with _ -> ());
+            (try ignore (Unix.waitpid [] server_pid) with _ -> ())))
+        (fun () ->
+          let transcript = ref [] in
+          let read_event () =
+            let line =
+              read_line_deadline (Unix.descr_of_in_channel server_out)
+                (Unix.gettimeofday () +. 10.)
+            in
+            transcript := line :: !transcript;
+            ignore (Yojson.Basic.from_string line);
+            line
+          in
+          let rec until fragment =
+            let line = read_event () in
+            if not (contains line fragment) then until fragment
+          in
+          output_string server_in
+            "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"cancel me\"}\n";
+          flush server_in;
+          until "\"type\":\"message_start\"";
+          wait_for_file curl_pid;
+          wait_for_file curl_child_pid;
+          until "\"type\":\"thinking_update\"";
+          Unix.kill server_pid Sys.sigint;
+          until "\"type\":\"agent_settled\"";
+          let first = String.concat "\n" (List.rev !transcript) in
+          assert (occurrences first "\"type\":\"agent_settled\"" = 1);
+          assert
+            (contains first
+               "\"type\":\"agent_settled\",\"aborted\":true,\"error\":\"generation cancelled\"");
+          assert (not (contains first "\"type\":\"message_end\""));
+          assert (contains first "cancel reasoning");
+          assert (not (rpc_process_is_live (read_pid_file curl_pid)));
+          assert (not (rpc_process_is_live (read_pid_file curl_child_pid)));
+          assert_run_lock_released ~session_dir:directory ~id;
+          ignore (Unix.select [] [] [] 0.1);
+          Unix.kill server_pid Sys.sigint;
+          output_string server_in "{\"id\":\"2\",\"type\":\"get_state\"}\n";
+          flush server_in;
+          until "\"command\":\"get_state\"";
+          output_string server_in
+            "{\"id\":\"3\",\"type\":\"prompt\",\"message\":\"normal again\"}\n";
+          flush server_in;
+          until "\"type\":\"agent_settled\"";
+          let all = String.concat "\n" (List.rev !transcript) in
+          assert (occurrences all "\"type\":\"agent_settled\"" = 2);
+          assert (contains all "\"aborted\":false");
+          assert (contains all "ok reply");
+          close_out server_in;
+          ignore (read_all_exact server_out);
+          let errors = read_all_exact server_err in
+          let status = Unix.close_process_full (server_out, server_in, server_err) in
+          finished := true;
+          assert_clean_exit status;
+          assert (errors = "");
+          let session = ok (Store.read ~session_dir:directory ~id) in
+          let messages = ok (Context.messages session) in
+          assert
+            (List.map (fun message -> message.Context.role) messages
+             = ["user"; "assistant"])))
+
+let test_rpc_sigint_cancels_tool_tree () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let id = "rpc-sigint-tool" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let count = Filename.concat directory "tool-curl-count" in
+      let curl = write_sequence_curl directory [shell_true_response "call-1"; ok_reply] in
+      let tool_pid = Filename.concat directory "tool.pid" in
+      let tool_child_pid = Filename.concat directory "tool-child.pid" in
+      let sandbox = Filename.concat directory "fake-sandbox" in
+      write sandbox
+        ("#!/bin/sh\necho $$ > \"$TOOL_PID\"\n"
+         ^ "sleep 30 &\necho $! > \"$TOOL_CHILD_PID\"\nwait\n");
+      Unix.chmod sandbox 0o755;
+      let env =
+        environment_with
+          [ ("CURL", Some curl); ("CURL_CALL_COUNT", Some count);
+            ("OCAML_AGENT_SANDBOX", Some sandbox);
+            ("TOOL_PID", Some tool_pid); ("TOOL_CHILD_PID", Some tool_child_pid) ]
+      in
+      let exe = main_exe () in
+      let arguments =
+        [| exe; "rpc"; "--session-dir"; directory; "--id"; id;
+           "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+           "--models-path"; config |]
+      in
+      let server_out, server_in, server_err =
+        Unix.open_process_args_full exe arguments env
+      in
+      let server_pid = Unix.process_full_pid (server_out, server_in, server_err) in
+      let finished = ref false in
+      Fun.protect
+        ~finally:(fun () ->
+          if not !finished then (
+            (try Unix.kill server_pid Sys.sigkill with _ -> ());
+            (try close_out server_in with _ -> ());
+            (try close_in server_out with _ -> ());
+            (try close_in server_err with _ -> ());
+            (try ignore (Unix.waitpid [] server_pid) with _ -> ())))
+        (fun () ->
+          let transcript = ref [] in
+          let read_event () =
+            let line =
+              read_line_deadline (Unix.descr_of_in_channel server_out)
+                (Unix.gettimeofday () +. 10.)
+            in
+            transcript := line :: !transcript;
+            ignore (Yojson.Basic.from_string line);
+            line
+          in
+          let rec until fragment =
+            let line = read_event () in
+            if not (contains line fragment) then until fragment
+          in
+          output_string server_in
+            "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"run tool\"}\n";
+          flush server_in;
+          wait_for_file tool_pid;
+          wait_for_file tool_child_pid;
+          Unix.kill server_pid Sys.sigint;
+          until "\"type\":\"agent_settled\"";
+          let first = String.concat "\n" (List.rev !transcript) in
+          assert (occurrences first "\"type\":\"agent_settled\"" = 1);
+          assert
+            (contains first
+               "\"type\":\"agent_settled\",\"aborted\":true,\"error\":\"generation cancelled\"");
+          assert (not (contains first "\"type\":\"tool_result\""));
+          assert (not (rpc_process_is_live (read_pid_file tool_pid)));
+          assert (not (rpc_process_is_live (read_pid_file tool_child_pid)));
+          assert_run_lock_released ~session_dir:directory ~id;
+          output_string server_in
+            "{\"id\":\"2\",\"type\":\"prompt\",\"message\":\"normal again\"}\n";
+          flush server_in;
+          until "\"type\":\"agent_settled\"";
+          let all = String.concat "\n" (List.rev !transcript) in
+          assert (occurrences all "\"type\":\"agent_settled\"" = 2);
+          assert (contains all "\"aborted\":false");
+          assert (contains all "ok reply");
+          close_out server_in;
+          ignore (read_all_exact server_out);
+          let errors = read_all_exact server_err in
+          let status = Unix.close_process_full (server_out, server_in, server_err) in
+          finished := true;
+          assert_clean_exit status;
+          assert (errors = "");
+          let raw = read_file (Store.session_path directory id) in
+          assert (contains raw "\"type\":\"toolCall\"");
+          assert (contains raw "\"type\":\"usage\"");
+          assert (not (contains raw "\"role\":\"toolResult\""));
+          ignore (ok (Store.read ~session_dir:directory ~id))))
+
+let test_rpc_sigint_cancels_subagent_tree () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let id = "rpc-sigint-subagent" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let count = Filename.concat directory "subagent-curl-count" in
+      let curl_pid = Filename.concat directory "subagent-curl.pid" in
+      let curl_child_pid = Filename.concat directory "subagent-curl-child.pid" in
+      let child_pid = Filename.concat directory "subagent-child.pid" in
+      let curl = Filename.concat directory "subagent-fake-curl" in
+      write curl
+        ("#!/bin/sh\ncount=0\n"
+         ^ "if [ -f \"$CURL_COUNT\" ]; then count=$(cat \"$CURL_COUNT\"); fi\n"
+         ^ "count=$((count + 1))\nprintf '%s' \"$count\" > \"$CURL_COUNT\"\n"
+         ^ "out=\nwhile [ $# -gt 0 ]; do\n"
+         ^ "  case \"$1\" in --output) out=$2; shift 2 ;; *) shift ;; esac\n"
+         ^ "done\n"
+         ^ "if [ \"$count\" -eq 1 ]; then\n"
+         ^ "  printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"sub-1\",\"function\":{\"name\":\"subagent\",\"arguments\":{\"tasks\":[\"child task\"]}}}]}}]}' > \"$out\"\n"
+         ^ "elif [ \"$count\" -eq 2 ]; then\n"
+         ^ "  echo $$ > \"$CURL_PID\"\n"
+         ^ "  echo $PPID > \"$SUBAGENT_PID\"\n"
+         ^ "  sleep 30 &\n"
+         ^ "  echo $! > \"$CURL_CHILD_PID\"\n"
+         ^ "  wait\n"
+         ^ "else\n"
+         ^ "  printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"subagent recovery\"}}]}' > \"$out\"\n"
+         ^ "fi\n");
+      Unix.chmod curl 0o755;
+      let env =
+        environment_with
+          [ ("CURL", Some curl); ("CURL_COUNT", Some count);
+            ("CURL_PID", Some curl_pid); ("CURL_CHILD_PID", Some curl_child_pid);
+            ("SUBAGENT_PID", Some child_pid);
+            ("OCAML_AGENT_SUBAGENT_TIMEOUT", Some "10") ]
+      in
+      let exe = main_exe () in
+      let arguments =
+        [| exe; "rpc"; "--session-dir"; directory; "--id"; id;
+           "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+           "--models-path"; config |]
+      in
+      let server_out, server_in, server_err =
+        Unix.open_process_args_full exe arguments env
+      in
+      let server_pid = Unix.process_full_pid (server_out, server_in, server_err) in
+      let finished = ref false in
+      Fun.protect
+        ~finally:(fun () ->
+          if not !finished then (
+            (try Unix.kill server_pid Sys.sigkill with _ -> ());
+            (try close_out server_in with _ -> ());
+            (try close_in server_out with _ -> ());
+            (try close_in server_err with _ -> ());
+            (try ignore (Unix.waitpid [] server_pid) with _ -> ())))
+        (fun () ->
+          let transcript = ref [] in
+          let read_event () =
+            let line =
+              read_line_deadline (Unix.descr_of_in_channel server_out)
+                (Unix.gettimeofday () +. 10.)
+            in
+            transcript := line :: !transcript;
+            ignore (Yojson.Basic.from_string line);
+            line
+          in
+          let rec until fragment =
+            let line = read_event () in
+            if not (contains line fragment) then until fragment
+          in
+          output_string server_in
+            "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"delegate\"}\n";
+          flush server_in;
+          wait_for_file curl_pid;
+          wait_for_file curl_child_pid;
+          wait_for_file child_pid;
+          Unix.kill server_pid Sys.sigint;
+          until "\"type\":\"agent_settled\"";
+          let first = String.concat "\n" (List.rev !transcript) in
+          assert (occurrences first "\"type\":\"agent_settled\"" = 1);
+          assert
+            (contains first
+               "\"type\":\"agent_settled\",\"aborted\":true,\"error\":\"generation cancelled\"");
+          assert (not (rpc_process_is_live (read_pid_file curl_pid)));
+          assert (not (rpc_process_is_live (read_pid_file curl_child_pid)));
+          assert (not (rpc_process_is_live (read_pid_file child_pid)));
+          output_string server_in
+            "{\"id\":\"2\",\"type\":\"prompt\",\"message\":\"normal again\"}\n";
+          flush server_in;
+          until "\"type\":\"agent_settled\"";
+          let all = String.concat "\n" (List.rev !transcript) in
+          assert (occurrences all "\"type\":\"agent_settled\"" = 2);
+          assert (contains all "\"aborted\":false");
+          assert (contains all "subagent recovery");
+          close_out server_in;
+          ignore (read_all_exact server_out);
+          let errors = read_all_exact server_err in
+          let status = Unix.close_process_full (server_out, server_in, server_err) in
+          finished := true;
+          assert_clean_exit status;
+          assert (errors = "");
+          ignore (ok (Store.read ~session_dir:directory ~id))))
+
+let test_terminal_sigint_cancels_and_continues () =
+  (* The terminal consumes settlement events; their exact count is asserted by
+     the RPC integration tests above. *)
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let id = "terminal-sigint-cancel" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let count = Filename.concat directory "terminal-curl-count" in
+      let curl_pid = Filename.concat directory "terminal-curl.pid" in
+      let curl_child_pid = Filename.concat directory "terminal-curl-child.pid" in
+      let curl = Filename.concat directory "terminal-fake-curl" in
+      write curl
+        ("#!/bin/sh\ncount=0\n"
+         ^ "if [ -f \"$CURL_COUNT\" ]; then count=$(cat \"$CURL_COUNT\"); fi\n"
+         ^ "count=$((count + 1))\nprintf '%s' \"$count\" > \"$CURL_COUNT\"\n"
+         ^ "out=\nwhile [ $# -gt 0 ]; do\n"
+         ^ "  case \"$1\" in --output) out=$2; shift 2 ;; *) shift ;; esac\n"
+         ^ "done\n"
+         ^ "if [ \"$count\" -eq 1 ]; then\n"
+         ^ "  echo $$ > \"$CURL_PID\"\n"
+         ^ "  sleep 30 &\n"
+         ^ "  echo $! > \"$CURL_CHILD_PID\"\n"
+         ^ "  wait\n"
+         ^ "else\n"
+         ^ "  printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"terminal ok\"}}]}' > \"$out\"\n"
+         ^ "fi\n");
+      Unix.chmod curl 0o755;
+      let exe = main_exe () in
+      let env =
+        environment_with
+          [ ("OCAML_AGENT_BIN", Some exe); ("CURL", Some curl);
+            ("CURL_COUNT", Some count); ("CURL_PID", Some curl_pid);
+            ("CURL_CHILD_PID", Some curl_child_pid) ]
+      in
+      let input_read, input_write = Unix.pipe () in
+      let output_read, output_write = Unix.pipe () in
+      let error_read, error_write = Unix.pipe () in
+      let pid =
+        match Unix.fork () with
+        | 0 ->
+          Unix.close input_write;
+          Unix.close output_read;
+          Unix.close error_read;
+          (try ignore (Unix.setsid ()) with Unix.Unix_error _ -> ());
+          Unix.dup2 input_read Unix.stdin;
+          Unix.dup2 output_write Unix.stdout;
+          Unix.dup2 error_write Unix.stderr;
+          Unix.close input_read;
+          Unix.close output_write;
+          Unix.close error_write;
+          let arguments =
+            [| exe; "--session-dir"; directory; "terminal"; "--id"; id;
+               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--models-path"; config |]
+          in
+          Unix.execve exe arguments env
+        | pid -> pid
+      in
+      Unix.close input_read;
+      Unix.close output_write;
+      Unix.close error_write;
+      let terminal_in = Unix.out_channel_of_descr input_write in
+      let terminal_out = Unix.in_channel_of_descr output_read in
+      let terminal_err = Unix.in_channel_of_descr error_read in
+      let finished = ref false in
+      Fun.protect
+        ~finally:(fun () ->
+          if not !finished then (
+            (try Unix.kill (-pid) Sys.sigkill with _ -> ());
+            (try close_out terminal_in with _ -> ());
+            (try close_in terminal_out with _ -> ());
+            (try close_in terminal_err with _ -> ());
+            (try ignore (Unix.waitpid [] pid) with _ -> ())))
+        (fun () ->
+          output_string terminal_in "cancel terminal generation\n";
+          flush terminal_in;
+          wait_for_file curl_pid;
+          wait_for_file curl_child_pid;
+          Unix.kill (-pid) Sys.sigint;
+          let error =
+            read_line_deadline (Unix.descr_of_in_channel terminal_err)
+              (Unix.gettimeofday () +. 10.)
+          in
+          assert (contains error "generation cancelled");
+          assert (rpc_process_is_live pid);
+          assert (not (rpc_process_is_live (read_pid_file curl_pid)));
+          assert (not (rpc_process_is_live (read_pid_file curl_child_pid)));
+          output_string terminal_in "normal terminal generation\n";
+          flush terminal_in;
+          let rec wait_for_reply () =
+            let line =
+              read_line_deadline (Unix.descr_of_in_channel terminal_out)
+                (Unix.gettimeofday () +. 10.)
+            in
+            if not (contains line "terminal ok") then wait_for_reply ()
+          in
+          wait_for_reply ();
+          output_string terminal_in "/quit\n";
+          flush terminal_in;
+          close_out terminal_in;
+          ignore (read_all_exact terminal_out);
+          ignore (read_all_exact terminal_err);
+          let _, status = Test_support.wait_for pid in
+          finished := true;
+          assert_clean_exit status))
+let test_terminal_compact_and_context_event () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let request_log = Filename.concat directory "compact-requests.jsonl" in
+      let server =
+        write_fake_server directory
+          ("#!/bin/sh\nwhile IFS= read -r line; do\n"
+           ^ "  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\n"
+           ^ "  case \"$line\" in\n"
+           ^ "    *compact*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"compact\",\"success\":true,\"data\":{\"entryId\":\"compact-id\"}}' ;;\n"
+           ^ "    *prompt*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}'\n"
+           ^ "      printf '%s\\n' '{\"type\":\"context_compacted\",\"entryId\":\"compact-event\",\"keepUserTurns\":1,\"beforeMessages\":8,\"afterMessages\":3}'\n"
+           ^ "      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n"
+           ^ "      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}' ;;\n"
+           ^ "  esac\ndone\n")
+      in
+      with_fake_server server (fun () ->
+          Unix.putenv "RPC_REQUEST_LOG" request_log;
+          let status, output, errors =
+            run_main_with_input
+              "/compact 2\n/compact nope\n/compact -1\n/compact 1 2\nhello\n/quit\n"
+              ["--session-dir"; directory; "terminal"; "--id"; "terminal-compact";
+               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--models-path"; config]
+          in
+          assert_clean_exit status;
+          assert (contains errors "non-negative integer");
+          assert (contains errors "invalid arguments for /compact");
+          assert (contains output "compact-id");
+          assert
+            (contains output
+               "context_compacted: compact-event keepUserTurns=1 messages=8->3");
+          let requests = read_file request_log in
+          assert (occurrences requests "\"type\":\"compact\"" = 1);
+          assert (contains requests "\"keepUserTurns\":2")))
+
 let () =
   Test_support.run_tests
     [ test_read_all_bounds_output;
       test_tool_result_event;
+      test_context_compacted_event;
       test_rpc_process;
       test_rpc_system_prompt_reaches_request_only;
       test_rpc_prompt_snapshot_survives_file_changes;
@@ -3441,12 +4261,15 @@ let () =
       test_rpc_prompt_run_lock_failure_resets_streaming;
       test_rpc_invalid_session_id;
       test_rpc_get_state_metadata;
+      test_rpc_get_state_prompt_sources;
       test_rpc_get_state_empty_metrics;
       test_rpc_get_state_usage_metrics;
       test_rpc_get_state_derives_total_tokens;
       test_rpc_prompt_multiple_tool_failures_allow_recovery;
       test_rpc_prompt_tool_failure_then_recovery;
       test_rpc_get_messages_details_serialization;
+      test_rpc_compact_command;
+      test_rpc_automatic_compaction_event;
       test_rpc_prompt_empty_message_and_id_handling;
       test_rpc_client_without_ocaml_agent_bin;
       test_rpc_prompt_tool_result_append_failure;
@@ -3467,9 +4290,11 @@ let () =
       test_rpc_prompt_tool_loop_exhaustion_resets_streaming;
       test_default_turn_limit_ignores_ambient_setting;
       test_main_cli_argument_parsing;
+      test_main_cli_retained_content;
       test_main_cli_required_model_errors;
       test_main_prompt_file_errors_reach_all_run_commands;
       test_main_cli_profile_prompt_skill_and_usage;
+      test_terminal_compact_and_context_event;
       test_main_cli_session_commands;
       test_main_cli_list_creates_missing_session_dir;
       test_main_cli_session_directory_scope;
@@ -3501,7 +4326,15 @@ let () =
       test_terminal_color_state_and_messages;
       test_terminal_color_state_null;
       test_terminal_color_error;
+      test_terminal_special_events_respect_agent_prefix;
+      test_terminal_color_custom_agent_prefix;
+      test_terminal_multiline_input;
+      test_terminal_multiline_eof;
       test_terminal_empty_prompt_has_no_extra_spacing;
       test_terminal_early_error_and_eof;
-      test_rpc_profile_state_metadata ];
+      test_rpc_profile_state_metadata;
+      test_rpc_sigint_cancels_and_continues;
+      test_rpc_sigint_cancels_tool_tree;
+      test_rpc_sigint_cancels_subagent_tree;
+      test_terminal_sigint_cancels_and_continues ];
   print_endline "test_rpc: ok"

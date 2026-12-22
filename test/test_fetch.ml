@@ -2,6 +2,7 @@ module Fetch = Ocaml_agent.Fetch
 module Tools = Ocaml_agent.Tools
 module Model = Ocaml_agent.Model
 module Tool = Ocaml_agent.Tool
+module Search_store = Ocaml_agent.Search_store
 
 let ok = function
   | Ok value -> value
@@ -63,7 +64,30 @@ let test_fetch_content () =
       assert (contains detailed.output.Tool.stdout "Response ID:");
       assert (contains detailed.text "Hello world");
       (match detailed.response_id with
-       | Some _ -> ()
+       | Some id ->
+         let execute fields =
+           Tools.execute ~session_dir:directory ~id:"demo"
+             ~call:{ Model.id = "retained-fetch"; name = "fetch_content";
+                     arguments = `Assoc (("responseId", `String id) :: fields) }
+         in
+         let retained = ok (execute []) in
+         assert (retained.Tool.stdout = detailed.text);
+         let page = ok (execute ["offset", `Int 0; "limit", `Int 5]) in
+         assert
+           (page.Tool.stdout =
+            Search_store.slice ~text:detailed.text ~offset:0 ~limit:(Some 5));
+         let unlimited = ok (execute ["offset", `Int 6; "limit", `Int 0]) in
+         assert
+           (unlimited.Tool.stdout =
+            Search_store.slice ~text:detailed.text ~offset:6 ~limit:(Some 0));
+         let found = ok (execute ["findText", `String "HELLO"]) in
+         assert (contains found.Tool.stdout "Hello");
+         let exact =
+           ok
+             (execute
+                ["findText", `String "HELLO"; "findMode", `String "exact"])
+         in
+         assert (exact.Tool.stdout = "Content not found.")
        | None -> failwith "detailed fetch result has no response ID");
       let details = Yojson.Basic.to_string (Fetch.details detailed) in
       assert (contains details "\"responseId\"");

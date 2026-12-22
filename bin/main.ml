@@ -111,12 +111,35 @@ let configured_terminal_color_mode () =
   | None | Some "" -> Ok Terminal_style.Auto
   | Some value -> parse_terminal_color_mode value
 
+let terminal_show_thinking = ref false
+
+let parse_terminal_show_thinking value =
+  match String.lowercase_ascii (String.trim value) with
+  | "true" | "1" | "on" | "yes" -> Ok true
+  | "false" | "0" | "off" | "no" -> Ok false
+  | _ -> Error "OCAML_AGENT_SHOW_THINKING must be true or false"
+
+let configured_terminal_show_thinking () =
+  match Sys.getenv_opt "OCAML_AGENT_SHOW_THINKING" with
+  | None | Some "" -> Ok false
+  | Some value -> parse_terminal_show_thinking value
+
 let terminal_mode_enables_color mode =
   let stdout_is_tty = try Unix.isatty Unix.stdout with _ -> false in
   Terminal_style.color_enabled ~mode ~stdout_isatty:stdout_is_tty
     ~term:(Sys.getenv_opt "TERM") ~no_color:(Sys.getenv_opt "NO_COLOR")
 
 let terminal_styling = ref false
+
+let terminal_input_prompt () =
+  match Sys.getenv_opt "OCAML_AGENT_INPUT_PROMPT" with
+  | Some value when value <> "" -> value
+  | None | Some _ -> "> "
+
+let terminal_agent_prefix () =
+  match Sys.getenv_opt "OCAML_AGENT_AGENT_PREFIX" with
+  | Some value -> value
+  | None -> ""
 
 let terminal_print_error message =
   if !terminal_styling then prerr_endline (terminal_ansi "31" message)
@@ -193,6 +216,8 @@ let terminal_state_label key =
   match key with
   | "sessionId" -> "session"
   | "sessionFile" -> "file"
+  | "systemPromptSource" -> "system prompt source"
+  | "systemPromptDetails" -> "system prompt details"
   | "isStreaming" -> "prompt active"
   | "tokenStreaming" -> "token streaming"
   | "promptTokens" -> "prompt tokens"
@@ -387,7 +412,7 @@ type terminal_prompt_state = {
 
 let new_terminal_prompt_state () =
   { line_open = false; has_output = false; final_delta = false;
-    agent_prefix_pending = !terminal_styling }
+    agent_prefix_pending = !terminal_styling && terminal_agent_prefix () <> "" }
 
 let terminal_print_text state text =
   if text <> "" then (
@@ -405,7 +430,7 @@ let terminal_close_line state =
 let terminal_print_assistant_text state text =
   if text <> "" then (
     if !terminal_styling && state.agent_prefix_pending then (
-      print_string (terminal_ansi "1;36" "agent> ");
+      print_string (terminal_ansi "1;36" (terminal_agent_prefix ()));
       state.agent_prefix_pending <- false;
       flush stdout);
     terminal_print_text state text)
@@ -418,6 +443,20 @@ let terminal_print_deltas record state =
         state.final_delta <- true))
     (terminal_message_texts record)
 
+let terminal_print_thinking record state =
+  if !terminal_show_thinking then
+    match terminal_string_field "text" record with
+    | Some text when text <> "" ->
+      terminal_close_line state;
+      state.agent_prefix_pending <-
+        !terminal_styling && terminal_agent_prefix () <> "";
+      let suffix = if text.[String.length text - 1] = '\n' then "" else "\n" in
+      let line = "thinking> " ^ text in
+      if !terminal_styling then
+        terminal_print_text state (terminal_ansi "2;35" line ^ suffix)
+      else terminal_print_text state (line ^ suffix)
+    | _ -> ()
+
 let terminal_print_final_text record state =
   if not state.final_delta then
     List.iter (terminal_print_assistant_text state) (terminal_message_texts record);
@@ -426,7 +465,8 @@ let terminal_print_final_text record state =
 let terminal_print_tool_result record state =
   terminal_close_line state;
   state.final_delta <- false;
-  state.agent_prefix_pending <- !terminal_styling;
+  state.agent_prefix_pending <-
+    !terminal_styling && terminal_agent_prefix () <> "";
   let notice =
     match terminal_string_field "summary" record with
     | Some summary when summary <> "" -> "tool_result: " ^ summary
@@ -438,6 +478,31 @@ let terminal_print_tool_result record state =
   let notice = terminal_sanitize_notice notice in
   if !terminal_styling then
     terminal_print_text state (terminal_style_tool_notice notice ^ "\n")
+  else terminal_print_text state (notice ^ "\n")
+
+let terminal_print_context_compacted record state =
+  terminal_close_line state;
+  state.final_delta <- false;
+  state.agent_prefix_pending <-
+    !terminal_styling && terminal_agent_prefix () <> "";
+  let entry_id =
+    match terminal_string_field "entryId" record with
+    | Some value -> value
+    | None -> "unknown"
+  in
+  let int_field name =
+    match terminal_field name record with
+    | Some (`Int value) -> value
+    | _ -> 0
+  in
+  let notice =
+    Printf.sprintf "context_compacted: %s keepUserTurns=%d messages=%d->%d"
+      entry_id (int_field "keepUserTurns") (int_field "beforeMessages")
+      (int_field "afterMessages")
+  in
+  let notice = terminal_sanitize_notice notice in
+  if !terminal_styling then
+    terminal_print_text state (terminal_ansi "36" notice ^ "\n")
   else terminal_print_text state (notice ^ "\n")
 
 let terminal_settle_prompt state =
@@ -464,11 +529,17 @@ and terminal_handle_prompt_record connection state record =
       terminal_settle_prompt state;
       Ok ()
     | _ -> terminal_read_prompt connection state)
+  | Some (`String "thinking_update") ->
+    terminal_print_thinking record state;
+    terminal_read_prompt connection state
   | Some (`String "message_update") ->
     terminal_print_deltas record state;
     terminal_read_prompt connection state
   | Some (`String "tool_result") ->
     terminal_print_tool_result record state;
+    terminal_read_prompt connection state
+  | Some (`String "context_compacted") ->
+    terminal_print_context_compacted record state;
     terminal_read_prompt connection state
   | Some (`String "message_end") ->
     terminal_print_final_text record state;
@@ -514,12 +585,16 @@ let terminal_read_replacement path =
   | Ok _ -> Error "context_edit replacement must be an object or null"
 
 let terminal_help () =
+  print_endline "Multi-line - end a line with \\ to continue";
   print_endline "/state - show session state";
   print_endline "/messages - show session messages";
   print_endline "/rollback ENTRY_ID - roll back to an entry";
   print_endline "/context-edit TARGET FILE - replace message content";
   print_endline "/context-edit --delete TARGET - delete message content";
+  print_endline "/thinking on|off - show or hide model reasoning";
+  print_endline "/compact [N] - compact older context, keeping N user turns (default 1)";
   print_endline "/help - show this help";
+  print_endline "Ctrl-C - cancel the current generation and return to the prompt";
   print_endline "/quit - exit the terminal";
   flush stdout
 
@@ -545,6 +620,28 @@ let terminal_handle_slash connection line =
   | ["/messages"] ->
     terminal_continue_request connection ~entry_id:false
       (`Assoc ["type", `String "get_messages"])
+  | ["/thinking"; "on"] ->
+    terminal_show_thinking := true;
+    print_endline "thinking: on";
+    flush stdout;
+    Terminal_continue
+  | ["/thinking"; "off"] ->
+    terminal_show_thinking := false;
+    print_endline "thinking: off";
+    flush stdout;
+    Terminal_continue
+  | ["/compact"] ->
+    terminal_continue_request connection ~entry_id:true
+      (`Assoc ["type", `String "compact"])
+  | ["/compact"; value] -> (
+    match int_of_string_opt value with
+    | Some keep_user_turns when keep_user_turns >= 0 ->
+      terminal_continue_request connection ~entry_id:true
+        (`Assoc ["type", `String "compact";
+                 "keepUserTurns", `Int keep_user_turns])
+    | _ ->
+      terminal_print_error "keep count must be a non-negative integer";
+      Terminal_continue)
   | ["/rollback"; target_id] when target_id <> "" ->
     terminal_continue_request connection ~entry_id:true
       (`Assoc ["type", `String "rollback"; "targetId", `String target_id])
@@ -563,8 +660,8 @@ let terminal_handle_slash connection line =
                  "replacement", replacement]))
   | command :: _
     when List.mem command
-           ["/quit"; "/help"; "/state"; "/messages"; "/rollback";
-            "/context-edit"] ->
+           ["/quit"; "/help"; "/state"; "/messages"; "/thinking"; "/rollback";
+            "/context-edit"; "/compact"] ->
     terminal_print_error ("invalid arguments for " ^ command);
     Terminal_continue
   | command :: _ ->
@@ -572,7 +669,39 @@ let terminal_handle_slash connection line =
     Terminal_continue
   | [] -> Terminal_continue
 
+let terminal_read_input ~stdin_is_tty () =
+  let rec loop continuing acc =
+    if stdin_is_tty then (
+      let prompt = if continuing then "... " else terminal_input_prompt () in
+      if !terminal_styling then
+        print_string
+          (terminal_ansi (if continuing then "2" else "1;32") prompt)
+      else print_string prompt;
+      flush stdout);
+    match (try Some (input_line stdin) with End_of_file -> None) with
+    | None ->
+      if continuing then Error "unterminated multi-line input" else Ok None
+    | Some line ->
+      let length = String.length line in
+      let continues = length > 0 && line.[length - 1] = '\\' in
+      let content =
+        if continues then String.sub line 0 (length - 1) else line
+      in
+      if not continuing && not continues && String.trim content = "" then
+        loop false []
+      else if continues then loop true (content :: acc)
+      else
+        let message = String.concat "\n" (List.rev (content :: acc)) in
+        if String.trim message = "" then loop false []
+        else Ok (Some message)
+  in
+  loop false []
+
 let run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinking =
+  let previous_sigint = Sys.signal Sys.sigint Sys.Signal_ignore in
+  Fun.protect
+    ~finally:(fun () -> Sys.set_signal Sys.sigint previous_sigint)
+    (fun () ->
   match
     Rpc.open_connection_with_options ~session_dir ~id ~provider_model ~models_path ~profile
       ~thinking
@@ -581,23 +710,20 @@ let run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinkin
   | Ok connection ->
     let next_prompt = ref 0 in
     let stdin_is_tty = try Unix.isatty Unix.stdin with _ -> false in
+    if stdin_is_tty then
+      print_endline "Multi-line: end a line with \\ to continue.";
     let rec loop () =
-      if stdin_is_tty then (
-        if !terminal_styling then print_string (terminal_ansi "1;32" "you> ")
-        else print_string "you> ";
-        flush stdout);
-      let input =
-        try Some (input_line stdin) with End_of_file -> None
-      in
-      match input with
-      | None -> Rpc.close_connection connection
-      | Some line when String.trim line = "" -> loop ()
-      | Some line when line.[0] = '/' -> (
+      match terminal_read_input ~stdin_is_tty () with
+      | Error error -> Error error
+      | Ok None -> Rpc.close_connection connection
+      | Ok (Some line)
+        when not (String.contains line '\n') && String.length line > 0
+             && line.[0] = '/' -> (
         match terminal_handle_slash connection line with
         | Terminal_quit -> Rpc.close_connection connection
         | Terminal_continue -> loop ()
         | Terminal_error error -> Error error)
-      | Some line ->
+      | Ok (Some line) ->
         incr next_prompt;
         let request_id = Printf.sprintf "terminal-%d" !next_prompt in
         let state = new_terminal_prompt_state () in
@@ -614,7 +740,7 @@ let run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinkin
     in
     Fun.protect
       ~finally:(fun () -> ignore (Rpc.close_connection connection))
-      (fun () -> loop ())
+      (fun () -> loop ()))
 
 let parse_nonnegative value =
   match int_of_string_opt value with
@@ -910,6 +1036,21 @@ let configure_project ~session_dir ~command selection =
         Project.set_env attachment;
         Ok ()))
 
+let rec parse_terminal_thinking_options selected = function
+  | [] -> Ok (selected, [])
+  | "--show-thinking" :: rest -> (
+    match selected with
+    | Some _ -> Error "duplicate terminal thinking option"
+    | None -> parse_terminal_thinking_options (Some true) rest)
+  | "--hide-thinking" :: rest -> (
+    match selected with
+    | Some _ -> Error "duplicate terminal thinking option"
+    | None -> parse_terminal_thinking_options (Some false) rest)
+  | argument :: rest -> (
+    match parse_terminal_thinking_options selected rest with
+    | Error error -> Error error
+    | Ok (selected, arguments) -> Ok (selected, argument :: arguments))
+
 let execute session_dir = function
   | "rpc-client" :: arguments -> (
     let option_arguments, prompt_words = split_rpc_options arguments in
@@ -935,14 +1076,21 @@ let execute session_dir = function
         ~thinking)
 
   | "terminal" :: arguments -> (
-    match configured_terminal_color_mode () with
+    match parse_terminal_thinking_options None arguments with
     | Error error -> Error error
-    | Ok mode ->
-      terminal_styling := terminal_mode_enables_color mode;
-      (match parse_rpc_options arguments with
-       | Error error -> Error error
-       | Ok (id, provider_model, models_path, profile, thinking) ->
-         run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinking))
+    | Ok (selected_show_thinking, arguments) -> (
+      match configured_terminal_color_mode (), configured_terminal_show_thinking () with
+      | Error error, _ | _, Error error -> Error error
+      | Ok mode, Ok configured_show_thinking ->
+        terminal_styling := terminal_mode_enables_color mode;
+        terminal_show_thinking :=
+          (match selected_show_thinking with
+           | Some enabled -> enabled
+           | None -> configured_show_thinking);
+        (match parse_rpc_options arguments with
+         | Error error -> Error error
+         | Ok (id, provider_model, models_path, profile, thinking) ->
+           run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinking)))
 
   | ["new"; id] ->
     let* path = Store.create ~session_dir ~id ~cwd:(Sys.getcwd ()) in

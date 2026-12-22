@@ -2,6 +2,30 @@ let ( let* ) = Result.bind
 
 let max_file_bytes = 1_048_576
 
+type source = {
+  kind : string;
+  path : string option;
+}
+
+type loaded = {
+  prompt : string;
+  sources : source list;
+}
+
+let source kind path = { kind; path }
+
+let source_summary sources =
+  match sources with
+  | [] -> "embedded"
+  | sources ->
+    String.concat "; "
+      (List.map
+         (fun source ->
+           match source.path with
+           | Some path -> source.kind ^ "=" ^ path
+           | None -> source.kind)
+         sources)
+
 let base_prompt =
   "You are an AI coding assistant operating inside the ocaml-agent harness. \
    Work only within the session workspace and explicitly configured read-only \
@@ -89,7 +113,7 @@ let read_context directory =
               if content = "" then loop entries rest
               else
                 loop
-                  (("## " ^ name ^ "\n\n" ^ content) :: entries)
+                  ((content, path) :: entries)
                   rest))
           | _ -> loop entries rest)
     in
@@ -101,37 +125,57 @@ let read_context directory =
          operation)
   | Sys_error message -> Error (Printf.sprintf "%s: %s" directory message)
 
-let append_skill_catalogue prompt =
-  match Skills.catalogue_section () with
-  | Ok section when section <> "## Skills\n" -> Ok (prompt ^ "\n\n" ^ section)
-  | Ok _ -> Ok prompt
+let append_skill_catalogue prompt sources =
+  match Skills.catalogue_section_with_root () with
+  | Ok (section, root) ->
+    if section = "## Skills\n" then Ok (prompt, sources)
+    else
+      Ok
+        (prompt ^ "\n\n" ^ section,
+         sources @ [source "skills" (Some root)])
   | Error error -> (
     match configured "OCAML_AGENT_SKILLS" with
     | Some _ -> Error error
-    | None -> Ok prompt)
+    | None -> Ok (prompt, sources))
 
-let load () =
-  let* prompt =
+let load_detailed () =
+  let* prompt, sources =
     match configured "OCAML_AGENT_SYSTEM_PROMPT_FILE" with
-    | Some path -> read_required ~label:"system prompt file" path
-    | None -> Ok base_prompt
+    | Some path ->
+      let* content = read_required ~label:"system prompt file" path in
+      Ok (content, [source "replacement" (Some path)])
+    | None -> Ok (base_prompt, [source "embedded" None])
   in
-  let* prompt =
+  let* prompt, sources =
     match configured "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE" with
-    | None -> Ok prompt
+    | None -> Ok (prompt, sources)
     | Some path ->
       let* addition = read_required ~label:"append system prompt file" path in
-      Ok (prompt ^ "\n\n" ^ addition)
+      Ok
+        (prompt ^ "\n\n" ^ addition,
+         sources @ [source "append" (Some path)])
   in
-  let* prompt =
+  let* prompt, sources =
     match configured "OCAML_AGENT_CONTEXT_DIR" with
-    | None -> Ok prompt
+    | None -> Ok (prompt, sources)
     | Some directory -> (
       let* entries = read_context directory in
-      if entries = [] then Ok prompt
+      if entries = [] then Ok (prompt, sources)
       else
+        let sections =
+          List.map
+            (fun (content, path) ->
+              "## " ^ Filename.basename path ^ "\n\n" ^ content)
+            entries
+        in
         Ok
-          (prompt ^ "\n\n## Early context\n\n"
-         ^ String.concat "\n\n" entries))
+          (prompt ^ "\n\n## Early context\n\n" ^ String.concat "\n\n" sections,
+           sources
+           @ List.map (fun (_, path) -> source "context" (Some path)) entries))
   in
-  append_skill_catalogue prompt
+  let* prompt, sources = append_skill_catalogue prompt sources in
+  Ok { prompt; sources }
+
+let load () =
+  let* loaded = load_detailed () in
+  Ok loaded.prompt

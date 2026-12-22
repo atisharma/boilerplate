@@ -251,9 +251,62 @@ let test_explicit_missing_skill_root_is_an_error () =
       Unix.putenv "OCAML_AGENT_SKILLS" missing;
       expect_error "cannot read skills root" Prompt_runtime.load)
 
+let test_detailed_empty_skill_catalogue_omits_source () =
+  with_temp_dir (fun directory ->
+      clear_env ();
+      let skills = Filename.concat directory "empty-skills" in
+      Unix.mkdir skills 0o755;
+      Unix.putenv "OCAML_AGENT_SKILLS" skills;
+      let loaded = ok (Prompt_runtime.load_detailed ()) in
+      assert (loaded.prompt = Prompt_runtime.base_prompt);
+      assert (List.map (fun source -> source.Prompt_runtime.kind) loaded.sources =
+                ["embedded"]))
+
+let test_detailed_embedded_source () =
+  clear_env ();
+  let loaded = ok (Prompt_runtime.load_detailed ()) in
+  assert (loaded.prompt = Prompt_runtime.base_prompt);
+  assert (Prompt_runtime.source_summary loaded.sources = "embedded");
+  assert (List.map (fun source -> source.Prompt_runtime.kind) loaded.sources =
+            ["embedded"])
+
+let test_detailed_multiple_sources () =
+  with_temp_dir (fun directory ->
+      clear_env ();
+      let replacement = Filename.concat directory "system.md" in
+      let append = Filename.concat directory "append.md" in
+      let context = Filename.concat directory "context" in
+      let skills = Filename.concat directory "skills" in
+      let demo = Filename.concat skills "demo" in
+      Unix.mkdir context 0o755;
+      Unix.mkdir skills 0o755;
+      Unix.mkdir demo 0o755;
+      write replacement "replacement instructions";
+      write append "append instructions";
+      write (Filename.concat context "early.md") "early context";
+      write (Filename.concat demo "SKILL.md")
+        "---\nname: demo\ndescription: Demo skill\n---\nDemo instructions.\n";
+      Unix.putenv "OCAML_AGENT_SYSTEM_PROMPT_FILE" replacement;
+      Unix.putenv "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE" append;
+      Unix.putenv "OCAML_AGENT_CONTEXT_DIR" context;
+      Unix.putenv "OCAML_AGENT_SKILLS" skills;
+      let loaded = ok (Prompt_runtime.load_detailed ()) in
+      let summary = Prompt_runtime.source_summary loaded.sources in
+      assert (contains summary ("replacement=" ^ replacement));
+      assert (contains summary ("append=" ^ append));
+      assert (contains summary ("context=" ^ Filename.concat context "early.md"));
+      assert (contains summary ("skills=" ^ skills));
+      assert (not (contains summary "replacement instructions"));
+      assert (not (contains summary "early context"));
+      assert (List.map (fun source -> source.Prompt_runtime.kind) loaded.sources =
+                ["replacement"; "append"; "context"; "skills"]))
+
 let () =
   Test_support.run_tests
     [ test_base_prompt;
+      test_detailed_empty_skill_catalogue_omits_source;
+      test_detailed_embedded_source;
+      test_detailed_multiple_sources;
       test_replacement_file_precedes_base;
       test_append_file_follows_blank_line;
       test_context_files_are_sorted_formatted_and_skipped;

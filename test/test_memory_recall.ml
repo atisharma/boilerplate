@@ -79,9 +79,13 @@ let expect_error fragment result =
 let arguments fields = `Assoc fields
 let string value = `String value
 let int value = `Int value
+let bool value = `Bool value
 
 let memory_read root fields = Memory_runtime.execute_read ~root (arguments fields)
 let memory_write root fields = Memory_runtime.execute_write ~root (arguments fields)
+let memory_edit root fields = Memory_runtime.execute_edit ~root (arguments fields)
+let memory_forget root fields = Memory_runtime.execute_forget ~root (arguments fields)
+let memory_delete root fields = Memory_runtime.execute_delete ~root (arguments fields)
 let scratchpad root fields = Memory_runtime.execute_scratchpad ~root (arguments fields)
 let memory_search root fields = Memory_runtime.execute_search ~root (arguments fields)
 
@@ -176,7 +180,12 @@ let test_memory_rejects_dangling_final_symlink () =
 let test_memory_missing_root_and_utc_today () =
   with_temp_dir (fun directory ->
       let root = Filename.concat directory "missing-memory" in
-      expect_error "No such file" (memory_read root ["target", string "list"]);
+      let listed = ok (memory_read root ["target", string "list"]) in
+      assert
+        (listed.Tool.stdout =
+         "Root files:\n(none)\nNotes:\n(none)\nDaily logs (0 total; recent up to 5):\n  (none)\n");
+      assert ((Unix.lstat root).Unix.st_kind = Unix.S_DIR);
+      assert ((ok (memory_read root ["target", string "long_term"])).Tool.stdout = "");
       let before = utc_today () in
       ignore (ok (memory_write root ["target", string "daily"; "content", string "today"]));
       let after = utc_today () in
@@ -192,50 +201,430 @@ let test_memory_missing_root_and_utc_today () =
       in
       assert (output.Tool.stdout = "today"))
 
-let test_memory_scratchpad_uppercase_undo () =
+let test_memory_missing_root_first_use () =
   with_temp_dir (fun directory ->
-      let root = Filename.concat directory "memory" in
-      make_dirs root;
-      let path = Filename.concat root "SCRATCHPAD.md" in
-      write path "- [X] upper task\n";
-      ignore (ok (scratchpad root ["action", string "undo"; "text", string "upper"]));
-      assert (read path = "- [ ] upper task\n"))
-
-let test_memory_scratchpad_clear_done_empty () =
-  with_temp_dir (fun directory ->
-      let root = Filename.concat directory "memory" in
-      make_dirs root;
-      let path = Filename.concat root "SCRATCHPAD.md" in
-      write path "";
-      let output = ok (scratchpad root ["action", string "clear_done"]) in
-      assert (output.Tool.stdout = "Scratchpad is empty.\n");
-      assert (read path = "");
-      let missing_root = Filename.concat directory "new-root" in
-      let missing_output =
-        ok (scratchpad missing_root ["action", string "clear_done"])
+      let list_root = Filename.concat directory "missing-list" in
+      let listed = ok (memory_read list_root ["target", string "list"]) in
+      assert
+        (listed.Tool.stdout =
+         "Root files:\n(none)\nNotes:\n(none)\nDaily logs (0 total; recent up to 5):\n  (none)\n");
+      assert (Sys.is_directory list_root);
+      let read_root = Filename.concat directory "missing-read" in
+      let long_term = ok (memory_read read_root ["target", string "long_term"]) in
+      assert (long_term.Tool.stdout = "");
+      let scratchpad_read =
+        ok (memory_read read_root ["target", string "scratchpad"])
       in
-      assert (missing_output.Tool.stdout = "Scratchpad is empty.\n");
-      assert (not (Sys.file_exists (Filename.concat missing_root "SCRATCHPAD.md"))))
+      assert (scratchpad_read.Tool.stdout = "");
+      assert (Sys.is_directory read_root);
+      expect_error "not found"
+        (memory_read read_root ["target", string "file"; "path", string "missing.md"]);
+      let scratch_root = Filename.concat directory "missing-scratch" in
+      let scratchpad_list = ok (scratchpad scratch_root ["action", string "list"]) in
+      assert (scratchpad_list.Tool.stdout = "Scratchpad is empty.\n");
+      assert (Sys.is_directory scratch_root);
+      let search_root = Filename.concat directory "missing-search" in
+      let search = ok (memory_search search_root ["query", string "anything"]) in
+      assert (search.Tool.stdout = "No matches found.\n");
+      assert (Sys.is_directory search_root))
 
-let test_memory_scratchpad_actions () =
+let boolean value = `Bool value
+let strings values = `List (List.map string values)
+
+let scratchpad_ids text =
+  let marker = "<!-- scratchpad:" in
+  let separator = " --> " in
+  let item_id line =
+    let rec from_prefixes = function
+      | [] -> None
+      | prefix :: rest when String.starts_with ~prefix line ->
+        let rest_text =
+          String.sub line (String.length prefix)
+            (String.length line - String.length prefix)
+        in
+        if String.starts_with ~prefix:marker rest_text then (
+          let tail =
+            String.sub rest_text (String.length marker)
+              (String.length rest_text - String.length marker)
+          in
+          match index_of tail separator with
+          | Some finish -> Some (String.sub tail 0 finish)
+          | None -> None)
+        else from_prefixes rest
+      | _ :: rest -> from_prefixes rest
+    in
+    from_prefixes ["- [ ] "; "- [x] "; "- [X] "]
+  in
+  List.filter_map item_id (String.split_on_char '\n' text)
+
+let add_scratchpad root ?id text =
+  let fields =
+    ["action", string "add"; "text", string text]
+    @ (match id with Some id -> ["id", string id] | None -> [])
+  in
+  ok (scratchpad root fields)
+
+let test_memory_scratchpad_add_list_and_duplicate_text_ids () =
   with_temp_dir (fun directory ->
       let root = Filename.concat directory "memory" in
-      ignore (ok (scratchpad root ["action", string "add"; "text", string "first task"]));
-      ignore (ok (scratchpad root ["action", string "add"; "text", string "second task"]));
+      let first = add_scratchpad root ~id:"first" "same text" in
+      assert (first.Tool.stdout = "added first\n");
+      let second = add_scratchpad root ~id:"second" "same text" in
+      assert (second.Tool.stdout = "added second\n");
       let path = Filename.concat root "SCRATCHPAD.md" in
-      assert (read path = "- [ ] first task\n- [ ] second task\n");
+      assert
+        (read path
+        = "- [ ] <!-- scratchpad:first --> same text\n\
+           - [ ] <!-- scratchpad:second --> same text\n");
       let listed = ok (scratchpad root ["action", string "list"]) in
-      assert (contains listed.Tool.stdout "first task");
-      ignore (ok (scratchpad root ["action", string "done"; "text", string "first"]));
-      assert (contains (read path) "- [x] first task");
-      ignore (ok (scratchpad root ["action", string "undo"; "text", string "first"]));
-      assert (contains (read path) "- [ ] first task");
-      ignore (ok (scratchpad root ["action", string "done"; "text", string "first"]));
-      ignore (ok (scratchpad root ["action", string "clear_done"]));
-      assert (read path = "- [ ] second task\n");
-      expect_error "no matching" (scratchpad root ["action", string "done"; "text", string "absent"]);
+      assert (scratchpad_ids listed.Tool.stdout = ["first"; "second"]);
+      assert (not (contains listed.Tool.stdout "- [x]"));
+      ignore
+        (ok
+           (scratchpad root
+              ["action", string "update"; "id", string "first";
+               "done", boolean true]));
+      let updated = read path in
+      assert (contains updated "- [x] <!-- scratchpad:first --> same text");
+      assert (contains updated "- [ ] <!-- scratchpad:second --> same text");
+      assert (scratchpad_ids (ok (scratchpad root ["action", string "list"])).Tool.stdout =
+              ["first"; "second"]))
+
+let test_memory_scratchpad_update_fields_and_position () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      ignore (add_scratchpad root ~id:"a" "alpha");
+      ignore (add_scratchpad root ~id:"b" "beta");
+      ignore (add_scratchpad root ~id:"c" "gamma");
+      let path = Filename.concat root "SCRATCHPAD.md" in
+      ignore
+        (ok
+           (scratchpad root
+              ["action", string "update"; "id", string "a";
+               "done", boolean true]));
+      assert (contains (read path) "- [x] <!-- scratchpad:a --> alpha");
+      ignore
+        (ok
+           (scratchpad root
+              ["action", string "update"; "id", string "a";
+               "done", boolean false; "text", string "alpha revised"]));
+      let updated = read path in
+      assert (contains updated "- [ ] <!-- scratchpad:a --> alpha revised");
+      assert (contains updated "<!-- scratchpad:b --> beta");
+      ignore
+        (ok
+           (scratchpad root
+              ["action", string "update"; "id", string "b";
+               "position", int 0]));
+      assert
+        (scratchpad_ids (ok (scratchpad root ["action", string "list"])).Tool.stdout =
+         ["b"; "a"; "c"]);
+      ignore
+        (ok
+           (scratchpad root
+              ["action", string "update"; "id", string "c";
+               "position", int 0]));
+      assert
+        (scratchpad_ids (ok (scratchpad root ["action", string "list"])).Tool.stdout =
+         ["c"; "b"; "a"]);
+      let before = read path in
+      ignore (ok (scratchpad root ["action", string "update"; "id", string "a"]));
+      assert (read path = before);
+      expect_error "non-negative"
+        (scratchpad root
+           ["action", string "update"; "id", string "a"; "position", int (-1)]);
+      expect_error "less than"
+        (scratchpad root
+           ["action", string "update"; "id", string "a"; "position", int 3]);
+      expect_error "boolean"
+        (scratchpad root
+           ["action", string "update"; "id", string "a"; "done", string "yes"]);
+      expect_error "non-empty"
+        (scratchpad root
+           ["action", string "update"; "id", string "a"; "text", string " "]);
+      expect_error "unknown scratchpad id"
+        (scratchpad root
+           ["action", string "update"; "id", string "missing"; "done", boolean true]);
+      expect_error "id is required"
+        (scratchpad root ["action", string "update"; "done", boolean true]);
+      assert (read path = before))
+
+let test_memory_scratchpad_remove_one_and_many () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      ignore (add_scratchpad root ~id:"a" "alpha");
+      ignore (add_scratchpad root ~id:"b" "beta");
+      ignore (add_scratchpad root ~id:"c" "gamma");
+      ignore
+        (ok
+           (scratchpad root
+              ["action", string "update"; "id", string "b";
+               "done", boolean true]));
+      let completed = ok (scratchpad root ["action", string "list"]) in
+      assert (contains completed.Tool.stdout "- [x] <!-- scratchpad:b --> beta");
+      let removed = ok (scratchpad root ["action", string "remove"; "id", string "b"]) in
+      assert (removed.Tool.stdout = "removed b\n");
+      assert
+        (scratchpad_ids (ok (scratchpad root ["action", string "list"])).Tool.stdout =
+         ["a"; "c"]);
+      expect_error "unknown scratchpad id"
+        (scratchpad root
+           ["action", string "remove"; "ids", strings ["a"; "missing"]]);
+      assert
+        (scratchpad_ids (ok (scratchpad root ["action", string "list"])).Tool.stdout =
+         ["a"; "c"]);
+      List.iter
+        (fun id ->
+          ignore
+            (ok
+               (scratchpad root
+                  ["action", string "update"; "id", string id;
+                   "done", boolean true])))
+        ["a"; "c"];
+      let removed =
+        ok
+          (scratchpad root
+             ["action", string "remove"; "ids", strings ["a"; "c"]])
+      in
+      assert (removed.Tool.stdout = "removed 2 item(s)\n");
+      assert
+        ((ok (scratchpad root ["action", string "list"])).Tool.stdout =
+         "Scratchpad is empty.\n");
+      let path = Filename.concat root "SCRATCHPAD.md" in
+      assert (read path = "");
+      expect_error "unknown scratchpad id"
+        (scratchpad root ["action", string "remove"; "id", string "missing"]);
+      expect_error "at least one"
+        (scratchpad root ["action", string "remove"; "ids", strings []]);
+      expect_error "array of strings"
+        (scratchpad root ["action", string "remove"; "ids", string "a"]);
+      expect_error "either id or ids"
+        (scratchpad root
+           ["action", string "remove"; "id", string "a"; "ids", strings ["a"]]);
+      assert (read path = ""))
+
+let test_memory_scratchpad_legacy_migration_and_unrelated_content () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      make_dirs root;
+      let path = Filename.concat root "SCRATCHPAD.md" in
+      let legacy = "# queue\n- [ ] repeat\n- [X] repeat\nnotes\n" in
+      write path legacy;
+      let first = ok (scratchpad root ["action", string "list"]) in
+      let ids = scratchpad_ids first.Tool.stdout in
+      assert (List.length ids = 2);
+      assert (String.starts_with ~prefix:"legacy-2-" (List.nth ids 0));
+      assert (String.starts_with ~prefix:"legacy-3-" (List.nth ids 1));
+      let migrated = read path in
+      assert (contains migrated "# queue\n");
+      assert (contains migrated "notes\n");
+      let second = ok (scratchpad root ["action", string "list"]) in
+      assert (second.Tool.stdout = first.Tool.stdout);
+      assert (read path = migrated);
+      let other_root = Filename.concat directory "other-memory" in
+      make_dirs other_root;
+      write (Filename.concat other_root "SCRATCHPAD.md") legacy;
+      let other = ok (scratchpad other_root ["action", string "list"]) in
+      assert (scratchpad_ids other.Tool.stdout = ids);
+      ignore
+        (ok
+           (scratchpad root
+              ["action", string "update"; "id", string (List.nth ids 1);
+               "done", boolean false]));
+      assert (contains (read path) "- [ ]");
+      ignore (add_scratchpad root ~id:"new" "new item");
+      ignore
+        (ok
+           (scratchpad root
+              ["action", string "remove"; "id", string (List.nth ids 0)]));
+      let remaining = read path in
+      assert (contains remaining "# queue\n");
+      assert (contains remaining "notes\n");
+      assert (contains remaining "new item");
+      assert (not (contains remaining (List.nth ids 0)));
+      let no_newline_root = Filename.concat directory "no-newline-memory" in
+      make_dirs no_newline_root;
+      let no_newline_path =
+        Filename.concat no_newline_root "SCRATCHPAD.md"
+      in
+      write no_newline_path "# heading\n- [ ] old item";
+      let no_newline_list =
+        ok (scratchpad no_newline_root ["action", string "list"])
+      in
+      let no_newline_id =
+        List.hd (scratchpad_ids no_newline_list.Tool.stdout)
+      in
+      ignore
+        (ok
+           (scratchpad no_newline_root
+              ["action", string "remove"; "id", string no_newline_id]));
+      assert (read no_newline_path = "# heading\n"))
+
+let test_memory_scratchpad_validation_and_removed_actions () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      List.iter
+        (fun action ->
+          expect_error "action must be list, add, update, or remove"
+            (scratchpad root ["action", string action; "text", string "old"]))
+        ["done"; "undo"; "clear_done"; "edit"; "delete"];
+      expect_error "text is required"
+        (scratchpad root ["action", string "add"]);
+      expect_error "non-empty"
+        (scratchpad root ["action", string "add"; "text", string " "]);
       expect_error "one line"
-        (scratchpad root ["action", string "add"; "text", string "bad\nline"]))
+        (scratchpad root ["action", string "add"; "text", string "bad\nline"]);
+      expect_error "text must be a string"
+        (scratchpad root ["action", string "add"; "text", int 1]);
+      expect_error "id must be a string"
+        (scratchpad root
+           ["action", string "add"; "text", string "x"; "id", int 1]);
+      expect_error "non-empty"
+        (scratchpad root
+           ["action", string "add"; "text", string "x"; "id", string " "]);
+      ignore (add_scratchpad root ~id:"same" "one");
+      expect_error "already exists"
+        (scratchpad root
+           ["action", string "add"; "text", string "two"; "id", string "same"]);
+      let path = Filename.concat root "SCRATCHPAD.md" in
+      write path
+        ("- [ ] <!-- scratchpad:duplicate --> one\n\
+          - [x] <!-- scratchpad:duplicate --> two\n");
+      let duplicate_before = read path in
+      expect_error "ambiguous scratchpad id"
+        (scratchpad root ["action", string "list"]);
+      assert (read path = duplicate_before))
+
+let test_memory_scratchpad_missing_root () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "missing" in
+      let output = ok (scratchpad root ["action", string "list"]) in
+      assert (output.Tool.stdout = "Scratchpad is empty.\n");
+      let path = Filename.concat root "SCRATCHPAD.md" in
+      assert (Sys.file_exists path);
+      assert (read path = "");
+      ignore (add_scratchpad root "first");
+      assert (List.length (scratchpad_ids (read path)) = 1))
+
+let test_memory_scratchpad_concurrent_processes () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      ignore (add_scratchpad root ~id:"initial-a" "a");
+      ignore (add_scratchpad root ~id:"initial-b" "b");
+      let spawn index =
+        let pid = Unix.fork () in
+        if pid = 0 then (
+          try
+            let own = if index = 0 then "initial-a" else "initial-b" in
+            ignore
+              (ok
+                 (scratchpad root
+                    ["action", string "update"; "id", string own;
+                     "done", boolean true]));
+            for item = 1 to 8 do
+              ignore
+                (add_scratchpad root
+                   (Printf.sprintf "child-%d-%d" index item))
+            done;
+            Unix._exit 0
+          with _ -> Unix._exit 1)
+        else pid
+      in
+      let first = spawn 0 in
+      let second = spawn 1 in
+      let status pid = match Unix.waitpid [] pid with _, status -> status in
+      assert (status first = Unix.WEXITED 0);
+      assert (status second = Unix.WEXITED 0);
+      let listed = ok (scratchpad root ["action", string "list"]) in
+      let ids = scratchpad_ids listed.Tool.stdout in
+      assert (List.length ids = 18);
+      assert (List.length (List.sort_uniq String.compare ids) = 18);
+      let persisted = read (Filename.concat root "SCRATCHPAD.md") in
+      assert (contains persisted "- [x] <!-- scratchpad:initial-a --> a");
+      assert (contains persisted "- [x] <!-- scratchpad:initial-b --> b");
+      for index = 0 to 1 do
+        for item = 1 to 8 do
+          assert
+            (contains persisted
+               (Printf.sprintf "child-%d-%d" index item))
+        done
+      done)
+
+let test_memory_target_lock_serializes_writers () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      let spawn index =
+        let pid = Unix.fork () in
+        if pid = 0 then (
+          try
+            for item = 1 to 8 do
+              ignore
+                (ok
+                   (memory_write root
+                      ["target", string "long_term";
+                       "content",
+                       string (Printf.sprintf "child-%d-%d" index item)]))
+            done;
+            Unix._exit 0
+          with _ -> Unix._exit 1)
+        else pid
+      in
+      let pids = List.init 2 spawn in
+      List.iter
+        (fun pid ->
+          let _, status = Unix.waitpid [] pid in
+          assert (status = Unix.WEXITED 0))
+        pids;
+      let persisted = read (Filename.concat root "MEMORY.md") in
+      for index = 0 to 1 do
+        for item = 1 to 8 do
+          assert
+            (contains persisted
+               (Printf.sprintf "child-%d-%d" index item))
+        done
+      done)
+
+let test_memory_exact_change_lock_serializes_writers () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      let path = Filename.concat root "MEMORY.md" in
+      write path "alpha beta";
+      let spawn index =
+        let pid = Unix.fork () in
+        if pid = 0 then (
+          try
+            let old_text = if index = 0 then "alpha" else "beta" in
+            ignore
+              (ok
+                 (memory_forget root
+                    ["target", string "long_term"; "oldText", string old_text]));
+            Unix._exit 0
+          with _ -> Unix._exit 1)
+        else pid
+      in
+      let pids = List.init 2 spawn in
+      List.iter
+        (fun pid ->
+          let _, status = Unix.waitpid [] pid in
+          assert (status = Unix.WEXITED 0))
+        pids;
+      let persisted = read path in
+      assert (not (contains persisted "alpha"));
+      assert (not (contains persisted "beta")))
+
+let test_memory_scratchpad_stale_lock_requires_manual_removal () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      make_dirs root;
+      let lock = Filename.concat root ".SCRATCHPAD.md.lock" in
+      write lock "stale";
+      expect_error "timed out waiting for scratchpad lock"
+        (scratchpad root ["action", string "list"]);
+      assert (Sys.file_exists lock);
+      Unix.unlink lock;
+      let output = ok (scratchpad root ["action", string "list"]) in
+      assert (output.Tool.stdout = "Scratchpad is empty.\n");
+      assert (not (Sys.file_exists lock)))
 
 let test_memory_search_matching_and_bounds () =
   with_temp_dir (fun directory ->
@@ -256,6 +645,26 @@ let test_memory_search_matching_and_bounds () =
       assert (none.Tool.stdout = "No matches found.\n");
       expect_error "between 1 and 20" (memory_search root ["query", string "match"; "limit", int 0]);
       expect_error "non-empty" (memory_search root ["query", string " "]))
+
+let test_memory_rejects_path_for_fixed_targets () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      expect_error "path is not allowed for this memory target"
+        (memory_read root ["target", string "long_term"; "path", string "other.md"]);
+      expect_error "path is not allowed for this memory target"
+        (memory_read root ["target", string "daily"; "path", string "other.md"]);
+      expect_error "path is not allowed for this memory target"
+        (memory_write root
+           ["target", string "long_term"; "path", string "other.md";
+            "content", string "content"]);
+      expect_error "path is not allowed for this memory target"
+        (memory_edit root
+           ["target", string "daily"; "path", string "other.md";
+            "oldText", string "old"; "newText", string "new"]);
+      expect_error "path is not allowed for this memory target"
+        (memory_delete root
+           ["target", string "long_term"; "path", string "other.md";
+            "confirm", bool true]))
 
 let test_memory_rejects_unsafe_paths_and_preserves_mode () =
   with_temp_dir (fun directory ->
@@ -340,6 +749,258 @@ let test_memory_search_skips_unreadable_file () =
       assert ((contains output.Tool.stdout "unreadable") = readable_during_search);
       if not readable_during_search then
         assert (contains output.Tool.stderr "unreadable"))
+
+let test_memory_missing_root_search_and_scratchpad () =
+  with_temp_dir (fun directory ->
+      let search_root = Filename.concat directory "missing-search" in
+      let searched = ok (memory_search search_root ["query", string "anything"]) in
+      assert (searched.Tool.stdout = "No matches found.\n");
+      assert ((Unix.lstat search_root).Unix.st_kind = Unix.S_DIR);
+      let scratch_root = Filename.concat directory "missing-scratch" in
+      let listed = ok (scratchpad scratch_root ["action", string "list"]) in
+      assert (listed.Tool.stdout = "Scratchpad is empty.\n");
+      assert ((Unix.lstat scratch_root).Unix.st_kind = Unix.S_DIR))
+
+let test_memory_edit_preserves_bytes_mode_and_bounds_output () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      let path = Filename.concat root "notes/topic.md" in
+      write path "first\r\nold entry\nlast-no-newline";
+      Unix.chmod path 0o640;
+      let output =
+        ok
+          (memory_edit root
+             ["target", string "note"; "path", string "topic.md";
+              "oldText", string "old"; "newText", string "new"])
+      in
+      assert (contains output.Tool.stdout "edited notes/topic.md: replaced 1 occurrence(s)");
+      assert (contains output.Tool.stdout "first at line 2");
+      assert (contains output.Tool.stdout "old=\"old\" new=\"new\"");
+      assert (not (contains output.Tool.stdout "first\r\n"));
+      assert (read path = "first\r\nnew entry\nlast-no-newline");
+      assert ((Unix.lstat path).Unix.st_perm = 0o640);
+      let long_old = String.make 500 'x' in
+      let long_new = String.make 500 'y' in
+      write path long_old;
+      let bounded =
+        ok
+          (memory_edit root
+             ["target", string "note"; "path", string "topic.md";
+              "oldText", string long_old; "newText", string long_new])
+      in
+      assert (String.length bounded.Tool.stdout < 1200);
+      assert (contains bounded.Tool.stdout "...");
+      assert (not (contains bounded.Tool.stdout long_old)))
+
+let test_memory_edit_replace_all_and_empty_new_text () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      let path = Filename.concat root "MEMORY.md" in
+      write path "old old\nold";
+      let output =
+        ok
+          (memory_edit root
+             ["target", string "long_term"; "oldText", string "old";
+              "newText", string ""; "replaceAll", bool true])
+      in
+      assert (contains output.Tool.stdout "replaced 3 occurrence(s)");
+      assert (read path = " \n"))
+
+let test_memory_edit_rejects_invalid_matches_without_change () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      let path = Filename.concat root "notes/topic.md" in
+      write path "old old\nkeep";
+      expect_error "occurs 2 times"
+        (memory_edit root
+           ["target", string "note"; "path", string "topic.md";
+            "oldText", string "old"; "newText", string "new"]);
+      assert (read path = "old old\nkeep");
+      expect_error "not found"
+        (memory_edit root
+           ["target", string "note"; "path", string "topic.md";
+            "oldText", string "absent"; "newText", string "new"]);
+      expect_error "non-empty"
+        (memory_edit root
+           ["target", string "note"; "path", string "topic.md";
+            "oldText", string ""; "newText", string "new"]);
+      expect_error "newText must be a string"
+        (memory_edit root
+           ["target", string "note"; "path", string "topic.md";
+            "oldText", string "old"]);
+      expect_error "replaceAll must be a boolean"
+        (memory_edit root
+           ["target", string "note"; "path", string "topic.md";
+            "oldText", string "old"; "newText", string "new";
+            "replaceAll", int 1]);
+      expect_error "updated file exceeds"
+        (memory_edit root
+           ["target", string "note"; "path", string "topic.md";
+            "oldText", string "keep";
+            "newText", string (String.make (1024 * 1024 + 1) 'z')]);
+      assert (read path = "old old\nkeep");
+      expect_error "not found"
+        (memory_edit root
+           ["target", string "note"; "path", string "missing.md";
+            "oldText", string "old"; "newText", string "new"]);
+      assert (not (Sys.file_exists (Filename.concat root "notes/missing.md"))))
+
+let test_memory_forget_removes_text_and_updates_read_search () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      let path = Filename.concat root "notes/topic.md" in
+      let other_path = Filename.concat root "notes/other.md" in
+      let daily_path = Filename.concat root "daily/2026-12-22.md" in
+      write path "keep\nforget-me\nother";
+      write other_path "other entry";
+      write daily_path "daily entry";
+      let output =
+        ok
+          (memory_forget root
+             ["target", string "note"; "path", string "topic.md";
+              "oldText", string "forget-me"])
+      in
+      assert (contains output.Tool.stdout "forgot notes/topic.md: removed 1 occurrence(s)");
+      assert (read path = "keep\n\nother");
+      let read_back = ok (memory_read root ["target", string "note"; "path", string "topic.md"]) in
+      assert (not (contains read_back.Tool.stdout "forget-me"));
+      let searched = ok (memory_search root ["query", string "forget-me"]) in
+      assert (searched.Tool.stdout = "No matches found.\n");
+      assert (read other_path = "other entry");
+      assert (read daily_path = "daily entry");
+      let all_path = Filename.concat root "notes/all.md" in
+      write all_path "old old";
+      let all =
+        ok
+          (memory_forget root
+             ["target", string "note"; "path", string "all.md";
+              "oldText", string "old"; "replaceAll", bool true])
+      in
+      assert (contains all.Tool.stdout "removed 2 occurrence(s)");
+      assert (read all_path = " ");
+      expect_error "replaceAll must be a boolean"
+        (memory_forget root
+           ["target", string "note"; "path", string "all.md";
+            "oldText", string "old"; "replaceAll", int 1]);
+      assert (read all_path = " ");
+      expect_error "not found"
+        (memory_forget root
+           ["target", string "note"; "path", string "all.md";
+            "oldText", string "absent"]);
+      expect_error "non-empty"
+        (memory_forget root
+           ["target", string "note"; "path", string "all.md";
+            "oldText", string ""]);
+      write all_path "old old";
+      expect_error "occurs 2 times"
+        (memory_forget root
+           ["target", string "note"; "path", string "all.md";
+            "oldText", string "old"]);
+      assert (read all_path = "old old"))
+
+let test_memory_delete_requires_confirmation_and_preserves_other_entries () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      let memory_path = Filename.concat root "MEMORY.md" in
+      let note_path = Filename.concat root "notes/a.md" in
+      let other_path = Filename.concat root "notes/b.md" in
+      let daily_path = Filename.concat root "daily/2026-12-22.md" in
+      write memory_path "long term";
+      write note_path "note a";
+      write other_path "note b";
+      write daily_path "daily";
+      expect_error "confirm must be true"
+        (memory_delete root ["target", string "note"; "path", string "a.md"]);
+      expect_error "confirm must be true"
+        (memory_delete root
+           ["target", string "note"; "path", string "a.md"; "confirm", bool false]);
+      expect_error "confirm must be a boolean"
+        (memory_delete root
+           ["target", string "note"; "path", string "a.md"; "confirm", int 1]);
+      assert (read note_path = "note a");
+      let deleted =
+        ok
+          (memory_delete root
+             ["target", string "note"; "path", string "a.md"; "confirm", bool true])
+      in
+      assert (deleted.Tool.stdout = "deleted notes/a.md\n");
+      assert (not (Sys.file_exists note_path));
+      assert (read other_path = "note b");
+      assert (read daily_path = "daily");
+      assert (read memory_path = "long term");
+      expect_error "not found"
+        (memory_delete root
+           ["target", string "note"; "path", string "a.md"; "confirm", bool true]);
+      ignore
+        (ok
+           (memory_write root
+              ["target", string "long_term"; "content", string "overwritten";
+               "mode", string "overwrite"]));
+      assert (Sys.file_exists memory_path);
+      assert (read memory_path = "overwritten");
+      ignore
+        (ok
+           (memory_edit root
+              ["target", string "long_term"; "oldText", string "overwritten";
+               "newText", string ""]));
+      assert (Sys.file_exists memory_path);
+      assert (read memory_path = "");
+      ignore
+        (ok
+           (memory_delete root
+              ["target", string "long_term"; "confirm", bool true]));
+      assert (not (Sys.file_exists memory_path));
+      assert (read other_path = "note b");
+      assert (read daily_path = "daily");
+      ignore
+        (ok
+           (memory_delete root
+              ["target", string "daily"; "date", string "2026-12-22";
+               "confirm", bool true]));
+      assert (not (Sys.file_exists daily_path));
+      assert (read other_path = "note b");
+      let missing_root = Filename.concat directory "missing-root" in
+      expect_error "No such file"
+        (memory_delete missing_root
+           ["target", string "long_term"; "confirm", bool true]);
+      assert (not (Sys.file_exists missing_root)))
+
+let test_memory_mutations_reject_unsafe_paths () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      let outside = Filename.concat directory "outside" in
+      let secret = Filename.concat outside "secret.md" in
+      write secret "secret";
+      make_dirs (Filename.concat root "notes");
+      Unix.symlink secret (Filename.concat root "notes/escape.md");
+      Unix.symlink outside (Filename.concat root "notes/escape-dir");
+      let edit_args path =
+        ["target", string "note"; "path", string path;
+         "oldText", string "secret"; "newText", string "changed"]
+      in
+      expect_error "escapes" (memory_edit root (edit_args "escape.md"));
+      expect_error "escapes"
+        (memory_forget root
+           ["target", string "note"; "path", string "escape.md";
+            "oldText", string "secret"]);
+      expect_error "escapes"
+        (memory_delete root
+           ["target", string "note"; "path", string "escape.md";
+            "confirm", bool true]);
+      expect_error "escapes" (memory_edit root (edit_args "escape-dir/secret.md"));
+      expect_error "traversal" (memory_edit root (edit_args "../outside/secret.md"));
+      assert (read secret = "secret");
+      let memory_path = Filename.concat root "MEMORY.md" in
+      write memory_path "old";
+      let link = Filename.concat root "notes/current.md" in
+      Unix.symlink "../MEMORY.md" link;
+      ignore
+        (ok
+           (memory_edit root
+              ["target", string "note"; "path", string "current.md";
+               "oldText", string "old"; "newText", string "new"]));
+      assert (read memory_path = "new");
+      assert ((Unix.lstat link).Unix.st_kind = Unix.S_LNK))
 
 let make_session session_dir id messages =
   let store = Store.jsonl ~session_dir in
@@ -516,13 +1177,29 @@ let () =
   test_memory_read_relative_and_symlinked_roots ();
   test_memory_rejects_dangling_final_symlink ();
   test_memory_missing_root_and_utc_today ();
-  test_memory_scratchpad_uppercase_undo ();
-  test_memory_scratchpad_clear_done_empty ();
-  test_memory_scratchpad_actions ();
+  test_memory_missing_root_first_use ();
+  test_memory_missing_root_search_and_scratchpad ();
+  test_memory_scratchpad_add_list_and_duplicate_text_ids ();
+  test_memory_scratchpad_update_fields_and_position ();
+  test_memory_scratchpad_remove_one_and_many ();
+  test_memory_scratchpad_legacy_migration_and_unrelated_content ();
+  test_memory_scratchpad_validation_and_removed_actions ();
+  test_memory_scratchpad_missing_root ();
+  test_memory_scratchpad_concurrent_processes ();
+  test_memory_target_lock_serializes_writers ();
+  test_memory_exact_change_lock_serializes_writers ();
+  test_memory_scratchpad_stale_lock_requires_manual_removal ();
   test_memory_search_matching_and_bounds ();
+  test_memory_rejects_path_for_fixed_targets ();
   test_memory_rejects_unsafe_paths_and_preserves_mode ();
   test_memory_read_and_write_bounds ();
   test_memory_search_skips_unreadable_file ();
+  test_memory_edit_preserves_bytes_mode_and_bounds_output ();
+  test_memory_edit_replace_all_and_empty_new_text ();
+  test_memory_edit_rejects_invalid_matches_without_change ();
+  test_memory_forget_removes_text_and_updates_read_search ();
+  test_memory_delete_requires_confirmation_and_preserves_other_entries ();
+  test_memory_mutations_reject_unsafe_paths ();
   test_session_list_search_and_read ();
   test_session_read_output_bound ();
   test_session_search_file_bound ();

@@ -34,6 +34,9 @@ val header_json :
 val message_json :
   id:string -> parent_id:string option -> timestamp:string -> role:string -> text:string ->
   message_timestamp:int -> Yojson.Basic.t
+val message_json_with_thinking :
+  thinking:string option -> id:string -> parent_id:string option -> timestamp:string ->
+  role:string -> text:string -> message_timestamp:int -> Yojson.Basic.t
 val compaction_json :
   id:string -> parent_id:string option -> timestamp:string -> summary:string ->
   first_kept_entry_id:string -> Yojson.Basic.t
@@ -56,6 +59,10 @@ val usage_json_with_metadata :
 val tool_call_message_json :
   id:string -> parent_id:string option -> timestamp:string -> text:string ->
   calls:(string * string * Yojson.Basic.t) list -> message_timestamp:int -> Yojson.Basic.t
+val tool_call_message_json_with_thinking :
+  thinking:string option -> id:string -> parent_id:string option -> timestamp:string ->
+  text:string -> calls:(string * string * Yojson.Basic.t) list -> message_timestamp:int ->
+  Yojson.Basic.t
 val tool_result_json :
   id:string -> parent_id:string option -> timestamp:string -> tool_call_id:string ->
   tool_name:string -> text:string -> is_error:bool -> message_timestamp:int ->

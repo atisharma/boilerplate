@@ -8,30 +8,44 @@ before commits and merges.
 ## Current State
 
 **Working:** The integration branch implements directed configuration changes,
-TOML startup configuration without `/pi` or LLM endpoint defaults, SSE event
-framing and incremental delivery, signal status handling, reranker provisioning policy,
-capability seams, profile patches, bounded tool output, multi-item search
-metadata, pi migration/context-edit semantics, persistent RPC, terminal client,
-durable usage metrics, terminal colour/state labels, recoverable tool errors,
-explicit read-write/read-only project attachment with canonical sandbox,
-session-directory overlap checks, fork/import metadata, and `edit_file`
-confinement, atomic `edit_file` writes with summaries, system
-prompts and early-context directories, named model/thinking profiles, bounded
-nested subagents with depth/lineage controls and capability metadata, the
-agentskills.io-compliant
-read-only skill catalogue, and confined model-facing memory tools with read-only
-session recall. The stable skill catalogue is injected into CLI, RPC, and
-subagent system prompts.
+TOML startup configuration without `/pi` or LLM endpoint defaults, optional
+curl-based HTTP reranking with Python fallback, SSE event framing and incremental
+delivery, signal status handling, reranker provisioning policy, capability seams,
+profile patches, bounded tool output, multi-item search metadata, pi
+migration/context-edit semantics, persistent RPC, terminal client, durable usage
+metrics, terminal colour/state labels, recoverable tool errors, explicit
+read-write/read-only project attachment with canonical sandbox, session-directory
+overlap checks, fork/import metadata, and `edit_file` confinement, atomic writes
+with summaries, system prompts and early-context directories, named model/thinking
+profiles, bounded nested subagents with depth/lineage controls and capability
+metadata, graceful Ctrl-C generation cancellation for persistent RPC and terminal
+clients, generic command web search with mwmbl, Mojeek, Kagi, command, and SearXNG
+routing, the agentskills.io-aligned read-only skill catalogue using the
+restricted YAML frontmatter subset, configurable
+terminal prompts and multiline input, per-invocation subagent timeout overrides,
+and confined model-facing memory tools with read-only session recall. Memory
+supports read/write/search/edit/forget/delete and stable-ID scratchpad CRUD.
+The stable skill catalogue is injected into CLI, RPC, and subagent system prompts.
+Detailed model turns observe and durably store textual reasoning, emit RPC
+thinking events, support terminal display toggles, and replay reasoning only when
+registry compatibility requires it. The web surface is consolidated into
+`web_search` and `fetch_content` with retained `responseId` retrieval. Automatic
+and model-triggered compaction support registry context windows, `compact_context`,
+RPC `compact`, `context_compacted`, and terminal `/compact`, with answer-only
+estimates and summaries.
 
 **Known broken:** None.
 
-**Deferred:** Web client awaits an individual specification requirement.
-Terminal Markdown rendering is future/deferred and is not implemented; the
-terminal currently renders text, readable state/messages, and defensive JSON.
+**Deferred:** Memory retention/audit policies and optional session tool
+consolidation remain product decisions. Web client awaits an individual
+specification requirement. Terminal Markdown rendering is future/deferred and is
+not implemented; the terminal currently renders text, readable state/messages,
+and defensive JSON. Pure module wiring and configuration hot reload remain gated.
 
 **Tests:** Use the commands in `README.md`; do not maintain test-count indexes.
 
-**Environment:** OCaml opam switch `default`.
+**Environment:** OCaml opam switch `default`. All reviewed feature-branch
+merges are local to this feature branch; `main` is not updated or pushed.
 
 ## Roadmap — planned, not implemented
 
@@ -54,7 +68,72 @@ no folder auto-scan parity with Pi core is claimed.
 - [ ] Integrate the pure component, service-context, and profile-patch modules
   into the runtime. Configuration reconciliation and hot reload remain gated.
 
+### Deferred and optional work
+
+- [ ] Define memory retention and audit policies, including automated pruning,
+  timestamps, confirmation, and dedicated audit records.
+- [ ] Decide whether optional session tool consolidation is required; it remains
+  a separate product decision and is not implemented.
+
 ## Completed Goals
+
+### Generation cancellation — COMPLETED
+
+- [x] Add shared cancellation tracking and descendant termination for model,
+  sandbox tool, and subagent children.
+- [x] Cancel an active RPC prompt on SIGINT with exactly one aborted settlement
+  whose error is `generation cancelled`; release the run lock and continue
+  serving later requests.
+- [x] Keep the persistent terminal alive on SIGINT, document `/help`, preserve
+  valid partial JSONL state, and retain one-shot client signal behaviour.
+- **Verified:** Process, RPC, and terminal regression tests pass, including
+  model, tool, and subagent cancellation followed by a normal prompt. The
+  terminal test covers survival and recovery; exact settlement counts are
+  asserted by the RPC integration tests. Existing agent-loop and subagent
+  suites, plus the full build, unit, sandbox, Python, strict EARS, and diff
+  checks, also pass.
+
+### Thinking observation and model-dependent replay — COMPLETED
+
+- [x] Parse streaming and non-streaming reasoning separately from answer content,
+  with thinking callbacks through detailed model, agent-loop, runner, and RPC
+  paths.
+- [x] Persist textual assistant reasoning additively, including tool-call turns,
+  and replay it only for `requiresReasoningContentOnAssistantMessages`.
+- [x] Add RPC `thinking_update`, additive `get_messages` reasoning metadata,
+  terminal configuration/CLI/slash toggles, context-edit invalidation, and safe
+  redacted/opaque handling.
+- **Verified:** Focused parsing, replay, persistence, RPC, terminal, and review
+  regression tests pass; the full verification commands are listed in README.md.
+
+### Command-line search provider — COMPLETED
+
+- [x] Add the operator-configured argv command provider with literal query and
+  limit substitution, direct no-shell execution, bounded JSON results, and
+  automatic, fan-out, and explicit provider routing.
+- [x] Preserve mwmbl, Mojeek, Kagi, command, and SearXNG fallback order, include
+  command in `all` when configured, and remove the provider-specific search
+  integration.
+- **Verified:** Command-provider, routing, configuration, and combined
+  command-plus-HTTP-rerank tests pass.
+
+### Report UX and skills — COMPLETED
+
+- [x] Add configurable `> ` entry prompts, empty default assistant prefixes,
+  multiline continuation, prompt-source state metadata, and updated tool-result
+  summaries while retaining Ctrl-C and thinking controls.
+- [x] Apply the reviewed skill diagnostics, project-based skill editing, and
+  missing-memory-root behavior without adding a writable skill overlay.
+- **Verified:** Prompt, skills, memory, terminal, RPC, and configuration tests
+  pass.
+
+### Per-call subagent timeout — COMPLETED
+
+- [x] Validate positive per-invocation `timeout_seconds` overrides, keep them out
+  of the process environment, and record the effective value in result details
+  and summaries.
+- **Verified:** Timeout, environment-isolation, tool-schema, profile, thinking,
+  and combined subagent tests pass.
 
 ### Project attachment — COMPLETED
 
@@ -89,14 +168,62 @@ no folder auto-scan parity with Pi core is claimed.
   `Skills.catalogue_section` is included in system prompts; invalid-skill
   diagnostics remain available through `skill_list`.
 
-### Memory and session recall — COMPLETED
+### Memory management and session recall — COMPLETED
 
-- [x] Implement confined model-facing memory read, write, search, durable notes,
-  daily logs, and scratchpad actions.
+- [x] Implement confined model-facing memory read, write, search, exact edit,
+  forget, confirmed delete, durable notes, and daily logs with missing-root
+  initialization, confinement, per-target locking, atomic writes, and bounded
+  summaries. Stale memory and scratchpad lock files require manual removal.
 - [x] Implement read-only session list, search, and message recall across earlier
   sessions, subagent sessions, and workspace artifacts.
 - **Verified:** Focused memory/recall, tool-schema, dispatch, summary, and
   combined integration tests pass with the full verification suite.
+
+### Scratchpad CRUD — COMPLETED
+
+- [x] Implement exactly `list`, `add`, `update`, and `remove` with stable IDs,
+  generated IDs, field and position updates, single and bulk removal, and
+  rejection of legacy actions.
+- [x] Migrate legacy checkbox lines while preserving unrelated content, serialize
+  cooperating processes with `.SCRATCHPAD.md.lock`, and write atomically.
+  Stale lock files require manual removal; no automatic recovery is provided.
+- **Verified:** Stable-ID, validation, missing-root, legacy, concurrent-process,
+  schema, summary, and combined memory-dispatch tests pass.
+
+### Web tool consolidation — COMPLETED
+
+- [x] Keep exactly two model-facing web tools, `web_search` and `fetch_content`,
+  with inline results and retained handles; remove `get_search_*` model tools.
+- [x] Move retained search/fetch retrieval, pagination, and find modes into
+  `fetch_content` through `responseId`, restore truncated handles, and preserve
+  the human-facing CLI commands and schema-derived subagent allowlists.
+- **Verified:** Focused tool, web, fetch, cache, summary, command-plus-rerank,
+  retained-handle, and CLI compatibility tests pass.
+
+### Automatic context compaction — COMPLETED
+
+- [x] Add validated `contextWindow` registry metadata and automatic threshold
+  compaction with `auto_compact`, `auto_compact_percent`, and
+  `auto_compact_keep_user_turns` configuration.
+- [x] Add unlocked compaction store operations, the model-facing `compact_context`
+  tool, `context_compacted` RPC events, RPC `compact`, and terminal `/compact`.
+- [x] Exclude assistant reasoning from estimates and summaries, preserve
+  cancellation and thinking event ordering, and retain raw append-only history.
+  Successful manual compaction also consumes the per-run automatic allowance.
+- **Verified:** Focused compaction, thinking, RPC, terminal, store, configuration,
+  and combined integration tests pass with the full verification suite.
+
+### Rerank HTTP endpoint — COMPLETED
+
+- [x] Add `[rerank] endpoint`, `endpoint_model`, and `endpoint_api_key` with
+  environment mappings, curl request/response handling, validated
+  loopback/private address pinning, bounded scores, and secret-safe temporary
+  credential files.
+- [x] Preserve the Python path when the endpoint is unset or empty, route web
+  search through `Rerank.rank`, and cover endpoint and fallback behaviour with
+  hermetic fake-curl tests.
+- **Verified:** Focused rerank, web, and configuration tests pass; full
+  verification commands are recorded in `README.md`.
 
 ### Directed configuration integration — COMPLETED
 
@@ -294,6 +421,11 @@ changing behaviour, verifying each seam before the next.
 - [x] Obtain fresh-eyes review and full verification for each increment.
   - **Verified:** Fresh reviews approved after corrections; full verification
     will be rerun on the merged main tip.
+- [x] Add the optional operator-configured command-line search provider with
+  JSON argv configuration, literal placeholders, bounded direct execution,
+  JSON result parsing, and automatic, fan-out, and explicit routing.
+  - **Verified:** Full build, forced unit suite, sandbox tests, Python script
+    tests, strict SPEC lint, and diff checks pass.
 
 ## Phase 12: Migration and clients (P3) — COMPLETED
 

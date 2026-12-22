@@ -61,6 +61,29 @@ val run_tools_with_options_and_system_prompt :
   session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
   (detailed_run, string) result
 
+val run_tools_with_thinking_and_compaction_callbacks_and_system_prompt :
+  on_thinking_delta:(string -> unit) ->
+  on_context_compacted:(Agent_loop.context_compacted -> unit) ->
+  system_prompt:string -> profile:string option -> thinking:string option ->
+  on_text_delta:(string -> unit) ->
+  on_tool_result:(string * string * Yojson.Basic.t option * string option -> unit) ->
+  session_dir:string -> id:string -> provider_model:string -> models_path:string ->
+  prompt:string -> (detailed_run, string) result
+
+val run_tools_with_thinking_callback_and_system_prompt :
+  on_thinking_delta:(string -> unit) -> system_prompt:string ->
+  profile:string option -> thinking:string option -> on_text_delta:(string -> unit) ->
+  on_tool_result:(string * string * Yojson.Basic.t option * string option -> unit) ->
+  session_dir:string -> id:string -> provider_model:string -> models_path:string ->
+  prompt:string -> (detailed_run, string) result
+val run_tools_with_options_and_system_prompt_and_compaction_callback :
+  system_prompt:string -> profile:string option -> thinking:string option ->
+  on_context_compacted:(Agent_loop.context_compacted -> unit) ->
+  on_text_delta:(string -> unit) ->
+  on_tool_result:(string * string * Yojson.Basic.t option * string option -> unit) ->
+  session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
+  (detailed_run, string) result
+
 val run_tools_detailed_with_options :
   profile:string option -> thinking:string option -> session_dir:string -> id:string ->
   provider_model:string -> models_path:string -> prompt:string ->

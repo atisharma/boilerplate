@@ -29,8 +29,10 @@ let test_cache_round_trip_and_views () =
       Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
       let search_id = ok (Search_store.save_search ~query:"q" ~text:"hello") in
       assert (ok (Search_store.load_search ~id:search_id) = "hello");
+      assert (ok (Search_store.load_retained ~id:search_id) = "hello");
       let fetch_id = ok (Search_store.save_fetch ~url:"https://example.com" ~text:"alpha beta gamma") in
       assert (ok (Search_store.load_fetch ~id:fetch_id) = "alpha beta gamma");
+      assert (ok (Search_store.load_retained ~id:fetch_id) = "alpha beta gamma");
       let temporary_files =
         Sys.readdir (Filename.concat directory "cache")
         |> Array.to_list
@@ -104,6 +106,8 @@ let test_load_validation () =
       expect_load_error "invalid cache ID" (Search_store.load_search ~id:"");
       expect_load_error "invalid cache ID" (Search_store.load_search ~id:"a/b");
       expect_load_error "invalid cache ID" (Search_store.load_search ~id:"a.b");
+      expect_load_error "invalid cache ID" (Search_store.load_retained ~id:"a.b");
+      expect_load_error "missing.json" (Search_store.load_retained ~id:"missing");
       expect_load_error "cache entry kind, ID, or text is invalid"
         (Search_store.load_fetch ~id:search_id);
       expect_load_error "cache entry kind, ID, or text is invalid"
@@ -112,19 +116,32 @@ let test_load_validation () =
         "{\"id\":\"other\",\"kind\":\"search\",\"query\":\"q\",\"text\":\"x\"}";
       expect_load_error "cache entry kind, ID, or text is invalid"
         (Search_store.load_search ~id:"wrong-id");
+      expect_load_error "cache entry kind, ID, or text is invalid"
+        (Search_store.load_retained ~id:"wrong-id");
+      write_entry directory "unknown-kind"
+        "{\"id\":\"unknown-kind\",\"kind\":\"other\",\"query\":\"q\",\"text\":\"x\"}";
+      expect_load_error "cache entry kind, ID, or text is invalid"
+        (Search_store.load_retained ~id:"unknown-kind");
       write_entry directory "no-query"
         "{\"id\":\"no-query\",\"kind\":\"search\",\"text\":\"x\"}";
       expect_load_error "cache entry metadata is invalid"
         (Search_store.load_search ~id:"no-query");
+      expect_load_error "cache entry metadata is invalid"
+        (Search_store.load_retained ~id:"no-query");
       write_entry directory "no-url"
         "{\"id\":\"no-url\",\"kind\":\"fetch\",\"text\":\"x\"}";
       expect_load_error "cache entry metadata is invalid"
         (Search_store.load_fetch ~id:"no-url");
+      expect_load_error "cache entry metadata is invalid"
+        (Search_store.load_retained ~id:"no-url");
       write_entry directory "not-object" "42";
       expect_load_error "cache entry must be an object"
         (Search_store.load_search ~id:"not-object");
+      expect_load_error "cache entry must be an object"
+        (Search_store.load_retained ~id:"not-object");
       write_entry directory "broken" "not json";
-      expect_load_error "Invalid token" (Search_store.load_search ~id:"broken"))
+      expect_load_error "Invalid token" (Search_store.load_search ~id:"broken");
+      expect_load_error "Invalid token" (Search_store.load_retained ~id:"broken"))
 
 let test_slice_and_find_edges () =
   (* Offsets beyond the end and negative offsets clamp instead of failing. *)

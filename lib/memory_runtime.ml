@@ -7,6 +7,7 @@ let max_search_files = 200
 let max_search_bytes = 8 * 1024 * 1024
 let max_search_candidates = 500
 let max_snippet_bytes = 240
+let max_change_snippet_bytes = 120
 let max_list_output_bytes = 65536
 
 let errorf format = Printf.ksprintf (fun message -> Error message) format
@@ -257,39 +258,88 @@ let write_atomic path mode contents =
   (match result with Error _ -> remove_temp temp | Ok () -> ());
   result
 
+let lock_timeout_seconds = 5.0
+
+let rec acquire_lock ~label lock_path started =
+  try
+    let fd =
+      Unix.openfile lock_path [Unix.O_RDWR; Unix.O_CREAT; Unix.O_EXCL] 0o600
+    in
+    Ok fd
+  with
+  | Unix.Unix_error (Unix.EEXIST, _, _) -> (
+    let stats =
+      try Some (Unix.lstat lock_path) with Unix.Unix_error _ -> None
+    in
+    match stats with
+    | Some stats when stats.Unix.st_kind <> Unix.S_REG ->
+      Error (label ^ " lock path is not a regular file")
+    | _ ->
+      if Unix.gettimeofday () -. started >= lock_timeout_seconds then
+        Error ("timed out waiting for " ^ label ^ " lock")
+      else (
+        Unix.sleepf 0.01;
+        acquire_lock ~label lock_path started))
+  | Unix.Unix_error (error, operation, argument) ->
+    Error (unix_error operation argument error)
+  | Sys_error message -> Error message
+
+let with_lock_file ~label lock_path f =
+  let started = Unix.gettimeofday () in
+  match acquire_lock ~label lock_path started with
+  | Error error -> Error error
+  | Ok fd ->
+    Fun.protect
+      ~finally:(fun () ->
+        (try Unix.close fd with Unix.Unix_error _ -> ());
+        try Unix.unlink lock_path with
+        | Unix.Unix_error _ | Sys_error _ -> ())
+      (fun () -> f ())
+
+let with_memory_target_lock path f =
+  let lock_path =
+    Filename.concat (Filename.dirname path)
+      ("." ^ Filename.basename path ^ ".lock")
+  in
+  with_lock_file ~label:"memory" lock_path f
+
 let write_destination root relative ~append content =
   if String.length content > max_write_bytes then
     Error (Printf.sprintf "content exceeds %d bytes" max_write_bytes)
   else
     let* root = ensure_root ~create:true root in
     let* destination = resolve_destination root relative in
-    let* updated =
-      if not append then Ok content
-      else if not destination.exists then Ok content
-      else
-        let* original =
-          try
-            if (Unix.lstat destination.path).Unix.st_size > max_file_bytes then
-              Error (relative ^ ": existing file exceeds append bound")
-            else Util.read_text ~max_bytes:max_file_bytes destination.path
-          with
-          | Unix.Unix_error (error, operation, argument) ->
-            Error (relative ^ ": " ^ unix_error operation argument error)
-          | Sys_error message -> Error message
-        in
-        let separator =
-          if original = "" || content = "" then ""
-          else if String.ends_with ~suffix:"\n\n" original then ""
-          else if String.ends_with ~suffix:"\n" original then "\n"
-          else "\n\n"
-        in
-        if String.length original + String.length separator + String.length content
-           > max_write_bytes
-        then Error (Printf.sprintf "appended file exceeds %d bytes" max_write_bytes)
-        else Ok (original ^ separator ^ content)
-    in
-    let* () = write_atomic destination.path destination.mode updated in
-    Ok (String.length content, destination.exists)
+    with_memory_target_lock destination.path (fun () ->
+      let* destination = resolve_destination root relative in
+      let* updated =
+        if not append then Ok content
+        else if not destination.exists then Ok content
+        else
+          let* original =
+            try
+              if (Unix.lstat destination.path).Unix.st_size > max_file_bytes then
+                Error (relative ^ ": existing file exceeds append bound")
+              else Util.read_text ~max_bytes:max_file_bytes destination.path
+            with
+            | Unix.Unix_error (error, operation, argument) ->
+              Error (relative ^ ": " ^ unix_error operation argument error)
+            | Sys_error message -> Error message
+          in
+          let separator =
+            if original = "" || content = "" then ""
+            else if String.ends_with ~suffix:"\n\n" original then ""
+            else if String.ends_with ~suffix:"\n" original then "\n"
+            else "\n\n"
+          in
+          if String.length original + String.length separator + String.length content
+             > max_write_bytes
+          then
+            Error
+              (Printf.sprintf "appended file exceeds %d bytes" max_write_bytes)
+          else Ok (original ^ separator ^ content)
+      in
+      let* () = write_atomic destination.path destination.mode updated in
+      Ok (String.length content, destination.exists))
 
 let valid_date date =
   let length = String.length date in
@@ -318,6 +368,35 @@ let optional_date arguments =
   | None -> Ok None
   | Some value when valid_date value -> Ok (Some value)
   | Some _ -> Error "date must be a valid YYYY-MM-DD date"
+
+let optional_replace_all arguments =
+  match Util.field "replaceAll" arguments with
+  | None -> Ok false
+  | Some (`Bool value) -> Ok value
+  | Some _ -> Error "replaceAll must be a boolean"
+
+let memory_target arguments target =
+  let* date = optional_date arguments in
+  let* supplied_path = optional_string "path" arguments in
+  let* () =
+    match target, supplied_path with
+    | ("long_term" | "daily"), Some _ ->
+      Error "path is not allowed for this memory target"
+    | _ -> (
+      match supplied_path with
+      | Some path -> valid_relative_path path
+      | None -> Ok ())
+  in
+  match target with
+  | "long_term" -> Ok "MEMORY.md"
+  | "daily" ->
+    let date = match date with Some value -> value | None -> today_utc () in
+    Ok (Filename.concat "daily" (date ^ ".md"))
+  | "note" -> (
+    match supplied_path with
+    | Some path -> Ok (Filename.concat "notes" path)
+    | None -> Error "path is required for note target")
+  | _ -> assert false
 
 let take count values =
   let rec loop count acc = function
@@ -431,19 +510,23 @@ let execute_read ~root arguments =
   let* date = optional_date arguments in
   let* supplied_path = optional_string "path" arguments in
   let* () =
-    match supplied_path with
-    | Some path -> valid_relative_path path
-    | None -> Ok ()
+    match target, supplied_path with
+    | ("long_term" | "scratchpad" | "daily" | "list"), Some _ ->
+      Error "path is not allowed for this memory target"
+    | _ -> (
+      match supplied_path with
+      | Some path -> valid_relative_path path
+      | None -> Ok ())
   in
-  let* root = ensure_root ~create:false root in
+  let* root = ensure_root ~create:true root in
   match target with
   | "list" -> list_output root
   | "long_term" -> (
-    let* text = read_required root "MEMORY.md" in
-    success text)
+    let* text = read_optional root "MEMORY.md" in
+    success (match text with None -> "" | Some text -> text))
   | "scratchpad" -> (
-    let* text = read_required root "SCRATCHPAD.md" in
-    success text)
+    let* text = read_optional root "SCRATCHPAD.md" in
+    success (match text with None -> "" | Some text -> text))
   | "daily" -> (
     let date = match date with Some value -> value | None -> today_utc () in
     let* text = read_required root (Filename.concat "daily" (date ^ ".md")) in
@@ -472,32 +555,58 @@ let execute_write ~root arguments =
     | Some (`String "overwrite") -> Ok "overwrite"
     | Some _ -> Error "mode must be append or overwrite"
   in
-  let* date = optional_date arguments in
-  let* supplied_path = optional_string "path" arguments in
-  let* () =
-    match supplied_path with
-    | Some path -> valid_relative_path path
-    | None -> Ok ()
-  in
-  let relative =
-    match target with
-    | "long_term" -> Ok "MEMORY.md"
-    | "daily" ->
-      let date = match date with Some value -> value | None -> today_utc () in
-      Ok (Filename.concat "daily" (date ^ ".md"))
-    | "note" -> (
-      match Util.field "path" arguments with
-      | Some (`String path) -> (
-        let* () = valid_relative_path path in
-        Ok (Filename.concat "notes" path))
-      | _ -> Error "path is required for note writes")
-    | _ -> assert false
-  in
-  let* relative = relative in
+  let* relative = memory_target arguments target in
   let* bytes, _ =
     write_destination root relative ~append:(mode = "append") content
   in
   success (write_confirmation relative mode bytes)
+
+let scratchpad_metadata_prefix = "<!-- scratchpad:"
+let scratchpad_metadata_separator = " --> "
+
+type scratchpad_item = {
+  id : string;
+  text : string;
+  completed : bool;
+  raw : string option;
+  legacy : bool;
+  source_line : int;
+}
+
+type scratchpad_line = Raw of string | Item of scratchpad_item
+
+type scratchpad_document = {
+  lines : scratchpad_line list;
+  original : string;
+  migrated : bool;
+  exists : bool;
+}
+
+let substring_index text fragment start =
+  let fragment_length = String.length fragment in
+  let last = String.length text - fragment_length in
+  let rec loop index =
+    if index > last then None
+    else if String.sub text index fragment_length = fragment then Some index
+    else loop (index + 1)
+  in
+  if fragment_length = 0 then Some start else loop start
+
+let contains text fragment = substring_index text fragment 0 <> None
+
+let valid_scratchpad_id id =
+  String.trim id <> ""
+  && not
+       (String.contains id '\n' || String.contains id '\r'
+        || String.contains id '\000')
+  && not (contains id " -->")
+
+let validate_scratchpad_id name id =
+  if valid_scratchpad_id id then Ok id
+  else
+    Error
+      (name
+     ^ " must be a non-empty single-line string without \" -->\"")
 
 let parse_checkbox line =
   let pending = "- [ ] " in
@@ -514,113 +623,422 @@ let parse_checkbox line =
             (String.length line - String.length checked_upper))
   else None
 
-let checkbox_line done_ text =
-  Printf.sprintf "- [%s] %s" (if done_ then "x" else " ") text
-
-let contains text fragment =
-  let fragment_length = String.length fragment in
-  let rec loop index =
-    index + fragment_length <= String.length text
-    && (String.sub text index fragment_length = fragment || loop (index + 1))
-  in
-  fragment_length > 0 && loop 0
-
-let scratchpad_text arguments action =
-  match Util.field "text" arguments with
-  | None when action = "add" || action = "done" || action = "undo" ->
-    Error "text is required for add, done, and undo"
-  | Some (`String text)
-    when (action = "add" || action = "done" || action = "undo")
-         && String.trim text = "" ->
-    Error "text must be non-empty"
-  | Some (`String text) when action = "add" &&
-                             (String.contains text '\n' || String.contains text '\r') ->
-    Error "scratchpad text must be one line"
-  | Some (`String text) -> Ok (Some text)
-  | Some _ -> Error "text must be a string"
+let parse_scratchpad_item line source_line =
+  match parse_checkbox line with
   | None -> Ok None
-
-let update_scratchpad root ~action ~text =
-  let relative = "SCRATCHPAD.md" in
-  let* root = ensure_root ~create:true root in
-  let* original = read_optional root relative in
-  let original = match original with Some text -> text | None -> "" in
-  let lines = String.split_on_char '\n' original in
-  let changed = ref 0 in
-  let updated_lines =
-    List.map
-      (fun line ->
-        match parse_checkbox line with
-        | None -> line
-        | Some (done_, text_) ->
-          let matches =
-            match action, text with
-            | "done", Some needle -> not done_ && contains text_ needle
-            | "undo", Some needle -> done_ && contains text_ needle
-            | _ -> false
+  | Some (completed, rest) ->
+    if String.starts_with ~prefix:scratchpad_metadata_prefix rest then (
+      let start = String.length scratchpad_metadata_prefix in
+      match substring_index rest scratchpad_metadata_separator start with
+      | None -> Error "malformed scratchpad item: missing id metadata separator"
+      | Some finish ->
+        let id = String.sub rest start (finish - start) in
+        if not (valid_scratchpad_id id) then
+          Error "invalid scratchpad item id metadata"
+        else
+          let text_start = finish + String.length scratchpad_metadata_separator in
+          let text =
+            String.sub rest text_start (String.length rest - text_start)
           in
-          if matches then (
-            changed := !changed + 1;
-            checkbox_line (action = "done") text_)
-          else line)
-      lines
-  in
-  if (action = "done" || action = "undo") && !changed = 0 then
-    Error ("no matching scratchpad items for " ^ action)
-  else
-    let updated_lines =
-      if action = "clear_done" then
-        List.filter
-          (fun line ->
-            match parse_checkbox line with
-            | Some (true, _) -> false
-            | _ -> true)
-          updated_lines
-      else updated_lines
-    in
-    let updated = String.concat "\n" updated_lines in
-    let updated =
-      if action = "add" then
-        let text = match text with Some text -> text | None -> assert false in
-        let addition = checkbox_line false text in
-        if original = "" then addition ^ "\n"
-        else if String.ends_with ~suffix:"\n" original then original ^ addition ^ "\n"
-        else original ^ "\n" ^ addition ^ "\n"
-      else updated
-    in
-    if String.length updated > max_write_bytes then
-      Error (Printf.sprintf "scratchpad exceeds %d bytes" max_write_bytes)
+          Ok
+            (Some
+               { id; text; completed; raw = Some line; legacy = false; source_line }))
     else
-      let* destination = resolve_destination root relative in
-      let* () = write_atomic destination.path destination.mode updated in
-      if updated = "" then success "Scratchpad is empty.\n"
-      else success updated
+      Ok
+        (Some
+           { id = ""; text = rest; completed; raw = Some line; legacy = true;
+             source_line })
+
+let render_scratchpad_item item =
+  let checkbox = if item.completed then "- [x] " else "- [ ] " in
+  checkbox ^ scratchpad_metadata_prefix ^ item.id
+  ^ scratchpad_metadata_separator ^ item.text
+
+let render_scratchpad_line = function
+  | Raw line -> line
+  | Item item -> (
+    match item.raw with
+    | Some raw when not item.legacy -> raw
+    | _ -> render_scratchpad_item item)
+
+let render_scratchpad_document lines =
+  String.concat "\n" (List.map render_scratchpad_line lines)
+
+let legacy_scratchpad_id source_line line =
+  let digest = Digest.to_hex (Digest.string line) in
+  Printf.sprintf "legacy-%d-%s" source_line (String.sub digest 0 12)
+
+let parse_scratchpad_document ~exists original =
+  let rec parse source_line acc = function
+    | [] -> Ok (List.rev acc)
+    | line :: rest -> (
+      match parse_scratchpad_item line source_line with
+      | Error error -> Error error
+      | Ok None -> parse (source_line + 1) (Raw line :: acc) rest
+      | Ok (Some item) ->
+        parse (source_line + 1) (Item item :: acc) rest)
+  in
+  match parse 1 [] (String.split_on_char '\n' original) with
+  | Error error -> Error error
+  | Ok lines ->
+    let rec check_existing_ids used = function
+      | [] -> Ok used
+      | Raw _ :: rest -> check_existing_ids used rest
+      | Item item :: rest when item.legacy -> check_existing_ids used rest
+      | Item item :: rest ->
+        if List.mem item.id used then
+          Error
+            (Printf.sprintf "ambiguous scratchpad id %S: duplicate IDs" item.id)
+        else check_existing_ids (item.id :: used) rest
+    in
+    (match check_existing_ids [] lines with
+     | Error error -> Error error
+     | Ok existing_ids ->
+       let rec assign_legacy_ids used migrated acc = function
+         | [] -> (List.rev acc, migrated)
+         | Raw line :: rest ->
+           assign_legacy_ids used migrated (Raw line :: acc) rest
+         | Item item :: rest when not item.legacy ->
+           assign_legacy_ids used migrated (Item item :: acc) rest
+         | Item item :: rest ->
+           let original_line =
+             match item.raw with Some line -> line | None -> item.text
+           in
+           let base = legacy_scratchpad_id item.source_line original_line in
+           let rec available_id suffix =
+             let id =
+               if suffix = 1 then base
+               else Printf.sprintf "%s-%d" base suffix
+             in
+             if List.mem id used then available_id (suffix + 1) else id
+           in
+           let id = available_id 1 in
+           let item = { item with id; raw = None; legacy = false } in
+           assign_legacy_ids (id :: used) true (Item item :: acc) rest
+       in
+       let lines, migrated = assign_legacy_ids existing_ids false [] lines in
+       Ok { lines; original; migrated; exists })
+
+let load_scratchpad_document root =
+  let* original = read_optional root "SCRATCHPAD.md" in
+  match original with
+  | None -> (
+    match parse_scratchpad_document ~exists:false "" with
+    | Ok document -> Ok document
+    | Error error -> Error error)
+  | Some text -> (
+    match parse_scratchpad_document ~exists:true text with
+    | Ok document -> Ok document
+    | Error error -> Error error)
+
+let write_scratchpad_document root document =
+  let updated = render_scratchpad_document document.lines in
+  if String.length updated > max_write_bytes then
+    Error (Printf.sprintf "scratchpad exceeds %d bytes" max_write_bytes)
+  else
+    let* destination = resolve_destination root "SCRATCHPAD.md" in
+    let* () = write_atomic destination.path destination.mode updated in
+    Ok ()
+
+let with_scratchpad_lock root f =
+  let* root = ensure_root ~create:true root in
+  with_lock_file ~label:"scratchpad"
+    (Filename.concat root ".SCRATCHPAD.md.lock") (fun () -> f root)
+
+let scratchpad_items document =
+  List.filter_map
+    (function Item item -> Some item | Raw _ -> None)
+    document.lines
+
+let find_scratchpad_item document id =
+  match
+    List.filter
+      (function
+        | Item item -> item.id = id
+        | Raw _ -> false)
+      document.lines
+  with
+  | [] -> Error (Printf.sprintf "unknown scratchpad id %S" id)
+  | [Item item] -> Ok item
+  | _ -> Error (Printf.sprintf "ambiguous scratchpad id %S" id)
+
+let replace_scratchpad_item_slots lines replacements =
+  let remaining = ref replacements in
+  List.map
+    (function
+      | Raw _ as line -> line
+      | Item _ -> (
+        match !remaining with
+        | item :: rest ->
+          remaining := rest;
+          Item item
+        | [] -> assert false))
+    lines
+
+let rec scratchpad_item_index index id = function
+  | [] -> Error (Printf.sprintf "unknown scratchpad id %S" id)
+  | item :: _ when item.id = id -> Ok index
+  | _ :: rest -> scratchpad_item_index (index + 1) id rest
+
+let rec insert_scratchpad_item index item = function
+  | [] when index = 0 -> Ok [item]
+  | [] -> Error "scratchpad position is out of range"
+  | head :: rest when index = 0 -> Ok (item :: head :: rest)
+  | head :: rest -> (
+    match insert_scratchpad_item (index - 1) item rest with
+    | Ok reordered -> Ok (head :: reordered)
+    | Error error -> Error error)
+
+let scratchpad_text_field ~required arguments =
+  match Util.field "text" arguments with
+  | None when required -> Error "text is required"
+  | None -> Ok None
+  | Some (`String text) ->
+    if String.trim text = "" then Error "text must be non-empty"
+    else if String.contains text '\n' || String.contains text '\r' then
+      Error "scratchpad text must be one line"
+    else Ok (Some text)
+  | Some _ -> Error "text must be a string"
+
+let parse_scratchpad_add arguments =
+  let* text = scratchpad_text_field ~required:true arguments in
+  let text = match text with Some text -> text | None -> assert false in
+  let* id =
+    match Util.field "id" arguments with
+    | None -> Ok None
+    | Some (`String id) -> (
+      match validate_scratchpad_id "id" id with
+      | Ok id -> Ok (Some id)
+      | Error error -> Error error)
+    | Some _ -> Error "id must be a string"
+  in
+  Ok (text, id)
+
+let parse_scratchpad_update arguments =
+  let* id =
+    match Util.field "id" arguments with
+    | None -> Error "id is required for update"
+    | Some (`String id) -> validate_scratchpad_id "id" id
+    | Some _ -> Error "id must be a string"
+  in
+  let* text = scratchpad_text_field ~required:false arguments in
+  let* completed =
+    match Util.field "done" arguments with
+    | None -> Ok None
+    | Some (`Bool completed) -> Ok (Some completed)
+    | Some _ -> Error "done must be a boolean"
+  in
+  let* position =
+    match Util.field "position" arguments with
+    | None -> Ok None
+    | Some (`Int position) when position >= 0 -> Ok (Some position)
+    | Some (`Int _) -> Error "position must be a non-negative integer"
+    | Some _ -> Error "position must be a non-negative integer"
+  in
+  Ok (id, text, completed, position)
+
+let parse_scratchpad_remove arguments =
+  match Util.field "id" arguments, Util.field "ids" arguments with
+  | Some _, Some _ -> Error "remove accepts either id or ids, not both"
+  | Some (`String id), None -> (
+    match validate_scratchpad_id "id" id with
+    | Ok id -> Ok ([id], true)
+    | Error error -> Error error)
+  | Some _, None -> Error "id must be a string"
+  | None, Some (`List values) ->
+    let rec parse_ids acc = function
+      | [] -> Ok (List.rev acc)
+      | `String id :: rest -> (
+        match validate_scratchpad_id "ids entry" id with
+        | Error error -> Error error
+        | Ok id ->
+          if List.mem id acc then
+            Error (Printf.sprintf "ids contains duplicate id %S" id)
+          else parse_ids (id :: acc) rest)
+      | _ :: _ -> Error "ids must be an array of strings"
+    in
+    (match parse_ids [] values with
+     | Error error -> Error error
+     | Ok [] -> Error "ids must contain at least one id"
+     | Ok ids -> Ok (ids, false))
+  | None, Some _ -> Error "ids must be an array of strings"
+  | None, None -> Error "remove requires id or ids"
+
+let scratchpad_random_state = Random.State.make_self_init ()
+
+let rec fresh_scratchpad_id used attempts =
+  if attempts >= 100 then Error "could not generate a unique scratchpad id"
+  else
+    let id =
+      Printf.sprintf "item-%06x%06x%06x%06x"
+        (Random.State.int scratchpad_random_state 0x1000000)
+        (Random.State.int scratchpad_random_state 0x1000000)
+        (Random.State.int scratchpad_random_state 0x1000000)
+        (Random.State.int scratchpad_random_state 0x1000000)
+    in
+    if List.mem id used then fresh_scratchpad_id used (attempts + 1) else Ok id
+
+let remove_scratchpad_items document ids =
+  let removed_last_without_newline =
+    not (String.ends_with ~suffix:"\n" document.original)
+    &&
+    match List.rev document.lines with
+    | Item item :: _ -> List.mem item.id ids
+    | _ -> false
+  in
+  let lines =
+    List.filter
+      (function
+        | Item item -> not (List.mem item.id ids)
+        | Raw _ -> true)
+      document.lines
+  in
+  if removed_last_without_newline && lines <> [] then lines @ [Raw ""]
+  else lines
+
+let append_scratchpad_item document item =
+  let lines =
+    if document.original = "" then [Item item; Raw ""]
+    else if String.ends_with ~suffix:"\n" document.original then (
+      let rec insert_before_trailing_empty acc = function
+        | [] -> List.rev (Item item :: acc)
+        | [Raw ""] -> List.rev (Raw "" :: Item item :: acc)
+        | line :: rest -> insert_before_trailing_empty (line :: acc) rest
+      in
+      insert_before_trailing_empty [] document.lines)
+    else document.lines @ [Item item; Raw ""]
+  in
+  { document with lines }
 
 let execute_scratchpad ~root arguments =
   let* action =
     match Util.field "action" arguments with
     | Some (`String action)
-      when List.mem action ["add"; "done"; "undo"; "clear_done"; "list"] ->
+      when List.mem action ["list"; "add"; "update"; "remove"] ->
       Ok action
-    | Some (`String _) ->
-      Error "action must be add, done, undo, clear_done, or list"
-    | _ -> Error "action must be a string"
+    | Some (`String _) -> Error "action must be list, add, update, or remove"
+    | None -> Error "action is required"
+    | Some _ -> Error "action must be a string"
   in
-  let* text = scratchpad_text arguments action in
-  if action = "list" then (
-    let* root = ensure_root ~create:false root in
-    match read_optional root "SCRATCHPAD.md" with
-    | Error error -> Error error
-    | Ok None -> success "Scratchpad is empty.\n"
-    | Ok (Some "") -> success "Scratchpad is empty.\n"
-    | Ok (Some text) -> success text)
-  else if action = "clear_done" then (
-    let* root = ensure_root ~create:true root in
-    let* original = read_optional root "SCRATCHPAD.md" in
-    match original with
-    | None -> success "Scratchpad is empty.\n"
-    | Some _ -> update_scratchpad root ~action ~text)
-  else update_scratchpad root ~action ~text
+
+  match action with
+  | "list" ->
+    with_scratchpad_lock root (fun root ->
+        let* document = load_scratchpad_document root in
+        let* () =
+          if document.migrated || not document.exists then
+            write_scratchpad_document root document
+          else Ok ()
+        in
+        let rendered = render_scratchpad_document document.lines in
+        if rendered = "" then success "Scratchpad is empty.\n"
+        else success rendered)
+  | "add" -> (
+    let* text, requested_id = parse_scratchpad_add arguments in
+    with_scratchpad_lock root (fun root ->
+        let* document = load_scratchpad_document root in
+        let used = List.map (fun item -> item.id) (scratchpad_items document) in
+        let* id =
+          match requested_id with
+          | Some id ->
+            if List.mem id used then
+              Error (Printf.sprintf "scratchpad id %S already exists" id)
+            else Ok id
+          | None -> fresh_scratchpad_id used 0
+        in
+        let item =
+          { id; text; completed = false; raw = None; legacy = false;
+            source_line = 0 }
+        in
+        let document = append_scratchpad_item document item in
+        let* () = write_scratchpad_document root document in
+        success (Printf.sprintf "added %s\n" id)))
+  | "update" -> (
+    let* id, text, completed, position = parse_scratchpad_update arguments in
+    with_scratchpad_lock root (fun root ->
+        let* document = load_scratchpad_document root in
+        let* item = find_scratchpad_item document id in
+        let items = scratchpad_items document in
+        let* old_index = scratchpad_item_index 0 id items in
+        let* () =
+          match position with
+          | Some position when position >= List.length items ->
+            Error
+              (Printf.sprintf
+                 "position must be less than the number of scratchpad items (%d)"
+                 (List.length items))
+          | _ -> Ok ()
+        in
+        let text_changed =
+          match text with Some text -> text <> item.text | None -> false
+        in
+        let completed_changed =
+          match completed with
+          | Some completed -> completed <> item.completed
+          | None -> false
+        in
+        let updated_item =
+          { item with
+            text = (match text with Some text -> text | None -> item.text);
+            completed =
+              (match completed with
+               | Some completed -> completed
+               | None -> item.completed);
+            raw =
+              (if text_changed || completed_changed then None else item.raw) }
+        in
+        let new_items =
+          List.map
+            (fun current -> if current.id = id then updated_item else current)
+            items
+        in
+        let* reordered =
+          match position with
+          | None -> Ok new_items
+          | Some position ->
+            let others =
+              List.filter (fun current -> current.id <> id) new_items
+            in
+            insert_scratchpad_item position updated_item others
+        in
+        let lines = replace_scratchpad_item_slots document.lines reordered in
+        let position_changed =
+          match position with Some position -> position <> old_index | None -> false
+        in
+        let* () =
+          if document.migrated || text_changed || completed_changed
+             || position_changed
+          then
+            write_scratchpad_document root { document with lines }
+          else Ok ()
+        in
+        success (Printf.sprintf "updated %s\n" id)))
+  | "remove" -> (
+    let* ids, single = parse_scratchpad_remove arguments in
+    with_scratchpad_lock root (fun root ->
+        let* document = load_scratchpad_document root in
+        let rec ensure_known = function
+          | [] -> Ok ()
+          | id :: rest -> (
+            match find_scratchpad_item document id with
+            | Ok _ -> ensure_known rest
+            | Error error -> Error error)
+        in
+        let* () = ensure_known ids in
+        let lines = remove_scratchpad_items document ids in
+        let* () = write_scratchpad_document root { document with lines } in
+        if single then success (Printf.sprintf "removed %s\n" (List.hd ids))
+        else
+          let count =
+            List.length
+              (List.filter
+                 (function
+                   | Item item -> List.mem item.id ids
+                   | Raw _ -> false)
+                 document.lines)
+          in
+          success (Printf.sprintf "removed %d item(s)\n" count)))
+  | _ -> assert false
 
 let is_word_character character =
   match character with
@@ -706,6 +1124,163 @@ let snippet line =
     let cut = safe_cut line (max_snippet_bytes - 3) in
     String.sub line 0 cut ^ "..."
 
+let find_substring text pattern start =
+  assert (String.length pattern > 0);
+  let text_length = String.length text in
+  let pattern_length = String.length pattern in
+  let last = text_length - pattern_length in
+  let rec loop index =
+    if index > last then None
+    else if text.[index] = pattern.[0]
+            && (pattern_length = 1
+                || String.sub text index pattern_length = pattern) then
+      Some index
+    else loop (index + 1)
+  in
+  loop start
+
+let count_occurrences text pattern =
+  let pattern_length = String.length pattern in
+  let rec loop offset count first =
+    match find_substring text pattern offset with
+    | None -> count, first
+    | Some index ->
+      let first = match first with Some _ -> first | None -> Some index in
+      loop (index + pattern_length) (count + 1) first
+  in
+  loop 0 0 None
+
+let replace_occurrences text pattern replacement =
+  let pattern_length = String.length pattern in
+  let buffer = Buffer.create (String.length text) in
+  let rec loop offset =
+    match find_substring text pattern offset with
+    | None -> Buffer.add_substring buffer text offset (String.length text - offset)
+    | Some index ->
+      Buffer.add_substring buffer text offset (index - offset);
+      Buffer.add_string buffer replacement;
+      loop (index + pattern_length)
+  in
+  loop 0;
+  Buffer.contents buffer
+
+let first_line_number text index =
+  let rec loop position line =
+    if position >= index then line
+    else
+      loop (position + 1)
+        (if text.[position] = '\n' then line + 1 else line)
+  in
+  loop 0 1
+
+let change_snippet text =
+  let text =
+    if String.length text <= max_change_snippet_bytes then text
+    else
+      let cut = safe_cut text (max_change_snippet_bytes - 3) in
+      String.sub text 0 cut ^ "..."
+  in
+  let buffer = Buffer.create (String.length text + 2) in
+  String.iter
+    (fun character ->
+      match character with
+      | '"' -> Buffer.add_string buffer "\\\""
+      | '\\' -> Buffer.add_string buffer "\\\\"
+      | '\n' -> Buffer.add_string buffer "\\n"
+      | '\r' -> Buffer.add_string buffer "\\r"
+      | '\t' -> Buffer.add_string buffer "\\t"
+      | character ->
+        let code = Char.code character in
+        if code < 32 || code = 127 then
+          Buffer.add_string buffer (Printf.sprintf "\\x%02X" code)
+        else Buffer.add_char buffer character)
+    text;
+  Buffer.contents buffer
+
+let change_confirmation action replacement relative count first original old_text new_text =
+  let line =
+    match first with
+    | Some index -> first_line_number original index
+    | None -> assert false
+  in
+  Printf.sprintf
+    "%s %s: %s %d occurrence(s); first at line %d; old=\"%s\" new=\"%s\"\n"
+    action relative replacement count line (change_snippet old_text)
+    (change_snippet new_text)
+
+let execute_exact_change ~root ~arguments ~forget =
+  let* target = target_enum ["long_term"; "daily"; "note"] arguments in
+  let* old_text = required_string "oldText" arguments in
+  let* () =
+    if old_text = "" then Error "oldText must be a non-empty string" else Ok ()
+  in
+  let* new_text =
+    if forget then Ok "" else required_string "newText" arguments
+  in
+  let* replace_all = optional_replace_all arguments in
+  let* relative = memory_target arguments target in
+  let* root = ensure_root ~create:false root in
+  let* path, _, _ = resolve_existing root relative in
+  with_memory_target_lock path (fun () ->
+    let* path, mode, size = resolve_existing root relative in
+    let* original =
+      if size > max_file_bytes then
+        Error (Printf.sprintf "%s exceeds %d bytes" relative max_file_bytes)
+      else
+        Util.read_text ~max_bytes:max_file_bytes
+          ~max_message:(Printf.sprintf "%s exceeds %d bytes" relative max_file_bytes)
+          path
+    in
+    let count, first = count_occurrences original old_text in
+    if count = 0 then Error (Printf.sprintf "oldText was not found in %s" relative)
+    else if count > 1 && not replace_all then
+      Error
+        (Printf.sprintf
+           "oldText occurs %d times in %s; provide more context or set replaceAll=true"
+           count relative)
+    else if String.length new_text > max_write_bytes then
+      Error (Printf.sprintf "updated file exceeds %d bytes" max_write_bytes)
+    else
+      let updated = replace_occurrences original old_text new_text in
+      if String.length updated > max_write_bytes then
+        Error (Printf.sprintf "updated file exceeds %d bytes" max_write_bytes)
+      else
+        let* () = write_atomic path mode updated in
+        let action, replacement =
+          if forget then "forgot", "removed" else "edited", "replaced"
+        in
+        success
+          (change_confirmation action replacement relative count first original
+             old_text new_text))
+
+let execute_edit ~root arguments = execute_exact_change ~root ~arguments ~forget:false
+
+let execute_forget ~root arguments = execute_exact_change ~root ~arguments ~forget:true
+
+let execute_delete ~root arguments =
+  let* target = target_enum ["long_term"; "daily"; "note"] arguments in
+  let* () =
+    match Util.field "confirm" arguments with
+    | Some (`Bool true) -> Ok ()
+    | Some (`Bool false) | None -> Error "confirm must be true to delete memory"
+    | Some _ -> Error "confirm must be a boolean"
+  in
+  let* relative = memory_target arguments target in
+  let* root = ensure_root ~create:false root in
+  let* path, _, _ = resolve_existing root relative in
+  with_memory_target_lock path (fun () ->
+    let* path, _, _ = resolve_existing root relative in
+    let* () =
+      try
+        Unix.unlink path;
+        Ok ()
+      with
+      | Unix.Unix_error (error, operation, argument) ->
+        Error (relative ^ ": " ^ unix_error operation argument error)
+      | Sys_error message -> Error message
+    in
+    success (Printf.sprintf "deleted %s\n" relative))
+
 let matching_lines text query =
   let rec loop number acc = function
     | [] -> List.rev acc
@@ -741,7 +1316,7 @@ let execute_search ~root arguments =
     | Some (`Int value) when value >= 1 && value <= 20 -> Ok value
     | Some _ -> Error "limit must be an integer between 1 and 20"
   in
-  let* root = ensure_root ~create:false root in
+  let* root = ensure_root ~create:true root in
   let* files, collection_bounded =
     collect_files ~root ~relative:"" ~recursive:true ~max_files:max_search_files
       ~predicate:(fun name -> Filename.check_suffix name ".md")

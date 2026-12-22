@@ -48,3 +48,53 @@ let text message =
   match Util.field "content" message with
   | Some content -> content_text content
   | None -> Error "message has no content"
+
+let is_thinking_block block =
+  match Util.field "type" block with
+  | Some (`String ("thinking" | "reasoning" | "redacted_thinking")) -> true
+  | _ -> false
+
+let rec first_nonempty_string_field names json =
+  match names with
+  | [] -> None
+  | name :: rest -> (
+    match Util.field name json with
+    | Some (`String value) when value <> "" -> Some value
+    | _ -> first_nonempty_string_field rest json)
+
+let thinking_block_text block =
+  match Util.field "type" block with
+  | Some (`String "redacted_thinking") -> None
+  | Some (`String ("thinking" | "reasoning")) ->
+    first_nonempty_string_field
+      ["thinking"; "reasoning_content"; "reasoning"; "text"] block
+  | _ -> None
+
+let thinking_of_message message =
+  let field_thinking =
+    first_nonempty_string_field ["reasoning_content"; "reasoning"] message
+  in
+  let block_thinking =
+    match Util.field "content" message with
+    | Some (`List blocks) ->
+      List.filter_map thinking_block_text blocks
+      |> List.filter (fun text -> text <> "")
+    | _ -> []
+  in
+  match field_thinking with
+  | Some field -> Some field
+  | None -> (
+    match block_thinking with
+    | [] -> None
+    | blocks -> Some (String.concat "" blocks))
+
+let answer_content content =
+  match content with
+  | `List blocks ->
+    `List (List.filter (fun block -> not (is_thinking_block block)) blocks)
+  | content -> content
+
+let answer_text message =
+  match Util.field "content" message with
+  | Some content -> content_text (answer_content content)
+  | None -> Error "message has no content"

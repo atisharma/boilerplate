@@ -5,6 +5,7 @@ module Fetch = Ocaml_agent.Fetch
 module Web = Ocaml_agent.Web
 module Rerank = Ocaml_agent.Rerank
 module Agent_loop = Ocaml_agent.Agent_loop
+module Search_store = Ocaml_agent.Search_store
 
 let ok = function
   | Ok value -> value
@@ -817,10 +818,117 @@ let test_web_search_schema () =
   assert (contains schema "maximum");
   assert (contains schema "20");
   assert (contains schema "provider");
-  assert (contains (Yojson.Basic.to_string Tools.fetch_content_schema) "urls");
+  assert (contains schema "command");
+  assert (not (contains schema "ddg"));
+  let fetch_schema = Yojson.Basic.to_string Tools.fetch_content_schema in
+  List.iter
+    (fun field -> assert (contains fetch_schema field))
+    ["urls"; "responseId"; "offset"; "limit"; "findText"; "findMode";
+     "Applies only when responseId is provided"];
   assert (contains (Yojson.Basic.to_string Tools.web_search_schema) "includeContent");
   assert (contains (Yojson.Basic.to_string Tools.web_search_schema) "domainFilter");
-  assert (contains (Yojson.Basic.to_string Tools.web_search_schema) "recencyFilter")
+  assert (contains (Yojson.Basic.to_string Tools.web_search_schema) "recencyFilter");
+  assert (contains schema "cannot be combined");
+  assert (contains fetch_schema "cannot be combined")
+
+let test_web_search_provider_validation () =
+  with_temp_dir (fun directory ->
+      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" "";
+      let execute provider =
+        Tools.execute ~session_dir:directory ~id:"demo"
+          ~call:
+            (call "web_search"
+               (`Assoc ["query", `String "test"; "provider", provider]))
+      in
+      expect_error "unknown search provider: ddg" (execute (`String "ddg"));
+      expect_error "command: not configured" (execute (`String "command"));
+      expect_error "unknown search provider: bogus"
+        (execute (`List [`String "command"; `String "bogus"])))
+let test_web_search_input_conflicts () =
+  with_temp_dir (fun directory ->
+      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" "";
+      let execute fields =
+        Tools.execute ~session_dir:directory ~id:"demo"
+          ~call:(call "web_search" (`Assoc fields))
+      in
+      expect_error_exact "query and queries cannot be combined"
+        (execute ["query", `String "one"; "queries", `List [`String "two"]]))
+
+let test_fetch_retained_content () =
+  with_temp_dir (fun directory ->
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      let search_text = "Search result\nalpha beta gamma" in
+      let fetch_text = "alpha beta gamma" in
+      let search_id = ok (Search_store.save_search ~query:"q" ~text:search_text) in
+      let fetch_id =
+        ok (Search_store.save_fetch ~url:"https://example.com" ~text:fetch_text)
+      in
+      let execute id fields =
+        Tools.execute ~session_dir:directory ~id:"demo"
+          ~call:(call "fetch_content"
+                   (`Assoc (("responseId", `String id) :: fields)))
+      in
+      let search_output = ok (execute search_id []) in
+      assert (search_output.Tool.stdout = search_text);
+      let fetch_output = ok (execute fetch_id []) in
+      assert (fetch_output.Tool.stdout = fetch_text);
+      let page = ok (execute fetch_id ["offset", `Int 1; "limit", `Int 3]) in
+      assert (page.Tool.stdout = "lph");
+      let unlimited =
+        ok (execute fetch_id ["offset", `Int 6; "limit", `Int 0])
+      in
+      assert (unlimited.Tool.stdout = "beta gamma");
+      let found = ok (execute fetch_id ["findText", `String "BETA"]) in
+      assert (contains found.Tool.stdout "beta");
+      let exact =
+        ok
+          (execute fetch_id
+             ["findText", `String "BETA"; "findMode", `String "exact"])
+      in
+      assert (exact.Tool.stdout = "Content not found.");
+      let search_found =
+        ok (execute search_id ["findText", `String "ALPHA"])
+      in
+      assert (contains search_found.Tool.stdout "alpha"))
+
+let test_fetch_retained_content_errors () =
+  with_temp_dir (fun directory ->
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      let id = ok (Search_store.save_fetch ~url:"https://example.com" ~text:"body") in
+      let execute fields =
+        Tools.execute ~session_dir:directory ~id:"demo"
+          ~call:(call "fetch_content" (`Assoc fields))
+      in
+      expect_error_exact "responseId cannot be combined with url or urls"
+        (execute ["responseId", `String id; "url", `String "https://example.com"]);
+      expect_error_exact "responseId cannot be combined with url or urls"
+        (execute ["responseId", `String id; "urls", `List []]);
+      expect_error_exact "url and urls cannot be combined"
+        (execute ["url", `String "https://example.com"; "urls", `List []]);
+      List.iter
+        (fun (field, value) ->
+          expect_error_exact (field ^ " requires responseId")
+            (execute ["url", `String "https://example.com"; field, value]))
+        ["offset", `Int 0; "limit", `Int 0; "findText", `String "x";
+         "findMode", `String "exact"];
+      expect_error_exact "responseId must be a non-empty string"
+        (execute ["responseId", `String ""]);
+      expect_error_exact "responseId must be a string"
+        (execute ["responseId", `Int 1]);
+      expect_error "invalid cache ID"
+        (execute ["responseId", `String "../secret"]);
+      expect_error "cannot resolve responseId"
+        (execute ["responseId", `String "../secret"]);
+      expect_error "missing.json"
+        (execute ["responseId", `String "missing"]);
+      expect_error "offset must be a non-negative integer"
+        (execute ["responseId", `String id; "offset", `Int (-1)]);
+      expect_error "limit must be a non-negative integer"
+        (execute ["responseId", `String id; "limit", `Int (-1)]);
+      expect_error "findText must be a string"
+        (execute ["responseId", `String id; "findText", `Int 1]);
+      expect_error_exact "findMode must be exact or case-insensitive"
+        (execute ["responseId", `String id; "findMode", `String "invalid"]))
 
 let test_memory_recall_schemas () =
   let names =
@@ -836,18 +944,78 @@ let test_memory_recall_schemas () =
   in
   List.iter
     (fun name -> assert (List.mem name names))
-    ["memory_read"; "memory_write"; "scratchpad"; "memory_search";
+    ["memory_read"; "memory_write"; "memory_edit"; "memory_forget";
+     "memory_delete"; "scratchpad"; "memory_search";
      "session_list"; "session_search"; "session_read"];
   let write_text = Yojson.Basic.to_string Tools.memory_write_schema in
   assert (contains write_text "long_term");
   assert (contains write_text "overwrite");
   assert (contains write_text "content");
+  let edit_text = Yojson.Basic.to_string Tools.memory_edit_schema in
+  assert (contains edit_text "oldText");
+  assert (contains edit_text "newText");
+  assert (contains edit_text "replaceAll");
+  let forget_text = Yojson.Basic.to_string Tools.memory_forget_schema in
+  assert (contains forget_text "oldText");
+  assert (contains forget_text "replaceAll");
+  let delete_text = Yojson.Basic.to_string Tools.memory_delete_schema in
+  assert (contains delete_text "confirm");
   let search_text = Yojson.Basic.to_string Tools.memory_search_schema in
   assert (contains search_text "minimum");
   assert (contains search_text "20");
   let read_text = Yojson.Basic.to_string Tools.session_read_schema in
   assert (contains read_text "offset");
-  assert (contains read_text "50")
+  assert (contains read_text "50");
+  match
+    List.find_opt
+      (fun schema ->
+        match json_field "function" schema with
+        | Some function_json ->
+          json_string_field "name" function_json = "scratchpad"
+        | None -> false)
+      Tools.schemas
+  with
+  | None -> failwith "scratchpad schema is missing"
+  | Some schema -> (
+    let function_json =
+      match json_field "function" schema with
+      | Some value -> value
+      | None -> failwith "scratchpad schema has no function"
+    in
+    let parameters =
+      match json_field "parameters" function_json with
+      | Some value -> value
+      | None -> failwith "scratchpad schema has no parameters"
+    in
+    let properties =
+      match json_field "properties" parameters with
+      | Some value -> value
+      | None -> failwith "scratchpad properties are missing"
+    in
+    let action =
+      match json_field "action" properties with
+      | Some value -> value
+      | None -> failwith "scratchpad action is missing"
+    in
+    assert
+      (json_list_field "enum" action
+      = [`String "list"; `String "add"; `String "update"; `String "remove"]);
+    List.iter
+      (fun name -> assert (json_field name properties <> None))
+      ["text"; "id"; "ids"; "done"; "position"];
+    assert (json_list_field "required" parameters = [`String "action"]);
+    let ids =
+      match json_field "ids" properties with
+      | Some value -> value
+      | None -> failwith "scratchpad ids is missing"
+    in
+    assert (json_field "minItems" ids = Some (`Int 1));
+    let position =
+      match json_field "position" properties with
+      | Some value -> value
+      | None -> failwith "scratchpad position is missing"
+    in
+    assert (json_field "minimum" position = Some (`Int 0)))
 
 let test_memory_recall_dispatch () =
   with_temp_dir (fun directory ->
@@ -863,6 +1031,62 @@ let test_memory_recall_dispatch () =
       in
       assert (written.Tool.exit_code = 0);
       assert (read (Filename.concat root "notes/tool.md") = "dispatch");
+      let edited =
+        ok
+          (Tools.execute ~session_dir:directory ~id:"demo"
+             ~call:(call "memory_edit"
+                      (`Assoc
+                         ["target", `String "note"; "path", `String "tool.md";
+                          "oldText", `String "dispatch"; "newText", `String "edited"])))
+      in
+      assert (edited.Tool.exit_code = 0);
+      assert (read (Filename.concat root "notes/tool.md") = "edited");
+      let forgotten =
+        ok
+          (Tools.execute ~session_dir:directory ~id:"demo"
+             ~call:(call "memory_forget"
+                      (`Assoc
+                         ["target", `String "note"; "path", `String "tool.md";
+                          "oldText", `String "edited"])))
+      in
+      assert (forgotten.Tool.exit_code = 0);
+      assert (read (Filename.concat root "notes/tool.md") = "");
+      let deleted =
+        ok
+          (Tools.execute ~session_dir:directory ~id:"demo"
+             ~call:(call "memory_delete"
+                      (`Assoc
+                         ["target", `String "note"; "path", `String "tool.md";
+                          "confirm", `Bool true])))
+      in
+      assert (deleted.Tool.exit_code = 0);
+      assert (not (Sys.file_exists (Filename.concat root "notes/tool.md")));
+      let added =
+        ok
+          (Tools.execute ~session_dir:directory ~id:"demo"
+             ~call:(call "scratchpad"
+                      (`Assoc
+                         ["action", `String "add"; "id", `String "combined";
+                          "text", `String "item"])))
+      in
+      assert (added.Tool.stdout = "added combined\n");
+      let updated =
+        ok
+          (Tools.execute ~session_dir:directory ~id:"demo"
+             ~call:(call "scratchpad"
+                      (`Assoc
+                         ["action", `String "update"; "id", `String "combined";
+                          "done", `Bool true])))
+      in
+      assert (updated.Tool.stdout = "updated combined\n");
+      let removed =
+        ok
+          (Tools.execute ~session_dir:directory ~id:"demo"
+             ~call:(call "scratchpad"
+                      (`Assoc ["action", `String "remove"; "id", `String "combined"])))
+      in
+      assert (removed.Tool.stdout = "removed combined\n");
+      assert (read (Filename.concat root "SCRATCHPAD.md") = "");
       let listed =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
@@ -1111,6 +1335,20 @@ let test_subagent_schema_allowlist_and_summary () =
          | _ -> failwith "subagent tools items schema is missing")
        | _ -> failwith "subagent tools must be an array")
      | _ -> failwith "subagent tools property is missing");
+    (match List.assoc_opt "timeout_seconds" properties with
+     | Some (`Assoc fields) -> (
+       assert (List.assoc_opt "type" fields = Some (`String "integer"));
+       assert (List.assoc_opt "minimum" fields = Some (`Int 1));
+       let description =
+         match List.assoc_opt "description" fields with
+         | Some (`String value) -> value
+         | _ -> failwith "subagent timeout description is missing"
+       in
+       assert (contains description "Optional parent-set timeout");
+       assert (contains description "[subagent] timeout_seconds");
+       assert (contains description "OCAML_AGENT_SUBAGENT_TIMEOUT");
+       assert (contains description "this call"))
+     | _ -> failwith "subagent timeout_seconds property is missing");
     assert (json_list_field "required" parameters = [`String "tasks"]);
     let capability =
       ok (Tools.subagent_capability ~tools:["shell"; "read_file"])
@@ -1127,6 +1365,21 @@ let test_subagent_schema_allowlist_and_summary () =
         capability.Agent_loop.schemas
     in
     assert (names = ["shell"; "read_file"]);
+    let web_capability =
+      ok (Tools.subagent_capability ~tools:["web_search"; "fetch_content"])
+    in
+    let web_names =
+      List.filter_map
+        (fun schema ->
+          match json_field "function" schema with
+          | Some function_json -> (
+            match json_field "name" function_json with
+            | Some (`String name) -> Some name
+            | _ -> None)
+          | None -> None)
+        web_capability.Agent_loop.schemas
+    in
+    assert (web_names = ["web_search"; "fetch_content"]);
     expect_error "unknown subagent tool: not_a_tool"
       (Tools.subagent_capability ~tools:["not_a_tool"]);
     expect_error "nested subagent delegation is not allowed"
@@ -1155,6 +1408,16 @@ let test_subagent_schema_allowlist_and_summary () =
              "tools", `List tools] }
     in
     let output = { Tool.stdout = ""; stderr = ""; exit_code = 0; truncated = false } in
+    let timeout_call =
+      { Model.id = "call"; name = "subagent";
+        arguments =
+          `Assoc
+            ["tasks", `List [`String "one"; `String "two"];
+             "timeout_seconds", `Int 5] }
+    in
+    assert
+      (Agent_loop.tool_result_summary timeout_call output
+       = Some "subagent tasks=2 timeout=5s depth=0 max_depth=1 (ok)");
     assert
       (Agent_loop.tool_result_summary
          (subagent_call [`String "read_file"; `String "edit_file"]) output
@@ -1186,6 +1449,52 @@ let test_subagent_schema_allowlist_and_summary () =
           (execute (`List [`String "subagent"]));
         expect_error "subagent tools must be an array of strings"
           (execute (`String "shell")))
+
+let test_subagent_timeout_argument_validation () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let config = Filename.concat directory "models.json" in
+          write config
+            "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"model\"}]}}}";
+          let curl = Filename.concat directory "ok-curl" in
+          write curl
+            "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}' > \"$out\"\n";
+          Unix.chmod curl 0o755;
+          Unix.putenv "CURL" curl;
+          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "1";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+          Unix.putenv "OCAML_AGENT_PROFILE" "";
+          Unix.putenv "OCAML_AGENT_PROFILES" "";
+          let execute timeout =
+            let fields = ["tasks", `List [`String "task"]] in
+            let fields =
+              match timeout with
+              | None -> fields
+              | Some value -> fields @ ["timeout_seconds", value]
+            in
+            Tools.execute_with_models_detailed ~provider_model:"local/model"
+              ~models_path:config ~session_dir:directory ~id:"parent"
+              ~call:(call "subagent" (`Assoc fields))
+          in
+          let assert_timeout expected result =
+            let _, details = ok result in
+            let details =
+              match details with
+              | Some details -> details
+              | None -> failwith "subagent result details are missing"
+            in
+            assert (json_field "timeout_seconds" details = Some (`Int expected))
+          in
+          assert_timeout 10 (execute None);
+          assert_timeout 5 (execute (Some (`Int 5)));
+          List.iter
+            (fun value ->
+              expect_error_exact "timeout_seconds must be a positive integer"
+                (execute (Some value)))
+            [`Int 0; `Int (-1); `Float 5.0; `String "5"; `Bool true; `Null];
+          assert (Sys.getenv_opt "OCAML_AGENT_SUBAGENT_TIMEOUT" = Some "10")))
 
 let test_subagent_profile_validation () =
   Test_support.run_isolated (fun () ->
@@ -1250,10 +1559,10 @@ let test_skill_schemas () =
   assert
     (names =
        ["shell"; "read_file"; "write_file"; "edit_file"; "search_files";
-        "web_search"; "fetch_content"; "get_search_results";
-        "get_search_content"; "subagent"; "skill_list"; "skill_read";
-        "memory_read"; "memory_write"; "scratchpad"; "memory_search";
-        "session_list"; "session_search"; "session_read"]);
+        "web_search"; "fetch_content"; "subagent"; "skill_list"; "skill_read";
+        "memory_read"; "memory_write"; "memory_edit"; "memory_forget";
+        "memory_delete"; "scratchpad"; "memory_search";
+        "session_list"; "session_search"; "session_read"; "compact_context"]);
   let parameters schema =
     match json_field "function" schema with
     | Some function_json -> (
@@ -1315,9 +1624,37 @@ let test_skill_tools () =
                         (`Assoc ["name", `String "demo";
                                  "path", `String "../secret"])))))
 
+let test_skill_resource_warnings () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "skills" in
+      Unix.mkdir root 0o755;
+      let demo = Filename.concat root "demo" in
+      Unix.mkdir demo 0o755;
+      write (Filename.concat demo "SKILL.md")
+        "---\nname: demo\ndescription: Demo skill\n---\nThe companion WRITING.md and SHARED.md are missing. See [missing-link](missing-link.md#section) and `missing-code.txt`.\n";
+      with_env "OCAML_AGENT_SKILLS" (Some root) (fun () ->
+          let read_skill () =
+            ok
+              (Tools.execute ~session_dir:directory ~id:"skills"
+                 ~call:(call "skill_read" (`Assoc ["name", `String "demo"])))
+          in
+          let output = (read_skill ()).Tool.stdout in
+          assert (contains output "Incomplete skill resources:");
+          assert (contains output "WRITING.md");
+          assert (contains output "SHARED.md");
+          assert (contains output "missing-link.md");
+          assert (contains output "missing-code.txt");
+          List.iter
+            (fun name -> write (Filename.concat demo name) "restored")
+            ["WRITING.md"; "SHARED.md"; "missing-link.md"; "missing-code.txt"];
+          let restored = (read_skill ()).Tool.stdout in
+          assert (not (contains restored "Incomplete skill resources:"))))
+
 let () =
   test_skill_schemas ();
   test_skill_tools ();
+  test_skill_resource_warnings ();
+  test_subagent_timeout_argument_validation ();
   test_subagent_profile_validation ();
   test_output_text ();
   test_path_and_array_validation ();
@@ -1344,6 +1681,10 @@ let () =
   test_edit_file_lint_failure_keeps_edit ();
   test_edit_file_lint_execution_error_keeps_edit ();
   test_web_search_schema ();
+  Test_support.run_isolated test_web_search_provider_validation;
+  test_web_search_input_conflicts ();
+  test_fetch_retained_content ();
+  test_fetch_retained_content_errors ();
   test_subagent_schema_allowlist_and_summary ();
   test_memory_recall_schemas ();
   test_memory_recall_dispatch ();

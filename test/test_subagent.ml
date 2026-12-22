@@ -677,7 +677,8 @@ let test_subagent_allowlist_profile_prompt_and_skills () =
                "tools",
                `List [`String "skill_list"; `String "memory_read";
                       `String "session_list"];
-               "profile", `String "routine"; "thinking", `String "medium"] }
+               "profile", `String "routine"; "thinking", `String "medium";
+               "timeout_seconds", `Int 5] }
       in
       let output, details =
         ok
@@ -698,6 +699,8 @@ let test_subagent_allowlist_profile_prompt_and_skills () =
       let child = List.hd children in
       assert (json_field "profile" child = Some (`String "routine"));
       assert (json_field "thinking" child = Some (`String "medium"));
+      assert (json_field "timeout_seconds" details = Some (`Int 5));
+      assert (json_field "timeout_seconds" child = Some (`Int 5));
       let capabilities =
         match json_field "capabilities" child with
         | Some (`List capabilities) -> capabilities
@@ -1092,6 +1095,112 @@ let cleanup_pid_file path =
       (try Unix.kill (-pid) Sys.sigkill with Unix.Unix_error _ -> ());
       (try Unix.kill pid Sys.sigkill with Unix.Unix_error _ -> ())))
 
+let test_subagent_per_call_timeout_metadata_and_environment () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let config = write_config directory in
+          let log = Filename.concat directory "timeout-environment.log" in
+          let response = model_response "override child" [] |> Yojson.Basic.to_string in
+          let _ =
+            write_curl directory "metadata-curl"
+              ("#!/bin/sh\nprintf '%s\\n' \"${OCAML_AGENT_SUBAGENT_TIMEOUT:-}\" >> \"$TIMEOUT_ENV_LOG\"\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '" ^ response ^ "' > \"$out\"\n")
+          in
+          Unix.putenv "TIMEOUT_ENV_LOG" log;
+          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "1";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+          Unix.putenv "OCAML_AGENT_PROFILE" "";
+          Unix.putenv "OCAML_AGENT_PROFILES" "";
+          let run ?timeout_seconds () =
+            Subagent.execute_detailed_with_options ?timeout_seconds ~profile:None
+              ~thinking:None ~session_dir:directory ~parent_id:"parent"
+              ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+              ["work"]
+          in
+          let assert_details expected result =
+            let _, details = ok result in
+            assert (json_field "timeout_seconds" details = Some (`Int expected));
+            let child =
+              match json_field "children" details with
+              | Some (`List [child]) -> child
+              | _ -> failwith "expected one subagent child"
+            in
+            assert (json_field "timeout_seconds" child = Some (`Int expected))
+          in
+          assert_details 5 (run ~timeout_seconds:5 ());
+          assert (Sys.getenv_opt "OCAML_AGENT_SUBAGENT_TIMEOUT" = Some "10");
+          assert_details 10 (run ());
+          assert (read log = "10\n10\n");
+          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "0";
+          assert_details 3 (run ~timeout_seconds:3 ());
+          expect_error "OCAML_AGENT_SUBAGENT_TIMEOUT must be a positive integer"
+            (run ());
+          expect_error "timeout_seconds must be a positive integer"
+            (Subagent.execute ~timeout_seconds:0 ~session_dir:directory
+               ~parent_id:"parent"
+               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ["invalid"]);
+          expect_error "timeout_seconds must be a positive integer"
+            (Subagent.execute ~timeout_seconds:(-1) ~session_dir:directory
+               ~parent_id:"parent"
+               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ["invalid"])))
+
+let test_subagent_per_call_timeout_kills_before_global () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          assert (Sys.file_exists "/proc/self/stat");
+          let config = write_config directory in
+          let pid_path = Filename.concat directory "slow-curl.pid" in
+          let survived_path = Filename.concat directory "slow-curl.survived" in
+          let _ =
+            write_curl directory "override-slow-curl"
+              "#!/bin/sh\nprintf '%s' \"$$\" > \"$SUBAGENT_TEST_PID\"\nsleep 5\nprintf survived > \"$SUBAGENT_TEST_SURVIVED\"\n"
+          in
+          Unix.putenv "SUBAGENT_TEST_PID" pid_path;
+          Unix.putenv "SUBAGENT_TEST_SURVIVED" survived_path;
+          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "1";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+          Fun.protect
+            ~finally:(fun () -> cleanup_pid_file pid_path)
+            (fun () ->
+              expect_error "subagent timed out"
+                (Subagent.execute ~timeout_seconds:1 ~session_dir:directory
+                   ~parent_id:"parent"
+                   ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                   ["slow"]);
+              assert (Sys.file_exists pid_path);
+              let pid = read_pid pid_path in
+              assert (not (process_is_live pid));
+              assert (not (Sys.file_exists survived_path));
+              assert (Sys.getenv_opt "OCAML_AGENT_SUBAGENT_TIMEOUT" = Some "10"))))
+
+let test_subagent_per_call_timeout_allows_longer_than_global () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let config = write_config directory in
+          let response = model_response "long enough" [] |> Yojson.Basic.to_string in
+          let _ =
+            write_curl directory "override-long-curl"
+              ("#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nsleep 2\nprintf '%s' '" ^ response ^ "' > \"$out\"\n")
+          in
+          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "1";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "1";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+          let output =
+            ok
+              (Subagent.execute ~timeout_seconds:5 ~session_dir:directory
+                 ~parent_id:"parent"
+                 ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                 ["slow but allowed"])
+          in
+          assert (contains output.Tool.stdout "long enough");
+          assert (Sys.getenv_opt "OCAML_AGENT_SUBAGENT_TIMEOUT" = Some "1")))
+
 let test_subagent_nested_timeout_kills_grandchild () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
@@ -1217,6 +1326,9 @@ let () =
       test_subagent_grandchild_depth_exhaustion_through_tools;
       test_subagent_child_summary_depth;
       test_subagent_custom_capability_preserves_nested_guard;
+      test_subagent_per_call_timeout_metadata_and_environment;
+      test_subagent_per_call_timeout_kills_before_global;
+      test_subagent_per_call_timeout_allows_longer_than_global;
       test_subagent_nested_timeout_kills_grandchild;
       test_subagent_inherits_project_attachment ];
   print_endline "test_subagent: ok"

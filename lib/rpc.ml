@@ -40,9 +40,24 @@ let tool_result_event ?summary call_id tool_name details =
   | Some summary -> `Assoc (fields @ ["summary", `String summary])
   | None -> `Assoc fields
 
+let thinking_update_event text =
+  `Assoc ["type", `String "thinking_update"; "text", `String text]
+
+let context_compacted_event ~entry_id ~keep_user_turns ~before_messages ~after_messages =
+  `Assoc
+    ["type", `String "context_compacted"; "entryId", `String entry_id;
+     "keepUserTurns", `Int keep_user_turns;
+     "beforeMessages", `Int before_messages; "afterMessages", `Int after_messages]
+
 let message_json (message : Context.message) =
   let fields =
     ["role", `String message.Context.role; "content", message.Context.content]
+  in
+  let fields =
+    match message.Context.thinking with
+    | Some thinking when message.Context.role = "assistant" && thinking <> "" ->
+      fields @ ["reasoning_content", `String thinking]
+    | _ -> fields
   in
   match message.Context.details with
   | Some details -> `Assoc (fields @ ["details", details])
@@ -135,8 +150,18 @@ let last_usage_metadata entries =
         | None -> last)
     None entries
 
+let source_details_json sources =
+  `List
+    (List.map
+       (fun source ->
+         let fields = ["kind", `String source.Prompt_runtime.kind] in
+         match source.Prompt_runtime.path with
+         | Some path -> `Assoc (fields @ ["path", `String path])
+         | None -> `Assoc fields)
+       sources)
+
 let handle_get_state ~session_dir ~id ~provider_model ~profile ~thinking ~current_metadata
-    ~prompt_active command =
+    ~system_prompt_sources ~prompt_active command =
   let* session = Store.read ~session_dir ~id in
   let session_file = Store.session_path session_dir id in
   let current_metadata =
@@ -163,14 +188,14 @@ let handle_get_state ~session_dir ~id ~provider_model ~profile ~thinking ~curren
     usage_metrics session.Session.entries
   in
   let last_model = last_usage_metadata session.Session.entries in
-  let context_messages =
-    match Context.messages session with
-    | Ok messages -> List.length messages
-    | Error _ -> 0
-  in
+  let* messages = Context.messages session in
+  let context_messages = List.length messages in
   let data =
     `Assoc
       ["sessionId", `String id; "sessionFile", `String session_file;
+       "systemPromptSource",
+       `String (Prompt_runtime.source_summary system_prompt_sources);
+       "systemPromptDetails", source_details_json system_prompt_sources;
        "model",
        `Assoc
          ["provider", `String provider; "modelId", `String model_id;
@@ -219,18 +244,8 @@ let handle_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path ~
     | Some message -> Ok message
     | None -> Error "prompt command requires a message string"
   in
-  let* () =
-    response (Util.string_field "id" command) "prompt" true
-      (`Data (`Assoc ["disposition", `String "started"]))
-  in
-  let* () =
-    event
-      (`Assoc
-        ["type", `String "message_start";
-         "message", `Assoc ["role", `String "user"; "content", `String message]])
-  in
-  prompt_active := true;
   let settled = ref false in
+  let started = ref false in
   let settle aborted error =
     if not !settled then (
       settled := true;
@@ -246,11 +261,41 @@ let handle_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path ~
   Fun.protect
     ~finally:(fun () ->
       prompt_active := false;
-      ignore (settle true (Some "prompt ended without settlement")))
+      if !started then (
+        if Cancel.cancel_requested () then
+          ignore (settle true (Some Cancel.cancellation_message))
+        else ignore (settle true (Some "prompt ended without settlement")));
+      Cancel.reset_cancel ())
     (fun () ->
+      Cancel.reset_cancel ();
+      prompt_active := true;
+      (* Activation owns one settlement attempt even if a start write fails. *)
+      started := true;
+      let* () =
+        response (Util.string_field "id" command) "prompt" true
+          (`Data (`Assoc ["disposition", `String "started"]))
+      in
+      let* () =
+        event
+          (`Assoc
+            ["type", `String "message_start";
+             "message", `Assoc ["role", `String "user"; "content", `String message]])
+      in
       try
         let result =
-          Runner.run_tools_with_options_and_system_prompt ~system_prompt ~profile ~thinking
+          Runner.run_tools_with_thinking_and_compaction_callbacks_and_system_prompt
+            ~system_prompt
+            ~profile ~thinking
+            ~on_context_compacted:(fun compaction ->
+              ignore
+                (event
+                   (context_compacted_event
+                      ~entry_id:compaction.Agent_loop.entry_id
+                      ~keep_user_turns:compaction.Agent_loop.keep_user_turns
+                      ~before_messages:compaction.Agent_loop.before_messages
+                      ~after_messages:compaction.Agent_loop.after_messages)))
+            ~on_thinking_delta:(fun delta ->
+              if delta <> "" then ignore (event (thinking_update_event delta)))
             ~on_text_delta:(fun delta ->
               ignore
                 (event
@@ -265,26 +310,34 @@ let handle_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path ~
               ignore (event (tool_result_event ?summary call_id tool_name details)))
             ~session_dir ~id ~provider_model ~models_path ~prompt:message
         in
-        match result with
-        | Ok run -> (
-          match run.error with
-          | Some error -> settle true (Some error)
-          | None ->
-            let reply =
-              match run.reply with
-              | Some reply -> reply
-              | None -> ""
-            in
-            let* () =
-              event
-                (`Assoc
-                  ["type", `String "message_end";
-                   "message", `Assoc ["role", `String "assistant";
-                                      "content", `List [`Assoc ["type", `String "text"; "text", `String reply]]]])
-            in
-            settle false None)
-        | Error error -> settle true (Some error)
-      with exn -> settle true (Some (Printexc.to_string exn)))
+        if Cancel.cancel_requested () then
+          settle true (Some Cancel.cancellation_message)
+        else
+          match result with
+          | Ok run -> (
+            match run.error with
+            | Some error -> settle true (Some error)
+            | None ->
+              let reply =
+                match run.reply with
+                | Some reply -> reply
+                | None -> ""
+              in
+              let* () =
+                event
+                  (`Assoc
+                    ["type", `String "message_end";
+                     "message", `Assoc ["role", `String "assistant";
+                                        "content", `List [`Assoc ["type", `String "text"; "text", `String reply]]]])
+              in
+              if Cancel.cancel_requested () then
+                settle true (Some Cancel.cancellation_message)
+              else settle false None)
+          | Error error -> settle true (Some error)
+      with exn ->
+        if Cancel.cancel_requested () then
+          settle true (Some Cancel.cancellation_message)
+        else settle true (Some (Printexc.to_string exn)))
 
 let handle_rollback ~session_dir ~id command =
   let* session = Store.read ~session_dir ~id in
@@ -321,25 +374,40 @@ let handle_context_edit ~session_dir ~id command =
   response (Util.string_field "id" command) "context_edit" true
     (`Data (`Assoc ["entryId", `String entry_id]))
 
-let handle_command ~system_prompt ~session_dir ~id ~provider_model ~models_path ~profile
-    ~thinking ~current_metadata ~prompt_active command =
+let handle_compact ~session_dir ~id command =
+  let* session = Store.read ~session_dir ~id in
+  let* () = ensure_mutable session in
+  let* keep_user_turns =
+    match Util.field "keepUserTurns" command with
+    | None -> Ok 1
+    | Some (`Int value) when value >= 0 -> Ok value
+    | Some _ -> Error "compact command requires a non-negative integer keepUserTurns"
+  in
+  let* entry_id = Store.compact_auto ~session_dir ~id ~keep_user_turns in
+  response (Util.string_field "id" command) "compact" true
+    (`Data (`Assoc ["entryId", `String entry_id]))
+
+let handle_command ~system_prompt ~system_prompt_sources ~session_dir ~id ~provider_model
+    ~models_path ~profile ~thinking ~current_metadata ~prompt_active command =
   match Util.string_field "type" command with
   | Some "get_state" ->
     handle_get_state ~session_dir ~id ~provider_model ~profile ~thinking ~current_metadata
-      ~prompt_active command
+      ~system_prompt_sources ~prompt_active command
   | Some "get_messages" -> handle_get_messages ~session_dir ~id command
   | Some "prompt" ->
     handle_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path ~profile
       ~thinking ~prompt_active command
   | Some "rollback" -> handle_rollback ~session_dir ~id command
   | Some "context_edit" -> handle_context_edit ~session_dir ~id command
+  | Some "compact" -> handle_compact ~session_dir ~id command
   | _ -> response (Util.string_field "id" command) "unknown" false (`Error "unknown command")
 
-let handle_command_safely ~system_prompt ~session_dir ~id ~provider_model ~models_path
-    ~profile ~thinking ~current_metadata ~prompt_active command =
+let handle_command_safely ~system_prompt ~system_prompt_sources ~session_dir ~id
+    ~provider_model ~models_path ~profile ~thinking ~current_metadata ~prompt_active command =
   try
-    match handle_command ~system_prompt ~session_dir ~id ~provider_model ~models_path
-            ~profile ~thinking ~current_metadata ~prompt_active command with
+    match handle_command ~system_prompt ~system_prompt_sources ~session_dir ~id
+            ~provider_model ~models_path ~profile ~thinking ~current_metadata
+            ~prompt_active command with
     | Ok () -> Ok ()
     | Error error ->
       let command_name =
@@ -474,12 +542,13 @@ let send_request connection request =
       Ok ()
     with exn -> Error (Printexc.to_string exn)
 
-let read_line connection =
+let rec read_line connection =
   if connection.closed then Error "RPC connection is closed"
   else
     try Ok (Some (input_line connection.server_out))
     with
     | End_of_file -> Ok None
+    | Unix.Unix_error (Unix.EINTR, _, _) -> read_line connection
     | exn -> Error (Printexc.to_string exn)
 
 let close_input connection =
@@ -582,8 +651,9 @@ let client ~session_dir ~id ~provider_model ~models_path ~prompt =
   client_with_callback ~on_line:(fun _ -> ()) ~session_dir ~id ~provider_model
     ~models_path ~prompt
 
-let serve_with_options_and_system_prompt ~system_prompt ~session_dir ~id ~provider_model
-    ~models_path ~profile ~thinking =
+let serve_with_options_and_system_prompt_and_sources ~system_prompt
+    ~system_prompt_sources ~session_dir ~id ~provider_model ~models_path ~profile
+    ~thinking =
   let configured_default =
     match Sys.getenv_opt "OCAML_AGENT_PROFILE" with
     | Some name when name <> "" -> true
@@ -608,27 +678,48 @@ let serve_with_options_and_system_prompt ~system_prompt ~session_dir ~id ~provid
       Ok ()
   in
   let prompt_active = ref false in
+  let previous_sigint =
+    Sys.signal Sys.sigint
+      (Sys.Signal_handle (fun _ ->
+         if !prompt_active then Cancel.request_cancel ()))
+  in
+  let rec read_input () =
+    try input_line stdin
+    with Unix.Unix_error (Unix.EINTR, _, _) -> read_input ()
+  in
   let rec loop () =
     try
-      let line = input_line stdin in
+      let line = read_input () in
       match Yojson.Basic.from_string line with
       | exception Yojson.Json_error message ->
         ignore (response None "parse" false (`Error message));
         loop ()
       | command ->
         ignore
-          (handle_command_safely ~system_prompt ~session_dir ~id ~provider_model ~models_path
-             ~profile ~thinking ~current_metadata ~prompt_active command);
+          (handle_command_safely ~system_prompt ~system_prompt_sources ~session_dir ~id
+             ~provider_model ~models_path ~profile ~thinking ~current_metadata
+             ~prompt_active command);
         loop ()
     with
     | End_of_file -> Ok ()
     | exn -> Error (Printexc.to_string exn)
   in
-  loop ()
+  Fun.protect
+    ~finally:(fun () ->
+      Cancel.reset_cancel ();
+      Sys.set_signal Sys.sigint previous_sigint)
+    (fun () -> loop ())
+
+let serve_with_options_and_system_prompt ~system_prompt ~session_dir ~id ~provider_model
+    ~models_path ~profile ~thinking =
+  serve_with_options_and_system_prompt_and_sources ~system_prompt
+    ~system_prompt_sources:[Prompt_runtime.source "injected" None]
+    ~session_dir ~id ~provider_model ~models_path ~profile ~thinking
 
 let serve_with_options ~session_dir ~id ~provider_model ~models_path ~profile ~thinking =
-  let* system_prompt = Prompt_runtime.load () in
-  serve_with_options_and_system_prompt ~system_prompt ~session_dir ~id ~provider_model
+  let* loaded = Prompt_runtime.load_detailed () in
+  serve_with_options_and_system_prompt_and_sources ~system_prompt:loaded.prompt
+    ~system_prompt_sources:loaded.sources ~session_dir ~id ~provider_model
     ~models_path ~profile ~thinking
 
 let serve_with_system_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path =

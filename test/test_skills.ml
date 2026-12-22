@@ -128,9 +128,15 @@ let test_invalid_skills_are_diagnostics () =
         "---\nname: malformed\ndescription: \"unterminated\n---\nBody\n" "";
       make_skill root "no-frontmatter" "plain text without frontmatter" "";
       Unix.mkdir (Filename.concat root "no-skill") 0o755;
+      Unix.mkdir (Filename.concat root ".git") 0o755;
+      Unix.mkdir (Filename.concat root "bugs") 0o755;
+      write (Filename.concat root "ordinary.txt") "not a skill";
       let not_regular = Filename.concat root "not-regular" in
       Unix.mkdir not_regular 0o755;
       Unix.mkdir (Filename.concat not_regular "SKILL.md") 0o755;
+      let fifo = Filename.concat root "fifo" in
+      Unix.mkdir fifo 0o755;
+      Unix.mkfifo (Filename.concat fifo "SKILL.md") 0o644;
       let linked_file = Filename.concat root "linked-file" in
       Unix.mkdir linked_file 0o755;
       Unix.symlink (Filename.concat directory "outside-secret")
@@ -145,7 +151,7 @@ let test_invalid_skills_are_diagnostics () =
                 List.sort String.compare
                   ["Upper"; "bad--name"; "-leading"; "trailing-"; "mismatch";
                    "missing-description"; "long-description"; "unterminated";
-                   "malformed"; "no-frontmatter"; "no-skill"; "not-regular";
+                   "malformed"; "no-frontmatter"; "not-regular"; "fifo";
                    "linked-file"]);
       assert (List.exists
                 (fun diagnostic -> contains diagnostic.Skills.message "description")
@@ -162,7 +168,12 @@ let test_invalid_skills_are_diagnostics () =
         ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.catalogue_section)
       in
       assert (section = "## Skills\n");
-      assert (not (contains section "Diagnostics:")))
+      assert (not (contains section "Diagnostics:"));
+      assert (not (List.exists
+                     (fun diagnostic ->
+                       List.mem diagnostic.Skills.skill
+                         [".git"; "bugs"; "no-skill"; "ordinary.txt"])
+                     catalogue.Skills.diagnostics)))
 
 let test_quoted_blocks_metadata_and_allowed_tools () =
   with_temp_dir (fun directory ->
@@ -328,7 +339,7 @@ let test_optional_corpus () =
   | Some root ->
     let catalogue = ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.list) in
     assert (catalogue.Skills.entries <> []);
-    if catalogue.Skills.diagnostics <> [] then
+    if catalogue.Skills.diagnostics <> [] then (
       let messages =
         List.map
           (fun diagnostic ->
@@ -336,7 +347,21 @@ let test_optional_corpus () =
           catalogue.Skills.diagnostics
         |> String.concat "; "
       in
-      failwith ("corpus diagnostics: " ^ messages)
+      failwith ("corpus diagnostics: " ^ messages));
+    if Sys.getenv_opt "OCAML_AGENT_SKILLS_CORPUS_VERBOSE" = Some "1" then
+      List.iter
+        (fun entry ->
+          match
+            with_env "OCAML_AGENT_SKILLS" (Some root)
+              (fun () -> Skills.read_detailed ~name:entry.Skills.name ())
+          with
+          | Ok result ->
+            List.iter
+              (fun warning ->
+                Printf.printf "resource warning %s: %s\n" entry.Skills.name warning)
+              result.Skills.warnings
+          | Error error -> failwith error)
+        catalogue.Skills.entries
 
 let test_name_boundary () =
   with_temp_dir (fun directory ->

@@ -600,6 +600,24 @@ let resolve_configured_root () =
   | Ok root -> Ok root
   | Error error -> Error ("cannot read skills root " ^ configured ^ ": " ^ error)
 
+type skill_candidate =
+  | No_skill
+  | Skill_candidate
+  | Candidate_error of string
+
+let skill_candidate path =
+  let skill_path = Filename.concat path "SKILL.md" in
+  try
+    ignore (Unix.lstat skill_path);
+    Skill_candidate
+  with
+  | Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) -> No_skill
+  | Unix.Unix_error (error, operation, argument) ->
+    Candidate_error
+      (Printf.sprintf "%s: %s %s: %s" skill_path operation argument
+         (Unix.error_message error))
+  | Sys_error message -> Candidate_error (skill_path ^ ": " ^ message)
+
 let discover () =
   let configured = configured_root () in
   let* root = resolve_configured_root () in
@@ -624,15 +642,21 @@ let discover () =
            load_all entries ({ skill = name; message = error } :: diagnostics) rest
          | Ok None -> load_all entries diagnostics rest
          | Ok (Some path) -> (
-           match resolve_directory path with
-           | Error error ->
-             load_all entries
-               ({ skill = name; message = error } :: diagnostics) rest
-           | Ok directory -> (
-             match load_skill ~parent_name:name ~directory with
-             | Ok { entry; _ } -> load_all (entry :: entries) diagnostics rest
+           match skill_candidate path with
+           | No_skill -> load_all entries diagnostics rest
+           | Candidate_error error ->
+             load_all entries ({ skill = name; message = error } :: diagnostics) rest
+           | Skill_candidate -> (
+             match resolve_directory path with
              | Error error ->
-               load_all entries ({ skill = name; message = error } :: diagnostics) rest)))
+               load_all entries
+                 ({ skill = name; message = error } :: diagnostics) rest
+             | Ok directory -> (
+               match load_skill ~parent_name:name ~directory with
+               | Ok { entry; _ } -> load_all (entry :: entries) diagnostics rest
+               | Error error ->
+                 load_all entries
+                   ({ skill = name; message = error } :: diagnostics) rest))))
     in
     load_all [] [] names
   with
@@ -656,7 +680,285 @@ let valid_relative_path path =
     in
     check (String.split_on_char '/' path)
 
-let read ~name ?path () =
+type read_result = {
+  content : string;
+  warnings : string list;
+}
+
+let max_resource_references = 128
+
+let text_contains text fragment =
+  let length = String.length fragment in
+  let rec loop index =
+    index + length <= String.length text
+    && (String.sub text index length = fragment || loop (index + 1))
+  in
+  loop 0
+
+let starts_with text prefix =
+  let length = String.length prefix in
+  length <= String.length text && String.sub text 0 length = prefix
+
+let find_character text character start =
+  let rec loop index =
+    if index >= String.length text then None
+    else if text.[index] = character then Some index
+    else loop (index + 1)
+  in
+  loop start
+
+let known_extension path =
+  let basename = Filename.basename path in
+  match String.rindex_opt basename '.' with
+  | None -> false
+  | Some index ->
+    let extension =
+      String.lowercase_ascii
+        (String.sub basename index (String.length basename - index))
+    in
+    List.mem extension
+      [".md"; ".txt"; ".json"; ".toml"; ".yaml"; ".yml"; ".py";
+       ".sh"; ".ml"; ".mli"; ".hy"; ".html"; ".csv"; ".sql"]
+
+let normalize_reference ~require_extension raw =
+  let without_anchor =
+    match String.index_opt raw '#' with
+    | Some index -> String.sub raw 0 index
+    | None -> raw
+  in
+  let length = String.length without_anchor in
+  let valid_character character =
+    match character with
+    | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' | '-' | '.' | '/' | '+' ->
+      true
+    | _ -> false
+  in
+  let rec valid_characters index =
+    index = length
+    || (valid_character without_anchor.[index] && valid_characters (index + 1))
+  in
+  let rec strip_current directory =
+    if starts_with directory "./" then
+      strip_current
+        (String.sub directory 2 (String.length directory - 2))
+    else directory
+  in
+  let path = strip_current without_anchor in
+  let components = String.split_on_char '/' path in
+  let basename = Filename.basename path in
+  if path = ""
+     || basename = ""
+     || basename.[0] = '.'
+     || not (Filename.is_relative path)
+     || not (valid_characters 0)
+     || List.exists (fun component -> component = "" || component = "..") components
+     || (require_extension && not (known_extension path))
+  then None
+  else Some path
+
+let companion_context line start finish =
+  let before_length = min start 80 in
+  let before =
+    String.lowercase_ascii
+      (String.sub line (start - before_length) before_length)
+  in
+  let after_length = min (String.length line - finish) 50 in
+  let after =
+    String.lowercase_ascii (String.sub line finish after_length)
+  in
+  let cues =
+    [ "companion"; "sibling"; "loaded alongside"; "referenced" ]
+  in
+  List.exists
+    (fun cue -> text_contains before cue || text_contains after cue)
+    cues
+
+let prose_context line start finish =
+  let before_length = min start 80 in
+  let before =
+    String.lowercase_ascii
+      (String.sub line (start - before_length) before_length)
+  in
+  let after_length = min (String.length line - finish) 50 in
+  let after =
+    String.lowercase_ascii (String.sub line finish after_length)
+  in
+  companion_context line start finish
+  || List.exists
+       (fun cue -> text_contains before cue || text_contains after cue)
+       ["canonical list"; "house list"]
+
+let code_reference_allowed ~root ~base ~line ~start ~finish raw =
+  let explicit_current_directory = starts_with raw "./" in
+  let local_directory =
+    match String.index_opt raw '/' with
+    | None -> false
+    | Some slash ->
+      let first = String.sub raw 0 slash in
+      List.mem first ["references"; "scripts"]
+      && (try
+            Sys.is_directory
+              (Filename.concat (Filename.concat root base) first)
+          with Sys_error _ -> false)
+  in
+  explicit_current_directory || local_directory
+  || companion_context line start finish
+
+let collect_references ~root ~base content =
+  let references = ref [] in
+  let count = ref 0 in
+  let add ~require_extension ~allow raw =
+    if allow && !count < max_resource_references then
+      match normalize_reference ~require_extension raw with
+      | None -> ()
+      | Some path ->
+        if not (List.mem path !references) then (
+          references := path :: !references;
+          incr count)
+  in
+  let token_character character =
+    match character with
+    | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' | '-' | '.' | '/' -> true
+    | _ -> false
+  in
+  let scan_prose masked line =
+    let length = Bytes.length masked in
+    let rec loop index =
+      if index >= length then ()
+      else if Bytes.get masked index |> token_character
+              && (index = 0 || not (Bytes.get masked (index - 1) |> token_character))
+      then (
+        let rec finish cursor =
+          if cursor < length && Bytes.get masked cursor |> token_character then
+            finish (cursor + 1)
+          else cursor
+        in
+        let ending = finish index in
+        let token = Bytes.sub_string masked index (ending - index) in
+        let rec strip_sentence_period value =
+          let length = String.length value in
+          if length > 0 && value.[length - 1] = '.' then
+            strip_sentence_period
+              (String.sub value 0 (length - 1))
+          else value
+        in
+        let token = strip_sentence_period token in
+        let explicit_current_directory = starts_with token "./" in
+        let has_directory = String.contains token '/' in
+        if prose_context line index ending
+           && (not has_directory || explicit_current_directory)
+        then add ~require_extension:true ~allow:true token;
+        loop ending)
+      else loop (index + 1)
+    in
+    loop 0
+  in
+  let scan_line line =
+    let masked = Bytes.of_string line in
+    let length = String.length line in
+    let rec loop index =
+      if index >= length then ()
+      else if line.[index] = '`' then (
+        match find_character line '`' (index + 1) with
+        | None -> loop (index + 1)
+        | Some closing ->
+          let code = String.sub line (index + 1) (closing - index - 1) in
+          add ~require_extension:true
+            ~allow:(code_reference_allowed ~root ~base ~line ~start:index
+                      ~finish:(closing + 1) code)
+            code;
+          Bytes.fill masked index (closing - index + 1) ' ';
+          loop (closing + 1))
+      else if line.[index] = '[' then (
+        match find_character line ']' (index + 1) with
+        | None -> loop (index + 1)
+        | Some label_end ->
+          let rec opening cursor =
+            if cursor < length && (line.[cursor] = ' ' || line.[cursor] = '\t') then
+              opening (cursor + 1)
+            else cursor
+          in
+          let opening = opening (label_end + 1) in
+          if opening >= length || line.[opening] <> '(' then loop (index + 1)
+          else
+            (match find_character line ')' (opening + 1) with
+             | None -> loop (index + 1)
+             | Some target_end ->
+               let target = String.sub line (opening + 1) (target_end - opening - 1) in
+               let target = String.trim target in
+               let target =
+                 if String.length target >= 2
+                    && target.[0] = '<'
+                    && target.[String.length target - 1] = '>'
+                 then
+                   String.sub target 1 (String.length target - 2)
+                 else
+                   match String.index_opt target ' ' with
+                   | Some space -> String.sub target 0 space
+                   | None -> target
+               in
+               add ~require_extension:false
+                 ~allow:(code_reference_allowed ~root ~base ~line ~start:index
+                           ~finish:(target_end + 1) target)
+                 target;
+               Bytes.fill masked index (target_end - index + 1) ' ';
+               loop (target_end + 1)))
+      else loop (index + 1)
+    in
+    loop 0;
+    scan_prose masked line
+  in
+  let rec scan_lines fence = function
+    | [] -> ()
+    | line :: rest ->
+      let trimmed = String.trim line in
+      let marker =
+        if starts_with trimmed "```" then Some '`'
+        else if starts_with trimmed "~~~" then Some '~'
+        else None
+      in
+      (match fence, marker with
+       | Some expected, Some actual when expected = actual -> scan_lines None rest
+       | Some _, _ -> scan_lines fence rest
+       | None, Some marker -> scan_lines (Some marker) rest
+       | None, None ->
+         scan_line line;
+         scan_lines None rest)
+  in
+  scan_lines None (String.split_on_char '\n' content);
+  List.rev !references
+
+let missing_resources ~root ~base content =
+  collect_references ~root ~base content
+  |> List.filter_map (fun reference ->
+         let relative =
+           if base = "." then reference else Filename.concat base reference
+         in
+         let path = Filename.concat root relative in
+         match resolve_regular ~boundary:root path with
+         | Ok _ -> None
+         | Error _ -> Some relative)
+  |> List.sort_uniq String.compare
+
+let is_markdown_path path =
+  let length = String.length path in
+  length >= 3
+  && String.sub path (length - 3) 3 = ".md"
+
+let render_read_result result =
+  match result.warnings with
+  | [] -> result.content
+  | warnings ->
+    let separator =
+      if result.content = ""
+         || result.content.[String.length result.content - 1] = '\n'
+      then ""
+      else "\n"
+    in
+    result.content ^ separator ^ "Incomplete skill resources: "
+    ^ String.concat ", " warnings ^ "\n"
+
+let read_detailed ~name ?path () =
   let* () =
     if valid_name name then Ok ()
     else Error "invalid skill name"
@@ -667,8 +969,20 @@ let read ~name ?path () =
   let candidate = Filename.concat root name in
   let* directory = resolve_directory candidate in
   let* loaded = load_skill ~parent_name:name ~directory in
-  if relative = "SKILL.md" then Ok loaded.content
-  else read_regular ~boundary:directory (Filename.concat directory relative)
+  let* content =
+    if relative = "SKILL.md" then Ok loaded.content
+    else read_regular ~boundary:directory (Filename.concat directory relative)
+  in
+  let warnings =
+    if is_markdown_path relative then
+      missing_resources ~root:directory ~base:(Filename.dirname relative) content
+    else []
+  in
+  Ok { content; warnings }
+
+let read ~name ?path () =
+  let* result = read_detailed ~name ?path () in
+  Ok result.content
 
 let one_line text =
   let buffer = Buffer.create (String.length text) in
@@ -699,6 +1013,11 @@ let format_catalogue catalogue =
     in
     section ^ "\nDiagnostics:\n" ^ String.concat "\n" lines ^ "\n"
 
-let catalogue_section () =
+let catalogue_section_with_root () =
   let* catalogue = list () in
-  Ok (render_entries catalogue.entries)
+  let* root = resolve_configured_root () in
+  Ok (render_entries catalogue.entries, root)
+
+let catalogue_section () =
+  let* section, _root = catalogue_section_with_root () in
+  Ok section

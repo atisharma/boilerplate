@@ -6,6 +6,7 @@
       "models": [
         {
           "id": "model-name",
+          "contextWindow": 32768,
           "reasoning": true,
           "thinkingLevelMap": {
             "off": "low",
@@ -17,7 +18,8 @@
             "max": "max"
           },
           "compat": {
-            "supportsReasoningEffort": true
+            "supportsReasoningEffort": true,
+            "requiresReasoningContentOnAssistantMessages": false
           }
         }
       ]

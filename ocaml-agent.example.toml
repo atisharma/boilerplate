@@ -10,8 +10,9 @@
 # There is no built-in LLM provider, model, registry, or baseUrl default.
 # Configure those explicitly, or pass --models-path and --provider-model on
 # the rpc/terminal commands. Fixed public web-search provider endpoints for
-# mwmbl, Mojeek, DuckDuckGo, and Kagi are exceptions; SearXNG uses its configured
-# endpoint. Reranker weights default to
+# mwmbl, Mojeek, and Kagi are exceptions; SearXNG uses its configured endpoint.
+# The optional command provider uses only the executable configured by the operator.
+# Reranker weights default to
 # ./models/cross-encoder/ms-marco-MiniLM-L6-v2.
 
 [agent]
@@ -26,6 +27,15 @@ session_dir = "./sessions"
 # project_dir = "./project"
 # project_read_only = false
 max_turns = 20
+# Automatic context compaction is enabled by default when the selected model
+# registry entry declares a positive contextWindow. The threshold is the
+# estimated context size as a percentage of that window. keep_user_turns may
+# be 0 to compact all retained user turns. Environment equivalents are
+# OCAML_AGENT_AUTO_COMPACT, OCAML_AGENT_AUTO_COMPACT_PERCENT, and
+# OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS.
+# auto_compact = true
+# auto_compact_percent = 85
+# auto_compact_keep_user_turns = 1
 # Optional prompt files and early-context directory (environment equivalents:
 # OCAML_AGENT_SYSTEM_PROMPT_FILE, OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE, and
 # OCAML_AGENT_CONTEXT_DIR). Replacement takes precedence over the built-in base;
@@ -69,13 +79,30 @@ tool_timeout_seconds = 30
 # url = "http://127.0.0.1:8080/search"
 cache_dir = "./search-cache"
 # stats_path = "./search-stats.jsonl"
-# ddg_python = "/path/to/python"
-# ddg_script = "./scripts/ddg_search.py"
-ddg_timeout_seconds = 30
+# Optional argv template; OCAML_AGENT_SEARCH_COMMAND accepts the same JSON array.
+# The first element is the operator-selected executable and is never interpolated.
+# Arguments support literal {query} and {limit} placeholders without a shell.
+# If no argument contains {query}, the query is appended as the final argument.
+# Unknown placeholders remain literal. Stdout must be a JSON result array or an
+# object with a results array; entries use title, url, and content, snippet, or
+# abstract. The command provider itself requires no Python interpreter or script.
+# command = ["generic-search", "--json", "{limit}", "{query}"]
+# Positive timeout in seconds; OCAML_AGENT_SEARCH_COMMAND_TIMEOUT overrides it.
+# command_timeout_seconds = 30
 # kagi_api_key = ""
 # mojeek_api_key = ""
 
 [rerank]
+# Optional HTTP reranker. When endpoint is set, it takes precedence over the
+# Python interpreter, script, and local weights; only curl is required for this
+# path. The endpoint must use http/https without a query or fragment and must
+# resolve only to loopback or private-network addresses. endpoint_model is
+# sent as the optional JSON model field. endpoint_api_key is sent as a bearer
+# token in a temporary 0600 curl config file, never in command arguments.
+# endpoint = "http://127.0.0.1:8000/rerank"
+# endpoint_model = "configured-local-model"
+# endpoint_api_key = ""
+# Fallback Python path, used only when endpoint is unset or empty.
 # python = "/path/to/python"
 # script = "./scripts/rerank.py"
 model_dir = "./models/cross-encoder/ms-marco-MiniLM-L6-v2"
@@ -83,10 +110,17 @@ timeout_seconds = 30
 threads = 2
 
 [inputs]
-# Optional agentskills.io and memory roots. Skills and recall reads are read-only;
-# memory writes are confined to the memory and scratchpad tools. Direct skill
-# directories and per-skill symlinks into a shared tree are supported;
-# environment variables override these values. Defaults remain ./skills and ./memory.
+# Optional agentskills.io-aligned skill roots (restricted YAML subset) and
+# memory roots. This setting points at the skills
+# directory for discovery and validation. Skills have no writable overlay or
+# skill-write tool: attach a normal skill project with --project and edit it with
+# the standard project shell/read_file/write_file/edit_file/search_files tools.
+# /pi/skills is only a testing example; no code default assumes it. Direct skill
+# directories and per-skill symlinks into a shared tree are supported. Memory
+# writes, exact edits, forgets, confirmed deletes, and scratchpad CRUD are
+# confined to their tools. Memory read/list/search and scratchpad operations
+# initialize a missing root as an empty store. Environment
+# variables override these values. Defaults remain ./skills and ./memory.
 # skills = "./skills"
 # memory = "./memory"
 
@@ -97,8 +131,11 @@ threads = 2
 # OCAML_AGENT_SUBAGENT_DEPTH and OCAML_AGENT_SUBAGENT_LINEAGE variables carry
 # the current depth and comma-separated ancestry to each forked child.
 max_depth = 1
-# Each nesting level gets a fresh per-invocation timeout bound. Timeout and
-# abort terminate the descendant tree with TERM then KILL and a group fallback.
+# Each nesting level gets a fresh per-invocation timeout bound. A subagent tool
+# call may supply a positive timeout_seconds argument to override this default
+# for that invocation only; it is not written to the process environment.
+# Timeout and abort terminate the descendant tree with TERM then KILL and a
+# group fallback.
 timeout_seconds = 60
 
 [rpc]
@@ -107,3 +144,14 @@ timeout_seconds = 60
 [terminal]
 # ANSI colour mode: auto, always, or never (OCAML_AGENT_COLOR).
 color = "auto"
+# Entry prompt defaults to "> " including the trailing space. The assistant
+# prefix defaults to empty. Set both to restore you> / agent> presentation:
+# input_prompt = "you> "
+# agent_prefix = "agent> "
+# OCAML_AGENT_INPUT_PROMPT and OCAML_AGENT_AGENT_PREFIX are the equivalents.
+# End a line with a backslash to continue with the ... prompt.
+# Show streamed reasoning with a distinct thinking> prefix. Default: false.
+# The terminal flags --show-thinking/--hide-thinking and /thinking on|off
+# override this setting for the current client. RPC thinking_update events are
+# delivered regardless of this display setting.
+show_thinking = false

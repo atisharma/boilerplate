@@ -37,6 +37,11 @@
  (libraries ocaml_agent yojson unix test_support))
 
 (test
+ (name test_thinking)
+ (modules test_thinking)
+ (libraries ocaml_agent yojson unix test_support))
+
+(test
  (name test_tool)
  (modules test_tool)
  (libraries ocaml_agent yojson unix test_support))

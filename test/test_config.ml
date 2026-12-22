@@ -19,6 +19,8 @@ let config_env_names =
   [ "OCAML_AGENT_CONFIG"; "OCAML_AGENT_SESSION_DIR";
     "OCAML_AGENT_PROJECT_DIR"; "OCAML_AGENT_PROJECT_READ_ONLY";
     "OCAML_AGENT_MAX_TURNS";
+    "OCAML_AGENT_AUTO_COMPACT"; "OCAML_AGENT_AUTO_COMPACT_PERCENT";
+    "OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS";
     "OCAML_AGENT_SYSTEM_PROMPT_FILE"; "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE";
     "OCAML_AGENT_CONTEXT_DIR";
     "OCAML_AGENT_MODELS"; "OCAML_AGENT_MODEL"; "OCAML_AGENT_PROFILE";
@@ -26,14 +28,18 @@ let config_env_names =
     "OCAML_AGENT_MODEL_CONNECT_TIMEOUT"; "OCAML_AGENT_MODEL_TIMEOUT";
     "OCAML_AGENT_SANDBOX"; "OCAML_AGENT_TOOL_TIMEOUT";
     "OCAML_AGENT_SEARCH_URL"; "OCAML_AGENT_SEARCH_CACHE"; "SEARCH_STATS_PATH";
-    "OCAML_AGENT_DDG_PYTHON"; "OCAML_AGENT_DDG_SCRIPT";
-    "OCAML_AGENT_DDG_TIMEOUT"; "KAGI_API_KEY"; "MOJEEK_API_KEY";
+    "OCAML_AGENT_SEARCH_COMMAND"; "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT";
+    "KAGI_API_KEY"; "MOJEEK_API_KEY";
+    "OCAML_AGENT_RERANK_URL"; "OCAML_AGENT_RERANK_MODEL";
+    "OCAML_AGENT_RERANK_API_KEY";
     "OCAML_AGENT_PYTHON"; "OCAML_AGENT_RERANK"; "OCAML_AGENT_RERANKER_MODEL";
     "OCAML_AGENT_RERANK_TIMEOUT"; "OCAML_AGENT_RERANK_THREADS"; "CURL";
     "PAGER"; "OCAML_AGENT_SKILLS"; "OCAML_AGENT_MEMORY";
     "OCAML_AGENT_SUBAGENT_TIMEOUT"; "OCAML_AGENT_SUBAGENT_MAX_DEPTH";
     "OCAML_AGENT_SUBAGENT_DEPTH"; "OCAML_AGENT_SUBAGENT_LINEAGE";
-    "OCAML_AGENT_BIN"; "OCAML_AGENT_COLOR" ]
+    "OCAML_AGENT_BIN"; "OCAML_AGENT_COLOR";
+    "OCAML_AGENT_INPUT_PROMPT"; "OCAML_AGENT_AGENT_PREFIX";
+    "OCAML_AGENT_SHOW_THINKING" ]
 
 let environment_without names =
   let prefixes = List.map (fun name -> name ^ "=") names in
@@ -177,12 +183,14 @@ tool_timeout_seconds = 10
 url = "http://127.0.0.1:9/search"
 cache_dir = "./cache"
 stats_path = "./stats.jsonl"
-ddg_python = "./python"
-ddg_script = "./ddg.py"
-ddg_timeout_seconds = 4
+command = ["generic-search", "--json", "{limit}", "{query}"]
+command_timeout_seconds = 4
 kagi_api_key = "kagi"
 mojeek_api_key = "mojeek"
 [rerank]
+endpoint = "http://127.0.0.1:9/rerank"
+endpoint_model = "local-reranker"
+endpoint_api_key = "rerank-secret"
 python = "./python"
 script = "./rerank.py"
 model_dir = "./model"
@@ -201,6 +209,9 @@ max_depth = 2
 binary = "./ocaml-agent"
 [terminal]
 color = "always"
+input_prompt = "you> "
+agent_prefix = "agent> "
+show_thinking = true
 [profiles.routine]
 provider = "ninfer-jupiter"
 model = "nemochonk-nano"
@@ -217,6 +228,9 @@ thinking = "medium"
   check "OCAML_AGENT_MAX_TURNS" "5";
   check "OCAML_AGENT_SYSTEM_PROMPT_FILE" "./prompts/system.md";
   check "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE" "./prompts/append.md";
+  check "OCAML_AGENT_INPUT_PROMPT" "you> ";
+  check "OCAML_AGENT_AGENT_PREFIX" "agent> ";
+  check "OCAML_AGENT_SHOW_THINKING" "true";
   check "OCAML_AGENT_CONTEXT_DIR" "./prompts/context";
   check "OCAML_AGENT_MODELS" "./models.json";
   check "OCAML_AGENT_MODEL" "provider/model";
@@ -238,11 +252,14 @@ thinking = "medium"
   check "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search";
   check "OCAML_AGENT_SEARCH_CACHE" "./cache";
   check "SEARCH_STATS_PATH" "./stats.jsonl";
-  check "OCAML_AGENT_DDG_PYTHON" "./python";
-  check "OCAML_AGENT_DDG_SCRIPT" "./ddg.py";
-  check "OCAML_AGENT_DDG_TIMEOUT" "4";
+  check "OCAML_AGENT_SEARCH_COMMAND"
+    "[\"generic-search\",\"--json\",\"{limit}\",\"{query}\"]";
+  check "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" "4";
   check "KAGI_API_KEY" "kagi";
   check "MOJEEK_API_KEY" "mojeek";
+  check "OCAML_AGENT_RERANK_URL" "http://127.0.0.1:9/rerank";
+  check "OCAML_AGENT_RERANK_MODEL" "local-reranker";
+  check "OCAML_AGENT_RERANK_API_KEY" "rerank-secret";
   check "OCAML_AGENT_PYTHON" "./python";
   check "OCAML_AGENT_RERANK" "./rerank.py";
   check "OCAML_AGENT_RERANKER_MODEL" "./model";
@@ -289,6 +306,22 @@ thinking = "medium"
     | Error error -> contains error "subagent.max_depth must be an integer"
     | Ok _ -> false);
   assert
+    (match Config.mappings [ ("search.command", Config.Array []) ] with
+    | Error error -> contains error "search.command must not be an empty array"
+    | Ok _ -> false);
+  assert
+    (match Config.mappings [ ("search.command", Config.Array [Config.String ""]) ] with
+    | Error error -> contains error "search.command executable must not be empty"
+    | Ok _ -> false);
+  assert
+    (match Config.mappings [ ("search.command", Config.Array [Config.String "generic-search"; Config.Integer 1]) ] with
+    | Error error -> contains error "search.command must be an array of strings"
+    | Ok _ -> false);
+  assert
+    (match Config.mappings [ ("search.command_timeout_seconds", Config.Integer 0) ] with
+    | Error error -> contains error "must be a positive integer"
+    | Ok _ -> false);
+  assert
     (match Config.mappings [ ("terminal.color", Config.String "off") ] with
     | Ok mappings -> List.assoc_opt "OCAML_AGENT_COLOR" mappings = Some "never"
     | Error _ -> false);
@@ -302,6 +335,34 @@ thinking = "medium"
     assert (contains error "search.kagi_api_key must be a string");
     assert (not (contains error secret))
   | Ok _ -> failwith "credential value with wrong type was accepted"
+
+let test_auto_compact_mappings () =
+  let document =
+    ok
+      (Config.parse
+         "[agent]\nauto_compact = false\nauto_compact_percent = 72\nauto_compact_keep_user_turns = 0\n")
+  in
+  let mappings = ok (Config.mappings document) in
+  assert (List.assoc_opt "OCAML_AGENT_AUTO_COMPACT" mappings = Some "false");
+  assert (List.assoc_opt "OCAML_AGENT_AUTO_COMPACT_PERCENT" mappings = Some "72");
+  assert
+    (List.assoc_opt "OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS" mappings = Some "0");
+  let expect_error key value fragment =
+    match Config.mappings [key, value] with
+    | Error error -> assert (contains error fragment)
+    | Ok _ -> failwith ("accepted invalid " ^ key)
+  in
+  expect_error "agent.auto_compact" (Config.String "false") "must be a boolean";
+  expect_error "agent.auto_compact_percent" (Config.Integer 0)
+    "between 1 and 99";
+  expect_error "agent.auto_compact_percent" (Config.Integer 100)
+    "between 1 and 99";
+  expect_error "agent.auto_compact_percent" (Config.String "85")
+    "must be an integer";
+  expect_error "agent.auto_compact_keep_user_turns" (Config.Integer (-1))
+    "non-negative integer";
+  expect_error "agent.auto_compact_keep_user_turns" (Config.Boolean true)
+    "must be an integer"
 
 let test_profile_validation () =
   let expect_error fragment text =
@@ -437,7 +498,7 @@ let test_apply_and_cli () =
       write (Filename.concat skill "SKILL.md") "skill text";
       write config_path
         (Printf.sprintf
-           "[agent]\nsession_dir = %S\nmax_turns = 7\n[inputs]\nskills = %S\n"
+           "[agent]\nsession_dir = %S\nmax_turns = 7\n[search]\ncommand = [\"config\"]\ncommand_timeout_seconds = 9\n[inputs]\nskills = %S\n"
            sessions (Filename.concat directory "skills"));
       let saved =
         List.map (fun name -> name, Sys.getenv_opt name) config_env_names
@@ -453,10 +514,16 @@ let test_apply_and_cli () =
         (fun () ->
           List.iter (fun name -> Unix.putenv name "") config_env_names;
           Unix.putenv "OCAML_AGENT_MAX_TURNS" "99";
+          Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" "[\"env\",\"{query}\"]";
           ignore (ok (Config.apply ~path:config_path ()));
           assert (Sys.getenv_opt "OCAML_AGENT_CONFIG" = Some config_path);
           assert (Sys.getenv_opt "OCAML_AGENT_SESSION_DIR" = Some sessions);
           assert (Sys.getenv_opt "OCAML_AGENT_MAX_TURNS" = Some "99");
+          assert
+            (Sys.getenv_opt "OCAML_AGENT_SEARCH_COMMAND"
+            = Some "[\"env\",\"{query}\"]");
+          assert
+            (Sys.getenv_opt "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" = Some "9");
           let clean_env = environment_without config_env_names in
           let status, out, err =
             run_command [ "--config"; config_path; "skills-list" ] clean_env
@@ -608,7 +675,19 @@ let test_example_terminal_color () =
   let path = Test_support.project_file "ocaml-agent.example.toml" in
   let document = ok (Config.parse_file path) in
   let mappings = ok (Config.mappings document) in
-  assert (List.assoc_opt "OCAML_AGENT_COLOR" mappings = Some "auto")
+  assert (List.assoc_opt "OCAML_AGENT_COLOR" mappings = Some "auto");
+  assert (List.assoc_opt "OCAML_AGENT_SHOW_THINKING" mappings = Some "false")
+
+let test_terminal_presentation_settings_apply () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "terminal.toml" in
+      write path
+        "[terminal]\ninput_prompt = \"you> \"\nagent_prefix = \"agent> \"\n";
+      let status, out, err = run_config_child path in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "OCAML_AGENT_INPUT_PROMPT=you> ");
+      assert (contains out "OCAML_AGENT_AGENT_PREFIX=agent> "))
 
 let test_example_prompt_settings_are_commented () =
   let path = Test_support.project_file "ocaml-agent.example.toml" in
@@ -623,7 +702,10 @@ let test_example_prompt_settings_are_commented () =
   assert (contains text "# context_dir =");
   assert (contains text "# project_dir =");
   assert (contains text "# project_read_only =");
-  assert (contains text "# stats_path =")
+  assert (contains text "# stats_path =");
+  assert (contains text "# endpoint =");
+  assert (contains text "# endpoint_model =");
+  assert (contains text "# endpoint_api_key =")
 
 let test_project_cli_precedence () =
   with_temp_dir (fun directory ->
@@ -933,6 +1015,7 @@ let () =
     test_parse_valid ();
     test_parse_errors ();
     test_mappings ();
+    test_auto_compact_mappings ();
     test_profile_validation ();
     test_profile_name_config_boundaries ();
     Test_support.run_isolated test_profile_apply;
@@ -940,6 +1023,7 @@ let () =
     test_empty_mapped_values ();
     Test_support.run_isolated test_prompt_settings_apply;
     Test_support.run_isolated test_prompt_env_overrides_toml;
+    Test_support.run_isolated test_terminal_presentation_settings_apply;
     test_config_path_selection ();
     test_load_error_path ();
     test_example_terminal_color ();

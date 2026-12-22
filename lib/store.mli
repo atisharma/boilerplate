@@ -10,10 +10,16 @@ type capability = {
     id:string -> role:string -> text:string -> (string, string) result;
   append_message_unlocked :
     id:string -> role:string -> text:string -> (string, string) result;
+  append_message_with_thinking_unlocked :
+    id:string -> role:string -> text:string -> thinking:string option ->
+    (string, string) result;
   append_turn :
     id:string -> prompt:string -> reply:string -> (string * string, string) result;
   append_turn_unlocked :
     id:string -> prompt:string -> reply:string -> (string * string, string) result;
+  append_turn_with_thinking_unlocked :
+    id:string -> prompt:string -> reply:string -> thinking:string option ->
+    (string * string, string) result;
   append_usage :
     id:string -> model_calls:int -> usage:Model.usage -> (string, string) result;
   append_usage_unlocked :
@@ -26,7 +32,10 @@ type capability = {
     metadata:Model_profile.metadata -> (string, string) result;
   compact :
     id:string -> first_kept_entry_id:string -> summary:string -> (string, string) result;
+  compact_unlocked :
+    id:string -> first_kept_entry_id:string -> summary:string -> (string, string) result;
   compact_auto : id:string -> keep_user_turns:int -> (string, string) result;
+  compact_auto_unlocked : id:string -> keep_user_turns:int -> (string, string) result;
   rollback : id:string -> target_id:string -> (string, string) result;
   append_context_edit :
     id:string -> target_id:string -> replacement:Yojson.Basic.t -> (string, string) result;
@@ -38,6 +47,10 @@ type capability = {
   append_tool_call_unlocked :
     id:string -> text:string ->
     calls:(string * string * Yojson.Basic.t) list -> (string, string) result;
+  append_tool_call_with_thinking_unlocked :
+    id:string -> text:string ->
+    calls:(string * string * Yojson.Basic.t) list -> thinking:string option ->
+    (string, string) result;
   append_tool_result :
     id:string -> tool_call_id:string -> tool_name:string -> text:string ->
     is_error:bool -> (string, string) result;
@@ -82,6 +95,10 @@ val append_message :
 val append_message_unlocked :
   session_dir:string -> id:string -> role:string -> text:string -> (string, string) result
 
+val append_message_with_thinking_unlocked :
+  session_dir:string -> id:string -> role:string -> text:string -> thinking:string option ->
+  (string, string) result
+
 val append_turn :
   session_dir:string -> id:string -> prompt:string -> reply:string ->
   (string * string, string) result
@@ -89,6 +106,10 @@ val append_turn :
 val append_turn_unlocked :
   session_dir:string -> id:string -> prompt:string -> reply:string ->
   (string * string, string) result
+
+val append_turn_with_thinking_unlocked :
+  session_dir:string -> id:string -> prompt:string -> reply:string ->
+  thinking:string option -> (string * string, string) result
 
 val append_usage :
   session_dir:string -> id:string -> model_calls:int -> usage:Model.usage ->
@@ -110,7 +131,14 @@ val compact :
   session_dir:string -> id:string -> first_kept_entry_id:string -> summary:string ->
   (string, string) result
 
+val compact_unlocked :
+  session_dir:string -> id:string -> first_kept_entry_id:string -> summary:string ->
+  (string, string) result
+
 val compact_auto :
+  session_dir:string -> id:string -> keep_user_turns:int -> (string, string) result
+
+val compact_auto_unlocked :
   session_dir:string -> id:string -> keep_user_turns:int -> (string, string) result
 
 val rollback :
@@ -133,6 +161,11 @@ val append_tool_call :
 val append_tool_call_unlocked :
   session_dir:string -> id:string -> text:string ->
   calls:(string * string * Yojson.Basic.t) list -> (string, string) result
+
+val append_tool_call_with_thinking_unlocked :
+  session_dir:string -> id:string -> text:string ->
+  calls:(string * string * Yojson.Basic.t) list -> thinking:string option ->
+  (string, string) result
 
 val append_tool_result :
   session_dir:string -> id:string -> tool_call_id:string -> tool_name:string -> text:string ->

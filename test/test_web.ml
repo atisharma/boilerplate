@@ -4,6 +4,7 @@ module Fetch = Ocaml_agent.Fetch
 module Tools = Ocaml_agent.Tools
 module Model = Ocaml_agent.Model
 module Tool = Ocaml_agent.Tool
+module Rerank = Ocaml_agent.Rerank
 
 let ok = function
   | Ok value -> value
@@ -68,16 +69,54 @@ let search_id_of text =
       else None)
     (List.rev (String.split_on_char '\n' text))
 
+let response_id_of_details = function
+  | `Assoc fields -> (
+    match List.assoc_opt "responseId" fields with
+    | Some (`String id) -> Some id
+    | _ -> None)
+  | _ -> None
+
+let fetch_retained directory id fields =
+  Tools.execute ~session_dir:directory ~id:"demo"
+    ~call:{ Model.id = "retained-search"; name = "fetch_content";
+            arguments = `Assoc (("responseId", `String id) :: fields) }
+
+let assert_retained_handle directory output =
+  match search_id_of output.Tool.stdout with
+  | Some id ->
+    let cached = ok (Search_store.load_search ~id) in
+    let retained = ok (fetch_retained directory id []) in
+    assert (retained.Tool.stdout = cached)
+  | None -> failwith "truncated search output has no retained handle"
+
+let cache_ids directory =
+  let cache = Filename.concat directory "cache" in
+  if not (Sys.file_exists cache) then []
+  else
+    Sys.readdir cache
+    |> Array.to_list
+    |> List.filter (fun name -> Filename.check_suffix name ".json")
+    |> List.map (fun name -> Filename.chop_suffix name ".json")
+
+let assert_all_retained_handles directory output ids =
+  assert (List.length ids = 2);
+  let lines = String.split_on_char '\n' output.Tool.stdout in
+  List.iter
+    (fun id ->
+      assert (List.mem ("Search ID: " ^ id) lines);
+      let cached = ok (Search_store.load_search ~id) in
+      let retained = ok (fetch_retained directory id []) in
+      assert (retained.Tool.stdout = cached))
+    ids
+
 let test_web_search () =
   with_temp_dir (fun directory ->
       let python = Test_support.configure_python directory in
-      let ddg_script = Test_support.project_file "scripts/ddg_search.py" in
       Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
       Unix.putenv "KAGI_API_KEY" "test-key";
-      Unix.putenv "OCAML_AGENT_DDG_SCRIPT" ddg_script;
-      Unix.putenv "OCAML_AGENT_DDG_PYTHON" python;
-      Unix.putenv "OCAML_AGENT_DDG_TIMEOUT" "5";
+      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" "";
+      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" "";
       Unix.putenv "MOJEEK_API_KEY" "test-key";
       let reranker = Filename.concat directory "fake_reranker.py" in
       write reranker
@@ -98,7 +137,7 @@ let test_web_search () =
       let args_log = Filename.concat directory "args.log" in
       let curl = Filename.concat directory "fake-curl" in
       write curl
-        "#!/bin/sh\nout=\nargs=\"$@\"\nif [ -n \"${CURL_DELAY:-}\" ]; then sleep \"$CURL_DELAY\"; fi\nconfig=\n: > \"$CURL_ARGS_LOG\"\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"$CURL_ARGS_LOG\"; done\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --config) config=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif printf '%s' \"$args\" | grep -q 'mwmbl.org'; then\n  if [ -n \"${CURL_MWMBL_RESPONSE_FILE:-}\" ]; then\n    cp \"$CURL_MWMBL_RESPONSE_FILE\" \"$out\"\n  else\n    printf '%s' '{\"results\":[]}' > \"$out\"\n  fi\nelif printf '%s' \"$args\" | grep -q 'kagi.com'; then\n  if [ -n \"${CURL_KAGI_RESPONSE_FILE:-}\" ]; then\n    cp \"$CURL_KAGI_RESPONSE_FILE\" \"$out\"\n  else\n    printf '%s' '{\"data\":{\"search\":[]}}' > \"$out\"\n  fi\nelif [ -n \"$config\" ] && grep -q 'mojeek.com' \"$config\"; then\n  if [ -n \"${CURL_MOJEEK_RESPONSE_FILE:-}\" ]; then\n    cp \"$CURL_MOJEEK_RESPONSE_FILE\" \"$out\"\n  else\n    printf '%s' '{\"response\":{\"results\":[]}}' > \"$out\"\n  fi\nelif printf '%s' \"$args\" | grep -q 'lite.duckduckgo.com'; then\n  if [ -n \"${CURL_DDG_RESPONSE_FILE:-}\" ]; then\n    cp \"$CURL_DDG_RESPONSE_FILE\" \"$out\"\n  else\n    printf '%s' '<html><body></body></html>' > \"$out\"\n  fi\nelif printf '%s' \"$args\" | grep -q '93.184.216.34'; then\n  cp \"$CURL_HTML_RESPONSE_FILE\" \"$out\"\nelse\n  cp \"$CURL_RESPONSE_FILE\" \"$out\"\nfi\n";
+        "#!/bin/sh\nout=\nargs=\"$@\"\nif [ -n \"${CURL_DELAY:-}\" ]; then sleep \"$CURL_DELAY\"; fi\nconfig=\n: > \"$CURL_ARGS_LOG\"\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"$CURL_ARGS_LOG\"; done\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --config) config=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif printf '%s' \"$args\" | grep -q 'mwmbl.org'; then\n  if [ -n \"${CURL_MWMBL_RESPONSE_FILE:-}\" ]; then\n    cp \"$CURL_MWMBL_RESPONSE_FILE\" \"$out\"\n  else\n    printf '%s' '{\"results\":[]}' > \"$out\"\n  fi\nelif printf '%s' \"$args\" | grep -q 'kagi.com'; then\n  if [ -n \"${CURL_KAGI_RESPONSE_FILE:-}\" ]; then\n    cp \"$CURL_KAGI_RESPONSE_FILE\" \"$out\"\n  else\n    printf '%s' '{\"data\":{\"search\":[]}}' > \"$out\"\n  fi\nelif [ -n \"$config\" ] && grep -q 'mojeek.com' \"$config\"; then\n  if [ -n \"${CURL_MOJEEK_RESPONSE_FILE:-}\" ]; then\n    cp \"$CURL_MOJEEK_RESPONSE_FILE\" \"$out\"\n  else\n    printf '%s' '{\"response\":{\"results\":[]}}' > \"$out\"\n  fi\nelif printf '%s' \"$args\" | grep -q '93.184.216.34'; then\n  cp \"$CURL_HTML_RESPONSE_FILE\" \"$out\"\nelse\n  cp \"$CURL_RESPONSE_FILE\" \"$out\"\nfi\n";
       Unix.chmod curl 0o755;
       Unix.putenv "CURL" curl;
       Unix.putenv "CURL_ARGS_LOG" args_log;
@@ -110,10 +149,20 @@ let test_web_search () =
       assert (contains output.Tool.stdout "https://93.184.216.34");
       assert (contains output.Tool.stdout "Example content");
       assert (contains output.Tool.stdout "Search ID:");
+      (match search_id_of output.Tool.stdout with
+       | Some id ->
+         let cached = ok (Search_store.load_search ~id) in
+         let retained = ok (fetch_retained directory id []) in
+         assert (retained.Tool.stdout = cached);
+         let page = ok (fetch_retained directory id ["offset", `Int 5; "limit", `Int 20]) in
+         assert
+           (page.Tool.stdout =
+            Search_store.slice ~text:cached ~offset:5 ~limit:(Some 20))
+       | None -> failwith "search result has no search ID");
       assert (contains output.Tool.stdout "Engine notes: mwmbl: no results");
       assert (contains output.Tool.stdout "mojeek: no results");
       assert (contains output.Tool.stdout "kagi: no results");
-      assert (contains output.Tool.stdout "ddg: no results");
+      assert (contains output.Tool.stdout "command: not configured");
       let recency =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
@@ -514,10 +563,6 @@ let test_web_search () =
       assert (not (contains kagi_primary.Tool.stdout "kagi: no results"));
       Unix.putenv "CURL_MWMBL_RESPONSE_FILE" "";
       Unix.putenv "CURL_MOJEEK_RESPONSE_FILE" mojeek_response;
-      let ddg_excluded = Filename.concat directory "ddg-excluded.html" in
-      write ddg_excluded
-        "<html><body><a href=\"https://ddg.example\">DDG excluded</a></body></html>";
-      Unix.putenv "CURL_DDG_RESPONSE_FILE" ddg_excluded;
       let all_result =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
@@ -527,9 +572,7 @@ let test_web_search () =
       assert (contains all_result.Tool.stdout "Example");
       assert (contains all_result.Tool.stdout "Mojeek result");
       assert (contains all_result.Tool.stdout "Kagi result");
-      assert (not (contains all_result.Tool.stdout "DDG excluded"));
-      assert (not (contains (read args_log) "lite.duckduckgo.com"));
-      Unix.putenv "CURL_DDG_RESPONSE_FILE" "";
+      assert (not (contains all_result.Tool.stdout "Provider: command"));
       let all_detailed_output, all_detailed_metadata =
         ok
           (Tools.execute_with_models_detailed ~provider_model:"test" ~models_path:"test"
@@ -649,22 +692,26 @@ let test_web_search () =
       let kagi_unavailable = ok (Web.execute ~query:"test query") in
       assert (contains kagi_unavailable.Tool.stdout "kagi: API key not configured");
       Unix.putenv "KAGI_API_KEY" "test-key";
-      let ddg_response = Filename.concat directory "ddg-response.html" in
-      write ddg_response
-        "<html><body><table><tr><td><a class=\"result-link\" href=\"/l/?uddg=https%3A%2F%2Fddg.example%2Fpage%3Fa%3D1%26b%3D2\">DDG result</a></td><td class=\"result-snippet\">primary</td></tr></table></body></html>";
-      Unix.putenv "CURL_DDG_RESPONSE_FILE" ddg_response;
-      let ddg_primary = ok (Web.execute ~query:"test query") in
-      assert (contains ddg_primary.Tool.stdout "DDG result");
-      assert (contains ddg_primary.Tool.stdout "https://ddg.example/page?a=1&b=2");
-      assert (contains ddg_primary.Tool.stdout "primary");
-      assert (not (contains ddg_primary.Tool.stdout "ddg: no results"));
-      Unix.putenv "CURL_DDG_RESPONSE_FILE" "";
-      Unix.putenv "OCAML_AGENT_DDG_PYTHON" "";
-      Unix.putenv "OCAML_AGENT_DDG_SCRIPT" "";
+      let command = Filename.concat directory "fake-command" in
+      let command_args_log = Filename.concat directory "command-args.log" in
+      write command
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$COMMAND_ARGS_LOG\"\nprintf '%s' '[{\"title\":\"Command result\",\"url\":\"https://command.example/page\",\"abstract\":\"primary\"}]'\n";
+      Unix.chmod command 0o755;
+      Unix.putenv "COMMAND_ARGS_LOG" command_args_log;
+      let template =
+        Yojson.Basic.to_string
+          (`List [`String command; `String "--query={query}"; `String "{limit}"])
+      in
+      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" template;
+      let command_primary = ok (Web.execute ~query:"test query") in
+      assert (contains command_primary.Tool.stdout "Command result");
+      assert (contains command_primary.Tool.stdout "https://command.example/page");
+      assert (contains command_primary.Tool.stdout "primary");
+      assert (contains (read command_args_log) "--query=test query");
+      assert (contains (read command_args_log) "5");
+      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" "";
       let unconfigured = ok (Web.execute ~query:"test query") in
-      assert (contains unconfigured.Tool.stdout "ddg: not configured");
-      Unix.putenv "OCAML_AGENT_DDG_PYTHON" python;
-      Unix.putenv "OCAML_AGENT_DDG_SCRIPT" ddg_script;
+      assert (contains unconfigured.Tool.stdout "command: not configured");
       let args = read args_log in
       assert (contains args "q=test query");
       assert (contains args "format=json");
@@ -803,6 +850,12 @@ let test_web_search () =
       assert (contains multi_detailed_output.Tool.stdout "Fetch body");
       (match multi_detailed_metadata with
        | Some metadata ->
+         (match response_id_of_details metadata with
+          | Some id ->
+            let cached = ok (Search_store.load_search ~id) in
+            let retained = ok (fetch_retained directory id []) in
+            assert (retained.Tool.stdout = cached)
+          | None -> failwith "multi detailed result has no response ID");
          let metadata = Yojson.Basic.to_string metadata in
          assert (contains metadata "first query");
          assert (contains metadata "second query");
@@ -845,13 +898,211 @@ let test_web_search () =
       let output = ok (Web.execute ~query:"x") in
       assert (not (contains output.Tool.stdout "Search ID:")))
 
+let test_command_provider () =
+  with_temp_dir (fun directory ->
+      let python = Test_support.configure_python directory in
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
+      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" "1";
+      Unix.putenv "MOJEEK_API_KEY" "";
+      Unix.putenv "KAGI_API_KEY" "";
+      let reranker = Filename.concat directory "fake_reranker.py" in
+      write reranker
+        "#!/usr/bin/env python3\nimport json, sys\nrequest = json.load(sys.stdin)\njson.dump({'scores': [{'position': result['position'], 'score': 1.0 if result['title'] == 'Wanted' else 0.0} for result in request['results']]}, sys.stdout)\n";
+      Unix.chmod reranker 0o755;
+      Unix.putenv "OCAML_AGENT_RERANK" reranker;
+      Unix.putenv "OCAML_AGENT_PYTHON" python;
+      let model_dir = Filename.concat directory "model" in
+      Unix.mkdir model_dir 0o755;
+      write (Filename.concat model_dir "model.safetensors") "";
+      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" model_dir;
+      Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
+      let curl_args_log = Filename.concat directory "curl-args.log" in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        "#!/bin/sh\nout=\n: > \"$CURL_ARGS_LOG\"\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"$CURL_ARGS_LOG\"; done\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"results\":[]}' > \"$out\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_ARGS_LOG" curl_args_log;
+      Unix.putenv "OCAML_AGENT_SEARCH_URL" "file:///command-must-win";
+      let response = Filename.concat directory "command-response.json" in
+      let args_log = Filename.concat directory "command-args.log" in
+      let command = Filename.concat directory "fake-command" in
+      write command
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$COMMAND_ARGS_LOG\"\nif [ -n \"${COMMAND_SLEEP:-}\" ]; then sleep \"$COMMAND_SLEEP\"; fi\ncase \"${COMMAND_MODE:-success}\" in\n  nonzero) printf 'failure detail' >&2; exit 7 ;;\n  invalid) printf 'not-json' ;;\n  *) cat \"$COMMAND_RESPONSE_FILE\" ;;\nesac\n";
+      Unix.chmod command 0o755;
+      Unix.putenv "COMMAND_ARGS_LOG" args_log;
+      Unix.putenv "COMMAND_RESPONSE_FILE" response;
+      Unix.putenv "COMMAND_MODE" "success";
+      Unix.putenv "COMMAND_SLEEP" "";
+      let configure_command () =
+        let template =
+          Yojson.Basic.to_string
+            (`List
+               [`String command; `String "--query={query}";
+                `String "--limit={limit}"; `String "--unknown={unknown}"])
+        in
+        Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" template
+      in
+      configure_command ();
+      write response
+        "[{\"title\":\"First\",\"url\":\"https://one.example\",\"abstract\":\"Abstract text\"},42,{\"title\":\"Second\",\"url\":\"https://two.example\",\"snippet\":\"Snippet text\"}]";
+      let first =
+        ok
+          (Web.execute_provider_detailed_filtered_with_limit ~provider:"command"
+             ~result_limit:1 ~domain_filter:None ~query:"query with spaces")
+      in
+      assert (first.winner = Some "command");
+      assert (first.providers = ["command"]);
+      assert (first.result_count = 1);
+      assert ((List.hd first.results).Rerank.content = "Abstract text");
+      assert (contains first.output.Tool.stdout "skipped malformed result");
+      assert (contains (read args_log) "--query=query with spaces");
+      assert (contains (read args_log) "--limit=1");
+      assert (contains (read args_log) "--unknown={unknown}");
+      assert (contains (read (Filename.concat directory "stats.jsonl"))
+                "\"engine\":\"command\"");
+      write response
+        "{\"results\":[{\"title\":\"Wanted second\",\"url\":\"https://example.com/first\",\"content\":\"second\"},{\"title\":\"Other\",\"url\":\"https://other.org\",\"content\":\"other\"},{\"title\":\"Wanted\",\"url\":\"https://example.com/second\",\"abstract\":\"wanted\"}]}";
+      let filtered =
+        ok
+          (Web.execute_provider_detailed_filtered_with_limit ~provider:"command"
+             ~result_limit:1 ~domain_filter:(Some ["example.com"]) ~query:"filtered")
+      in
+      assert (filtered.result_count = 1);
+      assert ((List.hd filtered.results).Rerank.title = "Wanted");
+      assert (not (contains filtered.output.Tool.stdout "Other"));
+      assert (contains (read args_log) "--limit=1");
+      let literal_command = Filename.concat directory "literal-{query}" in
+      Unix.symlink command literal_command;
+      let appended_template =
+        Yojson.Basic.to_string (`List [`String literal_command; `String "--fixed"])
+      in
+      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" appended_template;
+      let marker = Filename.concat directory "shell-injection-marker" in
+      let query = Printf.sprintf "appended query; touch %s" marker in
+      let _ = ok (Web.execute_provider ~provider:"command" ~query) in
+      assert (contains (read args_log) "appended query; touch");
+      assert (not (Sys.file_exists marker));
+      configure_command ();
+      let expect_command_error fragment =
+        match Web.execute_provider ~provider:"command" ~query:"failure" with
+        | Error error -> assert (contains error fragment)
+        | Ok _ -> failwith ("command accepted invalid response: " ^ fragment)
+      in
+      Unix.putenv "COMMAND_MODE" "invalid";
+      expect_command_error "invalid JSON";
+      Unix.putenv "COMMAND_MODE" "nonzero";
+      expect_command_error "status 7";
+      expect_command_error "failure detail";
+      Unix.putenv "COMMAND_MODE" "success";
+      Unix.putenv "COMMAND_SLEEP" "2";
+      expect_command_error "timed out after 1 seconds";
+      Unix.putenv "COMMAND_SLEEP" "";
+      write response (String.make 1_048_577 ' ');
+      expect_command_error "exceeds 1 MiB";
+      List.iter
+        (fun (value, fragment) ->
+          Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" value;
+          expect_command_error fragment)
+        ["not-json", "invalid JSON"; "[]", "empty array";
+         "[\"\"]", "executable must not be empty";
+         "[\"command\",1]", "array of strings"];
+      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" "";
+      (match Web.execute_provider ~provider:"command" ~query:"unconfigured" with
+       | Error error -> assert (contains error "command: not configured")
+       | Ok _ -> failwith "unconfigured explicit command provider was accepted");
+      Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9";
+      let unconfigured = ok (Web.execute ~query:"unconfigured") in
+      assert (contains unconfigured.Tool.stdout "command: not configured");
+      write response
+        "{\"results\":[{\"title\":\"Command all\",\"url\":\"https://command.example\",\"content\":\"command\"}]}";
+      configure_command ();
+      Unix.putenv "OCAML_AGENT_SEARCH_URL" "file:///command-must-win";
+      let automatic = ok (Web.execute ~query:"automatic") in
+      assert (contains automatic.Tool.stdout "Command all");
+      Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9";
+      let all = ok (Web.execute_provider ~provider:"all" ~query:"all") in
+      assert (contains all.Tool.stdout "Provider: command");
+      assert (contains all.Tool.stdout "Command all");
+      let provider_array =
+        ok
+          (Tools.execute ~session_dir:directory ~id:"demo"
+             ~call:
+               { Model.id = "command-array"; name = "web_search";
+                 arguments =
+                   `Assoc
+                     ["query", `String "array";
+                      "provider", `List [`String "command"; `String "mwmbl"]] })
+      in
+      assert (contains provider_array.Tool.stdout "Provider: command");
+      (match
+         Tools.execute ~session_dir:directory ~id:"demo"
+           ~call:
+             { Model.id = "command-recency"; name = "web_search";
+               arguments =
+                 `Assoc
+                   ["query", `String "recency"; "provider", `String "command";
+                    "recencyFilter", `String "day"] }
+       with
+       | Error error -> assert (contains error "not supported by this provider")
+       | Ok _ -> failwith "command provider accepted recencyFilter"))
+
+let test_command_provider_with_rerank_endpoint () =
+  with_temp_dir (fun directory ->
+      let response = Filename.concat directory "command-response.json" in
+      write response
+        "{\"results\":[{\"title\":\"First\",\"url\":\"https://first.example\",\"content\":\"first\"},{\"title\":\"Second\",\"url\":\"https://second.example\",\"content\":\"second\"}]}";
+      let command = Filename.concat directory "fake-command" in
+      write command "#!/bin/sh\ncat \"$COMMAND_RESPONSE_FILE\"\n";
+      Unix.chmod command 0o755;
+      Unix.putenv "COMMAND_RESPONSE_FILE" response;
+      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND"
+        (Yojson.Basic.to_string
+           (`List [`String command; `String "--query={query}"]));
+      let args_log = Filename.concat directory "rerank-curl-args.log" in
+      let request_log = Filename.concat directory "rerank-request.json" in
+      let curl = Filename.concat directory "fake-rerank-curl" in
+      write curl
+        "#!/bin/sh\nout=\nrequest=\n: > \"$CURL_ARGS_LOG\"\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"$CURL_ARGS_LOG\"; done\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif [ -n \"$request\" ]; then cp \"${request#@}\" \"$RERANK_REQUEST_LOG\"; fi\nprintf '%s' '{\"results\":[{\"index\":0,\"score\":0.1},{\"index\":1,\"score\":0.9}]}' > \"$out\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_ARGS_LOG" args_log;
+      Unix.putenv "RERANK_REQUEST_LOG" request_log;
+      Unix.putenv "OCAML_AGENT_RERANK_URL" "http://127.0.0.1:9/rerank";
+      Unix.putenv "OCAML_AGENT_RERANK_MODEL" "local-reranker";
+      Unix.putenv "OCAML_AGENT_RERANK_API_KEY" "";
+      Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
+      Unix.putenv "OCAML_AGENT_PYTHON" "/nonexistent/python";
+      Unix.putenv "OCAML_AGENT_RERANK" "/nonexistent/rerank";
+      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" "/nonexistent/model";
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
+      let search =
+        ok (Web.execute_provider_detailed ~provider:"command" ~query:"combined")
+      in
+      assert (List.map (fun result -> result.Rerank.position) search.Web.results = [1; 0]);
+      assert (List.map (fun result -> result.Rerank.title) search.Web.results = ["Second"; "First"]);
+      let request = read request_log in
+      assert (contains request "\"query\":\"combined\"");
+      assert (contains request "\"documents\"");
+      assert (contains request "Second\\nsecond");
+      assert (contains (read args_log) "http://127.0.0.1:9/rerank");
+      (match search_id_of search.Web.output.Tool.stdout with
+       | Some id ->
+         let cached = ok (Search_store.load_search ~id) in
+         let retained = ok (fetch_retained directory id []) in
+         assert (retained.Tool.stdout = cached)
+       | None -> failwith "command search has no retained responseId"))
+
 let test_long_output () =
   with_temp_dir (fun directory ->
       let python = Test_support.configure_python directory in
       let response = Filename.concat directory "response.json" in
       let curl = Filename.concat directory "fake-curl" in
       write curl
-        "#!/bin/sh\nout=\nargs=\"$@\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$args\" in\n  *mwmbl.org*)\n    printf '%s' '{\"results\":[]}' > \"$out\" ;;\n  *mojeek.com*)\n    printf '%s' '{\"response\":{\"results\":[]}}' > \"$out\" ;;\n  *kagi.com*)\n    printf '%s' '{\"data\":{\"search\":[]}}' > \"$out\" ;;\n  *duckduckgo.com*)\n    printf '%s' '<html><body></body></html>' > \"$out\" ;;\n  *93.184.216.34*)\n    cp \"$CURL_HTML_RESPONSE_FILE\" \"$out\" ;;\n  *)\n    cp \"$CURL_RESPONSE_FILE\" \"$out\" ;;\nesac\n";
+
+        "#!/bin/sh\nout=\nargs=\"$@\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$args\" in\n  *mwmbl.org*)\n    if [ -n \"${CURL_MWMBL_RESPONSE_FILE:-}\" ]; then\n      cp \"$CURL_MWMBL_RESPONSE_FILE\" \"$out\"\n    else\n      printf '%s' '{\"results\":[]}' > \"$out\"\n    fi ;;\n  *mojeek.com*)\n    printf '%s' '{\"response\":{\"results\":[]}}' > \"$out\" ;;\n  *kagi.com*)\n    printf '%s' '{\"data\":{\"search\":[]}}' > \"$out\" ;;\n  *93.184.216.34*)\n    cp \"$CURL_HTML_RESPONSE_FILE\" \"$out\" ;;\n  *)\n    cp \"$CURL_RESPONSE_FILE\" \"$out\" ;;\nesac\n";
       Unix.chmod curl 0o755;
       Unix.putenv "CURL" curl;
       Unix.putenv "CURL_RESPONSE_FILE" response;
@@ -869,8 +1120,8 @@ let test_long_output () =
       Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search";
       Unix.putenv "MOJEEK_API_KEY" "";
       Unix.putenv "KAGI_API_KEY" "";
-      Unix.putenv "OCAML_AGENT_DDG_PYTHON" "";
-      Unix.putenv "OCAML_AGENT_DDG_SCRIPT" "";
+      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" "";
+      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" "";
       Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
       let long_results =
@@ -900,8 +1151,11 @@ let test_long_output () =
        | Some id ->
          let cached = ok (Search_store.load_search ~id) in
          assert (String.length cached <= 8000);
-         assert (contains cached "Engine notes:")
+         assert (contains cached "Engine notes:");
+         let retained = ok (fetch_retained directory id []) in
+         assert (retained.Tool.stdout = cached)
        | None -> failwith "long search result has no search ID");
+      let before_aggregate = cache_ids directory in
       let aggregate_output =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
@@ -912,17 +1166,48 @@ let test_long_output () =
                           `List [`String "first query"; `String "second query"];
                           "provider", `String "searxng"; "numResults", `Int 20] })
       in
+      let aggregate_ids =
+        List.filter (fun id -> not (List.mem id before_aggregate)) (cache_ids directory)
+      in
       assert (String.length aggregate_output.Tool.stdout <= 8000);
       assert (contains aggregate_output.Tool.stdout "[results truncated]");
       assert (aggregate_output.Tool.truncated);
+      assert_all_retained_handles directory aggregate_output aggregate_ids;
+      let before_direct = cache_ids directory in
       let direct_aggregate =
         ok
           (Web.execute_provider_queries ~provider:"searxng"
              ~queries:["first query"; "second query"])
       in
+      let direct_ids =
+        List.filter (fun id -> not (List.mem id before_direct)) (cache_ids directory)
+      in
       assert (String.length direct_aggregate.Tool.stdout <= 8000);
       assert (contains direct_aggregate.Tool.stdout "[results truncated]");
       assert (direct_aggregate.Tool.truncated);
+      assert_all_retained_handles directory direct_aggregate direct_ids;
+      let provider_response = Filename.concat directory "provider-response.json" in
+      write provider_response ("{\"results\":[" ^ long_results ^ "]}");
+      Unix.putenv "CURL_MWMBL_RESPONSE_FILE" provider_response;
+      let before_providers = cache_ids directory in
+      let provider_array_output =
+        ok
+          (Tools.execute ~session_dir:directory ~id:"demo"
+             ~call:{ Model.id = "long-providers"; name = "web_search";
+                     arguments =
+                       `Assoc
+                         ["query", `String "provider handles";
+                          "provider", `List [`String "searxng"; `String "mwmbl"];
+                          "numResults", `Int 20] })
+      in
+      let provider_ids =
+        List.filter (fun id -> not (List.mem id before_providers)) (cache_ids directory)
+      in
+      assert (String.length provider_array_output.Tool.stdout <= 8000);
+      assert (contains provider_array_output.Tool.stdout "[results truncated]");
+      assert (provider_array_output.Tool.truncated);
+      assert_all_retained_handles directory provider_array_output provider_ids;
+      Unix.putenv "CURL_MWMBL_RESPONSE_FILE" "";
       let content_response = Filename.concat directory "content-response.json" in
       write content_response
         "{\"results\":[{\"title\":\"Content\",\"url\":\"https://93.184.216.34\",\"content\":\"short\"}]}";
@@ -942,7 +1227,8 @@ let test_long_output () =
       in
       assert (String.length long_content.Tool.stdout <= 8000);
       assert (contains long_content.Tool.stdout "[results truncated]");
-      assert (long_content.Tool.truncated)
+      assert (long_content.Tool.truncated);
+      assert_retained_handle directory long_content
       )
 
 let test_endpoint_join () =
@@ -1024,6 +1310,25 @@ let test_truncate () =
   assert (Web.truncate text 2 = "\xc3\xa9");
   assert (Web.truncate text 3 = "\xc3\xa9x")
 
+let test_search_handle_restoration () =
+  let ids = List.init 4 (fun index -> "id-" ^ string_of_int index) in
+  let original =
+    String.concat "\n\n"
+      (List.map (fun id -> "result\n\nSearch ID: " ^ id) ids)
+  in
+  let stdout =
+    String.make (Web.max_output_bytes - 5) 'x' ^ "\n\nSearch ID: id-0"
+  in
+  let restored, truncated = Web.ensure_search_handle ~original stdout in
+  assert truncated;
+  assert (String.length restored <= Web.max_output_bytes);
+  List.iter (fun id -> assert (contains restored ("Search ID: " ^ id))) ids;
+  let restored_again, truncated_again =
+    Web.ensure_search_handle ~original restored
+  in
+  assert (not truncated_again);
+  assert (restored_again = restored)
+
 (* The child process preserves absence in the parent; this runtime has no
    Unix.unsetenv. Restoring present values also covers assertion failures. *)
 let with_url_env f =
@@ -1063,13 +1368,65 @@ let test_endpoint_error_paths () =
   assert (Sys.getenv_opt "OCAML_AGENT_SEARCH_URL" = previous_search);
   assert (Sys.getenv_opt "SEARXNG_URL" = previous_searxng)
 
+let test_web_search_uses_rerank_endpoint () =
+  with_temp_dir (fun directory ->
+      let search_response = Filename.concat directory "search-response.json" in
+      write search_response
+        "{\"results\":[{\"title\":\"first\",\"url\":\"https://a.example\",\"content\":\"a\"},{\"title\":\"second\",\"url\":\"https://b.example\",\"content\":\"b\"}]}";
+      let rerank_response = Filename.concat directory "rerank-response.json" in
+      write rerank_response
+        "{\"results\":[{\"index\":0,\"score\":0.1},{\"index\":1,\"score\":0.9}]}";
+      let args_log = Filename.concat directory "curl-args.log" in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl {|#!/bin/sh
+out=
+: > "$CURL_ARGS_LOG"
+for arg in "$@"; do printf '%s\n' "$arg" >> "$CURL_ARGS_LOG"; done
+url=
+for arg in "$@"; do url=$arg; done
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) out=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "$url" in
+  *mwmbl.org*) cp "$WEB_SEARCH_RESPONSE" "$out" ;;
+  *127.0.0.1:9/rerank*) cp "$WEB_RERANK_RESPONSE" "$out" ;;
+  *) printf 'unexpected URL: %s\n' "$url" >&2; exit 97 ;;
+esac
+|};
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_ARGS_LOG" args_log;
+      Unix.putenv "WEB_SEARCH_RESPONSE" search_response;
+      Unix.putenv "WEB_RERANK_RESPONSE" rerank_response;
+      Unix.putenv "OCAML_AGENT_RERANK_URL" "http://127.0.0.1:9/rerank";
+      Unix.putenv "OCAML_AGENT_RERANK_MODEL" "local-reranker";
+      Unix.putenv "OCAML_AGENT_RERANK_API_KEY" "";
+      Unix.putenv "OCAML_AGENT_PYTHON" "/nonexistent/python";
+      Unix.putenv "OCAML_AGENT_RERANK" "/nonexistent/rerank";
+      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" "/nonexistent/model";
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
+      let search =
+        ok (Web.execute_provider_detailed ~provider:"mwmbl" ~query:"test")
+      in
+      assert
+        (List.map (fun result -> result.Rerank.position) search.Web.results = [1; 0]);
+      assert (contains (read args_log) "http://127.0.0.1:9/rerank"))
+
 (* Hermetic helper tests run first so they are exercised even where the
    network/reranker-dependent tests cannot run. *)
 let () =
   Test_support.run_tests
     [ test_truncate;
+      test_search_handle_restoration;
       test_endpoint_error_paths;
       test_web_search;
+      test_command_provider;
+      test_command_provider_with_rerank_endpoint;
+      test_web_search_uses_rerank_endpoint;
       test_long_output;
       test_endpoint_join;
       test_domain_filter ];

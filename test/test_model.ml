@@ -179,7 +179,8 @@ let test_model_and_runner_use_local_curl_without_exposing_key () =
       Unix.putenv "CURL_HEADER_LOG" header_log;
       let messages =
         [{ Context.role = "user"; content = `String "hello";
-           tool_call_id = None; tool_name = None; tool_calls = []; details = None }]
+           tool_call_id = None; tool_name = None; tool_calls = []; details = None;
+           thinking = None }]
       in
       let reply = ok (Model.complete config ~messages) in
       assert (reply = "fake reply");
@@ -347,6 +348,29 @@ let expect_load_error path provider_model fragment =
   | Error error -> assert (contains error fragment)
   | Ok _ -> failwith ("load accepted " ^ provider_model ^ " expected to fail with: " ^ fragment)
 
+let test_context_window_parsing () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "context-window.json" in
+      let write_context value =
+        write path
+          ("{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"model\","
+           ^ "\"contextWindow\":" ^ value ^ "}]}}}")
+      in
+      write_context "4096";
+      let config =
+        ok (Model.load ~path ~provider_model:"local/model")
+      in
+      assert (config.Model.context_window = Some 4096);
+      List.iter
+        (fun value ->
+          write_context value;
+          expect_load_error path "local/model"
+            "model contextWindow must be a positive integer")
+        ["0"; "-1"; "1.5"; "\"large\""; "true"];
+      write_context "null";
+      let config = ok (Model.load ~path ~provider_model:"local/model") in
+      assert (config.Model.context_window = None))
+
 let test_credential_key_forms () =
   (* A None key sends no Authorization header; literal keys do (including
      an empty string, which sends an empty bearer); command keys are
@@ -365,7 +389,8 @@ let test_credential_key_forms () =
       Unix.putenv "CURL_HEADER_LOG" header_log;
       let messages =
         [{ Context.role = "user"; content = `String "hello";
-           tool_call_id = None; tool_name = None; tool_calls = []; details = None }]
+           tool_call_id = None; tool_name = None; tool_calls = []; details = None;
+           thinking = None }]
       in
       let complete_with key =
         Model.complete { config with Model.api_key = key } ~messages
@@ -489,7 +514,8 @@ let test_complete_detailed_timeouts_and_headers () =
       Unix.putenv "CURL_HEADER_LOG" header_log;
       let messages =
         [{ Context.role = "user"; content = `String "hello";
-           tool_call_id = None; tool_name = None; tool_calls = []; details = None }]
+           tool_call_id = None; tool_name = None; tool_calls = []; details = None;
+           thinking = None }]
       in
       let previous = List.map (fun name -> name, Sys.getenv_opt name)
           ["OCAML_AGENT_MODEL_CONNECT_TIMEOUT"; "OCAML_AGENT_MODEL_TIMEOUT"] in
@@ -561,7 +587,8 @@ let test_complete_detailed_serializes_requests () =
       Unix.putenv "CURL" curl;
       Unix.putenv "CURL_REQUEST_LOG" request_log;
       let message role content tool_call_id tool_name tool_calls =
-        { Context.role; content; tool_call_id; tool_name; tool_calls; details = None }
+        { Context.role; content; tool_call_id; tool_name; tool_calls; details = None;
+          thinking = None }
       in
       let complete messages =
         let result =
@@ -683,7 +710,8 @@ let test_complete_detailed_parses_responses () =
       Unix.putenv "CURL_RESPONSE_FILE" response_file;
       let messages =
         [{ Context.role = "user"; content = `String "hello";
-           tool_call_id = None; tool_name = None; tool_calls = []; details = None }]
+           tool_call_id = None; tool_name = None; tool_calls = []; details = None;
+           thinking = None }]
       in
       let complete text =
         write response_file text;
@@ -916,7 +944,8 @@ let test_complete_detailed_parses_streaming_responses () =
       Unix.putenv "CURL_RESPONSE_FILE" response_file;
       let messages =
         [{ Context.role = "user"; content = `String "hello";
-           tool_call_id = None; tool_name = None; tool_calls = []; details = None }]
+           tool_call_id = None; tool_name = None; tool_calls = []; details = None;
+           thinking = None }]
       in
       let complete body deltas =
         write response_file body;
@@ -1105,7 +1134,8 @@ let test_openai_compatible_constructor_is_pure () =
       let config =
         { Model.provider = "local"; model_id = "model";
           base_url = "http://invalid.example/v1"; host = "invalid.example";
-          port = 80; addresses = []; api_key = Some ("!touch " ^ marker) }
+          port = 80; addresses = []; api_key = Some ("!touch " ^ marker);
+          context_window = None }
       in
       let pid = Unix.fork () in
       if pid = 0 then (
@@ -1148,6 +1178,9 @@ let test_runner_uses_injected_capability () =
       let capability =
         { Model.config = config;
           complete = (fun ~messages -> seen_messages := messages; Ok "injected reply");
+          complete_detailed_with_thinking =
+            (fun ~on_thinking_delta:_ ~on_text_delta:_ ~messages:_ ~tools:_ ->
+              Error "unexpected detailed completion");
           complete_detailed =
             (fun ~on_text_delta ~messages ~tools ->
               ignore (on_text_delta, messages, tools);
@@ -1182,6 +1215,9 @@ let test_runner_system_prompt_variant_reaches_model () =
             (fun ~messages ->
               seen_messages := messages;
               Ok "injected reply");
+          complete_detailed_with_thinking =
+            (fun ~on_thinking_delta:_ ~on_text_delta:_ ~messages:_ ~tools:_ ->
+              Error "unexpected detailed completion");
           complete_detailed =
             (fun ~on_text_delta ~messages ~tools ->
               ignore (on_text_delta, messages, tools);
@@ -1216,6 +1252,9 @@ let test_runner_capability_error_does_not_persist_prompt () =
       let capability =
         { Model.config = config;
           complete = (fun ~messages -> ignore messages; Error "injected simple failure");
+          complete_detailed_with_thinking =
+            (fun ~on_thinking_delta:_ ~on_text_delta:_ ~messages:_ ~tools:_ ->
+              Error "unexpected detailed completion");
           complete_detailed =
             (fun ~on_text_delta ~messages ~tools ->
               ignore (on_text_delta, messages, tools);
@@ -1243,12 +1282,17 @@ let test_runner_tool_capability_settles_success () =
       let capability =
         { Model.config = config;
           complete = (fun ~messages -> ignore messages; Error "unexpected simple completion");
+          complete_detailed_with_thinking =
+            (fun ~on_thinking_delta:_ ~on_text_delta:_ ~messages:_ ~tools:_ ->
+              Error "unexpected detailed completion");
           complete_detailed =
             (fun ~on_text_delta ~messages ~tools ->
               ignore messages;
               seen_tools := Some tools;
               on_text_delta "injected delta";
-              Ok { Model.text = "injected reply"; tool_calls = []; usage = Model.empty_usage }) }
+              Ok
+                { Model.text = "injected reply"; thinking = None; tool_calls = [];
+                  usage = Model.empty_usage }) }
       in
       let session_dir = Filename.concat directory "runner-tools" in
       let _ = ok (Store.create ~session_dir ~id:"demo" ~cwd:"/tmp/work") in
@@ -1282,6 +1326,9 @@ let test_runner_tool_capability_error_settles_without_persisting () =
       let capability =
         { Model.config = config;
           complete = (fun ~messages -> ignore messages; Error "unexpected simple completion");
+          complete_detailed_with_thinking =
+            (fun ~on_thinking_delta:_ ~on_text_delta:_ ~messages:_ ~tools:_ ->
+              Error "injected detailed failure");
           complete_detailed =
             (fun ~on_text_delta ~messages ~tools ->
               ignore (on_text_delta, messages, tools);
@@ -1615,14 +1662,17 @@ let test_capability_system_prompt_variants_keep_usage_contract () =
             (fun ~messages ->
               received := messages;
               Ok "capability chat reply");
+          complete_detailed_with_thinking =
+            (fun ~on_thinking_delta:_ ~on_text_delta:_ ~messages:_ ~tools:_ ->
+              Error "unexpected detailed completion");
           complete_detailed =
             (fun ~on_text_delta ~messages ~tools ->
               ignore tools;
               received := messages;
               on_text_delta "capability delta";
               Ok
-                { Model.text = "capability tools reply"; tool_calls = [];
-                  usage = Model.empty_usage }) }
+                { Model.text = "capability tools reply"; thinking = None;
+                  tool_calls = []; usage = Model.empty_usage }) }
       in
       let chat_dir = Filename.concat directory "capability-chat" in
       let _ = ok (Store.create ~session_dir:chat_dir ~id:"demo" ~cwd:"/tmp/work") in
@@ -1663,6 +1713,7 @@ let () =
     [ test_usage_parsing_and_aggregation;
       test_usage_cache_aliases_and_malformed_fields;
       test_load_requires_configured_model;
+      test_context_window_parsing;
       test_model_base_url_override;
       test_model_and_runner_use_local_curl_without_exposing_key;
       test_base_url_validation;

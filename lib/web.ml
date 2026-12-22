@@ -179,7 +179,10 @@ let parse_result position result =
         | _ -> (
           match Util.string_field "snippet" result with
           | Some snippet -> snippet
-          | None -> "")
+          | None -> (
+            match Util.string_field "abstract" result with
+            | Some abstract -> abstract
+            | None -> ""))
       in
       Ok
         { Rerank.title; url; content; score = score_field result; position })
@@ -262,6 +265,61 @@ let append_search_id stdout search_id =
         max 0 (max_output_bytes - String.length marker - String.length suffix)
       in
       (truncate stdout available ^ marker ^ suffix, true)
+
+let search_ids text =
+  let prefix = "Search ID: " in
+  let prefix_length = String.length prefix in
+  List.filter_map
+    (fun line ->
+      if String.length line > prefix_length
+         && String.sub line 0 prefix_length = prefix then
+        Some (String.sub line prefix_length (String.length line - prefix_length))
+      else None)
+    (String.split_on_char '\n' text)
+
+let dedup_ids ids =
+  let rec loop seen acc = function
+    | [] -> List.rev acc
+    | id :: rest ->
+      if List.mem id seen then loop seen acc rest
+      else loop (id :: seen) (id :: acc) rest
+  in
+  loop [] [] ids
+
+let strip_search_ids ids text =
+  let handles = List.map (fun id -> "Search ID: " ^ id) ids in
+  String.split_on_char '\n' text
+  |> List.filter (fun line -> not (List.mem line handles))
+  |> String.concat "\n"
+
+let search_id_suffix ids =
+  String.concat ""
+    (List.map (fun id -> "\n\nSearch ID: " ^ id) ids)
+
+let ensure_search_handle ~original stdout =
+  let original_ids = dedup_ids (search_ids original) in
+  let stdout_ids = search_ids stdout in
+  let missing =
+    List.filter (fun id -> not (List.mem id stdout_ids)) original_ids
+  in
+  if original_ids = [] || missing = [] then stdout, false
+  else
+    let content = strip_search_ids original_ids stdout in
+    let suffix = search_id_suffix original_ids in
+    if String.length suffix > max_output_bytes then
+      invalid_arg "too many search handles for the output budget"
+    else if String.length content + String.length suffix <= max_output_bytes then
+      content ^ suffix, false
+    else
+      let marker = "\n[results truncated]" in
+      let with_marker = marker ^ suffix in
+      let use_marker = String.length with_marker <= max_output_bytes in
+      let available =
+        max_output_bytes - String.length suffix
+        - if use_marker then String.length marker else 0
+      in
+      let prefix = truncate content (max 0 available) in
+      prefix ^ (if use_marker then marker else "") ^ suffix, true
 
 let finish_search ~query search =
   let text = search.output.Tool.stdout in
@@ -420,7 +478,7 @@ let format_response ~query ~result_limit ~domain_filter response =
         Ok
           (make_search_output ~text ~truncated ~has_results:false ~notes:(notes) [])
       else
-        let* ranked = Rerank.rank_with_python ~query parsed in
+        let* ranked = Rerank.rank ~query parsed in
         let selected = take result_limit ranked in
         let text, truncated = render_results_text ~notes:(notes) selected in
         Ok
@@ -654,60 +712,153 @@ let execute_mojeek ~result_limit ~domain_filter ~query =
         | Ok value -> Ok (Some value)
         | Error error -> Error error)
 
-let required_env name =
-  match Sys.getenv_opt name with
-  | Some value when value <> "" -> Ok value
-  | _ -> Error (name ^ " must be set")
-
-let normalize_ddg html =
-  let* python = required_env "OCAML_AGENT_DDG_PYTHON" in
-  let* python = Util.validate_executable ~label:python python in
-  let* script = required_env "OCAML_AGENT_DDG_SCRIPT" in
-  let* script = Util.validate_executable ~label:script script in
-  let* timeout_command = Util.validate_executable ~label:"/usr/bin/timeout" "/usr/bin/timeout" in
-  let* timeout =
-    match Sys.getenv_opt "OCAML_AGENT_DDG_TIMEOUT" with
-    | None -> Ok 30
-    | Some value -> (
-      match int_of_string_opt value with
-      | Some seconds when seconds > 0 -> Ok seconds
-      | _ -> Error "OCAML_AGENT_DDG_TIMEOUT must be a positive integer")
+let parse_command_template value =
+  let rec string_arguments = function
+    | [] -> Ok []
+    | `String argument :: rest when not (String.contains argument '\000') -> (
+      match string_arguments rest with
+      | Error error -> Error error
+      | Ok arguments -> Ok (argument :: arguments))
+    | _ -> Error "OCAML_AGENT_SEARCH_COMMAND must be an array of strings without NUL bytes"
   in
-  let* input_path = Util.temp_file "ocaml-agent-ddg-input" ".html" in
-  let* output_path = Util.temp_file "ocaml-agent-ddg-output" ".json" in
-  let* error_path = Util.temp_file "ocaml-agent-ddg-error" ".txt" in
-  Fun.protect
-    ~finally:(fun () -> remove input_path; remove output_path; remove error_path)
-    (fun () ->
-      let* () = Util.write_text ~chmod:0o600 input_path html in
-      let arguments =
-        [timeout_command; "--kill-after=5"; string_of_int timeout; python; script; input_path]
-      in
-      let* status =
-        Process.run ~stdin:input_path ~stdout:output_path ~stderr:error_path arguments
-      in
-      if status <> 0 then Error (Rerank.status_error status error_path)
-      else Util.read_text output_path)
+  try
+    match Yojson.Basic.from_string value with
+    | `List entries -> (
+      match string_arguments entries with
+      | Error error -> Error error
+      | Ok [] -> Error "OCAML_AGENT_SEARCH_COMMAND must not be an empty array"
+      | Ok ((executable :: _) as arguments) ->
+        if String.trim executable = "" then
+          Error "OCAML_AGENT_SEARCH_COMMAND executable must not be empty"
+        else Ok arguments)
+    | _ -> Error "OCAML_AGENT_SEARCH_COMMAND must be an array of strings"
+  with Yojson.Json_error message ->
+    Error ("OCAML_AGENT_SEARCH_COMMAND contains invalid JSON: " ^ message)
 
-let execute_ddg ~result_limit ~domain_filter ~query =
-  match Sys.getenv_opt "OCAML_AGENT_DDG_PYTHON", Sys.getenv_opt "OCAML_AGENT_DDG_SCRIPT" with
-  | Some python, Some script when python <> "" && script <> "" -> (
+let command_template () =
+  match Sys.getenv_opt "OCAML_AGENT_SEARCH_COMMAND" with
+  | None | Some "" -> Ok None
+  | Some value -> Result.map Option.some (parse_command_template value)
+
+let command_timeout_seconds () =
+  match Sys.getenv_opt "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" with
+  | None | Some "" -> Ok 30
+  | Some _ ->
+    Util.timeout_seconds ~env:"OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" ~default:30
+
+let substitute_command_argument argument ~query ~limit =
+  let buffer = Buffer.create (String.length argument) in
+  let length = String.length argument in
+  let rec loop index =
+    if index >= length then ()
+    else
+      let remainder = String.sub argument index (length - index) in
+      if starts_with "{query}" remainder then (
+        Buffer.add_string buffer query;
+        loop (index + String.length "{query}"))
+      else if starts_with "{limit}" remainder then (
+        Buffer.add_string buffer (string_of_int limit);
+        loop (index + String.length "{limit}"))
+      else (
+        Buffer.add_char buffer argument.[index];
+        loop (index + 1))
+  in
+  loop 0;
+  Buffer.contents buffer
+
+let command_arguments template ~query ~result_limit =
+  match template with
+  | [] -> assert false
+  | executable :: arguments ->
+    let has_query =
+      List.exists (fun argument -> contains_text argument "{query}") arguments
+    in
+    let arguments =
+      List.map
+        (substitute_command_argument ~query ~limit:result_limit)
+        arguments
+    in
+    executable :: (if has_query then arguments else arguments @ [query])
+
+let normalize_command_response response =
+  let* document =
+    try Ok (Yojson.Basic.from_string response) with
+    | Yojson.Json_error message -> Error ("command returned invalid JSON: " ^ message)
+  in
+  match document with
+  | `List _ -> Ok (Yojson.Basic.to_string (`Assoc ["results", document]))
+  | `Assoc _ -> (
+    match Util.field "results" document with
+    | Some (`List _) -> Ok response
+    | _ -> Error "command response must contain a results array")
+  | _ -> Error "command response must be a JSON array or an object with a results array"
+
+let execute_command_with_template ~template ~result_limit ~domain_filter ~query =
+  let query = String.trim query in
+  if query = "" then Error "search query is empty"
+  else if String.length query > 2000 then Error "search query exceeds 2000 characters"
+  else
+    let* timeout = command_timeout_seconds () in
+    let* timeout_command =
+      Util.validate_executable ~label:"/usr/bin/timeout" "/usr/bin/timeout"
+    in
+    let* error_path = Util.temp_file "ocaml-agent-command-error" ".txt" in
+    Fun.protect
+      ~finally:(fun () -> remove error_path)
+      (fun () ->
+        let* () = Util.write_text ~chmod:0o600 error_path "" in
+        let output = Buffer.create 4096 in
+        let overflow = ref false in
+        let on_stdout chunk =
+          if not !overflow then
+            let remaining = max_response_bytes - Buffer.length output in
+            if String.length chunk <= remaining then
+              Buffer.add_string output chunk
+            else (
+              if remaining > 0 then Buffer.add_substring output chunk 0 remaining;
+              overflow := true)
+        in
+        let arguments =
+          [timeout_command; "--kill-after=5"; string_of_int timeout]
+          @ command_arguments template ~query ~result_limit
+        in
+        match
+          Process.run ~stdin:"/dev/null" ~stderr:error_path ~on_stdout arguments
+        with
+        | Error error -> Error ("command could not be run: " ^ error)
+        | Ok (124 | 137) ->
+          Error (Printf.sprintf "command timed out after %d seconds" timeout)
+        | Ok status when status <> 0 -> Error (status_error status error_path)
+        | Ok 0 when !overflow -> Error "command response exceeds 1 MiB"
+        | Ok 0 -> (
+          match normalize_command_response (Buffer.contents output) with
+          | Error error -> Error error
+          | Ok normalized -> (
+            match format_response ~query ~result_limit ~domain_filter normalized with
+            | Error error -> Error error
+            | Ok search -> finish_search ~query search))
+        | Ok _ -> assert false)
+
+let execute_command ~result_limit ~domain_filter ~query =
+  match command_template () with
+  | Error error -> Error error
+  | Ok None -> Ok None
+  | Ok (Some template) ->
     let started = Unix.gettimeofday () in
     let output =
-      execute_url_with_config ~config_path:None ~url:"https://lite.duckduckgo.com/lite/"
-        ~query ~normalize:normalize_ddg ~result_limit ~domain_filter ~recency_filter:None
+      execute_command_with_template ~template ~result_limit ~domain_filter ~query
     in
     (match output with
      | Ok search ->
-       record_attempt ~engine:"ddg"
+       record_attempt ~engine:"command"
          ~outcome:(if search.has_results then "answer" else "empty")
          ~results:search.result_count ~ms:(elapsed_ms started)
      | Error _ ->
-       record_attempt ~engine:"ddg" ~outcome:"fail" ~results:0 ~ms:(elapsed_ms started));
+       record_attempt ~engine:"command" ~outcome:"fail" ~results:0
+         ~ms:(elapsed_ms started));
     match output with
     | Ok value -> Ok (Some value)
-    | Error error -> Error error)
-  | _ -> Ok None
+    | Error error -> Error error
 
 let normalize_kagi response =
   let* document =
@@ -813,40 +964,40 @@ let append_notes ~query search notes =
     in
     finish_search ~query search
 
-let execute_ddg_or_searxng ~result_limit ~domain_filter ~query notes =
-  match execute_ddg ~result_limit ~domain_filter ~query with
+let execute_command_or_searxng ~result_limit ~domain_filter ~query notes =
+  match execute_command ~result_limit ~domain_filter ~query with
   | Error error -> Error error
   | Ok None -> (
     match execute_searxng ~result_limit ~domain_filter ~query with
     | Ok search ->
-      let* search = append_notes ~query search (notes @ ["ddg: not configured"]) in
+      let* search = append_notes ~query search (notes @ ["command: not configured"]) in
       finish_stats
         ~winner:(if search.has_results then Some "searxng" else None) search
     | Error error ->
-      Error (String.concat "; " (notes @ ["ddg: not configured"]) ^ "; " ^ error))
+      Error (String.concat "; " (notes @ ["command: not configured"]) ^ "; " ^ error))
   | Ok (Some search) when search.has_results ->
     let* search = append_notes ~query search notes in
-    finish_stats ~winner:(Some "ddg") search
+    finish_stats ~winner:(Some "command") search
   | Ok (Some _) -> (
     match execute_searxng ~result_limit ~domain_filter ~query with
     | Ok search ->
-      let* search = append_notes ~query search (notes @ ["ddg: no results"]) in
+      let* search = append_notes ~query search (notes @ ["command: no results"]) in
       finish_stats
         ~winner:(if search.has_results then Some "searxng" else None) search
     | Error error ->
-      Error (String.concat "; " (notes @ ["ddg: no results"]) ^ "; " ^ error))
+      Error (String.concat "; " (notes @ ["command: no results"]) ^ "; " ^ error))
 
-let execute_kagi_or_ddg ~result_limit ~domain_filter ~query notes =
+let execute_kagi_or_command ~result_limit ~domain_filter ~query notes =
   match execute_kagi ~result_limit ~domain_filter ~query with
   | Error error -> Error error
   | Ok None ->
-    execute_ddg_or_searxng ~result_limit ~domain_filter ~query
+    execute_command_or_searxng ~result_limit ~domain_filter ~query
       (notes @ ["kagi: API key not configured"])
   | Ok (Some search) when search.has_results ->
     let* search = append_notes ~query search notes in
     finish_stats ~winner:(Some "kagi") search
   | Ok (Some _) ->
-    execute_ddg_or_searxng ~result_limit ~domain_filter ~query
+    execute_command_or_searxng ~result_limit ~domain_filter ~query
       (notes @ ["kagi: no results"])
 
 let dedup_attributed results =
@@ -868,7 +1019,13 @@ let execute_all_detailed_with_options ~result_limit ~domain_filter ~query =
       | Some value -> value <> ""
       | None -> false
     in
-    (* DDG is explicit-only in pi's `all` provider set. *)
+    let command_attempts =
+      match command_template () with
+      | Error error -> [("command", fun () -> Error error)]
+      | Ok None -> []
+      | Ok (Some _) ->
+        [("command", fun () -> execute_command ~result_limit ~domain_filter ~query)]
+    in
     let attempts =
       [("mwmbl", fun () ->
          Result.map (fun search -> Some search)
@@ -879,6 +1036,7 @@ let execute_all_detailed_with_options ~result_limit ~domain_filter ~query =
       @ (if key_configured "KAGI_API_KEY" then
            [("kagi", fun () -> execute_kagi ~result_limit ~domain_filter ~query)]
          else [])
+      @ command_attempts
       @ [("searxng", fun () ->
             Result.map (fun search -> Some search)
               (execute_searxng ~result_limit ~domain_filter ~query))]
@@ -993,13 +1151,13 @@ let execute_detailed_with_options ~result_limit ~domain_filter ~query =
          match execute_mojeek ~result_limit ~domain_filter ~query with
          | Error error -> Error error
          | Ok None ->
-           execute_kagi_or_ddg ~result_limit ~domain_filter ~query
+           execute_kagi_or_command ~result_limit ~domain_filter ~query
              ["mwmbl: no results"; "mojeek: API key not configured"]
          | Ok (Some search) when search.has_results ->
            let* search = append_notes ~query search ["mwmbl: no results"] in
            finish_stats ~winner:(Some "mojeek") search
          | Ok (Some _) ->
-           execute_kagi_or_ddg ~result_limit ~domain_filter ~query
+           execute_kagi_or_command ~result_limit ~domain_filter ~query
              ["mwmbl: no results"; "mojeek: no results"])
        | Error error -> Error error
      in
@@ -1017,7 +1175,7 @@ let execute_provider_detailed_with_options ~provider ~result_limit ~domain_filte
     execute_all_detailed_with_options ~result_limit ~domain_filter ~query
   else if result_limit <= 0 || result_limit > 20 then
     Error "result limit must be between 1 and 20"
-  else if not (List.mem provider ["mwmbl"; "mojeek"; "kagi"; "ddg"; "searxng"; "all"]) then
+  else if not (List.mem provider ["mwmbl"; "mojeek"; "kagi"; "command"; "searxng"; "all"]) then
     Error ("unknown search provider: " ^ provider)
   else
     (current_attempts := [];
@@ -1035,10 +1193,10 @@ let execute_provider_detailed_with_options ~provider ~result_limit ~domain_filte
         | Ok (Some value) -> Ok value
         | Ok None -> Error "kagi: API key not configured"
         | Error error -> Error error)
-      | "ddg" -> (
-        match execute_ddg ~result_limit ~domain_filter ~query with
+      | "command" -> (
+        match execute_command ~result_limit ~domain_filter ~query with
         | Ok (Some value) -> Ok value
-        | Ok None -> Error "ddg: not configured"
+        | Ok None -> Error "command: not configured"
         | Error error -> Error error)
       | _ -> assert false
     in
@@ -1149,14 +1307,14 @@ let execute_items_with ~label ~empty_error ~run ~items =
           | Error _ -> false)
         results
     in
-    let stdout, stdout_truncated =
-      bound_results_text (String.concat "\n\n" sections)
-    in
+    let original = String.concat "\n\n" sections in
+    let stdout, stdout_truncated = bound_results_text original in
+    let stdout, handle_truncated = ensure_search_handle ~original stdout in
     Ok
       { Tool.stdout = stdout;
         stderr = String.concat "; " errors;
         exit_code = if succeeded then 0 else 1;
-        truncated = input_truncated || stdout_truncated }
+        truncated = input_truncated || stdout_truncated || handle_truncated }
 
 let execute_queries_with ~search ~queries =
   execute_items_with ~label:"Query" ~empty_error:"at least one query is required"
@@ -1188,7 +1346,7 @@ let validate_provider_list providers =
     match
       List.find_opt
         (fun provider ->
-          not (List.mem provider ["mwmbl"; "mojeek"; "kagi"; "ddg"; "searxng"]))
+          not (List.mem provider ["mwmbl"; "mojeek"; "kagi"; "command"; "searxng"]))
         providers
     with
     | Some provider -> Error ("unknown search provider: " ^ provider)

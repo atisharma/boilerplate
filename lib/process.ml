@@ -38,7 +38,8 @@ let status_code status =
 let close_noerr fd = try Unix.close fd with _ -> ()
 
 let run ?stdin ?stdout ?stderr ?on_stdout argv =
-  if argv = [] then Error "no command supplied"
+  if Cancel.cancel_requested () then Error Cancel.cancellation_message
+  else if argv = [] then Error "no command supplied"
   else if stdout <> None && on_stdout <> None then
     Error "stdout file and on_stdout cannot be combined"
   else
@@ -57,6 +58,8 @@ let run ?stdin ?stdout ?stderr ?on_stdout argv =
           raise exn
       in
       if pid = 0 then (
+        Cancel.clear_active ();
+        if Cancel.cancel_requested () then Unix._exit 130;
         let attempt : unit -> unit =
           fun () ->
             try
@@ -85,34 +88,42 @@ let run ?stdin ?stdout ?stderr ?on_stdout argv =
         attempt ();
         exit 127)
       else
-        match pipe with
-        | Some (read_fd, write_fd) ->
-          close_noerr write_fd;
-          let read_result =
-            try
-              let buffer = Bytes.create 4096 in
-              let rec read_some () =
-                try Unix.read read_fd buffer 0 (Bytes.length buffer)
-                with Unix.Unix_error (Unix.EINTR, _, _) -> read_some ()
+        let release = Cancel.track_pid pid in
+        if Cancel.cancel_requested () then Cancel.terminate_process_tree pid;
+        Fun.protect
+          ~finally:release
+          (fun () ->
+            match pipe with
+            | Some (read_fd, write_fd) ->
+              close_noerr write_fd;
+              let read_result =
+                try
+                  let buffer = Bytes.create 4096 in
+                  let rec read_some () =
+                    try Unix.read read_fd buffer 0 (Bytes.length buffer)
+                    with Unix.Unix_error (Unix.EINTR, _, _) -> read_some ()
+                  in
+                  let rec loop () =
+                    let count = read_some () in
+                    if count > 0 then (
+                      (match on_stdout with
+                       | Some callback -> callback (Bytes.sub_string buffer 0 count)
+                       | None -> ());
+                      loop ())
+                  in
+                  loop ();
+                  Ok ()
+                with exn -> Error (Printexc.to_string exn)
               in
-              let rec loop () =
-                let count = read_some () in
-                if count > 0 then (
-                  (match on_stdout with
-                   | Some callback -> callback (Bytes.sub_string buffer 0 count)
-                   | None -> ());
-                  loop ())
-              in
-              loop ();
-              Ok ()
-            with exn -> Error (Printexc.to_string exn)
-          in
-          close_noerr read_fd;
-          let _, status = wait_for_pid pid in
-          (match read_result with
-           | Error error -> Error error
-           | Ok () -> Ok (status_code status))
-        | None ->
-          let _, status = wait_for_pid pid in
-          Ok (status_code status)
+              close_noerr read_fd;
+              let _, status = wait_for_pid pid in
+              if Cancel.cancel_requested () then Error Cancel.cancellation_message
+              else
+                (match read_result with
+                 | Error error -> Error error
+                 | Ok () -> Ok (status_code status))
+            | None ->
+              let _, status = wait_for_pid pid in
+              if Cancel.cancel_requested () then Error Cancel.cancellation_message
+              else Ok (status_code status))
     with Unix.Unix_error (error, _, _) -> Error (Unix.error_message error)

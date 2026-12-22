@@ -17,7 +17,7 @@ let message_info entry =
         | Some role -> role
         | None -> "unknown"
       in
-      let* text = Content.text message in
+      let* text = Content.answer_text message in
       Ok (Some (entry, role, text))
 
 let rec message_infos acc = function

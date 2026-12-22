@@ -255,6 +255,41 @@ let positive_int_value key = function
   | Integer _ -> Error (key ^ " must be a positive integer")
   | _ -> Error (key ^ " must be an integer")
 
+let string_array_value key = function
+  | Array values ->
+    let rec parse = function
+      | [] -> Ok []
+      | String argument :: rest when not (String.contains argument '\000') -> (
+        match parse rest with
+        | Error error -> Error error
+        | Ok arguments -> Ok (argument :: arguments))
+      | String _ :: _ -> Error (key ^ " contains a NUL byte")
+      | _ :: _ -> Error (key ^ " must be an array of strings")
+    in
+    let* values = parse values in
+    let* () =
+      if key = "search.command" then (
+        if values = [] then Error "search.command must not be an empty array"
+        else
+          match values with
+          | executable :: _ when String.trim executable = "" ->
+            Error "search.command executable must not be empty"
+          | _ -> Ok ())
+      else Ok ()
+    in
+    Ok (Yojson.Basic.to_string (`List (List.map (fun value -> `String value) values)))
+  | _ -> Error (key ^ " must be an array of strings")
+
+let non_negative_int_value key = function
+  | Integer number when number >= 0 -> Ok (string_of_int number)
+  | Integer _ -> Error (key ^ " must be a non-negative integer")
+  | _ -> Error (key ^ " must be an integer")
+
+let percent_value key = function
+  | Integer number when number >= 1 && number <= 99 -> Ok (string_of_int number)
+  | Integer _ -> Error (key ^ " must be an integer between 1 and 99")
+  | _ -> Error (key ^ " must be an integer")
+
 let boolean_value key = function
   | Boolean value -> Ok (string_of_bool value)
   | _ -> Error (key ^ " must be a boolean")
@@ -275,6 +310,9 @@ let schema =
     ("agent.project_dir", "OCAML_AGENT_PROJECT_DIR", `String);
     ("agent.project_read_only", "OCAML_AGENT_PROJECT_READ_ONLY", `Boolean);
     ("agent.max_turns", "OCAML_AGENT_MAX_TURNS", `Positive_int);
+    ("agent.auto_compact", "OCAML_AGENT_AUTO_COMPACT", `Boolean);
+    ("agent.auto_compact_percent", "OCAML_AGENT_AUTO_COMPACT_PERCENT", `Percent);
+    ("agent.auto_compact_keep_user_turns", "OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS", `Non_negative_int);
     ("agent.system_prompt_file", "OCAML_AGENT_SYSTEM_PROMPT_FILE", `String);
     ("agent.append_system_prompt_file", "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE", `String);
     ("agent.context_dir", "OCAML_AGENT_CONTEXT_DIR", `String);
@@ -288,11 +326,13 @@ let schema =
     ("search.url", "OCAML_AGENT_SEARCH_URL", `String);
     ("search.cache_dir", "OCAML_AGENT_SEARCH_CACHE", `String);
     ("search.stats_path", "SEARCH_STATS_PATH", `String);
-    ("search.ddg_python", "OCAML_AGENT_DDG_PYTHON", `String);
-    ("search.ddg_script", "OCAML_AGENT_DDG_SCRIPT", `String);
-    ("search.ddg_timeout_seconds", "OCAML_AGENT_DDG_TIMEOUT", `Positive_int);
+    ("search.command", "OCAML_AGENT_SEARCH_COMMAND", `String_array);
+    ("search.command_timeout_seconds", "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT", `Positive_int);
     ("search.kagi_api_key", "KAGI_API_KEY", `String);
     ("search.mojeek_api_key", "MOJEEK_API_KEY", `String);
+    ("rerank.endpoint", "OCAML_AGENT_RERANK_URL", `String);
+    ("rerank.endpoint_model", "OCAML_AGENT_RERANK_MODEL", `String);
+    ("rerank.endpoint_api_key", "OCAML_AGENT_RERANK_API_KEY", `String);
     ("rerank.python", "OCAML_AGENT_PYTHON", `String);
     ("rerank.script", "OCAML_AGENT_RERANK", `String);
     ("rerank.model_dir", "OCAML_AGENT_RERANKER_MODEL", `String);
@@ -306,6 +346,9 @@ let schema =
     ("subagent.max_depth", "OCAML_AGENT_SUBAGENT_MAX_DEPTH", `Positive_int);
     ("rpc.binary", "OCAML_AGENT_BIN", `String);
     ("terminal.color", "OCAML_AGENT_COLOR", `Color);
+    ("terminal.input_prompt", "OCAML_AGENT_INPUT_PROMPT", `String);
+    ("terminal.agent_prefix", "OCAML_AGENT_AGENT_PREFIX", `String);
+    ("terminal.show_thinking", "OCAML_AGENT_SHOW_THINKING", `Boolean);
   ]
 
 let lookup_schema key =
@@ -314,7 +357,10 @@ let lookup_schema key =
 let mapping_value kind key value =
   match kind with
   | `String -> string_value key value
+  | `String_array -> string_array_value key value
   | `Positive_int -> positive_int_value key value
+  | `Non_negative_int -> non_negative_int_value key value
+  | `Percent -> percent_value key value
   | `Boolean -> boolean_value key value
   | `Color -> color_value key value
 

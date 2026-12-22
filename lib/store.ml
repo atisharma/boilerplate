@@ -14,10 +14,16 @@ type capability = {
     id:string -> role:string -> text:string -> (string, string) result;
   append_message_unlocked :
     id:string -> role:string -> text:string -> (string, string) result;
+  append_message_with_thinking_unlocked :
+    id:string -> role:string -> text:string -> thinking:string option ->
+    (string, string) result;
   append_turn :
     id:string -> prompt:string -> reply:string -> (string * string, string) result;
   append_turn_unlocked :
     id:string -> prompt:string -> reply:string -> (string * string, string) result;
+  append_turn_with_thinking_unlocked :
+    id:string -> prompt:string -> reply:string -> thinking:string option ->
+    (string * string, string) result;
   append_usage :
     id:string -> model_calls:int -> usage:Model.usage -> (string, string) result;
   append_usage_unlocked :
@@ -30,7 +36,10 @@ type capability = {
     metadata:Model_profile.metadata -> (string, string) result;
   compact :
     id:string -> first_kept_entry_id:string -> summary:string -> (string, string) result;
+  compact_unlocked :
+    id:string -> first_kept_entry_id:string -> summary:string -> (string, string) result;
   compact_auto : id:string -> keep_user_turns:int -> (string, string) result;
+  compact_auto_unlocked : id:string -> keep_user_turns:int -> (string, string) result;
   rollback : id:string -> target_id:string -> (string, string) result;
   append_context_edit :
     id:string -> target_id:string -> replacement:Yojson.Basic.t -> (string, string) result;
@@ -42,6 +51,10 @@ type capability = {
   append_tool_call_unlocked :
     id:string -> text:string ->
     calls:(string * string * Yojson.Basic.t) list -> (string, string) result;
+  append_tool_call_with_thinking_unlocked :
+    id:string -> text:string ->
+    calls:(string * string * Yojson.Basic.t) list -> thinking:string option ->
+    (string, string) result;
   append_tool_result :
     id:string -> tool_call_id:string -> tool_name:string -> text:string ->
     is_error:bool -> (string, string) result;
@@ -102,9 +115,14 @@ let ensure_session_dir ~session_dir = ensure_dir session_dir
 
 let rec write_all fd bytes offset =
   if offset < Bytes.length bytes then
-    let written = Unix.write fd bytes offset (Bytes.length bytes - offset) in
-    if written = 0 then raise (Unix.Unix_error (Unix.EIO, "write", ""))
-    else write_all fd bytes (offset + written)
+    try
+      let written = Unix.write fd bytes offset (Bytes.length bytes - offset) in
+      if written = 0 then raise (Unix.Unix_error (Unix.EIO, "write", ""))
+      else write_all fd bytes (offset + written)
+    with Unix.Unix_error (Unix.EINTR, _, _) -> write_all fd bytes offset
+
+let rec fsync fd =
+  try Unix.fsync fd with Unix.Unix_error (Unix.EINTR, _, _) -> fsync fd
 
 let write_new_file path text =
   let created = ref false in
@@ -115,7 +133,7 @@ let write_new_file path text =
       ~finally:(fun () -> Unix.close fd)
       (fun () ->
         write_all fd (Bytes.of_string text) 0;
-        Unix.fsync fd);
+        fsync fd);
     Ok ()
   with
   | Unix.Unix_error (error, operation, argument) ->
@@ -142,7 +160,7 @@ let append_file path text =
       ~finally:(fun () -> Unix.close fd)
       (fun () ->
         write_all fd (Bytes.of_string text) 0;
-        Unix.fsync fd);
+        fsync fd);
     Ok ()
   with Unix.Unix_error (error, operation, argument) ->
     errorf "%s: %s %s: %s" path operation argument (Unix.error_message error)
@@ -260,18 +278,22 @@ let append_with ?(locked = false) ~session_dir ~id ~validate make_json =
     in
     if locked then body () else with_lock path body
 
-let append_message_impl ~locked ~session_dir ~id ~role ~text =
+let append_message_impl ~thinking ~locked ~session_dir ~id ~role ~text =
+  let thinking = match thinking with Some "" -> None | _ -> thinking in
   append_with ~locked ~session_dir ~id
     ~validate:(fun _ _ ->
       if not (List.mem role ["user"; "assistant"; "system"]) then
         errorf "unsupported message role %s" role
+      else if role <> "assistant" && thinking <> None then
+        Error "thinking is only supported on assistant messages"
       else Ok ())
     (fun _ _ new_id parent_id timestamp ->
       Ok
-        (Session.message_json ~id:new_id ~parent_id ~timestamp ~role ~text
-           ~message_timestamp:(unix_milliseconds ())))
+        (Session.message_json_with_thinking ~thinking ~id:new_id ~parent_id ~timestamp
+           ~role ~text ~message_timestamp:(unix_milliseconds ())))
 
-let append_turn_impl ~locked ~session_dir ~id ~prompt ~reply =
+let append_turn_impl ~thinking ~locked ~session_dir ~id ~prompt ~reply =
+  let thinking = match thinking with Some "" -> None | _ -> thinking in
   if not (valid_id id) then errorf "invalid session id %s" id
   else
     let path = session_path session_dir id in
@@ -295,8 +317,8 @@ let append_turn_impl ~locked ~session_dir ~id ~prompt ~reply =
           ~role:"user" ~text:prompt ~message_timestamp:(unix_milliseconds ())
       in
       let assistant_json =
-        Session.message_json ~id:assistant_id ~parent_id:(Some user_id)
-          ~timestamp:(timestamp ()) ~role:"assistant" ~text:reply
+        Session.message_json_with_thinking ~thinking ~id:assistant_id
+          ~parent_id:(Some user_id) ~timestamp:(timestamp ()) ~role:"assistant" ~text:reply
           ~message_timestamp:(unix_milliseconds ())
       in
       let* () =
@@ -307,10 +329,13 @@ let append_turn_impl ~locked ~session_dir ~id ~prompt ~reply =
     if locked then body () else with_lock path body
 
 let append_message_jsonl ~session_dir ~id ~role ~text =
-  append_message_impl ~locked:false ~session_dir ~id ~role ~text
+  append_message_impl ~thinking:None ~locked:false ~session_dir ~id ~role ~text
 
 let append_message_unlocked_jsonl ~session_dir ~id ~role ~text =
-  append_message_impl ~locked:true ~session_dir ~id ~role ~text
+  append_message_impl ~thinking:None ~locked:true ~session_dir ~id ~role ~text
+
+let append_message_with_thinking_unlocked_jsonl ~session_dir ~id ~role ~text ~thinking =
+  append_message_impl ~thinking ~locked:true ~session_dir ~id ~role ~text
 
 let append_usage_impl ~locked ~session_dir ~id ~model_calls ~usage =
   append_with ~locked ~session_dir ~id
@@ -340,10 +365,13 @@ let append_usage_with_metadata_unlocked_jsonl ~session_dir ~id ~model_calls ~usa
     ~metadata
 
 let append_turn_jsonl ~session_dir ~id ~prompt ~reply =
-  append_turn_impl ~locked:false ~session_dir ~id ~prompt ~reply
+  append_turn_impl ~thinking:None ~locked:false ~session_dir ~id ~prompt ~reply
 
 let append_turn_unlocked_jsonl ~session_dir ~id ~prompt ~reply =
-  append_turn_impl ~locked:true ~session_dir ~id ~prompt ~reply
+  append_turn_impl ~thinking:None ~locked:true ~session_dir ~id ~prompt ~reply
+
+let append_turn_with_thinking_unlocked_jsonl ~session_dir ~id ~prompt ~reply ~thinking =
+  append_turn_impl ~thinking ~locked:true ~session_dir ~id ~prompt ~reply
 
 let append_usage_jsonl ~session_dir ~id ~model_calls ~usage =
   append_usage_impl ~locked:false ~session_dir ~id ~model_calls ~usage
@@ -351,8 +379,8 @@ let append_usage_jsonl ~session_dir ~id ~model_calls ~usage =
 let append_usage_unlocked_jsonl ~session_dir ~id ~model_calls ~usage =
   append_usage_impl ~locked:true ~session_dir ~id ~model_calls ~usage
 
-let compact_jsonl ~session_dir ~id ~first_kept_entry_id ~summary =
-  append_with ~session_dir ~id
+let compact_impl ~locked ~session_dir ~id ~first_kept_entry_id ~summary =
+  append_with ~locked ~session_dir ~id
     ~validate:(fun _ active ->
       if first_kept_entry_id = "" then Error "compaction target is empty"
       else if summary = "" then Error "compaction summary is empty"
@@ -363,14 +391,29 @@ let compact_jsonl ~session_dir ~id ~first_kept_entry_id ~summary =
         (Session.compaction_json ~id:new_id ~parent_id ~timestamp ~summary
            ~first_kept_entry_id))
 
-let compact_auto_jsonl ~session_dir ~id ~keep_user_turns =
-  append_with ~session_dir ~id ~validate:(fun _ _ -> Ok ())
+let compact_jsonl ~session_dir ~id ~first_kept_entry_id ~summary =
+  compact_impl ~locked:false ~session_dir ~id ~first_kept_entry_id ~summary
+
+let compact_unlocked_jsonl ~session_dir ~id ~first_kept_entry_id ~summary =
+  compact_impl ~locked:true ~session_dir ~id ~first_kept_entry_id ~summary
+
+let compact_auto_impl ~locked ~session_dir ~id ~keep_user_turns =
+  append_with ~locked ~session_dir ~id
+    ~validate:(fun _ _ ->
+      if keep_user_turns < 0 then Error "keep_user_turns must be non-negative"
+      else Ok ())
     (fun session _active new_id parent_id timestamp ->
       let* plan = Compaction.plan session ~keep_user_turns in
       Ok
         (Session.compaction_json ~id:new_id ~parent_id ~timestamp
            ~summary:plan.Compaction.summary
            ~first_kept_entry_id:plan.Compaction.first_kept_entry_id))
+
+let compact_auto_jsonl ~session_dir ~id ~keep_user_turns =
+  compact_auto_impl ~locked:false ~session_dir ~id ~keep_user_turns
+
+let compact_auto_unlocked_jsonl ~session_dir ~id ~keep_user_turns =
+  compact_auto_impl ~locked:true ~session_dir ~id ~keep_user_turns
 
 let rollback_jsonl ~session_dir ~id ~target_id =
   append_with ~session_dir ~id
@@ -433,17 +476,22 @@ let validate_tool_calls calls =
   in
   loop [] calls
 
-let append_tool_call_impl ~locked ~session_dir ~id ~text ~calls =
+let append_tool_call_impl ~thinking ~locked ~session_dir ~id ~text ~calls =
+  let thinking = match thinking with Some "" -> None | _ -> thinking in
   append_with ~locked ~session_dir ~id ~validate:(fun _ _ -> validate_tool_calls calls)
     (fun _ _ new_id parent_id timestamp ->
-      Ok (Session.tool_call_message_json ~id:new_id ~parent_id ~timestamp ~text ~calls
-            ~message_timestamp:(unix_milliseconds ())))
+      Ok
+        (Session.tool_call_message_json_with_thinking ~thinking ~id:new_id ~parent_id
+           ~timestamp ~text ~calls ~message_timestamp:(unix_milliseconds ())))
 
 let append_tool_call_jsonl ~session_dir ~id ~text ~calls =
-  append_tool_call_impl ~locked:false ~session_dir ~id ~text ~calls
+  append_tool_call_impl ~thinking:None ~locked:false ~session_dir ~id ~text ~calls
 
 let append_tool_call_unlocked_jsonl ~session_dir ~id ~text ~calls =
-  append_tool_call_impl ~locked:true ~session_dir ~id ~text ~calls
+  append_tool_call_impl ~thinking:None ~locked:true ~session_dir ~id ~text ~calls
+
+let append_tool_call_with_thinking_unlocked_jsonl ~session_dir ~id ~text ~calls ~thinking =
+  append_tool_call_impl ~thinking ~locked:true ~session_dir ~id ~text ~calls
 
 let append_tool_result_impl ~locked ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error
     ~details =
@@ -641,21 +689,29 @@ let jsonl ~session_dir =
     read = read_jsonl ~session_dir;
     append_message = append_message_jsonl ~session_dir;
     append_message_unlocked = append_message_unlocked_jsonl ~session_dir;
+    append_message_with_thinking_unlocked =
+      append_message_with_thinking_unlocked_jsonl ~session_dir;
     append_turn = append_turn_jsonl ~session_dir;
     append_turn_unlocked = append_turn_unlocked_jsonl ~session_dir;
+    append_turn_with_thinking_unlocked =
+      append_turn_with_thinking_unlocked_jsonl ~session_dir;
     append_usage = append_usage_jsonl ~session_dir;
     append_usage_unlocked = append_usage_unlocked_jsonl ~session_dir;
     append_usage_with_metadata = append_usage_with_metadata_jsonl ~session_dir;
     append_usage_with_metadata_unlocked =
       append_usage_with_metadata_unlocked_jsonl ~session_dir;
     compact = compact_jsonl ~session_dir;
+    compact_unlocked = compact_unlocked_jsonl ~session_dir;
     compact_auto = compact_auto_jsonl ~session_dir;
+    compact_auto_unlocked = compact_auto_unlocked_jsonl ~session_dir;
     rollback = rollback_jsonl ~session_dir;
     append_context_edit = append_context_edit_jsonl ~session_dir;
     append_branch_summary = append_branch_summary_jsonl ~session_dir;
     append_custom_message = append_custom_message_jsonl ~session_dir;
     append_tool_call = append_tool_call_jsonl ~session_dir;
     append_tool_call_unlocked = append_tool_call_unlocked_jsonl ~session_dir;
+    append_tool_call_with_thinking_unlocked =
+      append_tool_call_with_thinking_unlocked_jsonl ~session_dir;
     append_tool_result = append_tool_result_jsonl ~session_dir;
     append_tool_result_unlocked = append_tool_result_unlocked_jsonl ~session_dir;
     append_tool_result_with_details = append_tool_result_with_details_jsonl ~session_dir;
@@ -681,11 +737,17 @@ let append_message ~session_dir ~id ~role ~text =
 let append_message_unlocked ~session_dir ~id ~role ~text =
   (jsonl ~session_dir).append_message_unlocked ~id ~role ~text
 
+let append_message_with_thinking_unlocked ~session_dir ~id ~role ~text ~thinking =
+  (jsonl ~session_dir).append_message_with_thinking_unlocked ~id ~role ~text ~thinking
+
 let append_turn ~session_dir ~id ~prompt ~reply =
   (jsonl ~session_dir).append_turn ~id ~prompt ~reply
 
 let append_turn_unlocked ~session_dir ~id ~prompt ~reply =
   (jsonl ~session_dir).append_turn_unlocked ~id ~prompt ~reply
+
+let append_turn_with_thinking_unlocked ~session_dir ~id ~prompt ~reply ~thinking =
+  (jsonl ~session_dir).append_turn_with_thinking_unlocked ~id ~prompt ~reply ~thinking
 
 let append_usage ~session_dir ~id ~model_calls ~usage =
   (jsonl ~session_dir).append_usage ~id ~model_calls ~usage
@@ -703,8 +765,14 @@ let append_usage_with_metadata_unlocked ~session_dir ~id ~model_calls ~usage ~me
 let compact ~session_dir ~id ~first_kept_entry_id ~summary =
   (jsonl ~session_dir).compact ~id ~first_kept_entry_id ~summary
 
+let compact_unlocked ~session_dir ~id ~first_kept_entry_id ~summary =
+  (jsonl ~session_dir).compact_unlocked ~id ~first_kept_entry_id ~summary
+
 let compact_auto ~session_dir ~id ~keep_user_turns =
   (jsonl ~session_dir).compact_auto ~id ~keep_user_turns
+
+let compact_auto_unlocked ~session_dir ~id ~keep_user_turns =
+  (jsonl ~session_dir).compact_auto_unlocked ~id ~keep_user_turns
 
 let rollback ~session_dir ~id ~target_id =
   (jsonl ~session_dir).rollback ~id ~target_id
@@ -723,6 +791,10 @@ let append_tool_call ~session_dir ~id ~text ~calls =
 
 let append_tool_call_unlocked ~session_dir ~id ~text ~calls =
   (jsonl ~session_dir).append_tool_call_unlocked ~id ~text ~calls
+
+let append_tool_call_with_thinking_unlocked ~session_dir ~id ~text ~calls ~thinking =
+  (jsonl ~session_dir).append_tool_call_with_thinking_unlocked ~id ~text ~calls
+    ~thinking
 
 let append_tool_result ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error =
   (jsonl ~session_dir).append_tool_result ~id ~tool_call_id ~tool_name ~text ~is_error

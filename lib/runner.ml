@@ -68,6 +68,24 @@ and run_tools_with_capabilities_and_system_prompt_and_metadata ~system_prompt ~m
       ~on_tool_result ~id ~prompt ~max_turns
   with exn -> Error (Printexc.to_string exn)
 
+let run_tools_with_capabilities_and_system_prompt_and_metadata_and_compaction_callback
+    ~system_prompt ~metadata ~(model_capability : Model.capability) ~(tools : Tools.capability)
+    ~on_context_compacted ~on_text_delta ~on_tool_result ~session_dir ~id
+    ~provider_model ~models_path ~prompt =
+  try
+    let* max_turns = max_turns () in
+    let store = Store.jsonl ~session_dir in
+    let tools =
+      { Agent_loop.schemas = tools.Tools.schemas;
+        execute_detailed = tools.Tools.execute_detailed;
+        output_text = tools.Tools.output_text }
+    in
+    Agent_loop.run_tools_with_system_prompt_and_metadata_and_compaction_callback
+      ~system_prompt ~metadata ~model:model_capability ~store ~tools
+      ~provider_model ~models_path ~on_text_delta ~on_tool_result
+      ~on_context_compacted ~id ~prompt ~max_turns
+  with exn -> Error (Printexc.to_string exn)
+
 let run_tools_with_capabilities_and_callback
     ~(model_capability : Model.capability) ~(tools : Tools.capability)
     ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
@@ -103,6 +121,49 @@ let run_tools_with_options_and_system_prompt ~system_prompt ~profile ~thinking
       ~metadata:(Some loaded.Model.effective.metadata)
       ~model_capability:loaded.Model.capability ~tools:Tools.default_capability
       ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt
+  with exn -> Error (Printexc.to_string exn)
+
+let run_tools_with_thinking_and_compaction_callbacks_and_system_prompt
+    ~on_thinking_delta ~on_context_compacted ~system_prompt ~profile ~thinking
+    ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
+  try
+    let* max_turns = max_turns () in
+    let* loaded =
+      Model.load_selected ?profile ?thinking ~path:models_path ~provider_model ()
+    in
+    let store = Store.jsonl ~session_dir in
+    let tools =
+      { Agent_loop.schemas = Tools.default_capability.Tools.schemas;
+        execute_detailed = Tools.default_capability.Tools.execute_detailed;
+        output_text = Tools.default_capability.Tools.output_text }
+    in
+    Agent_loop.run_tools_with_thinking_and_compaction_callbacks
+      ~on_thinking_delta ~on_context_compacted ~system_prompt
+      ~metadata:(Some loaded.Model.effective.metadata)
+      ~model:loaded.Model.capability ~store ~tools ~provider_model ~models_path
+      ~on_text_delta ~on_tool_result ~id ~prompt ~max_turns
+  with exn -> Error (Printexc.to_string exn)
+
+let run_tools_with_thinking_callback_and_system_prompt ~on_thinking_delta ~system_prompt
+    ~profile ~thinking ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model
+    ~models_path ~prompt =
+  run_tools_with_thinking_and_compaction_callbacks_and_system_prompt
+    ~on_thinking_delta ~on_context_compacted:(fun _ -> ()) ~system_prompt ~profile
+    ~thinking ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model
+    ~models_path ~prompt
+
+let run_tools_with_options_and_system_prompt_and_compaction_callback
+    ~system_prompt ~profile ~thinking ~on_context_compacted ~on_text_delta
+    ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
+  try
+    let* loaded =
+      Model.load_selected ?profile ?thinking ~path:models_path ~provider_model ()
+    in
+    run_tools_with_capabilities_and_system_prompt_and_metadata_and_compaction_callback
+      ~system_prompt ~metadata:(Some loaded.Model.effective.metadata)
+      ~model_capability:loaded.Model.capability ~tools:Tools.default_capability
+      ~on_context_compacted ~on_text_delta ~on_tool_result ~session_dir ~id
+      ~provider_model ~models_path ~prompt
   with exn -> Error (Printexc.to_string exn)
 
 let run_tools_with_options ~profile ~thinking ~on_text_delta ~on_tool_result ~session_dir

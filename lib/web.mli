@@ -2,6 +2,9 @@ val valid_http_scheme : string -> bool
 val valid_port : string -> bool
 val max_output_bytes : int
 val truncate : string -> int -> string
+(* Restore every missing original handle within max_output_bytes. Raises
+   Invalid_argument when the handles alone cannot fit in that budget. *)
+val ensure_search_handle : original:string -> string -> string * bool
 val endpoint : unit -> (string, string) result
 val valid_recency_filter : string -> bool
 

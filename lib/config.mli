@@ -30,8 +30,10 @@ val parse : string -> (document, string) result
 val parse_file : string -> (document, string) result
 
 (** Convert a parsed document to environment assignments, validating known
-    keys and value types. Boolean values map to true/false environment strings;
-    [agent] project_dir and project_read_only select an optional project
+    keys and value types. Boolean values map to true/false environment strings,
+    and string arrays map to JSON array strings; [search] command requires a
+    non-empty array with a non-empty executable. [agent] project_dir and
+    project_read_only select an optional project
     attachment. In addition to the flat keys, [profiles.NAME.FIELD]
     entries are collected into the JSON object in [OCAML_AGENT_PROFILES].
     Profile names, fields, string types, and thinking vocabulary are validated;

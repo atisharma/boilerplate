@@ -11,7 +11,7 @@ let message_text entry =
       | Some role -> role
       | None -> "unknown"
     in
-    match Content.text message with
+    match Content.answer_text message with
     | Error error -> Error error
     | Ok text -> Ok (Printf.sprintf "## %s\n\n%s\n" role text))
 

@@ -316,6 +316,12 @@ let replace_field name value json =
     `Assoc (replace fields)
   | _ -> json
 
+let remove_field name json =
+  match json with
+  | `Assoc fields ->
+    `Assoc (List.filter (fun (key, _) -> key <> name) fields)
+  | _ -> json
+
 let apply_replacement (entry : entry) replacement =
   if entry.kind <> "message" && entry.kind <> "custom_message" then
     Error "context_edit target kind is not supported"
@@ -340,7 +346,9 @@ let apply_replacement (entry : entry) replacement =
           | Some message ->
             Ok
               (replace_field "message"
-                 (replace_field "content" content message)
+                 (remove_field "reasoning"
+                    (remove_field "reasoning_content"
+                       (replace_field "content" content message)))
                  (json entry))
           | None -> Error "message entry has no message object")
         else if entry.kind = "custom_message" then
@@ -454,18 +462,29 @@ let header_json ~id ~cwd ~timestamp ?parent_session ?project_dir
       "timestamp", `String timestamp; "cwd", `String cwd]
      @ project @ parent)
 
-let message_json ~id ~parent_id ~timestamp ~role ~text ~message_timestamp =
+let message_json_with_thinking ~thinking ~id ~parent_id ~timestamp ~role ~text
+    ~message_timestamp =
   let content =
     if role = "assistant" then
       `List [`Assoc ["type", `String "text"; "text", `String text]]
     else `String text
   in
+  let thinking_fields =
+    match thinking with
+    | Some thinking when role = "assistant" && thinking <> "" ->
+      ["reasoning_content", `String thinking]
+    | _ -> []
+  in
   `Assoc
     ["type", `String "message"; "id", `String id;
      "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
      "timestamp", `String timestamp;
-     "message", `Assoc ["role", `String role; "content", content;
-                        "timestamp", `Int message_timestamp]]
+     "message", `Assoc (["role", `String role; "content", content;
+                         "timestamp", `Int message_timestamp] @ thinking_fields)]
+
+let message_json ~id ~parent_id ~timestamp ~role ~text ~message_timestamp =
+  message_json_with_thinking ~thinking:None ~id ~parent_id ~timestamp ~role ~text
+    ~message_timestamp
 
 let compaction_json ~id ~parent_id ~timestamp ~summary ~first_kept_entry_id =
   `Assoc
@@ -513,7 +532,8 @@ let usage_json_with_metadata ~metadata ~id ~parent_id ~timestamp ~model_calls ~u
     `Assoc (fields @ ["model", Model_profile.metadata_to_json metadata])
   | json -> json
 
-let tool_call_message_json ~id ~parent_id ~timestamp ~text ~calls ~message_timestamp =
+let tool_call_message_json_with_thinking ~thinking ~id ~parent_id ~timestamp ~text
+    ~calls ~message_timestamp =
   let text_blocks =
     if text = "" then []
     else [`Assoc ["type", `String "text"; "text", `String text]]
@@ -530,9 +550,19 @@ let tool_call_message_json ~id ~parent_id ~timestamp ~text ~calls ~message_times
     ["type", `String "message"; "id", `String id;
      "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
      "timestamp", `String timestamp;
-     "message", `Assoc ["role", `String "assistant";
-                        "content", `List (text_blocks @ call_blocks);
-                        "timestamp", `Int message_timestamp]]
+     "message",
+     `Assoc
+       (["role", `String "assistant";
+         "content", `List (text_blocks @ call_blocks);
+         "timestamp", `Int message_timestamp]
+        @ (match thinking with
+           | Some thinking when thinking <> "" ->
+             ["reasoning_content", `String thinking]
+           | _ -> []))]
+
+let tool_call_message_json ~id ~parent_id ~timestamp ~text ~calls ~message_timestamp =
+  tool_call_message_json_with_thinking ~thinking:None ~id ~parent_id ~timestamp ~text
+    ~calls ~message_timestamp
 
 let tool_result_json ~id ~parent_id ~timestamp ~tool_call_id ~tool_name ~text ~is_error
     ~message_timestamp ~details =

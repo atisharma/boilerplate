@@ -35,6 +35,21 @@ let read_file path =
   Fun.protect ~finally:(fun () -> close_in channel) (fun () ->
       really_input_string channel (in_channel_length channel))
 
+let with_env name value f =
+  let previous = Sys.getenv_opt name in
+  Unix.putenv name (match value with Some value -> value | None -> "");
+  Fun.protect
+    ~finally:(fun () ->
+      match previous with
+      | Some value -> Unix.putenv name value
+      | None -> Unix.putenv name "")
+    f
+
+let with_auto_compact_env enabled percent keep f =
+  with_env "OCAML_AGENT_AUTO_COMPACT" (Some enabled) (fun () ->
+    with_env "OCAML_AGENT_AUTO_COMPACT_PERCENT" (Some percent) (fun () ->
+      with_env "OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS" (Some keep) f))
+
 let injected_model_config : Model.config =
   { Model.provider = "injected";
     model_id = "model";
@@ -42,23 +57,84 @@ let injected_model_config : Model.config =
     host = "127.0.0.1";
     port = 9;
     addresses = ["127.0.0.1"];
-    api_key = None }
+    api_key = None;
+    context_window = None }
 
 let injected_model_capability ~responses ~completions ~received_schemas ~received_messages :
     Model.capability =
+  let complete_detailed ~on_text_delta ~messages ~tools =
+    completions := !completions + 1;
+    received_schemas := tools :: !received_schemas;
+    received_messages := messages :: !received_messages;
+    match !responses with
+    | [] -> failwith "unexpected model turn"
+    | response :: rest ->
+      responses := rest;
+      if response.Model.text <> "" then on_text_delta response.Model.text;
+      Ok response
+  in
+  let complete_detailed_with_thinking ~on_thinking_delta ~on_text_delta ~messages ~tools =
+    match complete_detailed ~on_text_delta ~messages ~tools with
+    | Error error -> Error error
+    | Ok response ->
+      (match response.Model.thinking with
+       | Some thinking when thinking <> "" -> on_thinking_delta thinking
+       | _ -> ());
+      Ok response
+  in
   { Model.config = injected_model_config;
     complete = (fun ~messages:_ -> Error "unexpected complete");
+    complete_detailed; complete_detailed_with_thinking }
+
+let chat_capability config received =
+  { Model.config = config;
+    complete =
+      (fun ~messages ->
+        received := messages;
+        Ok "chat reply");
     complete_detailed =
-      (fun ~on_text_delta ~messages ~tools ->
-        completions := !completions + 1;
-        received_schemas := tools :: !received_schemas;
-        received_messages := messages :: !received_messages;
-        match !responses with
-        | [] -> failwith "unexpected model turn"
-        | response :: rest ->
-          responses := rest;
-          if response.Model.text <> "" then on_text_delta response.Model.text;
-          Ok response) }
+      (fun ~on_text_delta:_ ~messages:_ ~tools:_ ->
+        Error "unexpected complete_detailed");
+    complete_detailed_with_thinking =
+      (fun ~on_thinking_delta:_ ~on_text_delta:_ ~messages:_ ~tools:_ ->
+        Error "unexpected complete_detailed_with_thinking") }
+
+let seed_long_conversation store id =
+  List.iteri
+    (fun index (role, text) ->
+      let _ =
+        ok
+          (store.Store.append_message ~id ~role
+             ~text:(text ^ String.make 240 (Char.chr (Char.code 'a' + index))))
+      in
+      ())
+    ["user", "first"; "assistant", "answer one";
+     "user", "second"; "assistant", "answer two"]
+
+let chat_compaction_case_with_options ~system_prompt ~keep ~context_window
+    ~auto_compact =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env auto_compact "50" keep (fun () ->
+          let id = "chat-compaction" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          seed_long_conversation store id;
+          let received = ref [] in
+          let config =
+            { injected_model_config with Model.context_window = context_window }
+          in
+          let model = chat_capability config received in
+          let _ =
+            ok
+              (Agent_loop.run_chat_with_system_prompt ~system_prompt ~model ~store
+                 ~id ~prompt:"current")
+          in
+          let session = ok (store.read ~id) in
+          session, !received))
+
+let chat_compaction_case ~context_window ~auto_compact =
+  chat_compaction_case_with_options ~system_prompt:"" ~keep:"1" ~context_window
+    ~auto_compact
 
 let injected_tool_schema = `Assoc ["name", `String "injected"]
 
@@ -66,6 +142,11 @@ let injected_tools_capability ~execute_detailed : Agent_loop.tool_capability =
   { Agent_loop.schemas = [injected_tool_schema];
     execute_detailed;
     output_text = (fun output -> "injected:" ^ Tools.output_text output) }
+
+let compact_tools_capability ~execute_detailed : Agent_loop.tool_capability =
+  { Agent_loop.schemas = Tools.schemas;
+    execute_detailed;
+    output_text = Tools.output_text }
 
 let roles messages =
   List.map (fun message -> message.Context.role) messages
@@ -86,6 +167,9 @@ let test_run_chat_success () =
             (fun ~messages ->
               received := messages;
               Ok "chat reply");
+          complete_detailed_with_thinking =
+            (fun ~on_thinking_delta:_ ~on_text_delta:_ ~messages:_ ~tools:_ ->
+              Error "unexpected complete_detailed");
           complete_detailed =
             (fun ~on_text_delta:_ ~messages:_ ~tools:_ ->
               Error "unexpected complete_detailed") }
@@ -119,6 +203,9 @@ let test_run_chat_system_prompt_is_first_and_not_durable () =
             (fun ~messages ->
               received := messages;
               Ok "chat reply");
+          complete_detailed_with_thinking =
+            (fun ~on_thinking_delta:_ ~on_text_delta:_ ~messages:_ ~tools:_ ->
+              Error "unexpected complete_detailed");
           complete_detailed =
             (fun ~on_text_delta:_ ~messages:_ ~tools:_ ->
               Error "unexpected complete_detailed") }
@@ -151,8 +238,10 @@ let test_run_tools_system_prompt_is_first_on_every_turn () =
       in
       let responses =
         ref
-          [ { Model.text = ""; tool_calls = [call]; usage = Model.empty_usage };
-            { Model.text = "done"; tool_calls = []; usage = Model.empty_usage } ]
+          [ { Model.text = ""; thinking = None; tool_calls = [call];
+              usage = Model.empty_usage };
+            { Model.text = "done"; thinking = None; tool_calls = [];
+              usage = Model.empty_usage } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -218,12 +307,12 @@ let test_run_tools_injected_capabilities_success () =
       in
       let responses =
         ref
-          [ { Model.text = "working"; tool_calls = [call_1; call_2];
+          [ { Model.text = "working"; thinking = None; tool_calls = [call_1; call_2];
               usage =
                 { Model.prompt_tokens = Some 10; completion_tokens = Some 2;
                   total_tokens = Some 12; cached_prompt_tokens = Some 1;
                   cache_creation_tokens = Some 0 } };
-            { Model.text = "final reply"; tool_calls = [];
+            { Model.text = "final reply"; thinking = None; tool_calls = [];
               usage =
                 { Model.prompt_tokens = Some 5; completion_tokens = Some 3;
                   total_tokens = Some 8; cached_prompt_tokens = Some 2;
@@ -332,12 +421,12 @@ let test_run_tools_tool_error_allows_retry () =
       in
       let responses =
         ref
-          [ { Model.text = ""; tool_calls = [tool_call];
+          [ { Model.text = ""; thinking = None; tool_calls = [tool_call];
               usage =
                 { Model.prompt_tokens = Some 4; completion_tokens = Some 1;
                   total_tokens = Some 5; cached_prompt_tokens = None;
                   cache_creation_tokens = None } };
-            { Model.text = "recovered"; tool_calls = [];
+            { Model.text = "recovered"; thinking = None; tool_calls = [];
               usage =
                 { Model.prompt_tokens = Some 6; completion_tokens = Some 2;
                   total_tokens = Some 8; cached_prompt_tokens = None;
@@ -404,7 +493,8 @@ let test_run_tools_reports_usage_append_failure () =
       in
       let responses =
         ref
-          [ { Model.text = "done"; tool_calls = []; usage = Model.empty_usage } ]
+          [ { Model.text = "done"; thinking = None; tool_calls = [];
+              usage = Model.empty_usage } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -438,7 +528,7 @@ let test_run_tools_max_turns_guard () =
       let store = Store.jsonl ~session_dir:directory in
       let _ = ok (store.create ~id ~cwd:"/tmp/work") in
       let response id =
-        { Model.text = "";
+        { Model.text = ""; thinking = None;
           usage =
             { Model.prompt_tokens = Some 1; completion_tokens = None;
               total_tokens = None; cached_prompt_tokens = None;
@@ -524,15 +614,19 @@ let test_tool_result_summary_arguments () =
     "web_search query=\"OCaml JSONL\" (ok)";
   check "fetch_content" ["url", `String "https://example.com"] (output ())
     "fetch_content url=\"https://example.com\" (ok)";
-  check "get_search_results" ["searchId", `String "search-1"] (output ())
-    "get_search_results searchId=\"search-1\" (ok)";
-  check "get_search_content" ["responseId", `String "response-1"] (output ())
-    "get_search_content responseId=\"response-1\" (ok)";
+  check "fetch_content" ["responseId", `String "response-1"] (output ())
+    "fetch_content responseId=\"response-1\" (ok)";
   check "subagent"
     ["tasks", `List [`String "one"; `String "two"]] (output ())
     "subagent tasks=2 depth=0 max_depth=1 (ok)";
   check "subagent" ["tasks", `List []] (output ())
     "subagent tasks=0 depth=0 max_depth=1 (ok)";
+  check "subagent"
+    ["tasks", `List [`String "one"]; "timeout_seconds", `Int 5] (output ())
+    "subagent tasks=1 timeout=5s depth=0 max_depth=1 (ok)";
+  check "subagent"
+    ["tasks", `List [`String "one"]; "timeout_seconds", `Int 0] (output ())
+    "subagent tasks=1 timeout=invalid depth=0 max_depth=1 (ok)";
   check "subagent"
     ["tasks", `List [`String "one"];
      "tools", `List [`String "skill_list"; `String "read_file"];
@@ -561,9 +655,57 @@ let test_tool_result_summary_arguments () =
   check "memory_write"
     ["target", `String "note"; "path", `String "x"; "content", `String "hello"] (output ())
     "memory_write target=\"note\" path=\"x\" mode=\"append\" bytes=5 (ok)";
+  check "memory_edit"
+    ["target", `String "note"; "path", `String "x"; "oldText", `String "old";
+     "newText", `String "new"; "replaceAll", `Bool true] (output ())
+    "memory_edit target=\"note\" path=\"x\" replaceAll=true (ok)";
+  check "memory_forget"
+    ["target", `String "daily"; "date", `String "2026-12-22";
+     "oldText", `String "old"] (output ())
+    "memory_forget target=\"daily\" date=\"2026-12-22\" (ok)";
+  check "memory_delete"
+    ["target", `String "long_term"; "confirm", `Bool true] (output ())
+    "memory_delete target=\"long_term\" confirm=true (ok)";
   check "memory_search" ["query", `String "match"] (output ~stdout:"MEMORY.md:1: match\n" ())
     "memory_search query=\"match\" limit=5 results=1 (ok)";
-  check "scratchpad" ["action", `String "add"] (output ()) "scratchpad action=\"add\" (ok)";
+  let scratchpad_list =
+    "- [ ] <!-- scratchpad:a --> alpha\n- [x] <!-- scratchpad:b --> beta\n"
+  in
+  check "scratchpad" ["action", `String "list"]
+    (output ~stdout:scratchpad_list ())
+    "scratchpad action=\"list\" count=2 (ok)";
+  check "scratchpad"
+    ["action", `String "add"; "id", `String "a"]
+    (output ~stdout:"added a\n" ())
+    "scratchpad action=\"add\" id=\"a\" count=1 (ok)";
+  check "scratchpad" ["action", `String "add"]
+    (output ~stdout:"added item-abc\n" ())
+    "scratchpad action=\"add\" id=\"item-abc\" count=1 (ok)";
+  check "scratchpad"
+    ["action", `String "update"; "id", `String "a"]
+    (output ~stdout:"updated a\n" ())
+    "scratchpad action=\"update\" id=\"a\" count=1 (ok)";
+  check "scratchpad"
+    ["action", `String "remove"; "id", `String "a"]
+    (output ~stdout:"removed a\n" ())
+    "scratchpad action=\"remove\" id=\"a\" count=1 (ok)";
+  check "scratchpad"
+    ["action", `String "remove"; "ids", `List [`String "a"; `String "b"]]
+    (output ~stdout:"removed 2 item(s)\n" ())
+    "scratchpad action=\"remove\" id=\"a\" ids=2 count=2 (ok)";
+  let long_id = String.make 80 'i' in
+  assert
+    (Agent_loop.tool_result_summary
+       (call "scratchpad"
+          ["action", `String "update"; "id", `String long_id])
+       (output ())
+     = Some
+         ("scratchpad action=\"update\" id=\""
+          ^ String.make 60 'i' ^ "...\" count=1 (ok)"));
+  assert
+    (Agent_loop.tool_result_summary
+       (call "scratchpad" ["action", `String "done"]) (output ())
+     = None);
   check "session_list" [] (output ~stdout:"id=a path=a.jsonl entries=1\n" ())
     "session_list sessions=1 (ok)";
   check "session_search" ["query", `String "needle"]
@@ -571,6 +713,12 @@ let test_tool_result_summary_arguments () =
     "session_search query=\"needle\" limit=5 results=1 (ok)";
   check "session_read" ["id", `String "a"; "offset", `Int 1; "limit", `Int 20] (output ())
     "session_read id=\"a\" offset=1 limit=20 bytes=0 (ok)";
+  check "compact_context" [] (output ())
+    "compact_context keep_user_turns=1 (ok)";
+  check "compact_context" ["keep_user_turns", `Int 0] (output ())
+    "compact_context keep_user_turns=0 (ok)";
+  check "compact_context" ["keep_user_turns", `Int (-1)] (output ~exit_code:1 ())
+    "compact_context keep_user_turns=invalid (exit 1)";
   assert
     (Agent_loop.tool_result_summary
        (call "subagent" ["tasks", `List [`Int 1]]) (output ())
@@ -652,7 +800,19 @@ let test_tool_result_summary_status_and_safety () =
   assert
     (Agent_loop.tool_result_summary
        (call "write_file" ["path", `String "note.txt"]) (output ())
-     = None)
+     = None);
+  match
+    Agent_loop.tool_result_summary
+      (call "memory_edit"
+         ["target", `String "note"; "path", `String "x";
+          "oldText", `String "secret-old"; "newText", `String "secret-new"])
+      (output ())
+  with
+  | Some summary ->
+    assert (summary = "memory_edit target=\"note\" path=\"x\" (ok)");
+    assert (not (contains summary "secret-old"));
+    assert (not (contains summary "secret-new"))
+  | None -> failwith "memory_edit summary is missing"
 
 let test_run_chat_system_prompt_replaces_persisted_system () =
   with_temp_dir (fun directory ->
@@ -668,6 +828,9 @@ let test_run_chat_system_prompt_replaces_persisted_system () =
             (fun ~messages ->
               received := messages;
               Ok "chat reply");
+          complete_detailed_with_thinking =
+            (fun ~on_thinking_delta:_ ~on_text_delta:_ ~messages:_ ~tools:_ ->
+              Error "unexpected complete_detailed");
           complete_detailed =
             (fun ~on_text_delta:_ ~messages:_ ~tools:_ ->
               Error "unexpected complete_detailed") }
@@ -702,8 +865,10 @@ let test_run_tools_system_prompt_metadata_replaces_persisted_system () =
       in
       let responses =
         ref
-          [ { Model.text = ""; tool_calls = [call]; usage = Model.empty_usage };
-            { Model.text = "done"; tool_calls = []; usage = Model.empty_usage } ]
+          [ { Model.text = ""; thinking = None; tool_calls = [call];
+              usage = Model.empty_usage };
+            { Model.text = "done"; thinking = None; tool_calls = [];
+              usage = Model.empty_usage } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -774,6 +939,9 @@ let test_run_chat_empty_prompt_filters_persisted_system () =
             (fun ~messages ->
               received := messages;
               Ok "chat reply");
+          complete_detailed_with_thinking =
+            (fun ~on_thinking_delta:_ ~on_text_delta:_ ~messages:_ ~tools:_ ->
+              Error "unexpected complete_detailed");
           complete_detailed =
             (fun ~on_text_delta:_ ~messages:_ ~tools:_ ->
               Error "unexpected complete_detailed") }
@@ -799,8 +967,10 @@ let test_run_tools_empty_prompt_filters_persisted_system () =
         in
         let responses =
           ref
-            [ { Model.text = ""; tool_calls = [call]; usage = Model.empty_usage };
-              { Model.text = "done"; tool_calls = []; usage = Model.empty_usage } ]
+            [ { Model.text = ""; thinking = None; tool_calls = [call];
+                usage = Model.empty_usage };
+              { Model.text = "done"; thinking = None; tool_calls = [];
+                usage = Model.empty_usage } ]
         in
         let completions = ref 0 in
         let received_schemas = ref [] in
@@ -867,6 +1037,829 @@ let test_run_tools_empty_prompt_filters_persisted_system () =
       run_case "empty-tools" None;
       run_case "empty-tools-metadata" (Some metadata))
 
+let test_auto_compact_chat_at_threshold () =
+  let session, received =
+    chat_compaction_case ~context_window:(Some 100) ~auto_compact:"true"
+  in
+  assert
+    (List.exists (fun entry -> entry.Session.kind = "compaction")
+       session.Session.entries);
+  assert
+    (List.exists
+       (fun message ->
+         contains (Yojson.Basic.to_string message.Context.content) "compacted into")
+       received)
+
+let test_auto_compact_chat_below_threshold () =
+  let session, _ =
+    chat_compaction_case ~context_window:(Some 100_000) ~auto_compact:"true"
+  in
+  assert
+    (not
+       (List.exists (fun entry -> entry.Session.kind = "compaction")
+          session.Session.entries))
+
+let test_auto_compact_chat_disabled () =
+  let session, _ =
+    chat_compaction_case ~context_window:(Some 100) ~auto_compact:"false"
+  in
+  assert
+    (not
+       (List.exists (fun entry -> entry.Session.kind = "compaction")
+          session.Session.entries))
+
+let test_auto_compact_chat_without_context_window () =
+  let session, _ =
+    chat_compaction_case ~context_window:None ~auto_compact:"true"
+  in
+  assert
+    (not
+       (List.exists (fun entry -> entry.Session.kind = "compaction")
+          session.Session.entries))
+
+let test_auto_compact_chat_includes_system_prompt () =
+  let without_system, _ =
+    chat_compaction_case ~context_window:(Some 2_000) ~auto_compact:"true"
+  in
+  assert
+    (not
+       (List.exists (fun entry -> entry.Session.kind = "compaction")
+          without_system.Session.entries));
+  let with_system, _ =
+    chat_compaction_case_with_options
+      ~system_prompt:(String.make 10_000 's') ~keep:"1"
+      ~context_window:(Some 2_000) ~auto_compact:"true"
+  in
+  assert
+    (List.exists (fun entry -> entry.Session.kind = "compaction")
+       with_system.Session.entries)
+
+let test_auto_compact_chat_keep_zero () =
+  let session, received =
+    chat_compaction_case_with_options ~system_prompt:"" ~keep:"0"
+      ~context_window:(Some 100) ~auto_compact:"true"
+  in
+  assert
+    (List.exists (fun entry -> entry.Session.kind = "compaction")
+       session.Session.entries);
+  assert (List.length received = 2);
+  assert (roles received = ["user"; "user"]);
+  assert
+    (contains (Yojson.Basic.to_string (List.hd received).Context.content)
+       "compacted into");
+  assert
+    (contains
+       (Yojson.Basic.to_string (List.nth received 1).Context.content) "current")
+
+let test_auto_compact_env_validation () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "true" "0" "1" (fun () ->
+          let id = "auto-invalid-env" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          let received = ref [] in
+          let config =
+            { injected_model_config with Model.context_window = Some 100 }
+          in
+          let model = chat_capability config received in
+          match Agent_loop.run_chat ~model ~store ~id ~prompt:"hello" with
+          | Error error -> assert (contains error "between 1 and 99")
+          | Ok _ -> failwith "invalid auto-compaction percent was accepted"))
+
+let test_auto_compact_uses_provider_prompt_tokens () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "true" "50" "1" (fun () ->
+          let id = "auto-provider-usage" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          List.iter
+            (fun (role, text) ->
+              let _ = ok (store.append_message ~id ~role ~text) in
+              ())
+            ["user", "one"; "assistant", "two"; "user", "three";
+             "assistant", "four"];
+          let call =
+            { Model.id = "provider-call"; name = "injected"; arguments = `Assoc [] }
+          in
+          let responses =
+            ref
+              [ { Model.text = ""; thinking = None; tool_calls = [call];
+                  usage = { Model.empty_usage with Model.prompt_tokens = Some 600 } };
+                { Model.text = "done"; thinking = None; tool_calls = []; usage = Model.empty_usage } ]
+          in
+          let completions = ref 0 in
+          let received_schemas = ref [] in
+          let received_messages = ref [] in
+          let config =
+            { injected_model_config with Model.context_window = Some 1_000 }
+          in
+          let model =
+            { (injected_model_capability ~responses ~completions
+                 ~received_schemas ~received_messages) with
+              Model.config = config }
+          in
+          let tools =
+            injected_tools_capability
+              ~execute_detailed:
+                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                  Ok
+                    ({ Tool.stdout = "output"; stderr = ""; exit_code = 0;
+                       truncated = false },
+                     None))
+          in
+          let run =
+            ok
+              (Agent_loop.run_tools ~model ~store ~tools
+                 ~provider_model:"injected/provider" ~models_path:"models.json"
+                 ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+                 ~id ~prompt:"current" ~max_turns:5)
+          in
+          assert (run.Agent_loop.error = None);
+          assert (run.Agent_loop.model_calls = 2);
+          let turns = List.rev !received_messages in
+          assert
+            (not
+               (List.exists
+                  (fun message ->
+                    contains (Yojson.Basic.to_string message.Context.content)
+                      "compacted into")
+                  (List.hd turns)));
+          assert
+            (List.exists
+               (fun message ->
+                 contains (Yojson.Basic.to_string message.Context.content)
+                   "compacted into")
+               (List.nth turns 1));
+          let session = ok (store.read ~id) in
+          assert
+            (List.exists (fun entry -> entry.Session.kind = "compaction")
+               session.Session.entries)))
+
+let test_auto_compact_usage_fallback_requires_single_call () =
+  let run_case model_calls =
+    with_temp_dir (fun directory ->
+        with_auto_compact_env "true" "50" "1" (fun () ->
+            let id = "auto-usage-fallback" in
+            let store = Store.jsonl ~session_dir:directory in
+            let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+            List.iter
+              (fun (role, text) ->
+                let _ = ok (store.append_message ~id ~role ~text) in
+                ())
+              ["user", "one"; "assistant", "two"; "user", "three";
+               "assistant", "four"];
+            let usage =
+              { Model.empty_usage with Model.prompt_tokens = Some 600 }
+            in
+            let _ = ok (store.append_usage ~id ~model_calls ~usage) in
+            let received = ref [] in
+            let config =
+              { injected_model_config with Model.context_window = Some 1_000 }
+            in
+            let model = chat_capability config received in
+            let _ = ok (Agent_loop.run_chat ~model ~store ~id ~prompt:"current") in
+            ok (store.read ~id)))
+  in
+  let single_call = run_case 1 in
+  assert
+    (List.exists (fun entry -> entry.Session.kind = "compaction")
+       single_call.Session.entries);
+  let aggregate = run_case 2 in
+  assert
+    (not
+       (List.exists (fun entry -> entry.Session.kind = "compaction")
+          aggregate.Session.entries))
+
+let test_auto_compact_store_nothing_is_noop () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "true" "50" "1" (fun () ->
+          let id = "auto-store-nothing" in
+          let base = Store.jsonl ~session_dir:directory in
+          let _ = ok (base.create ~id ~cwd:"/tmp/work") in
+          seed_long_conversation base id;
+          let store =
+            { base with
+              Store.compact_auto_unlocked =
+                (fun ~id:_ ~keep_user_turns:_ -> Error "nothing to compact") }
+          in
+          let received = ref [] in
+          let config =
+            { injected_model_config with Model.context_window = Some 100 }
+          in
+          let model = chat_capability config received in
+          let reply = ok (Agent_loop.run_chat ~model ~store ~id ~prompt:"current") in
+          assert (reply = "chat reply");
+          let session = ok (base.read ~id) in
+          assert
+            (not
+               (List.exists (fun entry -> entry.Session.kind = "compaction")
+                  session.Session.entries))))
+
+let test_auto_compact_tool_run_has_one_attempt () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "true" "99" "1" (fun () ->
+          let id = "auto-tool-once" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          seed_long_conversation store id;
+          let call_1 =
+            { Model.id = "call-auto-1"; name = "injected"; arguments = `Assoc [] }
+          in
+          let call_2 =
+            { Model.id = "call-auto-2"; name = "injected"; arguments = `Assoc [] }
+          in
+          let responses =
+            ref
+              [ { Model.text = ""; thinking = None; tool_calls = [call_1]; usage = Model.empty_usage };
+                { Model.text = ""; thinking = None; tool_calls = [call_2]; usage = Model.empty_usage };
+                { Model.text = "done"; thinking = None; tool_calls = []; usage = Model.empty_usage } ]
+          in
+          let completions = ref 0 in
+          let received_schemas = ref [] in
+          let received_messages = ref [] in
+          let config =
+            { injected_model_config with Model.context_window = Some 1 }
+          in
+          let model =
+            { (injected_model_capability ~responses ~completions
+                 ~received_schemas ~received_messages) with
+              Model.config = config }
+          in
+          let tools =
+            injected_tools_capability
+              ~execute_detailed:
+                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                  Ok
+                    ({ Tool.stdout = "output"; stderr = ""; exit_code = 0;
+                       truncated = false },
+                     None))
+          in
+          let events = ref [] in
+          let run =
+            ok
+              (Agent_loop.run_tools_with_system_prompt_and_metadata_and_compaction_callback
+                 ~system_prompt:"" ~metadata:None ~model ~store ~tools
+                 ~provider_model:"injected/provider" ~models_path:"models.json"
+                 ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+                 ~on_context_compacted:(fun event -> events := event :: !events)
+                 ~id ~prompt:"go" ~max_turns:5)
+          in
+          assert (run.Agent_loop.error = None);
+          assert (run.Agent_loop.model_calls = 3);
+          assert (List.length !events = 1);
+          (* A one-token window keeps the compacted projection above threshold. *)
+          List.iter
+            (fun messages ->
+              assert
+                (List.exists
+                   (fun message ->
+                     contains (Yojson.Basic.to_string message.Context.content)
+                       "compacted into")
+                   messages))
+            (List.rev !received_messages);
+          let session = ok (store.read ~id) in
+          assert
+            (List.fold_left
+               (fun count entry ->
+                 if entry.Session.kind = "compaction" then count + 1 else count)
+               0 session.Session.entries = 1)))
+
+let test_manual_compaction_consumes_auto_attempt () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "true" "99" "0" (fun () ->
+          let id = "manual-then-auto" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          let _ = ok (store.append_message ~id ~role:"user" ~text:"prior") in
+          let _ = ok (store.append_message ~id ~role:"assistant" ~text:"answer") in
+          let call =
+            { Model.id = "manual-compact"; name = "compact_context";
+              arguments = `Assoc ["keep_user_turns", `Int 1] }
+          in
+          let ordinary_call =
+            { Model.id = "ordinary"; name = "ordinary"; arguments = `Assoc [] }
+          in
+          let responses =
+            ref
+              [ { Model.text = ""; thinking = None;
+                  tool_calls = [call; ordinary_call]; usage = Model.empty_usage };
+                { Model.text = "done"; thinking = None; tool_calls = [];
+                  usage = Model.empty_usage } ]
+          in
+          let completions = ref 0 in
+          let received_schemas = ref [] in
+          let received_messages = ref [] in
+          let config =
+            { injected_model_config with Model.context_window = Some 1 }
+          in
+          let model =
+            { (injected_model_capability ~responses ~completions
+                 ~received_schemas ~received_messages) with
+              Model.config = config }
+          in
+          let tools =
+            compact_tools_capability
+              ~execute_detailed:
+                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call ->
+                  if call.Model.name = "ordinary" then
+                    Ok
+                      ({ Tool.stdout = "ordinary output"; stderr = "";
+                         exit_code = 0; truncated = false },
+                       None)
+                  else Error "unexpected non-compact tool")
+          in
+          let events = ref [] in
+          let run =
+            ok
+              (Agent_loop.run_tools_with_system_prompt_and_metadata_and_compaction_callback
+                 ~system_prompt:"" ~metadata:None ~model ~store ~tools
+                 ~provider_model:"injected/provider" ~models_path:"models.json"
+                 ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+                 ~on_context_compacted:(fun event -> events := event :: !events)
+                 ~id ~prompt:"current" ~max_turns:5)
+          in
+          assert (run.Agent_loop.error = None);
+          assert (run.Agent_loop.model_calls = 2);
+          assert (List.length !events = 1);
+          assert (List.length run.Agent_loop.tool_results = 2);
+          let session = ok (store.read ~id) in
+          assert
+            (List.fold_left
+               (fun count entry ->
+                 if entry.Session.kind = "compaction" then count + 1 else count)
+               0 session.Session.entries = 1)))
+
+let test_compact_context_runs_after_current_appends () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "false" "85" "1" (fun () ->
+          let id = "compact-after-appends" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          let _ = ok (store.append_message ~id ~role:"user" ~text:"prior") in
+          let _ = ok (store.append_message ~id ~role:"assistant" ~text:"prior answer") in
+          let call =
+            { Model.id = "compact-current"; name = "compact_context";
+              arguments = `Assoc ["keep_user_turns", `Int 1] }
+          in
+          let responses =
+            ref
+              [ { Model.text = ""; thinking = None; tool_calls = [call]; usage = Model.empty_usage };
+                { Model.text = "done"; thinking = None; tool_calls = []; usage = Model.empty_usage } ]
+          in
+          let completions = ref 0 in
+          let received_schemas = ref [] in
+          let received_messages = ref [] in
+          let model =
+            injected_model_capability ~responses ~completions ~received_schemas
+              ~received_messages
+          in
+          let tools =
+            compact_tools_capability
+              ~execute_detailed:
+                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                  Error "unexpected non-compact tool")
+          in
+          let events = ref [] in
+          let durable_at_event = ref None in
+          let run =
+            ok
+              (Agent_loop.run_tools_with_system_prompt_and_metadata_and_compaction_callback
+                 ~system_prompt:"" ~metadata:None ~model ~store ~tools
+                 ~provider_model:"injected/provider" ~models_path:"models.json"
+                 ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+                 ~on_context_compacted:(fun event ->
+                   events := event :: !events;
+                   durable_at_event :=
+                     Some (ok (Context.messages (ok (store.read ~id)))))
+                 ~id ~prompt:"current" ~max_turns:5)
+          in
+          assert (run.Agent_loop.error = None);
+          assert (List.length !events = 1);
+          let second_turn = List.nth (List.rev !received_messages) 1 in
+          assert (List.length second_turn = 4);
+          assert (roles second_turn = ["user"; "user"; "assistant"; "toolResult"]);
+          assert
+            (contains
+               (Yojson.Basic.to_string (List.nth second_turn 0).Context.content)
+               "compacted into");
+          assert
+            (contains
+               (Yojson.Basic.to_string (List.nth second_turn 1).Context.content)
+               "current");
+          assert
+            (not
+               (contains
+                  (Yojson.Basic.to_string (List.nth second_turn 1).Context.content)
+                  "prior"));
+          assert ((List.nth second_turn 2).Context.tool_calls <> []);
+          assert
+            (List.length
+               (List.filter
+                  (fun message ->
+                    contains (Yojson.Basic.to_string message.Context.content) "prior")
+                  second_turn) = 1);
+          let messages = Option.get !durable_at_event in
+          assert (roles messages = ["user"; "user"; "assistant"; "toolResult"])))
+
+let test_compact_context_duplicate_ids_rejected_before_execution () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "false" "85" "1" (fun () ->
+          let id = "compact-duplicate" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          let call id =
+            { Model.id = id; name = "compact_context"; arguments = `Assoc [] }
+          in
+          let responses =
+            ref
+              [ { Model.text = ""; thinking = None;
+                  tool_calls = [call "duplicate"; call "duplicate"];
+                  usage = Model.empty_usage } ]
+          in
+          let completions = ref 0 in
+          let received_schemas = ref [] in
+          let received_messages = ref [] in
+          let model =
+            injected_model_capability ~responses ~completions ~received_schemas
+              ~received_messages
+          in
+          let tools =
+            compact_tools_capability
+              ~execute_detailed:
+                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                  Error "unexpected tool execution")
+          in
+          let events = ref [] in
+          let run =
+            ok
+              (Agent_loop.run_tools_with_system_prompt_and_metadata_and_compaction_callback
+                 ~system_prompt:"" ~metadata:None ~model ~store ~tools
+                 ~provider_model:"injected/provider" ~models_path:"models.json"
+                 ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+                 ~on_context_compacted:(fun event -> events := event :: !events)
+                 ~id ~prompt:"current" ~max_turns:5)
+          in
+          assert (run.Agent_loop.error = Some "duplicate tool call id duplicate");
+          assert (run.Agent_loop.model_calls = 1);
+          assert (run.Agent_loop.tool_results = []);
+          assert (!events = []);
+          let session = ok (store.read ~id) in
+          assert
+            (not
+               (List.exists (fun entry -> entry.Session.kind = "compaction")
+                  session.Session.entries))))
+
+let test_compact_context_batch_order_is_preserved () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "false" "85" "1" (fun () ->
+          let id = "compact-batch-order" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          let _ = ok (store.append_message ~id ~role:"user" ~text:"prior") in
+          let _ = ok (store.append_message ~id ~role:"assistant" ~text:"answer") in
+          let first =
+            { Model.id = "first"; name = "injected"; arguments = `Assoc [] }
+          in
+          let second =
+            { Model.id = "second"; name = "compact_context";
+              arguments = `Assoc ["keep_user_turns", `Int 1] }
+          in
+          let responses =
+            ref
+              [ { Model.text = ""; thinking = None; tool_calls = [first; second];
+                  usage = Model.empty_usage };
+                { Model.text = "done"; thinking = None; tool_calls = []; usage = Model.empty_usage } ]
+          in
+          let completions = ref 0 in
+          let received_schemas = ref [] in
+          let received_messages = ref [] in
+          let model =
+            injected_model_capability ~responses ~completions ~received_schemas
+              ~received_messages
+          in
+          let executed = ref [] in
+          let tools =
+            compact_tools_capability
+              ~execute_detailed:
+                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call ->
+                  executed := call.Model.id :: !executed;
+                  Ok
+                    ({ Tool.stdout = "first output"; stderr = ""; exit_code = 0;
+                       truncated = false },
+                     None))
+          in
+          let callback_order = ref [] in
+          let run =
+            ok
+              (Agent_loop.run_tools ~model ~store ~tools
+                 ~provider_model:"injected/provider" ~models_path:"models.json"
+                 ~on_text_delta:(fun _ -> ())
+                 ~on_tool_result:(fun (call_id, _, _, _) ->
+                   callback_order := call_id :: !callback_order)
+                 ~id ~prompt:"current" ~max_turns:5)
+          in
+          assert (run.Agent_loop.error = None);
+          assert (List.rev !executed = ["first"]);
+          assert (List.rev !callback_order = ["first"; "second"])))
+
+let test_model_compact_context_tool () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "false" "85" "1" (fun () ->
+          let id = "model-compact" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          seed_long_conversation store id;
+          let call =
+            { Model.id = "compact-call"; name = "compact_context";
+              arguments = `Assoc ["keep_user_turns", `Int 1] }
+          in
+          let responses =
+            ref
+              [ { Model.text = ""; thinking = Some "compact reasoning"; tool_calls = [call]; usage = Model.empty_usage };
+                { Model.text = "done"; thinking = None; tool_calls = []; usage = Model.empty_usage } ]
+          in
+          let completions = ref 0 in
+          let received_schemas = ref [] in
+          let received_messages = ref [] in
+          let model =
+            injected_model_capability ~responses ~completions ~received_schemas
+              ~received_messages
+          in
+          let tools : Agent_loop.tool_capability =
+            { schemas = Tools.schemas;
+              execute_detailed =
+                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                  Error "compact_context must be intercepted");
+              output_text = Tools.output_text }
+          in
+          let callbacks = ref [] in
+          let events = ref [] in
+          let callback_order = ref [] in
+          let run =
+            ok
+              (Agent_loop.run_tools_with_thinking_and_compaction_callbacks
+                 ~system_prompt:"" ~metadata:None ~model ~store ~tools
+                 ~provider_model:"injected/provider" ~models_path:"models.json"
+                 ~on_text_delta:(fun _ -> ())
+                 ~on_tool_result:(fun result -> callbacks := result :: !callbacks)
+                 ~on_thinking_delta:(fun delta ->
+                   callback_order := ("thinking:" ^ delta) :: !callback_order)
+                 ~on_context_compacted:(fun event ->
+                   events := event :: !events;
+                   callback_order := ("compacted:" ^ event.Agent_loop.entry_id) :: !callback_order)
+                 ~id ~prompt:"go" ~max_turns:5)
+          in
+          assert (run.Agent_loop.error = None);
+          assert (run.Agent_loop.model_calls = 2);
+          assert (List.length !events = 1);
+          let order = List.rev !callback_order in
+          assert (List.length order = 2);
+          assert (String.starts_with ~prefix:"thinking:" (List.hd order));
+          assert (contains (List.hd order) "compact reasoning");
+          assert (String.starts_with ~prefix:"compacted:" (List.nth order 1));
+          let callback =
+            List.find
+              (fun (call_id, _, _, _) -> call_id = "compact-call")
+              (List.rev !callbacks)
+          in
+          assert
+            (match callback with
+             | _, _, Some details, Some summary ->
+               summary = "compact_context keep_user_turns=1 (ok)"
+               && (match Ocaml_agent.Util.field "entryId" details with
+                   | Some (`String entry_id) -> entry_id <> ""
+                   | _ -> false)
+             | _ -> false);
+          let session = ok (store.read ~id) in
+          assert
+            (List.exists (fun entry -> entry.Session.kind = "compaction")
+               session.Session.entries);
+          let turns = List.rev !received_messages in
+          let second_turn = List.nth turns 1 in
+          assert
+            (List.exists
+               (fun message ->
+                 contains (Yojson.Basic.to_string message.Context.content)
+                   "compacted into")
+               second_turn)))
+
+let test_model_compact_context_rejects_invalid_keep_counts () =
+  let check arguments =
+    with_temp_dir (fun directory ->
+        with_auto_compact_env "false" "85" "1" (fun () ->
+            let id = "compact-invalid-keep" in
+            let store = Store.jsonl ~session_dir:directory in
+            let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+            let call =
+              { Model.id = "invalid-keep"; name = "compact_context";
+                arguments }
+            in
+            let responses =
+              ref
+                [ { Model.text = ""; thinking = None; tool_calls = [call];
+                    usage = Model.empty_usage };
+                  { Model.text = "recovered"; thinking = None; tool_calls = [];
+                    usage = Model.empty_usage } ]
+            in
+            let completions = ref 0 in
+            let received_schemas = ref [] in
+            let received_messages = ref [] in
+            let model =
+              injected_model_capability ~responses ~completions ~received_schemas
+                ~received_messages
+            in
+            let tools =
+              compact_tools_capability
+                ~execute_detailed:
+                  (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                    Error "unexpected tool execution")
+            in
+            let callbacks = ref [] in
+            let run =
+              ok
+                (Agent_loop.run_tools ~model ~store ~tools
+                   ~provider_model:"injected/provider" ~models_path:"models.json"
+                   ~on_text_delta:(fun _ -> ())
+                   ~on_tool_result:(fun result -> callbacks := result :: !callbacks)
+                   ~id ~prompt:"current" ~max_turns:5)
+            in
+            assert (run.Agent_loop.error = None);
+            assert (run.Agent_loop.model_calls = 2);
+            let _, _, _, summary =
+              List.find
+                (fun (call_id, _, _, _) -> call_id = "invalid-keep")
+                (List.rev !callbacks)
+            in
+            assert (summary = Some "compact_context keep_user_turns=invalid (exit 1)");
+            let session = ok (store.read ~id) in
+            let messages = ok (Context.messages session) in
+            let result =
+              List.find (fun message -> message.Context.role = "toolResult") messages
+            in
+            assert
+              (contains
+                 (Yojson.Basic.to_string result.Context.content)
+                 "non-negative integer")))
+  in
+  check (`Assoc ["keep_user_turns", `String "1"]);
+  check (`Assoc ["keep_user_turns", `Int (-1)])
+
+let test_model_compact_context_failure_allows_retry () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "false" "85" "1" (fun () ->
+          let id = "model-compact-empty" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          let _ = ok (store.append_message ~id ~role:"user" ~text:"only") in
+          let call =
+            { Model.id = "compact-empty"; name = "compact_context";
+              arguments = `Assoc ["keep_user_turns", `Int 2] }
+          in
+          let responses =
+            ref
+              [ { Model.text = ""; thinking = None; tool_calls = [call]; usage = Model.empty_usage };
+                { Model.text = "recovered"; thinking = None; tool_calls = []; usage = Model.empty_usage } ]
+          in
+          let completions = ref 0 in
+          let received_schemas = ref [] in
+          let received_messages = ref [] in
+          let model =
+            injected_model_capability ~responses ~completions ~received_schemas
+              ~received_messages
+          in
+          let tools : Agent_loop.tool_capability =
+            { schemas = Tools.schemas;
+              execute_detailed =
+                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                  Error "compact_context must be intercepted");
+              output_text = Tools.output_text }
+          in
+          let callbacks = ref [] in
+          let run =
+            ok
+              (Agent_loop.run_tools ~model ~store ~tools
+                 ~provider_model:"injected/provider" ~models_path:"models.json"
+                 ~on_text_delta:(fun _ -> ())
+                 ~on_tool_result:(fun result -> callbacks := result :: !callbacks)
+                 ~id ~prompt:"go" ~max_turns:5)
+          in
+          assert (run.Agent_loop.error = None);
+          assert (run.Agent_loop.model_calls = 2);
+          let callback =
+            List.find
+              (fun (call_id, _, _, _) -> call_id = "compact-empty")
+              (List.rev !callbacks)
+          in
+          assert
+            (match callback with
+             | _, _, _, Some summary -> summary = "compact_context keep_user_turns=2 (exit 1)"
+             | _ -> false);
+          let session = ok (store.read ~id) in
+          let messages = ok (Context.messages session) in
+          let result =
+            List.find (fun message -> message.Context.role = "toolResult") messages
+          in
+          assert (contains (Yojson.Basic.to_string result.Context.content) "nothing to compact")))
+
+let test_model_compact_context_store_failure_is_fatal () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "false" "85" "1" (fun () ->
+          let id = "model-compact-store-failure" in
+          let base = Store.jsonl ~session_dir:directory in
+          let _ = ok (base.create ~id ~cwd:"/tmp/work") in
+          seed_long_conversation base id;
+          let store =
+            { base with
+              Store.compact_auto_unlocked =
+                (fun ~id:_ ~keep_user_turns:_ ->
+                  Error "injected compaction failure") }
+          in
+          let call =
+            { Model.id = "compact-store-failure"; name = "compact_context";
+              arguments = `Assoc [] }
+          in
+          let responses =
+            ref
+              [ { Model.text = ""; thinking = None; tool_calls = [call]; usage = Model.empty_usage } ]
+          in
+          let completions = ref 0 in
+          let received_schemas = ref [] in
+          let received_messages = ref [] in
+          let model =
+            injected_model_capability ~responses ~completions ~received_schemas
+              ~received_messages
+          in
+          let tools : Agent_loop.tool_capability =
+            { schemas = Tools.schemas;
+              execute_detailed =
+                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                  Error "compact_context must be intercepted");
+              output_text = Tools.output_text }
+          in
+          match
+            Agent_loop.run_tools ~model ~store ~tools
+              ~provider_model:"injected/provider" ~models_path:"models.json"
+              ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+              ~id ~prompt:"go" ~max_turns:5
+          with
+          | Ok run ->
+            assert (run.Agent_loop.error = Some "injected compaction failure");
+            assert (run.Agent_loop.model_calls = 1);
+            assert (!completions = 1)
+          | Error error -> failwith ("unexpected outer error: " ^ error)))
+
+let test_auto_compact_ignores_thinking_for_estimate_and_summary () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "true" "50" "1" (fun () ->
+          let id = "auto-thinking-projection" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          let reasoning = "reasoning-secret" ^ String.make 4000 'r' in
+          let _ =
+            ok
+              (store.with_run_lock ~id (fun () ->
+                   List.iter
+                     (fun (role, text) ->
+                       let thinking =
+                         if role = "assistant" then Some reasoning else None
+                       in
+                       let _ =
+                         ok
+                           (store.append_message_with_thinking_unlocked ~id ~role
+                              ~text ~thinking)
+                       in
+                       ())
+                     ["user", "one"; "assistant", "answer one";
+                      "user", "two"; "assistant", "answer two"];
+                   Ok ()))
+          in
+          let received = ref [] in
+          let config =
+            { injected_model_config with Model.context_window = Some 100 }
+          in
+          let model = chat_capability config received in
+          let _ = ok (Agent_loop.run_chat ~model ~store ~id ~prompt:"current") in
+          let session = ok (store.read ~id) in
+          assert
+            (not
+               (List.exists (fun entry -> entry.Session.kind = "compaction")
+                  session.Session.entries));
+          assert
+            (List.exists
+               (fun message -> message.Context.thinking = Some reasoning)
+               !received);
+          let _ = ok (store.compact_auto ~id ~keep_user_turns:0) in
+          let session = ok (store.read ~id) in
+          let compaction =
+            List.find (fun entry -> entry.Session.kind = "compaction")
+              session.Session.entries
+          in
+          match Ocaml_agent.Util.field "summary" (Session.json compaction) with
+          | Some (`String summary) ->
+            assert (not (contains summary "reasoning-secret"));
+            assert (contains summary "answer one")
+          | _ -> failwith "compaction summary is missing"))
+
 let () =
   test_run_chat_success ();
   test_run_chat_system_prompt_is_first_and_not_durable ();
@@ -881,4 +1874,24 @@ let () =
   test_run_tools_max_turns_guard ();
   test_tool_result_summary_arguments ();
   test_tool_result_summary_status_and_safety ();
+  test_auto_compact_chat_at_threshold ();
+  test_auto_compact_chat_below_threshold ();
+  test_auto_compact_chat_disabled ();
+  test_auto_compact_chat_without_context_window ();
+  test_auto_compact_chat_includes_system_prompt ();
+  test_auto_compact_chat_keep_zero ();
+  test_auto_compact_env_validation ();
+  test_auto_compact_uses_provider_prompt_tokens ();
+  test_auto_compact_usage_fallback_requires_single_call ();
+  test_auto_compact_store_nothing_is_noop ();
+  test_auto_compact_ignores_thinking_for_estimate_and_summary ();
+  test_auto_compact_tool_run_has_one_attempt ();
+  test_manual_compaction_consumes_auto_attempt ();
+  test_compact_context_runs_after_current_appends ();
+  test_compact_context_duplicate_ids_rejected_before_execution ();
+  test_compact_context_batch_order_is_preserved ();
+  test_model_compact_context_tool ();
+  test_model_compact_context_rejects_invalid_keep_counts ();
+  test_model_compact_context_failure_allows_retry ();
+  test_model_compact_context_store_failure_is_fatal ();
   print_endline "test_agent_loop: ok"

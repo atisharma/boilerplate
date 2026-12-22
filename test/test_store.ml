@@ -472,7 +472,13 @@ let test_version_one_mutation_guard () =
           Store.compact ~session_dir:directory ~id:"v1" ~first_kept_entry_id:""
             ~summary:"");
       check (fun () ->
+          Store.compact_unlocked ~session_dir:directory ~id:"v1"
+            ~first_kept_entry_id:"" ~summary:"");
+      check (fun () ->
           Store.compact_auto ~session_dir:directory ~id:"v1" ~keep_user_turns:(-1));
+      check (fun () ->
+          Store.compact_auto_unlocked ~session_dir:directory ~id:"v1"
+            ~keep_user_turns:(-1));
       check (fun () -> Store.rollback ~session_dir:directory ~id:"v1" ~target_id:"");
       check (fun () ->
           Store.append_context_edit ~session_dir:directory ~id:"v1" ~target_id:""
@@ -797,6 +803,64 @@ let test_compact_auto_keep_all_is_noop () =
       match Store.compact_auto ~session_dir:directory ~id:"demo" ~keep_user_turns:2 with
       | Error _ -> assert (read_bytes path = before)
       | Ok _ -> failwith "keep-all compaction discarded the tail")
+
+let test_capability_unlocked_compaction_parity () =
+  with_temp_dir (fun directory ->
+      let legacy_dir, capability_dir, capability = make_capability_pair directory in
+      let messages =
+        ["user", "first"; "assistant", "answer one"; "user", "second";
+         "assistant", "answer two"; "user", "third"]
+      in
+      List.iter
+        (fun (role, text) ->
+          let _ =
+            ok (Store.append_message ~session_dir:legacy_dir ~id:"demo" ~role ~text)
+          in
+          let _ = ok (capability.append_message ~id:"demo" ~role ~text) in
+          ())
+        messages;
+      let _ =
+        ok
+          (Store.with_run_lock ~session_dir:legacy_dir ~id:"demo" (fun () ->
+               Store.compact_auto_unlocked ~session_dir:legacy_dir ~id:"demo"
+                 ~keep_user_turns:1))
+      in
+      let _ =
+        ok
+          (Store.with_capability_run_lock capability ~id:"demo" (fun () ->
+               capability.compact_auto_unlocked ~id:"demo" ~keep_user_turns:1))
+      in
+      assert_projection_parity legacy_dir "demo" capability;
+      let target directory =
+        let session = ok (Store.read ~session_dir:directory ~id:"demo") in
+        let active = ok (Session.active_path session) in
+        match active with
+        | entry :: _ -> (
+          match entry.Session.id with
+          | Some id -> id
+          | None -> failwith "active entry has no id")
+        | [] -> failwith "active path is empty"
+      in
+      let legacy_target = target legacy_dir in
+      let capability_target = target capability_dir in
+      let _ =
+        ok
+          (Store.with_run_lock ~session_dir:legacy_dir ~id:"demo" (fun () ->
+               Store.compact_unlocked ~session_dir:legacy_dir ~id:"demo"
+                 ~first_kept_entry_id:legacy_target ~summary:"checkpoint"))
+      in
+      let _ =
+        ok
+          (Store.with_capability_run_lock capability ~id:"demo" (fun () ->
+               capability.compact_unlocked ~id:"demo"
+                 ~first_kept_entry_id:capability_target ~summary:"checkpoint"))
+      in
+      assert_projection_parity legacy_dir "demo" capability;
+      let before = read_bytes (Store.session_path capability_dir "demo") in
+      (match capability.compact_auto_unlocked ~id:"demo" ~keep_user_turns:(-1) with
+       | Error error -> assert (contains error "non-negative")
+       | Ok _ -> failwith "negative unlocked keep count was accepted");
+      assert (read_bytes (Store.session_path capability_dir "demo") = before))
 
 let test_tool_result_details () =
   with_temp_dir (fun directory ->
@@ -1649,6 +1713,7 @@ let () =
   test_capability_run_lock_and_unlocked_operations ();
   test_capability_compact_rollback_parity ();
   test_capability_compact_auto_context_parity ();
+  test_capability_unlocked_compaction_parity ();
   test_capability_fork_import_source_preservation ();
   test_capability_validation_parity ();
   test_unlocked_append_parity ();

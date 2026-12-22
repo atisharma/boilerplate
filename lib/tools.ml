@@ -23,6 +23,11 @@ let function_schema name description properties required =
 
 let string_property = `Assoc ["type", `String "string"]
 
+let described description property =
+  match property with
+  | `Assoc fields -> `Assoc (fields @ ["description", `String description])
+  | property -> property
+
 let shell_schema =
   function_schema "shell" "Run a shell command in the attached project or session workspace"
     (`Assoc ["command", string_property]) [`String "command"]
@@ -54,13 +59,15 @@ let search_schema =
     [`String "pattern"]
 
 let web_search_schema =
-  function_schema "web_search" "Search the web through the configured providers"
-    (`Assoc ["query", string_property;
+  function_schema "web_search"
+    "Search the web through the configured providers; query and queries are mutually exclusive"
+    (`Assoc ["query", described "Single query; cannot be combined with queries" string_property;
             "queries",
-            `Assoc
-              ["anyOf",
-               `List [`Assoc ["type", `String "string"];
-                      `Assoc ["type", `String "array"; "items", string_property]]];
+            described "Multiple queries; cannot be combined with query"
+              (`Assoc
+                 ["anyOf",
+                  `List [`Assoc ["type", `String "string"];
+                         `Assoc ["type", `String "array"; "items", string_property]]]);
             "numResults",
             `Assoc ["type", `String "integer"; "minimum", `Int 1; "maximum", `Int 20];
             "includeContent", `Assoc ["type", `String "boolean"];
@@ -75,7 +82,9 @@ let web_search_schema =
                "enum", `List [`String "day"; `String "week"; `String "month"; `String "year"]];
             "provider",
             `Assoc
-              ["anyOf",
+              ["description",
+               `String "auto, all, mwmbl, mojeek, kagi, command, or searxng";
+               "anyOf",
                `List [`Assoc ["type", `String "string"];
                       `Assoc ["type", `String "array"; "items", string_property]]]])
     []
@@ -86,14 +95,31 @@ let string_or_array_schema =
      `List [`Assoc ["type", `String "string"];
             `Assoc ["type", `String "array"; "items", string_property]]]
 
-let fetch_content_schema =
-  function_schema "fetch_content" "Fetch and extract text from one or more web pages"
-    (`Assoc ["url", string_property; "urls", string_or_array_schema]) []
+let int_property =
+  `Assoc ["type", `String "integer"; "minimum", `Int 0]
 
-let int_property = `Assoc ["type", `String "integer"]
+let retained_only property =
+  match property with
+  | `Assoc fields ->
+    `Assoc
+      (fields
+       @ ["description", `String "Applies only when responseId is provided"])
+  | property -> property
 
 let enum_property values =
   `Assoc ["type", `String "string"; "enum", `List (List.map (fun value -> `String value) values)]
+
+let fetch_content_schema =
+  function_schema "fetch_content"
+    "Fetch web pages or page through retained search and fetched content; url and urls are mutually exclusive"
+    (`Assoc
+       ["url", described "Single URL; cannot be combined with urls" string_property;
+        "urls", described "Multiple URLs; cannot be combined with url" string_or_array_schema;
+        "responseId", string_property;
+        "offset", retained_only int_property; "limit", retained_only int_property;
+        "findText", retained_only string_property;
+        "findMode", retained_only (enum_property ["exact"; "case-insensitive"])])
+    []
 
 let bounded_int_property ~default ~minimum ~maximum =
   let fields =
@@ -129,12 +155,50 @@ let memory_write_schema =
         "date", string_property; "path", string_property])
     [`String "target"; `String "content"]
 
+let memory_edit_schema =
+  function_schema "memory_edit"
+    "Replace exact text in confined long-term, daily UTC, or notes/ memory; requires a unique match unless replaceAll is true"
+    (`Assoc
+       ["target", enum_property ["long_term"; "daily"; "note"];
+        "date", string_property; "path", string_property;
+        "oldText", string_property; "newText", string_property;
+        "replaceAll",
+        `Assoc ["type", `String "boolean"; "default", `Bool false]])
+    [`String "target"; `String "oldText"; `String "newText"]
+
+let memory_forget_schema =
+  function_schema "memory_forget"
+    "Remove exact text from confined memory by replacing it with an empty string; requires a unique match unless replaceAll is true"
+    (`Assoc
+       ["target", enum_property ["long_term"; "daily"; "note"];
+        "date", string_property; "path", string_property;
+        "oldText", string_property;
+        "replaceAll",
+        `Assoc ["type", `String "boolean"; "default", `Bool false]])
+    [`String "target"; `String "oldText"]
+
+let memory_delete_schema =
+  function_schema "memory_delete"
+    "Delete an entire confined long-term, daily UTC, or notes/ memory file; confirm must be true"
+    (`Assoc
+       ["target", enum_property ["long_term"; "daily"; "note"];
+        "date", string_property; "path", string_property;
+        "confirm", `Assoc ["type", `String "boolean"]])
+    [`String "target"; `String "confirm"]
+
 let scratchpad_schema =
   function_schema "scratchpad"
-    "Maintain the markdown checkbox action queue in SCRATCHPAD.md"
+    "Maintain stable-ID markdown checkbox items in SCRATCHPAD.md with list, add, update, and remove"
     (`Assoc
-       ["action", enum_property ["add"; "done"; "undo"; "clear_done"; "list"];
-        "text", string_property])
+       ["action", enum_property ["list"; "add"; "update"; "remove"];
+        "text", string_property; "id", string_property;
+        "ids",
+        `Assoc
+          ["type", `String "array"; "items", string_property;
+           "minItems", `Int 1];
+        "done", `Assoc ["type", `String "boolean"];
+        "position",
+        `Assoc ["type", `String "integer"; "minimum", `Int 0]])
     [`String "action"]
 
 let memory_search_schema =
@@ -167,16 +231,13 @@ let session_read_schema =
         "limit", bounded_int_property ~default:(Some 20) ~minimum:1 ~maximum:50])
     [`String "id"]
 
-let get_search_results_schema =
-  function_schema "get_search_results" "Retrieve a prior web search result set"
-    (`Assoc ["searchId", string_property]) [`String "searchId"]
-
-let get_search_content_schema =
-  function_schema "get_search_content" "Page through or search retained fetched content"
-    (`Assoc ["responseId", string_property; "offset", int_property;
-            "limit", int_property; "findText", string_property;
-            "findMode", string_property])
-    [`String "responseId"]
+let compact_context_schema =
+  function_schema "compact_context"
+    "Compact older conversation context at an opportune time; optionally keep recent user turns"
+    (`Assoc
+       ["keep_user_turns",
+        `Assoc ["type", `String "integer"; "minimum", `Int 0; "default", `Int 1]])
+    []
 
 let subagent_schema =
   function_schema "subagent" "Run independent tasks in parallel subagents"
@@ -191,7 +252,12 @@ let subagent_schema =
         "thinking",
         `Assoc
           ["type", `String "string";
-           "enum", `List (List.map (fun level -> `String level) Model_profile.levels)]])
+           "enum", `List (List.map (fun level -> `String level) Model_profile.levels)];
+        "timeout_seconds",
+        `Assoc
+          ["type", `String "integer"; "minimum", `Int 1;
+           "description",
+           `String "Optional parent-set timeout in seconds for this subagent invocation; overrides [subagent] timeout_seconds and OCAML_AGENT_SUBAGENT_TIMEOUT for this call"]])
     [`String "tasks"]
 
 let skill_list_schema =
@@ -205,10 +271,10 @@ let skill_read_schema =
 
 let schemas =
   [shell_schema; read_schema; write_schema; edit_schema; search_schema;
-   web_search_schema; fetch_content_schema; get_search_results_schema;
-   get_search_content_schema; subagent_schema; skill_list_schema; skill_read_schema;
-   memory_read_schema; memory_write_schema; scratchpad_schema; memory_search_schema;
-   session_list_schema; session_search_schema; session_read_schema]
+   web_search_schema; fetch_content_schema; subagent_schema; skill_list_schema; skill_read_schema;
+   memory_read_schema; memory_write_schema; memory_edit_schema; memory_forget_schema;
+   memory_delete_schema; scratchpad_schema; memory_search_schema;
+   session_list_schema; session_search_schema; session_read_schema; compact_context_schema]
 
 let schema_name schema =
   match Util.field "function" schema with
@@ -284,6 +350,12 @@ let optional_int name arguments =
   | None -> Ok None
   | Some (`Int value) when value >= 0 -> Ok (Some value)
   | _ -> Error (name ^ " must be a non-negative integer")
+
+let optional_positive_int name arguments =
+  match Util.field name arguments with
+  | None -> Ok None
+  | Some (`Int value) when value > 0 -> Ok (Some value)
+  | _ -> Error (name ^ " must be a positive integer")
 
 let optional_string name arguments =
   match Util.field name arguments with
@@ -617,12 +689,14 @@ let combine_tool_results ~label ~empty_error ~run items =
           | Error _ -> false)
         results
     in
-    let stdout, stdout_truncated = bound_tool_output (String.concat "\n\n" sections) in
+    let original = String.concat "\n\n" sections in
+    let stdout, stdout_truncated = bound_tool_output original in
+    let stdout, handle_truncated = Web.ensure_search_handle ~original stdout in
     Ok
       { Tool.stdout = stdout;
         stderr = String.concat "; " errors;
         exit_code = if succeeded then 0 else 1;
-        truncated = input_truncated || stdout_truncated }
+        truncated = input_truncated || stdout_truncated || handle_truncated }
 
 let fetch_search_content_and_details ~query ~details_fetch_items search =
   let rec collect sections errors fetched truncated = function
@@ -652,10 +726,12 @@ let fetch_search_content_and_details ~query ~details_fetch_items search =
     collect [] [] [] false search.Web.results
   in
   let output = search.Web.output in
-  let stdout, stdout_truncated =
-    bound_tool_output (output.Tool.stdout ^ String.concat "" sections)
+  let original = output.Tool.stdout ^ String.concat "" sections in
+  let stdout, stdout_truncated = bound_tool_output original in
+  let stdout, handle_truncated = Web.ensure_search_handle ~original stdout in
+  let truncated =
+    output.Tool.truncated || content_truncated || stdout_truncated || handle_truncated
   in
-  let truncated = output.Tool.truncated || content_truncated || stdout_truncated in
   let output =
     { output with
       Tool.stdout = stdout;
@@ -822,6 +898,38 @@ let combined_search_details ~query items fetch_items =
   in
   combined_search_details_by_query ~query items fetch_items
 
+let validate_url_content_arguments arguments =
+  if Util.field "url" arguments <> None && Util.field "urls" arguments <> None then
+    Error "url and urls cannot be combined"
+  else
+    let fields = ["offset"; "limit"; "findText"; "findMode"] in
+    match List.find_opt (fun field -> Util.field field arguments <> None) fields with
+    | Some field -> Error (field ^ " requires responseId")
+    | None -> Ok ()
+
+let execute_retained_content arguments =
+  let* id = required_string "responseId" arguments in
+  let* () =
+    if id = "" then Error "responseId must be a non-empty string" else Ok ()
+  in
+  let* offset = optional_int "offset" arguments in
+  let* limit = optional_int "limit" arguments in
+  let* find_text = optional_string "findText" arguments in
+  let* find_mode = optional_string "findMode" arguments in
+  let* case_insensitive = Search_store.case_insensitive_of_mode find_mode in
+  let* text =
+    match Search_store.load_retained ~id with
+    | Ok text -> Ok text
+    | Error error -> Error ("cannot resolve responseId: " ^ error)
+  in
+  let offset = match offset with Some value -> value | None -> 0 in
+  let output =
+    match find_text with
+    | Some needle -> Search_store.find ~text ~needle ~case_insensitive ~offset ~limit
+    | None -> Search_store.slice ~text ~offset ~limit
+  in
+  Ok { Tool.stdout = output; stderr = ""; exit_code = 0; truncated = false }
+
 let rec execute_with_models_and_details ~details_out ~details_items ~details_fetch_items
     ~provider_model ~models_path ~session_dir ~id ~call =
   match call.Model.name with
@@ -829,6 +937,12 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
     Memory_runtime.execute_read ~root:(Memory_runtime.root ()) call.Model.arguments
   | "memory_write" ->
     Memory_runtime.execute_write ~root:(Memory_runtime.root ()) call.Model.arguments
+  | "memory_edit" ->
+    Memory_runtime.execute_edit ~root:(Memory_runtime.root ()) call.Model.arguments
+  | "memory_forget" ->
+    Memory_runtime.execute_forget ~root:(Memory_runtime.root ()) call.Model.arguments
+  | "memory_delete" ->
+    Memory_runtime.execute_delete ~root:(Memory_runtime.root ()) call.Model.arguments
   | "scratchpad" ->
     Memory_runtime.execute_scratchpad ~root:(Memory_runtime.root ()) call.Model.arguments
   | "memory_search" ->
@@ -862,6 +976,12 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
     Tool.execute ~session_dir ~id
       ~argv:["/usr/bin/rg"; "--fixed-strings"; "--line-number"; "--"; pattern; path])
   | "web_search" -> (
+    let* () =
+      if Util.field "query" call.Model.arguments <> None
+         && Util.field "queries" call.Model.arguments <> None then
+        Error "query and queries cannot be combined"
+      else Ok ()
+    in
     let* result_limit =
       match Util.field "numResults" call.Model.arguments with
       | None -> Ok None
@@ -901,7 +1021,7 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
     in
     let normalize_provider value = String.lowercase_ascii (String.trim value) in
     let valid_provider value =
-      List.mem value ["mwmbl"; "mojeek"; "kagi"; "ddg"; "searxng"; "all"] in
+      List.mem value ["mwmbl"; "mojeek"; "kagi"; "command"; "searxng"; "all"] in
     let rec parse_provider_list = function
       | [] -> Ok []
       | `String value :: rest ->
@@ -1106,34 +1226,38 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
     if include_content then run_content_queries ~label_single queries
     else run_search_queries ~label_single queries)
   | "fetch_content" -> (
-    match Util.field "urls" call.Model.arguments with
-    | Some (`List values) ->
-      let rec parse_urls = function
-        | [] -> Ok []
-        | `String url :: rest -> (
-          match parse_urls rest with
-          | Error error -> Error error
-          | Ok urls -> Ok (url :: urls))
-        | _ -> Error "urls must be an array of strings"
-      in
-      let* urls = parse_urls values in
-      Fetch.execute_many ~urls
-    | Some (`String value) ->
-      let* urls = parse_string_array (String.trim value) in
-      Fetch.execute_many ~urls
-    | Some _ -> Error "urls must be an array of strings or a JSON array string"
+    match Util.field "responseId" call.Model.arguments with
+    | Some _ ->
+      if Util.field "url" call.Model.arguments <> None
+         || Util.field "urls" call.Model.arguments <> None then
+        Error "responseId cannot be combined with url or urls"
+      else execute_retained_content call.Model.arguments
     | None -> (
-      let* url = required_string "url" call.Model.arguments in
-      let trimmed = String.trim url in
-      if String.length trimmed > 0 && trimmed.[0] = '[' then
-        match parse_string_array trimmed with
-        | Ok urls -> Fetch.execute_many ~urls
-        | Error _ -> Fetch.execute ~url
-      else Fetch.execute ~url))
-  | "get_search_results" -> (
-    let* id = required_string "searchId" call.Model.arguments in
-    let* text = Search_store.load_search ~id in
-    Ok { Tool.stdout = text; stderr = ""; exit_code = 0; truncated = false })
+      let* () = validate_url_content_arguments call.Model.arguments in
+      match Util.field "urls" call.Model.arguments with
+      | Some (`List values) ->
+        let rec parse_urls = function
+          | [] -> Ok []
+          | `String url :: rest -> (
+            match parse_urls rest with
+            | Error error -> Error error
+            | Ok urls -> Ok (url :: urls))
+          | _ -> Error "urls must be an array of strings"
+        in
+        let* urls = parse_urls values in
+        Fetch.execute_many ~urls
+      | Some (`String value) ->
+        let* urls = parse_string_array (String.trim value) in
+        Fetch.execute_many ~urls
+      | Some _ -> Error "urls must be an array of strings or a JSON array string"
+      | None -> (
+        let* url = required_string "url" call.Model.arguments in
+        let trimmed = String.trim url in
+        if String.length trimmed > 0 && trimmed.[0] = '[' then
+          match parse_string_array trimmed with
+          | Ok urls -> Fetch.execute_many ~urls
+          | Error _ -> Fetch.execute ~url
+        else Fetch.execute ~url)))
   | "skill_list" -> (
     match Skills.list () with
     | Error error -> Error error
@@ -1144,14 +1268,17 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
   | "skill_read" -> (
     let* name = required_string "name" call.Model.arguments in
     let* path = optional_string "path" call.Model.arguments in
-    let* text = Skills.read ~name ?path () in
-    Ok { Tool.stdout = text; stderr = ""; exit_code = 0; truncated = false })
+    let* result = Skills.read_detailed ~name ?path () in
+    Ok
+      { Tool.stdout = Skills.render_read_result result;
+        stderr = ""; exit_code = 0; truncated = false })
   | "subagent" -> (
     let* depth = Subagent_depth.current_depth () in
     let* max_depth = Subagent_depth.max_depth () in
     let* () = Subagent_depth.validate_invocation ~depth ~max_depth in
     let* profile = optional_string "profile" call.Model.arguments in
     let* thinking = optional_string "thinking" call.Model.arguments in
+    let* timeout_seconds = optional_positive_int "timeout_seconds" call.Model.arguments in
     let* () =
       match thinking with
       | Some level when not (Model_profile.valid_thinking level) ->
@@ -1186,29 +1313,12 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
         "subagent requires a configured model default and registry (set [models] default/profile and [models] registry or OCAML_AGENT_MODEL/OCAML_AGENT_PROFILE and OCAML_AGENT_MODELS)"
     else
       let* output, details =
-        Subagent.execute_detailed_with_options ~tools ~tool_capability:capability
-          ~profile ~thinking ~session_dir ~parent_id:id ~provider_model ~models_path tasks
+        Subagent.execute_detailed_with_options ?timeout_seconds ~tools
+          ~tool_capability:capability ~profile ~thinking ~session_dir ~parent_id:id
+          ~provider_model ~models_path tasks
       in
       details_out := Some details;
       Ok output)
-  | "get_search_content" -> (
-    let* id = required_string "responseId" call.Model.arguments in
-    let* offset = optional_int "offset" call.Model.arguments in
-    let* limit = optional_int "limit" call.Model.arguments in
-    let* find_text = optional_string "findText" call.Model.arguments in
-    let* find_mode = optional_string "findMode" call.Model.arguments in
-    let* case_insensitive = Search_store.case_insensitive_of_mode find_mode in
-    let* text = Search_store.load_fetch ~id in
-    let output =
-      match find_text with
-      | Some needle ->
-        let offset = match offset with Some value -> value | None -> 0 in
-        Search_store.find ~text ~needle ~case_insensitive ~offset ~limit
-      | None ->
-        let offset = match offset with Some value -> value | None -> 0 in
-        Search_store.slice ~text ~offset ~limit
-    in
-    Ok { Tool.stdout = output; stderr = ""; exit_code = 0; truncated = false })
   | name -> Error ("unsupported tool: " ^ name)
 
 and execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~call =

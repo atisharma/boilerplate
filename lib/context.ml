@@ -5,6 +5,7 @@ type message = {
   tool_name : string option;
   tool_calls : Yojson.Basic.t list;
   details : Yojson.Basic.t option;
+  thinking : string option;
 }
 
 let ( let* ) = Result.bind
@@ -51,7 +52,13 @@ let message_entry entry =
         | Some details -> Some details
         | None -> None
       in
-      Ok (Some { role; content; tool_call_id; tool_name; tool_calls; details }))
+      let content = Content.answer_content content in
+      let thinking =
+        if role = "assistant" then Content.thinking_of_message message else None
+      in
+      Ok
+        (Some
+           { role; content; tool_call_id; tool_name; tool_calls; details; thinking }))
 
 let compaction_message entry =
   match Util.string_field "summary" (Session.json entry) with
@@ -60,7 +67,8 @@ let compaction_message entry =
     Ok
       (Some
          { role = "user"; content = text_content (compaction_prefix ^ summary ^ compaction_suffix);
-           tool_call_id = None; tool_name = None; tool_calls = []; details = None })
+           tool_call_id = None; tool_name = None; tool_calls = []; details = None;
+           thinking = None })
 
 let custom_message entry =
   let content =
@@ -71,7 +79,7 @@ let custom_message entry =
   Ok
     (Some
        { role = "user"; content; tool_call_id = None; tool_name = None; tool_calls = [];
-         details = None })
+         details = None; thinking = None })
 
 let branch_summary_message entry =
   match Util.string_field "summary" (Session.json entry) with
@@ -80,7 +88,8 @@ let branch_summary_message entry =
     Ok
       (Some
          { role = "user"; content = text_content (branch_prefix ^ summary ^ branch_suffix);
-           tool_call_id = None; tool_name = None; tool_calls = []; details = None })
+           tool_call_id = None; tool_name = None; tool_calls = []; details = None;
+           thinking = None })
 
 let entry_message entry =
   match entry.Session.kind with

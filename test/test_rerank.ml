@@ -273,6 +273,266 @@ let test_required_env_empty () =
       Unix.putenv "OCAML_AGENT_RERANK" "";
       expect_error "OCAML_AGENT_RERANK must be set")
 
+type endpoint_fixture = {
+  args_log : string;
+  request_log : string;
+  config_path_log : string;
+  request_path_log : string;
+  header_log : string;
+  config_mode_log : string;
+  request_mode_log : string;
+}
+
+let configure_endpoint directory response =
+  let response_path = Filename.concat directory "endpoint-response.json" in
+  write response_path response;
+  let args_log = Filename.concat directory "curl-args.log" in
+  let request_log = Filename.concat directory "curl-request.json" in
+  let config_path_log = Filename.concat directory "curl-config-path.txt" in
+  let request_path_log = Filename.concat directory "curl-request-path.txt" in
+  let header_log = Filename.concat directory "curl-header.txt" in
+  let config_mode_log = Filename.concat directory "curl-config-mode.txt" in
+  let request_mode_log = Filename.concat directory "curl-request-mode.txt" in
+  let curl = Filename.concat directory "fake-curl" in
+  write curl {|#!/bin/sh
+out=
+config=
+request=
+: > "$CURL_ARGS_LOG"
+for arg in "$@"; do printf '%s\n' "$arg" >> "$CURL_ARGS_LOG"; done
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) out=$2; shift 2 ;;
+    --config) config=$2; shift 2 ;;
+    --data-binary) request=${2#@}; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cp "$request" "$CURL_REQUEST_LOG"
+printf '%s\n' "$config" > "$CURL_CONFIG_PATH_LOG"
+printf '%s\n' "$request" > "$CURL_REQUEST_PATH_LOG"
+stat -c '%a' "$config" > "$CURL_CONFIG_MODE_LOG"
+stat -c '%a' "$request" > "$CURL_REQUEST_MODE_LOG"
+if grep -F "Authorization: Bearer $RERANK_TEST_SECRET" "$config" >/dev/null 2>&1; then
+  printf 'yes\n' > "$CURL_HEADER_LOG"
+else
+  printf 'no\n' > "$CURL_HEADER_LOG"
+fi
+case "${RERANK_CURL_MODE:-normal}" in
+  fail) printf 'simulated HTTP failure\n' >&2; exit 22 ;;
+  timeout) printf 'simulated timeout\n' >&2; exit 28 ;;
+  *) cp "$CURL_RESPONSE_FILE" "$out" ;;
+esac
+|};
+  Unix.chmod curl 0o755;
+  Unix.putenv "CURL" curl;
+  Unix.putenv "CURL_ARGS_LOG" args_log;
+  Unix.putenv "CURL_REQUEST_LOG" request_log;
+  Unix.putenv "CURL_CONFIG_PATH_LOG" config_path_log;
+  Unix.putenv "CURL_REQUEST_PATH_LOG" request_path_log;
+  Unix.putenv "CURL_HEADER_LOG" header_log;
+  Unix.putenv "CURL_CONFIG_MODE_LOG" config_mode_log;
+  Unix.putenv "CURL_REQUEST_MODE_LOG" request_mode_log;
+  Unix.putenv "CURL_RESPONSE_FILE" response_path;
+  Unix.putenv "RERANK_TEST_SECRET" "secret-key";
+  Unix.putenv "RERANK_CURL_MODE" "normal";
+  Unix.putenv "OCAML_AGENT_RERANK_URL" "http://127.0.0.1:9/rerank";
+  Unix.putenv "OCAML_AGENT_RERANK_MODEL" "local-reranker";
+  Unix.putenv "OCAML_AGENT_RERANK_API_KEY" "secret-key";
+  Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
+  { args_log; request_log; config_path_log; request_path_log;
+    header_log; config_mode_log; request_mode_log }
+
+let endpoint_positions ranked =
+  List.map (fun result -> result.Rerank.position) ranked
+
+let test_endpoint_rank_request_and_credentials () =
+  with_temp_dir (fun directory ->
+      let fixture =
+        configure_endpoint directory
+          "{\"results\":[{\"index\":0,\"relevance_score\":0.2},{\"index\":1,\"score\":0.9},{\"index\":2,\"relevance_score\":0.9}]}"
+      in
+      let results =
+        [result 0 "https://a.example" 0.0; result 1 "https://b.example" 0.0;
+         result 2 "https://c.example" 0.0]
+      in
+      let ranked = ok (Rerank.rank ~query:"test" results) in
+      assert (endpoint_positions ranked = [1; 2; 0]);
+      let request = read fixture.request_log in
+      (match Yojson.Basic.from_string request with
+       | `Assoc fields ->
+         assert (List.assoc_opt "model" fields = Some (`String "local-reranker"));
+         assert (List.assoc_opt "query" fields = Some (`String "test"));
+         assert (List.assoc_opt "top_n" fields = Some (`Int 3));
+         assert
+           (List.assoc_opt "documents" fields
+            = Some
+                (`List
+                   [`String "title 0\ncontent 0";
+                    `String "title 1\ncontent 1";
+                    `String "title 2\ncontent 2"]))
+       | _ -> failwith "endpoint request is not an object");
+      let arguments = read fixture.args_log in
+      assert (not (contains arguments "secret-key"));
+      assert (contains arguments "--resolve");
+      assert (contains arguments "127.0.0.1:9:127.0.0.1");
+      assert (contains arguments "--max-time");
+      assert (contains arguments "--connect-timeout");
+      assert (read fixture.header_log = "yes\n");
+      assert (read fixture.config_mode_log = "600\n");
+      assert (read fixture.request_mode_log = "600\n");
+      let config_path = String.trim (read fixture.config_path_log) in
+      let request_path = String.trim (read fixture.request_path_log) in
+      assert (not (Sys.file_exists config_path));
+      assert (not (Sys.file_exists request_path)))
+
+let test_endpoint_data_shape_and_dedup () =
+  with_temp_dir (fun directory ->
+      let fixture =
+        configure_endpoint directory
+          "{\"data\":[{\"index\":0,\"score\":1},{\"index\":1,\"relevance_score\":2}]}"
+      in
+      let results =
+        [result 5 "https://a.example" 0.0; result 2 "https://a.example" 0.0;
+         result 9 "https://b.example" 0.0]
+      in
+      let ranked = ok (Rerank.rank ~query:"test" results) in
+      assert (endpoint_positions ranked = [9; 5]);
+      let request = read fixture.request_log in
+      (match Yojson.Basic.from_string request with
+       | `Assoc fields ->
+         assert (List.assoc_opt "top_n" fields = Some (`Int 2));
+         (match List.assoc_opt "documents" fields with
+          | Some (`List documents) -> assert (List.length documents = 2)
+          | _ -> failwith "endpoint documents are not an array")
+       | _ -> failwith "endpoint request is not an object"))
+
+let test_endpoint_rejects_malformed_response () =
+  with_temp_dir (fun directory ->
+      let _ = configure_endpoint directory "not json" in
+      let results = [result 0 "https://a.example" 0.0] in
+      match Rerank.rank ~query:"test" results with
+      | Error error -> assert (contains error "malformed JSON")
+      | Ok _ -> failwith "malformed endpoint response was accepted")
+
+let test_endpoint_rejects_missing_scores () =
+  with_temp_dir (fun directory ->
+      let _ = configure_endpoint directory "{\"results\":[]}" in
+      let results =
+        [result 0 "https://a.example" 0.0; result 1 "https://b.example" 0.0]
+      in
+      match Rerank.rank ~query:"test" results with
+      | Error error -> assert (contains error "missing scores")
+      | Ok _ -> failwith "missing endpoint scores were accepted")
+
+let test_endpoint_rejects_duplicate_scores () =
+  with_temp_dir (fun directory ->
+      let _ =
+        configure_endpoint directory
+          "{\"results\":[{\"index\":0,\"score\":1},{\"index\":0,\"score\":2}]}"
+      in
+      let results =
+        [result 0 "https://a.example" 0.0; result 1 "https://b.example" 0.0]
+      in
+      match Rerank.rank ~query:"test" results with
+      | Error error -> assert (contains error "duplicate document index")
+      | Ok _ -> failwith "duplicate endpoint scores were accepted")
+
+let test_endpoint_rejects_out_of_range_scores () =
+  with_temp_dir (fun directory ->
+      let _ =
+        configure_endpoint directory
+          "{\"results\":[{\"index\":0,\"score\":1},{\"index\":2,\"score\":2}]}"
+      in
+      let results =
+        [result 0 "https://a.example" 0.0; result 1 "https://b.example" 0.0]
+      in
+      match Rerank.rank ~query:"test" results with
+      | Error error -> assert (contains error "out-of-range document index")
+      | Ok _ -> failwith "out-of-range endpoint scores were accepted")
+
+let test_endpoint_rejects_invalid_score () =
+  with_temp_dir (fun directory ->
+      let _ =
+        configure_endpoint directory
+          "{\"results\":[{\"index\":0,\"relevance_score\":\"bad\"}]}"
+      in
+      let results = [result 0 "https://a.example" 0.0] in
+      match Rerank.rank ~query:"test" results with
+      | Error error -> assert (contains error "invalid relevance score")
+      | Ok _ -> failwith "invalid endpoint score was accepted")
+
+let test_endpoint_curl_failures () =
+  with_temp_dir (fun directory ->
+      let fixture = configure_endpoint directory "{\"results\":[]}" in
+      let results = [result 0 "https://a.example" 0.0] in
+      Unix.putenv "RERANK_CURL_MODE" "fail";
+      (match Rerank.rank ~query:"test" results with
+       | Error error -> assert (contains error "HTTP request failed")
+       | Ok _ -> failwith "HTTP failure was accepted");
+      let config_path = String.trim (read fixture.config_path_log) in
+      let request_path = String.trim (read fixture.request_path_log) in
+      assert (not (Sys.file_exists config_path));
+      assert (not (Sys.file_exists request_path));
+      Unix.putenv "RERANK_CURL_MODE" "timeout";
+      match Rerank.rank ~query:"test" results with
+      | Error error -> assert (contains error "timed out")
+      | Ok _ -> failwith "timeout was accepted")
+
+let test_endpoint_rejects_invalid_curl () =
+  with_temp_dir (fun directory ->
+      let _ = configure_endpoint directory "{\"results\":[{\"index\":0,\"score\":1}]}" in
+      Unix.putenv "CURL" "/nonexistent/curl";
+      let results = [result 0 "https://a.example" 0.0] in
+      match Rerank.rank ~query:"test" results with
+      | Error error -> assert (contains error "CURL must be an absolute existing executable")
+      | Ok _ -> failwith "invalid endpoint curl was accepted")
+
+let test_endpoint_rejects_invalid_urls () =
+  with_temp_dir (fun directory ->
+      let _ = configure_endpoint directory "{\"results\":[{\"index\":0,\"score\":1}]}" in
+      let results = [result 0 "https://a.example" 0.0] in
+      let expect_error url fragment =
+        Unix.putenv "OCAML_AGENT_RERANK_URL" url;
+        match Rerank.rank ~query:"test" results with
+        | Error error -> assert (contains error fragment)
+        | Ok _ -> failwith ("invalid endpoint URL was accepted: " ^ url)
+      in
+      expect_error "ftp://127.0.0.1:9/rerank" "http or https";
+      expect_error "http://127.0.0.1:9/rerank?x=1" "query or fragment";
+      expect_error "http://127.0.0.1:9/rerank#fragment" "query or fragment";
+      expect_error "http://127.0.0.1:abc/rerank" "invalid port";
+      expect_error "http://::1:9/rerank" "brackets around IPv6";
+      expect_error "http://user@127.0.0.1:9/rerank" "empty host or userinfo";
+      expect_error "http://93.184.216.34:9/rerank" "loopback or private")
+
+let test_endpoint_bypasses_python_configuration () =
+  with_temp_dir (fun directory ->
+      let _ = configure_endpoint directory "{\"results\":[{\"index\":0,\"score\":1}]}" in
+      Unix.putenv "OCAML_AGENT_PYTHON" "/nonexistent/python";
+      Unix.putenv "OCAML_AGENT_RERANK" "/nonexistent/rerank";
+      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" "/nonexistent/model";
+      let results = [result 0 "https://a.example" 0.0] in
+      let ranked = ok (Rerank.rank ~query:"test" results) in
+      assert (endpoint_positions ranked = [0]))
+
+let test_rank_falls_back_when_endpoint_is_empty () =
+  with_temp_dir (fun directory ->
+      let request_log = configure directory in
+      Unix.putenv "OCAML_AGENT_RERANK_URL" "";
+      let results = [result 0 "https://a.example" 0.0] in
+      let ranked = ok (Rerank.rank ~query:"test" results) in
+      assert (endpoint_positions ranked = [0]);
+      assert (Sys.file_exists request_log))
+
+let test_endpoint_response_size_limit () =
+  with_temp_dir (fun directory ->
+      let _ = configure_endpoint directory (String.make 1_048_577 'x') in
+      let results = [result 0 "https://a.example" 0.0] in
+      match Rerank.rank ~query:"test" results with
+      | Error error -> assert (contains error "exceeds 1 MiB")
+      | Ok _ -> failwith "oversized endpoint response was accepted")
+
 (* Hermetic tests run first so they are exercised even where the
    sol-only reranker model directory is unavailable. *)
 let () =
@@ -285,5 +545,18 @@ let () =
       test_empty_results_skip_python;
       test_reranker_failures;
       test_noncontiguous_positions;
-      test_timeout_and_model_validation ];
+      test_timeout_and_model_validation;
+      test_endpoint_rank_request_and_credentials;
+      test_endpoint_data_shape_and_dedup;
+      test_endpoint_rejects_malformed_response;
+      test_endpoint_rejects_missing_scores;
+      test_endpoint_rejects_duplicate_scores;
+      test_endpoint_rejects_out_of_range_scores;
+      test_endpoint_rejects_invalid_score;
+      test_endpoint_curl_failures;
+      test_endpoint_rejects_invalid_curl;
+      test_endpoint_rejects_invalid_urls;
+      test_endpoint_bypasses_python_configuration;
+      test_rank_falls_back_when_endpoint_is_empty;
+      test_endpoint_response_size_limit ];
   print_endline "test_rerank: ok"

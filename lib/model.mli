@@ -6,12 +6,14 @@ type config = {
   port : int;
   addresses : string list;
   api_key : string option;
+  context_window : int option;
 }
 
 val validate_base_url : string -> (unit, string) result
 type effective = {
   metadata : Model_profile.metadata;
   request_fields : (string * Yojson.Basic.t) list;
+  replay_thinking : bool;
 }
 
 type tool_call = {
@@ -36,6 +38,7 @@ val has_usage : usage -> bool
 
 type response = {
   text : string;
+  thinking : string option;
   tool_calls : tool_call list;
   usage : usage;
 }
@@ -45,6 +48,10 @@ type capability = {
   complete : messages:Context.message list -> (string, string) result;
   complete_detailed :
     on_text_delta:(string -> unit) ->
+    messages:Context.message list -> tools:Yojson.Basic.t list ->
+    (response, string) result;
+  complete_detailed_with_thinking :
+    on_thinking_delta:(string -> unit) -> on_text_delta:(string -> unit) ->
     messages:Context.message list -> tools:Yojson.Basic.t list ->
     (response, string) result;
 }
@@ -68,6 +75,7 @@ val make_openai_compatible : config -> capability
 val make_loaded_capability : config -> effective -> capability
 val complete : config -> messages:Context.message list -> (string, string) result
 val complete_detailed :
+  ?on_thinking_delta:(string -> unit) ->
   on_text_delta:(string -> unit) ->
   config -> messages:Context.message list -> tools:Yojson.Basic.t list ->
   (response, string) result

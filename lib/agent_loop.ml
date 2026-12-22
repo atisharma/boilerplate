@@ -17,6 +17,131 @@ type detailed_run = {
   model_calls : int;
 }
 
+type context_compacted = {
+  entry_id : string;
+  keep_user_turns : int;
+  before_messages : int;
+  after_messages : int;
+}
+
+type auto_compact_settings = {
+  enabled : bool;
+  percent : int;
+  keep_user_turns : int;
+}
+
+let env_boolean name default =
+  match Sys.getenv_opt name with
+  | None | Some "" -> Ok default
+  | Some value -> (
+    match String.lowercase_ascii value with
+    | "true" | "1" -> Ok true
+    | "false" | "0" -> Ok false
+    | _ -> Error (name ^ " must be true or false"))
+
+let env_integer name default validate expectation =
+  match Sys.getenv_opt name with
+  | None | Some "" -> Ok default
+  | Some value -> (
+    match int_of_string_opt value with
+    | Some number when validate number -> Ok number
+    | _ -> Error (name ^ " must be " ^ expectation))
+
+let auto_compact_settings () =
+  let* enabled = env_boolean "OCAML_AGENT_AUTO_COMPACT" true in
+  let* percent =
+    env_integer "OCAML_AGENT_AUTO_COMPACT_PERCENT" 85
+      (fun value -> value >= 1 && value <= 99) "an integer between 1 and 99"
+  in
+  let* keep_user_turns =
+    env_integer "OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS" 1
+      (fun value -> value >= 0) "a non-negative integer"
+  in
+  Ok { enabled; percent; keep_user_turns }
+
+let max_estimate_chars = 16_777_216
+
+let bounded_add a b =
+  if a >= max_estimate_chars || b >= max_estimate_chars - a then
+    max_estimate_chars
+  else a + b
+
+let json_length json = String.length (Yojson.Basic.to_string json)
+
+let tool_call_identity_chars calls =
+  List.fold_left
+    (fun total call ->
+      let id =
+        match Util.string_field "id" call with
+        | Some value -> String.length value
+        | None -> 0
+      in
+      let name =
+        match Util.string_field "name" call with
+        | Some value -> String.length value
+        | None -> 0
+      in
+      bounded_add total (id + name))
+    0 calls
+
+let message_estimate_chars (message : Context.message) =
+  let details =
+    match message.Context.details with
+    | None -> 0
+    | Some details -> json_length details
+  in
+  let tool_call_id =
+    match message.Context.tool_call_id with
+    | None -> 0
+    | Some id -> String.length id
+  in
+  let tool_name =
+    match message.Context.tool_name with
+    | None -> 0
+    | Some name -> String.length name
+  in
+  let tool_calls = tool_call_identity_chars message.Context.tool_calls in
+  min max_estimate_chars
+    (bounded_add (json_length message.Context.content)
+       (bounded_add details
+          (bounded_add tool_calls (tool_call_id + tool_name))))
+
+(* JSON encoding overhead is included deliberately. The estimate is bounded so
+   a corrupt or very large context cannot overflow the token arithmetic. *)
+let estimate_tokens messages =
+  let chars =
+    List.fold_left
+      (fun total message -> bounded_add total (message_estimate_chars message))
+      0 messages
+  in
+  (chars + 3) / 4
+
+let prompt_tokens_value json =
+  match Util.field "promptTokens" json with
+  | Some (`Int value) when value >= 0 -> Some value
+  | _ -> (
+    match Util.field "prompt_tokens" json with
+    | Some (`Int value) when value >= 0 -> Some value
+    | _ -> (
+      match Util.field "input_tokens" json with
+      | Some (`Int value) when value >= 0 -> Some value
+      | _ -> None))
+
+let last_prompt_tokens_from_session session =
+  let rec loop = function
+    | [] -> None
+    | entry :: rest when entry.Session.kind <> "usage" -> loop rest
+    | entry :: _ ->
+      let json = Session.json entry in
+      (match Util.field "modelCalls" json with
+       | Some (`Int calls) when calls <> 1 -> None
+       | _ -> (
+         match Util.field "usage" json with
+         | Some usage -> prompt_tokens_value usage
+         | None -> None))
+  in
+  loop (List.rev session.Session.entries)
+
 let max_summary_argument_chars = 60
 
 let rec safe_summary_cut text index =
@@ -156,6 +281,12 @@ let subagent_selection_summary arguments =
   selection "profile" Model_profile.valid_name
   @ selection "thinking" Model_profile.valid_thinking
 
+let subagent_timeout_summary arguments =
+  match Util.field "timeout_seconds" arguments with
+  | None -> []
+  | Some (`Int value) when value > 0 -> [Printf.sprintf "timeout=%ds" value]
+  | Some _ -> ["timeout=invalid"]
+
 let catalogue_entry_count text =
   let rec count lines total =
     match lines with
@@ -186,6 +317,33 @@ let int_summary_field name arguments =
   | Some (`Int value) -> Some value
   | _ -> None
 
+let scratchpad_item_line line =
+  let prefixes = ["- [ ] "; "- [x] "; "- [X] "] in
+  List.exists
+    (fun prefix ->
+      String.starts_with ~prefix line
+      &&
+      let rest =
+        String.sub line (String.length prefix)
+          (String.length line - String.length prefix)
+      in
+      String.starts_with ~prefix:"<!-- scratchpad:" rest)
+    prefixes
+
+let scratchpad_list_count output =
+  String.split_on_char '\n' output.Tool.stdout
+  |> List.filter scratchpad_item_line |> List.length
+
+let scratchpad_confirmation_id output prefix =
+  match String.split_on_char '\n' output.Tool.stdout with
+  | line :: _ when String.starts_with ~prefix line ->
+    let id =
+      String.sub line (String.length prefix)
+        (String.length line - String.length prefix)
+    in
+    if id = "" then None else Some id
+  | _ -> None
+
 let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
   let arguments = call.Model.arguments in
   let with_status fields =
@@ -194,6 +352,23 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
          (call.Model.name :: (fields @ [summary_status output])))
   in
   let string_field name = Util.string_field name arguments in
+  let memory_target_fields () =
+    match string_field "target" with
+    | Some target ->
+      let fields = ["target=" ^ summary_argument target] in
+      let fields =
+        match string_field "path" with
+        | Some path -> fields @ ["path=" ^ summary_argument path]
+        | None -> fields
+      in
+      let fields =
+        match string_field "date" with
+        | Some date -> fields @ ["date=" ^ summary_argument date]
+        | None -> fields
+      in
+      Some fields
+    | None -> None
+  in
   match call.Model.name with
   | "memory_read" -> (
     match string_field "target" with
@@ -232,10 +407,73 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
         (fields @ ["mode=" ^ summary_argument mode;
                    Printf.sprintf "bytes=%d" (String.length content)])
     | _ -> None)
+  | "memory_edit" | "memory_forget" -> (
+    match memory_target_fields () with
+    | Some fields ->
+      let fields =
+        match Util.field "replaceAll" arguments with
+        | Some (`Bool true) -> fields @ ["replaceAll=true"]
+        | _ -> fields
+      in
+      with_status fields
+    | None -> None)
+  | "memory_delete" -> (
+    match memory_target_fields () with
+    | Some fields ->
+      let fields =
+        match Util.field "confirm" arguments with
+        | Some (`Bool value) ->
+          fields @ [Printf.sprintf "confirm=%b" value]
+        | _ -> fields
+      in
+      with_status fields
+    | None -> None)
   | "scratchpad" -> (
     match string_field "action" with
-    | Some action -> with_status ["action=" ^ summary_argument action]
-    | None -> None)
+    | Some "list" ->
+      with_status
+        ["action=\"list\""; Printf.sprintf "count=%d" (scratchpad_list_count output)]
+    | Some "add" ->
+      let id =
+        match string_field "id" with
+        | Some id -> Some id
+        | None -> scratchpad_confirmation_id output "added "
+      in
+      let id_field =
+        match id with
+        | Some id -> "id=" ^ summary_argument id
+        | None -> "id=unknown"
+      in
+      with_status ["action=\"add\""; id_field; "count=1"]
+    | Some "update" -> (
+      match string_field "id" with
+      | Some id ->
+        with_status
+          ["action=\"update\""; "id=" ^ summary_argument id; "count=1"]
+      | None -> None)
+    | Some "remove" -> (
+      match Util.field "ids" arguments with
+      | Some (`List values) -> (
+        match string_list values with
+        | Some ids ->
+          let id_fields =
+            match ids with
+            | [] -> []
+            | id :: _ -> ["id=" ^ summary_argument id]
+          in
+          with_status
+            (["action=\"remove\""] @ id_fields
+             @ [Printf.sprintf "ids=%d" (List.length ids);
+                Printf.sprintf "count=%d" (List.length ids)])
+        | None -> None)
+      | Some _ -> None
+      | None -> (
+        match string_field "id" with
+        | Some id ->
+          with_status
+            ["action=\"remove\""; "id=" ^ summary_argument id; "count=1"]
+        | None -> None))
+    | Some _ | None -> None)
   | "memory_search" -> (
     match string_field "query" with
     | Some query ->
@@ -271,6 +509,17 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
       with_status
         (fields @ [Printf.sprintf "bytes=%d" (String.length output.Tool.stdout)])
     | None -> None)
+  | "compact_context" -> (
+    let keep_user_turns =
+      match call.Model.arguments with
+      | `Assoc fields -> (
+        match List.assoc_opt "keep_user_turns" fields with
+        | None -> "1"
+        | Some (`Int value) when value >= 0 -> string_of_int value
+        | Some _ -> "invalid")
+      | _ -> "invalid"
+    in
+    with_status ["keep_user_turns=" ^ keep_user_turns])
   | "shell" -> (
     match string_field "command" with
     | Some command -> with_status ["command=" ^ summary_argument command]
@@ -336,18 +585,14 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
       with_status (collection_fields "query" "queries" values multiple)
     | None -> None)
   | "fetch_content" -> (
-    match collection_or_single "urls" "url" arguments with
-    | Some (values, multiple) ->
-      with_status (collection_fields "url" "urls" values multiple)
-    | None -> None)
-  | "get_search_results" -> (
-    match string_field "searchId" with
-    | Some id -> with_status ["searchId=" ^ summary_argument id]
-    | None -> None)
-  | "get_search_content" -> (
-    match string_field "responseId" with
-    | Some id -> with_status ["responseId=" ^ summary_argument id]
-    | None -> None)
+    match Util.field "responseId" arguments with
+    | Some (`String id) -> with_status ["responseId=" ^ summary_argument id]
+    | Some _ -> None
+    | None -> (
+      match collection_or_single "urls" "url" arguments with
+      | Some (values, multiple) ->
+        with_status (collection_fields "url" "urls" values multiple)
+      | None -> None))
   | "skill_list" ->
     with_status [Printf.sprintf "count=%d" (catalogue_entry_count output.Tool.stdout)]
   | "skill_read" -> (
@@ -368,11 +613,21 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
       if List.for_all (function `String _ -> true | _ -> false) tasks then
         with_status
           (Printf.sprintf "tasks=%d" (List.length tasks)
-           :: (subagent_tools_summary arguments @ Subagent_depth.summary_fields ()
+           :: (subagent_tools_summary arguments @ subagent_timeout_summary arguments
+               @ Subagent_depth.summary_fields ()
                @ subagent_selection_summary arguments))
       else None
     | _ -> None)
   | _ -> None
+
+let append_message_with_thinking store ~id ~role ~text ~thinking =
+  store.Store.append_message_with_thinking_unlocked ~id ~role ~text ~thinking
+
+let append_turn_with_thinking store ~id ~prompt ~reply ~thinking =
+  store.Store.append_turn_with_thinking_unlocked ~id ~prompt ~reply ~thinking
+
+let append_tool_call_with_thinking store ~id ~text ~calls ~thinking =
+  store.Store.append_tool_call_with_thinking_unlocked ~id ~text ~calls ~thinking
 
 let with_system_prompt system_prompt messages =
   let messages =
@@ -382,19 +637,85 @@ let with_system_prompt system_prompt messages =
   else
     let system_message =
       { Context.role = "system"; content = `String system_prompt;
-        tool_call_id = None; tool_name = None; tool_calls = []; details = None }
+        tool_call_id = None; tool_name = None; tool_calls = []; details = None;
+        thinking = None }
     in
     system_message :: messages
 
+let maybe_auto_compact ~store ~model ~id ~settings ~session ~estimate_messages
+    ~before_message_count ~last_prompt_tokens ~auto_compact_attempted
+    ~on_context_compacted =
+  match settings.enabled, (model.Model.config).Model.context_window,
+        !auto_compact_attempted with
+  | true, Some context_window, false ->
+    let estimated = estimate_tokens estimate_messages in
+    let usage =
+      match !last_prompt_tokens with
+      | Some value -> max value estimated
+      | None -> estimated
+    in
+    let threshold =
+      (float_of_int context_window *. float_of_int settings.percent) /. 100.
+    in
+    if float_of_int usage < threshold then Ok (session, false)
+    else
+      (match Compaction.plan session ~keep_user_turns:settings.keep_user_turns with
+       | Error "nothing to compact" -> Ok (session, false)
+       | Error error -> Error error
+       | Ok _ -> (
+         match
+           store.Store.compact_auto_unlocked ~id
+             ~keep_user_turns:settings.keep_user_turns
+         with
+         | Error "nothing to compact" -> Ok (session, false)
+         | Error error -> Error error
+         | Ok entry_id ->
+           auto_compact_attempted := true;
+           last_prompt_tokens := None;
+           let* after_session = store.Store.read ~id in
+           let* after_messages = Context.messages after_session in
+           on_context_compacted
+             { entry_id;
+               keep_user_turns = settings.keep_user_turns;
+               before_messages = before_message_count;
+               after_messages = List.length after_messages };
+           Ok (after_session, true)))
+  | true, Some _, true
+  | true, None, _
+  | false, _, _ -> Ok (session, false)
+
+let make_user_message text =
+  { Context.role = "user"; content = `String text;
+    tool_call_id = None; tool_name = None; tool_calls = []; details = None;
+    thinking = None }
+
+let prepare_chat_messages ~system_prompt ~model ~store ~id ~prompt ~settings
+    ~on_context_compacted =
+  let* session = store.Store.read ~id in
+  let* durable_messages = Context.messages session in
+  let user_message = make_user_message prompt in
+  let estimate_messages =
+    with_system_prompt system_prompt (durable_messages @ [user_message])
+  in
+  let auto_compact_attempted = ref false in
+  let last_prompt_tokens = ref (last_prompt_tokens_from_session session) in
+  let* session, compacted =
+    maybe_auto_compact ~store ~model ~id ~settings ~session ~estimate_messages
+      ~before_message_count:(List.length durable_messages) ~last_prompt_tokens
+      ~auto_compact_attempted ~on_context_compacted
+  in
+  let* durable_messages =
+    if compacted then Context.messages session else Ok durable_messages
+  in
+  Ok (with_system_prompt system_prompt (durable_messages @ [user_message]))
+
 let run_chat_with_system_prompt ~system_prompt ~model ~store ~id ~prompt =
+  let* settings = auto_compact_settings () in
   Store.with_capability_run_lock store ~id (fun () ->
-      let* session = store.read ~id in
-      let* messages = Context.messages session in
-      let user_message =
-        { Context.role = "user"; content = `String prompt;
-          tool_call_id = None; tool_name = None; tool_calls = []; details = None }
+      let* messages =
+        prepare_chat_messages ~system_prompt ~model ~store ~id ~prompt ~settings
+          ~on_context_compacted:(fun _ -> ())
       in
-      let messages = with_system_prompt system_prompt (messages @ [user_message]) in
       let* reply = model.Model.complete ~messages in
       let* _ = store.append_turn_unlocked ~id ~prompt ~reply in
       Ok reply)
@@ -404,18 +725,19 @@ let run_chat ~model ~store ~id ~prompt =
 
 let run_chat_with_system_prompt_and_metadata ~system_prompt ~metadata ~model ~store ~id
     ~prompt =
+  let* settings = auto_compact_settings () in
   Store.with_capability_run_lock store ~id (fun () ->
-      let* session = store.read ~id in
-      let* messages = Context.messages session in
-      let user_message =
-        { Context.role = "user"; content = `String prompt;
-          tool_call_id = None; tool_name = None; tool_calls = []; details = None }
+      let* messages =
+        prepare_chat_messages ~system_prompt ~model ~store ~id ~prompt ~settings
+          ~on_context_compacted:(fun _ -> ())
       in
-      let messages = with_system_prompt system_prompt (messages @ [user_message]) in
       let* response =
         model.Model.complete_detailed ~on_text_delta:(fun _ -> ()) ~messages ~tools:[]
       in
-      let* _ = store.append_turn_unlocked ~id ~prompt ~reply:response.Model.text in
+      let* _ =
+        append_turn_with_thinking store ~id ~prompt ~reply:response.Model.text
+          ~thinking:response.Model.thinking
+      in
       let* _ =
         store.append_usage_with_metadata_unlocked ~id ~model_calls:1
           ~usage:response.Model.usage ~metadata
@@ -426,16 +748,89 @@ let run_chat_with_metadata ~metadata ~model ~store ~id ~prompt =
   run_chat_with_system_prompt_and_metadata ~system_prompt:"" ~metadata ~model ~store ~id
     ~prompt
 
-let run_tools_with_system_prompt_and_metadata ~system_prompt ~metadata ~model ~store ~tools
-    ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id ~prompt ~max_turns =
+let cancellation_check () =
+  if Cancel.cancel_requested () then Error Cancel.cancellation_message else Ok ()
+
+let compact_context_keep_user_turns call =
+  match call.Model.arguments with
+  | `Assoc fields -> (
+    match List.assoc_opt "keep_user_turns" fields with
+    | None -> Ok 1
+    | Some (`Int value) when value >= 0 -> Ok value
+    | Some _ -> Error "keep_user_turns must be a non-negative integer")
+  | _ -> Error "compact_context arguments must be an object"
+
+let compact_context_error error =
+  { Tool.stdout = ""; stderr = error; exit_code = 1; truncated = false }
+
+let compact_context_result ~store ~id ~call =
+  match compact_context_keep_user_turns call with
+  | Error error ->
+    Ok
+      (compact_context_error error,
+       Some (`Assoc ["error", `String error]), None)
+  | Ok keep_user_turns -> (
+    let result =
+      let* before_session = store.Store.read ~id in
+      let* before_messages = Context.messages before_session in
+      match store.Store.compact_auto_unlocked ~id ~keep_user_turns with
+      | Error "nothing to compact" -> Ok None
+      | Error error -> Error error
+      | Ok entry_id ->
+        let* after_session = store.Store.read ~id in
+        let* after_messages = Context.messages after_session in
+        Ok
+          (Some
+             (entry_id, List.length before_messages, List.length after_messages))
+    in
+    match result with
+    | Error error -> Error error
+    | Ok None ->
+      Ok
+        (compact_context_error "nothing to compact",
+         Some (`Assoc ["error", `String "nothing to compact"]), None)
+    | Ok (Some (entry_id, before_messages, after_messages)) ->
+      let output =
+        { Tool.stdout =
+            Printf.sprintf
+              "entryId=%s keepUserTurns=%d beforeMessages=%d afterMessages=%d"
+              entry_id keep_user_turns before_messages after_messages;
+          stderr = ""; exit_code = 0; truncated = false }
+      in
+      let details =
+        `Assoc
+          ["entryId", `String entry_id;
+           "keepUserTurns", `Int keep_user_turns;
+           "beforeMessages", `Int before_messages;
+           "afterMessages", `Int after_messages]
+      in
+      let compaction =
+        { entry_id; keep_user_turns; before_messages; after_messages }
+      in
+      Ok (output, Some details, Some compaction))
+
+let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
+    ~on_thinking_delta ~on_context_compacted ~system_prompt ~metadata ~model ~store
+    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id ~prompt
+    ~max_turns =
+  let* settings = auto_compact_settings () in
   Store.with_capability_run_lock store ~id (fun () ->
+      let* () = cancellation_check () in
       let user_message =
         { Context.role = "user"; content = `String prompt;
-          tool_call_id = None; tool_name = None; tool_calls = []; details = None }
+          tool_call_id = None; tool_name = None; tool_calls = []; details = None;
+          thinking = None }
       in
       let tool_results = ref [] in
       let usage = ref Model.empty_usage in
       let model_calls = ref 0 in
+      let auto_compact_attempted = ref false in
+      let last_prompt_tokens = ref None in
+      let mark_attempted () = auto_compact_attempted := true in
+      let note_compaction event =
+        last_prompt_tokens := None;
+        on_context_compacted event
+      in
       let current_run reply error =
         { reply; tool_results = List.rev !tool_results; error;
           usage = !usage; model_calls = !model_calls }
@@ -443,16 +838,23 @@ let run_tools_with_system_prompt_and_metadata ~system_prompt ~metadata ~model ~s
       let rec run_calls = function
         | [] -> Ok ()
         | call :: rest -> (
-          let output, details =
-            match
-              tools.execute_detailed ~provider_model ~models_path
-                ~session_dir:store.Store.session_dir ~id ~call
-            with
-            | Ok (output, details) -> output, details
-            | Error error ->
-              { Tool.stdout = ""; stderr = error; exit_code = 125;
-                truncated = false }, None
+          let* () = cancellation_check () in
+          let output_details =
+            if call.Model.name = "compact_context" then
+              compact_context_result ~store ~id ~call
+            else
+              Ok
+                (match
+                   tools.execute_detailed ~provider_model ~models_path
+                     ~session_dir:store.Store.session_dir ~id ~call
+                 with
+                 | Ok (output, details) -> output, details, None
+                 | Error error ->
+                   { Tool.stdout = ""; stderr = error; exit_code = 125;
+                     truncated = false }, None, None)
           in
+          let* (output, details, compaction) = output_details in
+          let* () = cancellation_check () in
           tool_results := (call.Model.id, call.Model.name, details) :: !tool_results;
           let summary = tool_result_summary call output in
           match
@@ -462,6 +864,11 @@ let run_tools_with_system_prompt_and_metadata ~system_prompt ~metadata ~model ~s
               ~is_error:(output.Tool.exit_code <> 0) ~details
           with
           | Ok _ ->
+            (match compaction with
+             | Some event ->
+               mark_attempted ();
+               note_compaction event
+             | None -> ());
             on_tool_result (call.Model.id, call.Model.name, details, summary);
             run_calls rest
           | Error error ->
@@ -478,26 +885,52 @@ let run_tools_with_system_prompt_and_metadata ~system_prompt ~metadata ~model ~s
         if remaining <= 0 then
           Error (Printf.sprintf "tool loop exceeded %d model turns" max_turns)
         else
+          let* () = cancellation_check () in
           let* session = store.read ~id in
-          let* messages = Context.messages session in
-          let messages = if first then messages @ [user_message] else messages in
+          if first then last_prompt_tokens := last_prompt_tokens_from_session session;
+          let* durable_messages = Context.messages session in
+          let estimate_messages =
+            let messages =
+              if first then durable_messages @ [user_message] else durable_messages
+            in
+            with_system_prompt system_prompt messages
+          in
+          let* session, compacted =
+            maybe_auto_compact ~store ~model ~id ~settings ~session
+              ~estimate_messages ~before_message_count:(List.length durable_messages)
+              ~last_prompt_tokens ~auto_compact_attempted
+              ~on_context_compacted:note_compaction
+          in
+          let* durable_messages =
+            if compacted then Context.messages session else Ok durable_messages
+          in
+          let messages =
+            if first then durable_messages @ [user_message] else durable_messages
+          in
           let messages = with_system_prompt system_prompt messages in
           let* response =
-            model.Model.complete_detailed ~on_text_delta ~messages
-              ~tools:tools.schemas
+            if use_thinking_callback then
+              model.Model.complete_detailed_with_thinking ~on_thinking_delta
+                ~on_text_delta ~messages ~tools:tools.schemas
+            else
+              model.Model.complete_detailed ~on_text_delta ~messages
+                ~tools:tools.schemas
           in
+          let* () = cancellation_check () in
           usage := Model.add_usage !usage response.Model.usage;
+          last_prompt_tokens := response.Model.usage.Model.prompt_tokens;
           model_calls := !model_calls + 1;
           if response.Model.tool_calls = [] then (
             if first then (
               let* _ =
-                store.append_turn_unlocked ~id ~prompt ~reply:response.Model.text
+                append_turn_with_thinking store ~id ~prompt ~reply:response.Model.text
+                  ~thinking:response.Model.thinking
               in
               Ok (current_run (Some response.Model.text) None))
             else (
               let* _ =
-                store.append_message_unlocked ~id ~role:"assistant"
-                  ~text:response.Model.text
+                append_message_with_thinking store ~id ~role:"assistant"
+                  ~text:response.Model.text ~thinking:response.Model.thinking
               in
               Ok (current_run (Some response.Model.text) None)))
           else if remaining <= 1 then
@@ -518,16 +951,22 @@ let run_tools_with_system_prompt_and_metadata ~system_prompt ~metadata ~model ~s
                 response.Model.tool_calls
             in
             let* _ =
-              store.append_tool_call_unlocked ~id
-                ~text:response.Model.text ~calls
+              append_tool_call_with_thinking store ~id
+                ~text:response.Model.text ~calls ~thinking:response.Model.thinking
             in
             let* () = run_calls response.Model.tool_calls in
             loop false (remaining - 1))
+      in
+      let cancelled_run run =
+        { run with reply = None; error = Some Cancel.cancellation_message }
       in
       let run =
         match loop true max_turns with
         | Ok run -> run
         | Error error -> current_run None (Some error)
+      in
+      let run =
+        if Cancel.cancel_requested () then cancelled_run run else run
       in
       if !model_calls = 0 then Ok run
       else
@@ -538,17 +977,49 @@ let run_tools_with_system_prompt_and_metadata ~system_prompt ~metadata ~model ~s
                ~usage:!usage ~metadata
            | None -> store.append_usage_unlocked ~id ~model_calls:!model_calls ~usage:!usage)
         with
-        | Ok _ -> Ok run
+        | Ok _ ->
+          if Cancel.cancel_requested () then Ok (cancelled_run run) else Ok run
         | Error error ->
-          let usage_error =
-            Printf.sprintf "failed to append usage record: %s" error
-          in
-          let error =
-            match run.error with
-            | None -> usage_error
-            | Some previous -> previous ^ "; " ^ usage_error
-          in
-          Ok { run with reply = None; error = Some error })
+          if Cancel.cancel_requested () then Ok (cancelled_run run)
+          else
+            let usage_error =
+              Printf.sprintf "failed to append usage record: %s" error
+            in
+            let error =
+              match run.error with
+              | None -> usage_error
+              | Some previous -> previous ^ "; " ^ usage_error
+            in
+            Ok { run with reply = None; error = Some error })
+
+let run_tools_with_system_prompt_and_metadata_and_compaction_callback
+    ~system_prompt ~metadata ~model ~store ~tools ~provider_model ~models_path
+    ~on_text_delta ~on_tool_result ~on_context_compacted ~id ~prompt ~max_turns =
+  run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback:false
+    ~on_thinking_delta:(fun _ -> ()) ~on_context_compacted ~system_prompt ~metadata
+    ~model ~store ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result
+    ~id ~prompt ~max_turns
+
+let run_tools_with_system_prompt_and_metadata ~system_prompt ~metadata ~model ~store ~tools
+    ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id ~prompt ~max_turns =
+  run_tools_with_system_prompt_and_metadata_and_compaction_callback ~system_prompt
+    ~metadata ~model ~store ~tools ~provider_model ~models_path ~on_text_delta
+    ~on_tool_result ~on_context_compacted:(fun _ -> ()) ~id ~prompt ~max_turns
+
+let run_tools_with_thinking_and_compaction_callbacks ~on_thinking_delta
+    ~on_context_compacted ~system_prompt ~metadata ~model ~store ~tools
+    ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id ~prompt ~max_turns =
+  run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback:true
+    ~on_thinking_delta ~on_context_compacted ~system_prompt ~metadata ~model ~store
+    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id ~prompt
+    ~max_turns
+
+let run_tools_with_thinking_callback ~on_thinking_delta ~system_prompt ~metadata ~model
+    ~store ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id ~prompt
+    ~max_turns =
+  run_tools_with_thinking_and_compaction_callbacks ~on_thinking_delta
+    ~on_context_compacted:(fun _ -> ()) ~system_prompt ~metadata ~model ~store ~tools
+    ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id ~prompt ~max_turns
 
 let run_tools_with_metadata ~metadata ~model ~store ~tools ~provider_model ~models_path
     ~on_text_delta ~on_tool_result ~id ~prompt ~max_turns =

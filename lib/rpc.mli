@@ -15,6 +15,10 @@ val close_connection : connection -> (unit, string) result
 
 val tool_result_event :
   ?summary:string -> string -> string -> Yojson.Basic.t option -> Yojson.Basic.t
+val thinking_update_event : string -> Yojson.Basic.t
+val context_compacted_event :
+  entry_id:string -> keep_user_turns:int -> before_messages:int -> after_messages:int ->
+  Yojson.Basic.t
 val serve :
   session_dir:string -> id:string -> provider_model:string -> models_path:string ->
   (unit, string) result

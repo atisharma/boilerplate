@@ -6,11 +6,13 @@ type config = {
   port : int;
   addresses : string list;
   api_key : string option;
+  context_window : int option;
 }
 
 type effective = {
   metadata : Model_profile.metadata;
   request_fields : (string * Yojson.Basic.t) list;
+  replay_thinking : bool;
 }
 
 type tool_call = {
@@ -144,6 +146,7 @@ let usage_to_json usage =
 
 type response = {
   text : string;
+  thinking : string option;
   tool_calls : tool_call list;
   usage : usage;
 }
@@ -153,6 +156,10 @@ type capability = {
   complete : messages:Context.message list -> (string, string) result;
   complete_detailed :
     on_text_delta:(string -> unit) ->
+    messages:Context.message list -> tools:Yojson.Basic.t list ->
+    (response, string) result;
+  complete_detailed_with_thinking :
+    on_thinking_delta:(string -> unit) -> on_text_delta:(string -> unit) ->
     messages:Context.message list -> tools:Yojson.Basic.t list ->
     (response, string) result;
 }
@@ -325,6 +332,12 @@ let load_registry ~path ~provider_model =
     | Some (`Bool reasoning) -> Ok reasoning
     | Some _ -> Error "model reasoning must be a boolean"
   in
+  let* context_window =
+    match Util.field "contextWindow" model with
+    | None | Some `Null -> Ok None
+    | Some (`Int value) when value > 0 -> Ok (Some value)
+    | Some _ -> Error "model contextWindow must be a positive integer"
+  in
   let* () =
     let valid_compat = function
       | None | Some `Null | Some (`Assoc _) -> Ok ()
@@ -338,7 +351,8 @@ let load_registry ~path ~provider_model =
     { reasoning; thinking_level_map = Util.field "thinkingLevelMap" model; compat }
   in
   Ok
-    ( { provider; model_id; base_url; host; port; addresses; api_key },
+    ( { provider; model_id; base_url; host; port; addresses; api_key;
+        context_window },
       info )
 
 let load ~path ~provider_model =
@@ -494,11 +508,15 @@ let make_effective config info ~profile ~thinking =
   else
     let* mapped = mapped_thinking_level config info thinking in
     let* request_fields = thinking_request_fields info thinking mapped in
+    let* fields = compat_fields info in
+    let* replay_thinking =
+      compat_bool fields "requiresReasoningContentOnAssistantMessages"
+    in
     Ok
       { metadata =
           { Model_profile.provider = config.provider; model_id = config.model_id;
             profile; thinking };
-        request_fields }
+        request_fields; replay_thinking }
 
 let rec map_result f = function
   | [] -> Ok []
@@ -533,12 +551,30 @@ let api_tool_call block =
                            "arguments", `String (Yojson.Basic.to_string arguments)]])
 
 let api_content (message : Context.message) =
-  if message.Context.tool_calls = [] then message.Context.content
+  let content = Content.answer_content message.Context.content in
+  if message.Context.tool_calls = [] then content
   else
-    match message.Context.content with
+    match content with
     | `List blocks ->
-      `List (List.filter (fun block -> not (is_tool_call_block block)) blocks)
+      `List
+        (List.filter
+           (fun block -> not (is_tool_call_block block || Content.is_thinking_block block))
+           blocks)
     | content -> content
+
+let message_thinking (message : Context.message) =
+  match message.Context.thinking with
+  | Some _ as thinking -> thinking
+  | None ->
+    Content.thinking_of_message
+      (`Assoc ["content", message.Context.content])
+
+let reasoning_fields ~replay_thinking (message : Context.message) =
+  if not replay_thinking || message.Context.role <> "assistant" then []
+  else
+    match message_thinking message with
+    | Some thinking -> ["reasoning_content", `String thinking]
+    | None -> []
 
 let validate_tool_call_blocks blocks =
   let rec loop seen = function
@@ -552,7 +588,7 @@ let validate_tool_call_blocks blocks =
   in
   loop [] blocks
 
-let api_message (message : Context.message) =
+let api_message ~replay_thinking (message : Context.message) =
   if message.Context.tool_call_id <> None && message.Context.tool_calls <> [] then
     Error "message has both a tool result id and tool calls"
   else
@@ -563,28 +599,34 @@ let api_message (message : Context.message) =
         ["role", `String "tool"; "content", `String content;
          "tool_call_id", `String id]
       in
-    let fields =
-      match message.Context.tool_name with
-      | Some name -> fields @ ["name", `String name]
-      | None -> fields
-    in
-    Ok (`Assoc fields))
-  | None when message.Context.tool_calls <> [] ->
-    let* () = validate_tool_call_blocks message.Context.tool_calls in
-    let* calls = map_result api_tool_call message.Context.tool_calls in
-    let content =
-      match api_content message with
-      | `List [] -> `String ""
-      | content -> content
-    in
-    Ok
-      (`Assoc
-        ["role", `String "assistant"; "content", content; "tool_calls", `List calls])
-  | None ->
-    Ok (`Assoc ["role", `String message.Context.role; "content", message.Context.content])
+      let fields =
+        match message.Context.tool_name with
+        | Some name -> fields @ ["name", `String name]
+        | None -> fields
+      in
+      Ok (`Assoc fields))
+    | None when message.Context.tool_calls <> [] ->
+      let* () = validate_tool_call_blocks message.Context.tool_calls in
+      let* calls = map_result api_tool_call message.Context.tool_calls in
+      let content =
+        match api_content message with
+        | `List [] -> `String ""
+        | content -> content
+      in
+      Ok
+        (`Assoc
+          (["role", `String "assistant"; "content", content;
+            "tool_calls", `List calls]
+           @ reasoning_fields ~replay_thinking message))
+    | None ->
+      Ok
+        (`Assoc
+          (["role", `String message.Context.role;
+            "content", api_content message]
+           @ reasoning_fields ~replay_thinking message))
 
-let request_json ?(request_fields = []) config messages tools =
-  let* messages = map_result api_message messages in
+let request_json ?(request_fields = []) ?(replay_thinking = false) config messages tools =
+  let* messages = map_result (api_message ~replay_thinking) messages in
   let fields =
     ["model", `String config.model_id; "messages", `List messages; "stream", `Bool true;
      "stream_options", `Assoc ["include_usage", `Bool true]]
@@ -635,7 +677,7 @@ let parse_response response =
       let* text =
         match Util.field "content" message with
         | None | Some `Null -> Ok ""
-        | Some _ -> Content.text message
+        | Some _ -> Content.answer_text message
       in
       let* tool_calls =
         match Util.field "tool_calls" message with
@@ -644,7 +686,7 @@ let parse_response response =
         | _ -> Error "model response tool_calls must be an array"
       in
       let* () = validate_tool_calls tool_calls in
-      Ok { text; tool_calls; usage })
+      Ok { text; thinking = Content.thinking_of_message message; tool_calls; usage })
     | None -> Error "model response choice has no message")
   | _ -> Error "model response has no choices"
 
@@ -685,8 +727,17 @@ type stream_parser = {
   finish : unit -> (response, string) result;
 }
 
-let make_stream_parser ~on_text_delta =
+let make_stream_parser ~on_thinking_delta ~on_text_delta =
   let text = Buffer.create 256 in
+  let thinking = Buffer.create 256 in
+  let emit_thinking chunks =
+    List.iter
+      (fun chunk ->
+        if chunk <> "" then (
+          Buffer.add_string thinking chunk;
+          on_thinking_delta chunk))
+      chunks
+  in
   let fragments_ref = ref [] in
   let usage_ref = ref empty_usage in
   let done_seen = ref false in
@@ -715,12 +766,38 @@ let make_stream_parser ~on_text_delta =
         | Some (`List (choice :: _)) -> (
           match Util.field "delta" choice with
           | Some delta -> (
+            let thinking_chunks =
+              match
+                Content.first_nonempty_string_field
+                  ["reasoning_content"; "reasoning"] delta
+              with
+              | Some chunk -> [chunk]
+              | None -> (
+                match Util.field "content" delta with
+                | Some (`List blocks) ->
+                  List.filter_map Content.thinking_block_text blocks
+                  |> List.filter (fun text -> text <> "")
+                | _ -> [])
+            in
+            emit_thinking thinking_chunks;
             let* () =
               match Util.field "content" delta with
               | None | Some `Null -> Ok ()
               | Some (`String chunk) ->
                 Buffer.add_string text chunk;
                 if chunk <> "" then on_text_delta chunk;
+                Ok ()
+              | Some (`List blocks) ->
+                let answer_blocks =
+                  List.filter
+                    (fun block -> not (Content.is_thinking_block block)) blocks
+                in
+                let* chunk =
+                  Content.text (`Assoc ["content", `List answer_blocks])
+                in
+                if chunk <> "" then (
+                  Buffer.add_string text chunk;
+                  on_text_delta chunk);
                 Ok ()
               | Some _ -> Error "streaming chunk delta content must be a string"
             in
@@ -840,12 +917,21 @@ let make_stream_parser ~on_text_delta =
       |> Result.map List.rev
     in
     let* () = validate_tool_calls calls in
-    Ok { text = Buffer.contents text; tool_calls = calls; usage = !usage_ref }
+    let thinking =
+      let value = Buffer.contents thinking in
+      if value = "" then None else Some value
+    in
+    Ok
+      { text = Buffer.contents text; thinking; tool_calls = calls;
+        usage = !usage_ref }
   in
   { feed_chunk; finish }
 
-let parse_stream_response ~on_text_delta body =
-  let parser = make_stream_parser ~on_text_delta in
+let parse_stream_response ?on_thinking_delta ~on_text_delta body =
+  let on_thinking_delta =
+    Option.value ~default:(fun _ -> ()) on_thinking_delta
+  in
+  let parser = make_stream_parser ~on_thinking_delta ~on_text_delta in
   let* () = parser.feed_chunk body in
   parser.finish ()
 
@@ -897,7 +983,9 @@ let resolve_api_key = function
 
 
 
-let complete_detailed_with_config ?(request_fields = []) ~on_text_delta config ~messages ~tools =
+let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
+    ?(replay_thinking = false) ~on_text_delta config ~messages ~tools =
+  let on_thinking_delta = Option.value ~default:(fun _ -> ()) on_thinking_delta in
   let request_path = Filename.temp_file "ocaml-agent-request" ".json" in
   let headers_path = Filename.temp_file "ocaml-agent-headers" ".txt" in
   let error_path = Filename.temp_file "ocaml-agent-error" ".txt" in
@@ -923,11 +1011,11 @@ let complete_detailed_with_config ?(request_fields = []) ~on_text_delta config ~
         | None ->
           let body = Buffer.contents response in
           if is_stream_body body then (
-            let parser = make_stream_parser ~on_text_delta in
+            let parser = make_stream_parser ~on_thinking_delta ~on_text_delta in
             stream_parser := Some parser;
             feed_parser parser body)
       in
-      let* request = request_json ~request_fields config messages tools in
+      let* request = request_json ~request_fields ~replay_thinking config messages tools in
       let* () = Util.write_text ~chmod:0o600 request_path (Yojson.Basic.to_string request) in
       let* api_key = resolve_api_key config.api_key in
       let escape value =
@@ -1000,37 +1088,58 @@ let complete_detailed_with_config ?(request_fields = []) ~on_text_delta config ~
           | None ->
             let body = Buffer.contents response in
             if is_stream_body body then
-              parse_stream_response ~on_text_delta body
-            else parse_response body))
+              parse_stream_response ~on_thinking_delta ~on_text_delta body
+            else
+              let* response = parse_response body in
+              (match response.thinking with
+               | Some thinking when thinking <> "" -> on_thinking_delta thinking
+               | _ -> ());
+              Ok response))
 
-let complete_with_config ?(request_fields = []) config ~messages =
+let complete_with_config ?(request_fields = []) ?(replay_thinking = false) config
+    ~messages =
   let* response =
-    complete_detailed_with_config ~request_fields ~on_text_delta:(fun _ -> ()) config
-      ~messages ~tools:[]
+    complete_detailed_with_config ~request_fields ~replay_thinking
+      ~on_text_delta:(fun _ -> ()) config ~messages ~tools:[]
   in
   Ok response.text
 
-let complete_detailed_with_options ?(request_fields = []) ~on_text_delta config ~messages ~tools =
-  complete_detailed_with_config ~request_fields ~on_text_delta config ~messages ~tools
+let complete_detailed_with_options ?on_thinking_delta ?(request_fields = [])
+    ?(replay_thinking = false) ~on_text_delta config ~messages ~tools =
+  complete_detailed_with_config ?on_thinking_delta ~request_fields ~replay_thinking
+    ~on_text_delta config ~messages ~tools
 
-let complete_detailed ~on_text_delta config ~messages ~tools =
-  complete_detailed_with_options ~on_text_delta config ~messages ~tools
+let complete_detailed ?on_thinking_delta ~on_text_delta config ~messages ~tools =
+  complete_detailed_with_options ?on_thinking_delta ~on_text_delta config ~messages ~tools
 
 let make_openai_compatible config =
   { config;
-    complete = complete_with_config config;
+    complete =
+      (fun ~messages -> complete_with_config ~replay_thinking:false config ~messages);
     complete_detailed =
       (fun ~on_text_delta ~messages ~tools ->
-        complete_detailed_with_config ~on_text_delta config ~messages ~tools) }
+        complete_detailed_with_config ~on_thinking_delta:(fun _ -> ())
+          ~replay_thinking:false ~on_text_delta config ~messages ~tools);
+    complete_detailed_with_thinking =
+      (fun ~on_thinking_delta ~on_text_delta ~messages ~tools ->
+        complete_detailed_with_config ~on_thinking_delta ~replay_thinking:false
+          ~on_text_delta config ~messages ~tools) }
 
 let make_loaded_capability config effective =
   let request_fields = effective.request_fields in
+  let replay_thinking = effective.replay_thinking in
   { config;
-    complete = complete_with_config ~request_fields config;
+    complete =
+      (fun ~messages ->
+        complete_with_config ~request_fields ~replay_thinking config ~messages);
     complete_detailed =
       (fun ~on_text_delta ~messages ~tools ->
-        complete_detailed_with_config ~request_fields ~on_text_delta config
-          ~messages ~tools) }
+        complete_detailed_with_config ~on_thinking_delta:(fun _ -> ())
+          ~request_fields ~replay_thinking ~on_text_delta config ~messages ~tools);
+    complete_detailed_with_thinking =
+      (fun ~on_thinking_delta ~on_text_delta ~messages ~tools ->
+        complete_detailed_with_config ~on_thinking_delta ~request_fields
+          ~replay_thinking ~on_text_delta config ~messages ~tools) }
 
 let complete config ~messages = complete_with_config config ~messages
 

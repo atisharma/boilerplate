@@ -1,4 +1,5 @@
 module Process = Ocaml_agent.Process
+module Cancel = Ocaml_agent.Cancel
 module Util = Ocaml_agent.Util
 
 let with_temp_file suffix f =
@@ -80,6 +81,121 @@ let test_missing_executable () =
   | Ok status -> failwith (Printf.sprintf "unexpected status %d" status)
   | Error error -> failwith error
 
+let process_is_live pid =
+  let path = Printf.sprintf "/proc/%d/stat" pid in
+  if not (Sys.file_exists path) then false
+  else
+    let channel = open_in_bin path in
+    Fun.protect
+      ~finally:(fun () -> close_in channel)
+      (fun () ->
+        match input_line channel with
+        | line -> (
+          match String.rindex_opt line ')' with
+          | None -> true
+          | Some close ->
+            let rest =
+              String.sub line (close + 1) (String.length line - close - 1)
+              |> String.trim
+            in
+            rest = "" || rest.[0] <> 'Z')
+        | exception End_of_file -> false)
+
+let read_pid path =
+  match Util.read_text path with
+  | Ok text -> int_of_string (String.trim text)
+  | Error error -> failwith error
+
+let wait_for_pid path =
+  let deadline = Unix.gettimeofday () +. 5. in
+  let rec loop () =
+    match Util.read_text path with
+    | Ok text when String.trim text <> "" -> int_of_string (String.trim text)
+    | _ when Unix.gettimeofday () < deadline ->
+      ignore (Unix.select [] [] [] 0.01);
+      loop ()
+    | _ -> failwith ("timed out waiting for PID file " ^ path)
+  in
+  loop ()
+
+let test_cancel_kills_child_tree () =
+  with_temp_file ".sh" (fun script ->
+      with_temp_file ".pid" (fun pid_path ->
+          with_temp_file ".child.pid" (fun child_pid_path ->
+              let script_text =
+                Printf.sprintf
+                  "#!/bin/sh\necho $$ > %s\nsleep 30 &\necho $! > %s\nprintf 'started\\n'\nwait\n"
+                  pid_path child_pid_path
+              in
+              assert (Util.write_text script script_text = Ok ());
+              Unix.chmod script 0o755;
+              let requested = ref false in
+              let result =
+                Process.run
+                  ~on_stdout:(fun chunk ->
+                    if not !requested then (
+                      requested := true;
+                      Cancel.request_cancel ());
+                    ignore chunk)
+                  [script]
+              in
+              Fun.protect
+                ~finally:(fun () ->
+                  Cancel.reset_cancel ();
+                  let kill pid =
+                    try Unix.kill pid Sys.sigkill with Unix.Unix_error _ -> ()
+                  in
+                  if Sys.file_exists pid_path then kill (read_pid pid_path);
+                  if Sys.file_exists child_pid_path then kill (read_pid child_pid_path))
+                (fun () ->
+                  assert !requested;
+                  assert (result = Error Cancel.cancellation_message);
+                  let pid = read_pid pid_path in
+                  let child_pid = read_pid child_pid_path in
+                  assert (not (process_is_live pid));
+                  assert (not (process_is_live child_pid))))))
+
+let test_cancel_kills_late_descendant () =
+  with_temp_file ".sh" (fun script ->
+      with_temp_file ".parent.pid" (fun parent_pid_path ->
+          with_temp_file ".late.pid" (fun late_pid_path ->
+              let script_text =
+                Printf.sprintf
+                  "#!/bin/sh\ntrap 'sleep 30 & echo $! > %s' TERM\necho $$ > %s\nprintf 'started\\n'\nwhile :; do :; done\n"
+                  late_pid_path parent_pid_path
+              in
+              assert (Util.write_text script script_text = Ok ());
+              Unix.chmod script 0o755;
+              let requested = ref false in
+              let result =
+                Process.run
+                  ~on_stdout:(fun chunk ->
+                    if not !requested then (
+                      requested := true;
+                      Cancel.request_cancel ());
+                    ignore chunk)
+                  [script]
+              in
+              Fun.protect
+                ~finally:(fun () ->
+                  Cancel.reset_cancel ();
+                  let kill_pid_file path =
+                    match Util.read_text path with
+                    | Ok text when String.trim text <> "" ->
+                      (try Unix.kill (int_of_string (String.trim text)) Sys.sigkill
+                       with Unix.Unix_error _ -> ())
+                    | _ -> ()
+                  in
+                  kill_pid_file parent_pid_path;
+                  kill_pid_file late_pid_path)
+                (fun () ->
+                  assert !requested;
+                  assert (result = Error Cancel.cancellation_message);
+                  let parent_pid = read_pid parent_pid_path in
+                  let late_pid = wait_for_pid late_pid_path in
+                  assert (not (process_is_live parent_pid));
+                  assert (not (process_is_live late_pid))))))
+
 let () =
   test_empty_argv ();
   test_exit_status_and_redirects ();
@@ -87,4 +203,6 @@ let () =
   test_signal_status_matches_sys_command ();
   test_on_stdout_delivers_and_conflict ();
   test_missing_executable ();
+  test_cancel_kills_child_tree ();
+  test_cancel_kills_late_descendant ();
   print_endline "test_process: ok"
