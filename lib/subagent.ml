@@ -4,19 +4,6 @@ let remove path = try Sys.remove path with Sys_error _ -> ()
 
 let random_state = Random.State.make_self_init ()
 
-let run_chat ~session_dir ~id ~provider_model ~models_path ~prompt =
-  let* capability = Model.load_capability ~path:models_path ~provider_model in
-  Store.with_run_lock ~session_dir ~id (fun () ->
-      let* session = Store.read ~session_dir ~id in
-      let* messages = Context.messages session in
-      let user_message =
-        { Context.role = "user"; content = `String prompt;
-          tool_call_id = None; tool_name = None; tool_calls = []; details = None }
-      in
-      let* reply = capability.Model.complete ~messages:(messages @ [user_message]) in
-      let* _ = Store.append_turn_unlocked ~session_dir ~id ~prompt ~reply in
-      Ok reply)
-
 let child_main session_dir id provider_model models_path prompt result_path error_path =
   try
     match Store.create ~session_dir ~id ~cwd:(Sys.getcwd ()) with
@@ -24,13 +11,19 @@ let child_main session_dir id provider_model models_path prompt result_path erro
       let _ = Util.write_text error_path error in
       exit 1
     | Ok _ -> (
-      match run_chat ~session_dir ~id ~provider_model ~models_path ~prompt with
-      | Ok reply ->
-        let _ = Util.write_text result_path reply in
-        exit 0
+      match Model.load_capability ~path:models_path ~provider_model with
       | Error error ->
         let _ = Util.write_text error_path error in
-        exit 1)
+        exit 1
+      | Ok capability ->
+        let store = Store.jsonl ~session_dir in
+        (match Agent_loop.run_chat ~model:capability ~store ~id ~prompt with
+         | Ok reply ->
+           let _ = Util.write_text result_path reply in
+           exit 0
+         | Error error ->
+           let _ = Util.write_text error_path error in
+           exit 1))
   with exn ->
     let _ = Util.write_text error_path (Printexc.to_string exn) in
     exit 1

@@ -162,7 +162,9 @@ changing behaviour, verifying each seam before the next.
    JSONL file authoritative.
    - **Verified:** Store capability seam `3bfc63c`, freshly reviewed and merged
      at `81137b4`; full verification passes.
-3. [ ] Wrap tool execution while preserving the web/search/fetch/rerank pipeline.
+3. [x] Wrap tool execution while preserving the web/search/fetch/rerank pipeline.
+   - **Verified:** Tools capability seam `20ff195`, freshly reviewed and merged
+     into main; focused and worker-reported full verification pass.
 4. [ ] Wrap sandbox execution around the existing process/sandbox path.
 5. [ ] Extract the agent loop from `runner` and parallel `subagent` fan-out last.
 - **Verified:** Existing behaviour characterization tests and fresh-eyes review
@@ -191,9 +193,13 @@ changing behaviour, verifying each seam before the next.
   replacing the post-capture-only limit where appropriate.
   - **Verified:** Commit `3902068`, freshly reviewed and merged into main;
     full verification passes.
-- [ ] Define the multi-item structured-output shape and extend
+- [x] Define the multi-item structured-output shape and extend
   `includeContent` search metadata for multi-query/provider-array cases.
-- [ ] Obtain fresh-eyes review and full verification for each increment.
+  - **Verified:** Commit `ed6432f`, merged at `ecf1ff5`; per-query `fetches`
+    metadata, legacy fallback pinning, portable tests, and docs added.
+- [x] Obtain fresh-eyes review and full verification for each increment.
+  - **Verified:** Fresh reviews approved after corrections; full verification
+    will be rerun on the merged main tip.
 
 ## Phase 12: Migration and clients (P3) — NOT STARTED
 

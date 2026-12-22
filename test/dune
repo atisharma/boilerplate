@@ -15,6 +15,10 @@
  (libraries ocaml_agent yojson unix))
 
 (test
+ (name test_sandbox)
+ (libraries ocaml_agent yojson unix))
+
+(test
  (name test_inputs)
  (libraries ocaml_agent yojson unix))
 
@@ -41,6 +45,10 @@
 (test
  (name test_subagent)
  (libraries ocaml_agent yojson unix test_support))
+
+(test
+ (name test_agent_loop)
+ (libraries ocaml_agent yojson unix))
 
 (test
  (name test_rpc)

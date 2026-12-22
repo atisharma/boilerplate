@@ -9,7 +9,7 @@ val run_with_capability :
 val run_tools :
   session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
   (string, string) result
-type detailed_run = {
+type detailed_run = Agent_loop.detailed_run = {
   reply : string option;
   tool_results : (string * string * Yojson.Basic.t option) list;
   error : string option;

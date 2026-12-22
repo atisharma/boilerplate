@@ -102,7 +102,9 @@ single or multiple providers. It fetches the selected result URLs through
 per-provider errors. Detailed web results expose pi-shaped response metadata
 through `Web.search_details` and `Tools.execute_with_models_detailed`. Single
 `includeContent` searches now populate `fetchId` with the combined retained
-content ID; multi-item structured output remains a later increment. `fetch_content` accepts either
+content ID; multi-query/provider-array searches include per-query `fetches`
+metadata with per-URL content/error and response IDs while retaining top-level
+response/fetch IDs. `fetch_content` accepts either
 `url` or `urls`; `urls` can be an
 array or a JSON array string, and a JSON array string in `url` is also expanded.
 Multiple URLs are fetched sequentially with per-URL errors. `Fetch.details` and

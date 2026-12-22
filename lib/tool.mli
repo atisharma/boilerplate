@@ -1,4 +1,4 @@
-type output = {
+type output = Sandbox.output = {
   stdout : string;
   stderr : string;
   exit_code : int;
