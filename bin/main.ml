@@ -133,11 +133,13 @@ let execute session_dir = function
     | Ok (id, provider_model, models_path) -> (
       if prompt_words = [] then Error "rpc-client requires a prompt"
       else
-        let* output =
-          Rpc.client ~session_dir ~id ~provider_model ~models_path
+        let* _ =
+          Rpc.client_with_callback ~on_line:(fun line ->
+              print_endline line;
+              flush stdout)
+            ~session_dir ~id ~provider_model ~models_path
             ~prompt:(join_words prompt_words)
         in
-        print_string output;
         Ok ()))
 
   | "rpc" :: arguments -> (
@@ -158,6 +160,29 @@ let execute session_dir = function
       Store.append_message ~session_dir ~id ~role:"user" ~text:(join_words words)
     in
     Ok ()
+  | "run-tools" :: "--stream" :: id :: provider_model :: words when words <> [] ->
+    let models_path =
+      match Sys.getenv_opt "OCAML_AGENT_MODELS" with
+      | Some path -> path
+      | None -> "/pi/shared/models.json"
+    in
+    let* run =
+      Runner.run_tools_with_callback
+        ~on_text_delta:(fun delta ->
+          print_string delta;
+          flush stdout)
+        ~on_tool_result:(fun _ -> ())
+        ~session_dir ~id ~provider_model ~models_path
+        ~prompt:(join_words words)
+    in
+    (match run.Runner.error with
+     | Some error -> Error error
+     | None -> (
+       match run.Runner.reply with
+       | Some _ -> Ok ()
+       | None -> Error "tool run ended without a reply"))
+  | "run-tools" :: "--stream" :: _ ->
+    Error "run-tools --stream requires id, provider model, and prompt"
   | "run-tools" :: id :: provider_model :: words when words <> [] ->
     let models_path =
       match Sys.getenv_opt "OCAML_AGENT_MODELS" with

@@ -203,16 +203,25 @@ let check_response output =
 let max_rpc_output_bytes = 1_048_576
 let output_truncated_marker = "\n[output truncated]"
 
-let read_all channel =
+let read_all_with_callback on_line channel =
   let buffer = Buffer.create 4096 in
   let content_limit = max_rpc_output_bytes - String.length output_truncated_marker in
+  let rec drain () =
+    try
+      let line = input_line channel in
+      on_line line;
+      drain ()
+    with End_of_file -> ()
+  in
   let rec loop total =
     if total >= content_limit then (
       Buffer.add_string buffer output_truncated_marker;
+      drain ();
       Buffer.contents buffer)
     else
       try
         let line = input_line channel in
+        on_line line;
         let remaining = content_limit - total in
         if String.length line + 1 <= remaining then (
           Buffer.add_string buffer line;
@@ -221,12 +230,15 @@ let read_all channel =
         ) else (
           Buffer.add_string buffer (String.sub line 0 remaining);
           Buffer.add_string buffer output_truncated_marker;
+          drain ();
           Buffer.contents buffer)
       with End_of_file -> Buffer.contents buffer
   in
   loop 0
 
-let client ~session_dir ~id ~provider_model ~models_path ~prompt =
+let read_all channel = read_all_with_callback (fun _ -> ()) channel
+
+let client_with_callback ~on_line ~session_dir ~id ~provider_model ~models_path ~prompt =
   let spawned = ref None in
   try
     let executable =
@@ -250,7 +262,7 @@ let client ~session_dir ~id ~provider_model ~models_path ~prompt =
     output_char server_in '\n';
     flush server_in;
     close_out server_in;
-    let output = read_all server_out in
+    let output = read_all_with_callback on_line server_out in
     let errors = read_all server_err in
     let status = Unix.close_process_full (server_out, server_in, server_err) in
     spawned := None;
@@ -266,6 +278,10 @@ let client ~session_dir ~id ~provider_model ~models_path ~prompt =
        (try ignore (Unix.close_process_full channels) with _ -> ())
      | None -> ());
     Error (Printexc.to_string exn)
+
+let client ~session_dir ~id ~provider_model ~models_path ~prompt =
+  client_with_callback ~on_line:(fun _ -> ()) ~session_dir ~id ~provider_model
+    ~models_path ~prompt
 
 let serve ~session_dir ~id ~provider_model ~models_path =
   let prompt_active = ref false in

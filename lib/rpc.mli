@@ -7,3 +7,8 @@ val serve :
 val client :
   session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
   (string, string) result
+
+val client_with_callback :
+  on_line:(string -> unit) ->
+  session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
+  (string, string) result

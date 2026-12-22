@@ -674,6 +674,45 @@ let test_rpc_client_check_response () =
       check "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":true}'\nexit 0\n"
         (expect_error "RPC command failed"))
 
+let test_rpc_client_delivers_lines_before_server_exit () =
+  with_temp_dir (fun directory ->
+      let models_path = Filename.concat directory "models.json" in
+      let release = Filename.concat directory "callback-released" in
+      let script =
+        "#!/bin/sh\ncat >/dev/null\n"
+        ^ "printf '%s\\n' '{\"type\":\"message_start\"}'\n"
+        ^ "count=0\n"
+        ^ "while [ ! -f \"$RPC_CALLBACK_RELEASE\" ] && [ \"$count\" -lt 500 ]; do\n"
+        ^ "  sleep 0.01\n"
+        ^ "  count=$((count + 1))\n"
+        ^ "done\n"
+        ^ "if [ -f \"$RPC_CALLBACK_RELEASE\" ]; then\n"
+        ^ "  printf '%s\\n' '{\"type\":\"message_end\"}'\n"
+        ^ "fi\n"
+        ^ "exit 0\n"
+      in
+      let server = write_fake_server directory script in
+      with_env [ ("RPC_CALLBACK_RELEASE", Some release) ] (fun () ->
+          with_fake_server server (fun () ->
+              let lines = ref [] in
+              match
+                Rpc.client_with_callback ~session_dir:directory ~id:"client-lines"
+                  ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path
+                  ~prompt:"hello"
+                  ~on_line:(fun line ->
+                    lines := line :: !lines;
+                    if contains line "message_start" then write release "")
+              with
+              | Error error -> failwith ("expected Ok, got Error: " ^ error)
+              | Ok output ->
+                let lines = List.rev !lines in
+                assert (List.length lines = 2);
+                assert (contains (List.hd lines) "message_start");
+                assert (contains (List.hd (List.tl lines)) "message_end");
+                assert (contains output "message_start");
+                assert (contains output "message_end");
+                assert (Sys.file_exists release))))
+
 let test_rpc_client_nonzero_exit () =
   with_temp_dir (fun directory ->
       let models_path = Filename.concat directory "models.json" in
@@ -987,7 +1026,9 @@ let test_rpc_client_without_ocaml_agent_bin () =
       assert_clean_exit status;
       assert (errors = "");
       assert (contains output "ok reply");
-      assert (contains output "\"aborted\":false"))
+      assert (contains output "\"aborted\":false");
+      assert (occurrences output "\"type\":\"response\"" = 1);
+      assert (occurrences output "\"type\":\"agent_settled\"" = 1))
 
 let test_rpc_prompt_tool_result_append_failure () =
   (* A shell tool that corrupts the session file makes the tool-result
@@ -1543,6 +1584,50 @@ let test_main_cli_session_commands () =
       expect_main_exit_zero ["--session-dir"; directory; "compact"; "cli-forked"; first_id; "summary"];
       expect_main_exit_zero ["--session-dir"; directory; "compact-auto"; "cli-fork"])
 
+let test_run_tools_stream_prints_deltas_without_duplicate_reply () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let stream_reply =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n"
+        ^ "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n"
+        ^ "data: [DONE]\n"
+      in
+      let curl = Filename.concat directory "fake-curl" in
+      let _ =
+        ok (Store.create ~session_dir:directory ~id:"cli-stream" ~cwd:"/tmp/work")
+      in
+      with_env [ ("CURL", Some curl); ("OCAML_AGENT_MODELS", Some config) ] (fun () ->
+          let _ = write_fake_curl directory stream_reply 0 in
+          let status, output, errors =
+            run_main
+              [ "--session-dir"; directory; "run-tools"; "--stream"; "cli-stream";
+                "ninfer-jupiter/nemochonk-nano"; "go" ]
+          in
+          assert_clean_exit status;
+          assert (errors = "");
+          assert (output = "Hello\n");
+          assert (occurrences output "Hello" = 1);
+          let session = ok (Store.read ~session_dir:directory ~id:"cli-stream") in
+          let messages = ok (Context.messages session) in
+          assert
+            (List.map (fun message -> message.Context.role) messages
+             = [ "user"; "assistant" ]);
+          assert
+            (List.exists
+               (fun message ->
+                 message.Context.role = "assistant"
+                 && contains
+                      (Yojson.Basic.to_string message.Context.content) "Hello")
+               messages);
+          let status, output, errors =
+            run_main
+              [ "--session-dir"; directory; "run-tools"; "--stream";
+                "cli-stream"; "ninfer-jupiter/nemochonk-nano" ]
+          in
+          assert (match status with Unix.WEXITED 1 -> true | _ -> false);
+          assert (output = "");
+          assert (contains errors "run-tools --stream requires")))
+
 let run_main_filtered ~exclude arguments =
   let exe = main_exe () in
   let env =
@@ -1857,6 +1942,7 @@ let () =
       test_rpc_missing_session_prompt_continues;
       test_rpc_corrupt_session_recovers;
       test_rpc_client_check_response;
+      test_rpc_client_delivers_lines_before_server_exit;
       test_rpc_client_nonzero_exit;
       test_rpc_client_spawn_failure;
       test_rpc_client_rejects_missing_option_values;
@@ -1885,6 +1971,7 @@ let () =
       test_default_turn_limit_ignores_ambient_setting;
       test_main_cli_argument_parsing;
       test_main_cli_session_commands;
+      test_run_tools_stream_prints_deltas_without_duplicate_reply;
       test_main_cli_skills_memory_defaults;
       test_main_cli_skills_memory_import;
       test_rpc_get_messages_invalid_entry;
