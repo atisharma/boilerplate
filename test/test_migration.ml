@@ -40,6 +40,28 @@ let contains text fragment =
   in
   loop 0
 
+let rec remove_tree path =
+  if (Unix.lstat path).Unix.st_kind = Unix.S_DIR then (
+    Array.iter (fun name -> remove_tree (Filename.concat path name)) (Sys.readdir path);
+    Unix.rmdir path)
+  else Sys.remove path
+
+let with_temp_dir f =
+  let path = Filename.temp_file "ocaml-agent-migration-project" "" in
+  Sys.remove path;
+  Unix.mkdir path 0o755;
+  Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
+
+let with_env name value f =
+  let previous = Sys.getenv_opt name in
+  Unix.putenv name (match value with Some value -> value | None -> "");
+  Fun.protect
+    ~finally:(fun () ->
+      match previous with
+      | Some value -> Unix.putenv name value
+      | None -> Unix.putenv name "")
+    f
+
 let expect_error values new_id fragment =
   match convert ~new_id values with
   | Error error -> assert (contains error fragment)
@@ -153,6 +175,25 @@ let test_fixed_timestamp_and_header_fields () =
   assert
     (first_line output
      = "{\"type\":\"session\",\"version\":3,\"id\":\"dest-v3\",\"timestamp\":\"2026-12-22T01:02:03.004Z\",\"cwd\":\"/fallback/work\",\"parentSession\":\"/pi/source.jsonl\"}\n")
+
+let test_project_header_uses_current_environment () =
+  with_temp_dir (fun project ->
+      with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
+        with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some " TrUe ") (fun () ->
+          let output = convert_fixture "v2_valid.jsonl" "dest-project" in
+          let header = List.hd (values_of_output output) in
+          assert
+            (field "projectDir" header.Jsonl.json
+            = Some (`String (Unix.realpath project)));
+          assert (field "projectReadOnly" header.Jsonl.json = Some (`Bool true)))))
+
+let test_project_header_absent_without_invocation () =
+  with_env "OCAML_AGENT_PROJECT_DIR" None (fun () ->
+    with_env "OCAML_AGENT_PROJECT_READ_ONLY" None (fun () ->
+      let output = convert_fixture "v2_valid.jsonl" "dest-isolated" in
+      let header = List.hd (values_of_output output) in
+      assert (field "projectDir" header.Jsonl.json = None);
+      assert (field "projectReadOnly" header.Jsonl.json = None)))
 
 let test_raw_lines_are_preserved () =
   List.iter
@@ -348,6 +389,8 @@ let test_v1_ignores_parent_graph () =
 let () =
   test_fixture_descriptors ();
   test_fixed_timestamp_and_header_fields ();
+  test_project_header_uses_current_environment ();
+  test_project_header_absent_without_invocation ();
   test_raw_lines_are_preserved ();
   test_v1_deterministic_ids_parents_and_references ();
   test_v1_generated_ids_avoid_destination ();

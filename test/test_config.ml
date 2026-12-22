@@ -16,7 +16,9 @@ let contains text fragment =
   loop 0
 
 let config_env_names =
-  [ "OCAML_AGENT_CONFIG"; "OCAML_AGENT_SESSION_DIR"; "OCAML_AGENT_MAX_TURNS";
+  [ "OCAML_AGENT_CONFIG"; "OCAML_AGENT_SESSION_DIR";
+    "OCAML_AGENT_PROJECT_DIR"; "OCAML_AGENT_PROJECT_READ_ONLY";
+    "OCAML_AGENT_MAX_TURNS";
     "OCAML_AGENT_SYSTEM_PROMPT_FILE"; "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE";
     "OCAML_AGENT_CONTEXT_DIR";
     "OCAML_AGENT_MODELS"; "OCAML_AGENT_MODEL"; "OCAML_AGENT_PROFILE";
@@ -56,6 +58,50 @@ let write path text =
   let channel = open_out_bin path in
   output_string channel text;
   close_out channel
+
+let read_text path =
+  let channel = open_in_bin path in
+  Fun.protect
+    ~finally:(fun () -> close_in channel)
+    (fun () -> really_input_string channel (in_channel_length channel))
+
+let header_fields path =
+  let channel = open_in_bin path in
+  let line =
+    Fun.protect
+      ~finally:(fun () -> close_in channel)
+      (fun () -> input_line channel)
+  in
+  match Yojson.Basic.from_string line with
+  | `Assoc fields -> fields
+  | _ -> failwith "session header is not an object"
+
+let assert_header_project session_dir id expected_directory expected_read_only =
+  let fields = header_fields (Filename.concat session_dir (id ^ ".jsonl")) in
+  assert (List.assoc_opt "projectDir" fields = Some (`String expected_directory));
+  assert
+    (List.assoc_opt "projectReadOnly" fields = Some (`Bool expected_read_only))
+
+let assert_header_project_absent session_dir id =
+  let fields = header_fields (Filename.concat session_dir (id ^ ".jsonl")) in
+  assert (List.assoc_opt "projectDir" fields = None);
+  assert (List.assoc_opt "projectReadOnly" fields = None)
+
+let session_entry_id path =
+  let channel = open_in_bin path in
+  let line =
+    Fun.protect
+      ~finally:(fun () -> close_in channel)
+      (fun () ->
+        ignore (input_line channel);
+        input_line channel)
+  in
+  match Yojson.Basic.from_string line with
+  | `Assoc fields -> (
+    match List.assoc_opt "id" fields with
+    | Some (`String id) -> id
+    | _ -> failwith "session entry has no id")
+  | _ -> failwith "session entry is not an object"
 
 let test_parse_valid () =
   let document =
@@ -112,6 +158,8 @@ let test_mappings () =
          {|
 [agent]
 session_dir = "./sessions"
+project_dir = "/tmp/project"
+project_read_only = true
 max_turns = 5
 system_prompt_file = "./prompts/system.md"
 append_system_prompt_file = "./prompts/append.md"
@@ -164,6 +212,8 @@ thinking = "medium"
     assert (List.assoc_opt name mappings = Some expected)
   in
   check "OCAML_AGENT_SESSION_DIR" "./sessions";
+  check "OCAML_AGENT_PROJECT_DIR" "/tmp/project";
+  check "OCAML_AGENT_PROJECT_READ_ONLY" "true";
   check "OCAML_AGENT_MAX_TURNS" "5";
   check "OCAML_AGENT_SYSTEM_PROMPT_FILE" "./prompts/system.md";
   check "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE" "./prompts/append.md";
@@ -209,6 +259,18 @@ thinking = "medium"
   assert
     (match Config.mappings [ ("unknown.key", Config.String "x") ] with
     | Error error -> contains error "unknown configuration key unknown.key"
+    | Ok _ -> false);
+  assert
+    (match Config.mappings [ ("agent.project_read_only", Config.Boolean false) ] with
+    | Ok mappings -> List.assoc_opt "OCAML_AGENT_PROJECT_READ_ONLY" mappings = Some "false"
+    | Error _ -> false);
+  assert
+    (match Config.mappings [ ("agent.project_read_only", Config.String "true") ] with
+    | Error error -> contains error "agent.project_read_only must be a boolean"
+    | Ok _ -> false);
+  assert
+    (match Config.mappings [ ("agent.project_dir", Config.String " ") ] with
+    | Error error -> contains error "agent.project_dir must not be empty"
     | Ok _ -> false);
   assert
     (match Config.mappings [ ("agent.max_turns", Config.String "7") ] with
@@ -559,7 +621,269 @@ let test_example_prompt_settings_are_commented () =
   assert (contains text "# system_prompt_file =");
   assert (contains text "# append_system_prompt_file =");
   assert (contains text "# context_dir =");
+  assert (contains text "# project_dir =");
+  assert (contains text "# project_read_only =");
   assert (contains text "# stats_path =")
+
+let test_project_cli_precedence () =
+  with_temp_dir (fun directory ->
+      let sessions = Filename.concat directory "sessions" in
+      let config_project = Filename.concat directory "config-project" in
+      let cli_project = Filename.concat directory "cli-project" in
+      let cli_read_only = Filename.concat directory "cli-read-only" in
+      let env_project = Filename.concat directory "env-project" in
+      List.iter (fun path -> Unix.mkdir path 0o755)
+        [config_project; cli_project; cli_read_only; env_project];
+      let project_link = Filename.concat directory "project-link" in
+      Unix.symlink cli_project project_link;
+      let config_path = Filename.concat directory "project.toml" in
+      write config_path
+        (Printf.sprintf
+           "[agent]\nsession_dir = %S\nproject_dir = %S\nproject_read_only = true\n"
+           sessions config_project);
+      let clean_env = environment_without config_env_names in
+      let status, _out, err =
+        run_command ["--config"; config_path; "new"; "config-attached"] clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert_header_project sessions "config-attached" config_project true;
+      let status, _out, err =
+        run_command
+          ["--config"; config_path; "new"; "cli-rw"; "--project"; project_link]
+          clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert_header_project sessions "cli-rw" cli_project false;
+      let status, _out, err =
+        run_command
+          ["--config"; config_path; "--project-read-only"; cli_read_only;
+           "new"; "cli-ro"]
+          clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert_header_project sessions "cli-ro" cli_read_only true;
+      let env =
+        Array.append clean_env
+          (Array.of_list
+             [ "OCAML_AGENT_PROJECT_DIR=" ^ env_project;
+               "OCAML_AGENT_PROJECT_READ_ONLY=0" ])
+      in
+      let status, _out, err = run_command ["--config"; config_path; "new"; "env-rw"] env in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert_header_project sessions "env-rw" env_project false;
+      let status, _out, err =
+        run_command
+          ["--project"; cli_project; "--project-read-only"; cli_read_only;
+           "new"; "exclusive"]
+          clean_env
+      in
+      assert (status = Unix.WEXITED 2);
+      assert (contains err "mutually exclusive");
+      let status, _out, err =
+        run_command
+          ["--project"; cli_project; "--project"; cli_project; "new"; "duplicate"]
+          clean_env
+      in
+      assert (status = Unix.WEXITED 2);
+      assert (contains err "duplicate project option");
+      let status, _out, err =
+        run_command
+          ["--project-read-only"; cli_read_only; "--project-read-only";
+           cli_read_only; "new"; "duplicate-ro"]
+          clean_env
+      in
+      assert (status = Unix.WEXITED 2);
+      assert (contains err "duplicate project option");
+      let status, _out, err =
+        run_command ["--project"; ""; "new"; "empty"] clean_env
+      in
+      assert (status = Unix.WEXITED 2);
+      assert (contains err "project directory must not be empty"))
+
+let test_project_validation_scope () =
+  with_temp_dir (fun directory ->
+      let sessions = Filename.concat directory "sessions" in
+      let skills = Filename.concat directory "skills" in
+      let project = Filename.concat directory "project" in
+      let missing = Filename.concat directory "missing" in
+      Unix.mkdir skills 0o755;
+      Unix.mkdir project 0o755;
+      let config_path = Filename.concat directory "missing-project.toml" in
+      write config_path
+        (Printf.sprintf
+           "[agent]\nsession_dir = %S\nproject_dir = %S\n[inputs]\nskills = %S\n"
+           sessions missing skills);
+      let clean_env = environment_without config_env_names in
+      let status, _out, err =
+        run_command ["--config"; config_path; "skills-list"] clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      let status, _out, err =
+        run_command ["--config"; config_path; "new"; "invalid-config"] clean_env
+      in
+      assert (status = Unix.WEXITED 1);
+      assert (contains err missing);
+      let status, _out, err =
+        run_command ["--project"; missing; "skills-list"] clean_env
+      in
+      assert (status = Unix.WEXITED 1);
+      assert (contains err missing);
+      let env =
+        Array.append clean_env
+          (Array.of_list
+             [ "OCAML_AGENT_PROJECT_DIR=" ^ project;
+               "OCAML_AGENT_PROJECT_READ_ONLY=invalid" ])
+      in
+      let status, _out, err = run_command ["new"; "invalid-mode"] env in
+      assert (status = Unix.WEXITED 1);
+      assert (contains err "OCAML_AGENT_PROJECT_READ_ONLY");
+      let env_without_project =
+        Array.append clean_env
+          (Array.of_list ["OCAML_AGENT_PROJECT_READ_ONLY=invalid"])
+      in
+      let status, _out, err =
+        run_command ["new"; "invalid-mode-no-project"] env_without_project
+      in
+      assert (status = Unix.WEXITED 1);
+      assert (contains err "OCAML_AGENT_PROJECT_READ_ONLY");
+      let status, _out, err =
+        run_command ["--config"; config_path; "skills-list"] env_without_project
+      in
+      assert (status = Unix.WEXITED 1);
+      assert (contains err "OCAML_AGENT_PROJECT_READ_ONLY"))
+
+let test_project_session_directory_overlap () =
+  with_temp_dir (fun directory ->
+      let sessions = Filename.concat directory "sessions" in
+      let descendant = Filename.concat sessions "attached" in
+      Unix.mkdir sessions 0o755;
+      Unix.mkdir descendant 0o755;
+      let clean_env = environment_without config_env_names in
+      let expect_overlap project id =
+        let status, _out, err =
+          run_command
+            ["--session-dir"; sessions; "--project"; project; "new"; id]
+            clean_env
+        in
+        assert (status = Unix.WEXITED 1);
+        assert (contains err "outside the attached project")
+      in
+      expect_overlap sessions "equal";
+      expect_overlap directory "ancestor";
+      let status, _out, err =
+        run_command
+          ["--session-dir"; sessions; "--project"; descendant; "new"; "descendant"]
+          clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = ""))
+
+let test_project_fork_and_import_cli () =
+  with_temp_dir (fun directory ->
+      let sessions = Filename.concat directory "sessions" in
+      let read_write = Filename.concat directory "read-write" in
+      let read_only = Filename.concat directory "read-only" in
+      Unix.mkdir read_write 0o755;
+      Unix.mkdir read_only 0o755;
+      let clean_env = environment_without config_env_names in
+      let status, _out, err =
+        run_command ["--session-dir"; sessions; "new"; "source"] clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      let status, _out, err =
+        run_command
+          ["--session-dir"; sessions; "append"; "source"; "user"; "hello"]
+          clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      let source_path = Filename.concat sessions "source.jsonl" in
+      let entry_id = session_entry_id source_path in
+      let status, _out, err =
+        run_command
+          ["--session-dir"; sessions; "--project"; read_write; "fork"; "source";
+           entry_id; "fork-rw"]
+          clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert_header_project sessions "fork-rw" (Unix.realpath read_write) false;
+      let status, _out, err =
+        run_command
+          ["--session-dir"; sessions; "--project-read-only"; read_only; "fork";
+           "source"; entry_id; "fork-ro"]
+          clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert_header_project sessions "fork-ro" (Unix.realpath read_only) true;
+      let status, _out, err =
+        run_command
+          ["--session-dir"; sessions; "fork"; "source"; entry_id; "fork-isolated"]
+          clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert_header_project_absent sessions "fork-isolated";
+      let status, _out, err =
+        run_command
+          ["--session-dir"; sessions; "--project"; read_write; "import-pi";
+           source_path; "imported-rw"]
+          clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert_header_project sessions "imported-rw" (Unix.realpath read_write) false;
+      let status, _out, err =
+        run_command
+          ["--session-dir"; sessions; "--project-read-only"; read_only; "import-pi";
+           source_path; "imported-ro"]
+          clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert_header_project sessions "imported-ro" (Unix.realpath read_only) true;
+      let status, _out, err =
+        run_command
+          ["--session-dir"; sessions; "import-pi"; source_path; "imported-isolated"]
+          clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert_header_project_absent sessions "imported-isolated")
+
+let test_project_rpc_server_inheritance () =
+  with_temp_dir (fun directory ->
+      let project = Filename.concat directory "project" in
+      let sessions = Filename.concat directory "sessions" in
+      let log = Filename.concat directory "rpc-environment" in
+      let fake_bin = Filename.concat directory "fake-rpc-bin" in
+      Unix.mkdir project 0o755;
+      write fake_bin
+        "#!/bin/sh\nprintf '%s\\n' \"$OCAML_AGENT_PROJECT_DIR\" \"$OCAML_AGENT_PROJECT_READ_ONLY\" > \"$PROJECT_ENV_LOG\"\n";
+      Unix.chmod fake_bin 0o755;
+      let env =
+        Array.append (environment_without config_env_names)
+          (Array.of_list
+             [ "OCAML_AGENT_BIN=" ^ fake_bin; "PROJECT_ENV_LOG=" ^ log ])
+      in
+      let status, _out, err =
+        run_command
+          ["--session-dir"; sessions; "--project"; project; "terminal";
+           "--id"; "rpc"; "--provider-model"; "provider/model";
+           "--models-path"; "models.json"]
+          env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert
+        (read_text log = Unix.realpath project ^ "\nfalse\n"))
 
 let test_terminal_style_color_decision () =
   let enabled = Terminal_style.color_enabled in
@@ -622,6 +946,11 @@ let () =
     test_example_subagent_defaults ();
     test_subagent_depth_defaults ();
     test_example_prompt_settings_are_commented ();
+    test_project_cli_precedence ();
+    test_project_validation_scope ();
+    test_project_session_directory_overlap ();
+    test_project_fork_and_import_cli ();
+    test_project_rpc_server_inheritance ();
     test_terminal_style_color_decision ();
     Test_support.run_isolated test_default_path_precedence;
     print_endline "test_config: ok"

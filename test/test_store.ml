@@ -33,6 +33,45 @@ let write_bytes path text =
     ~finally:(fun () -> close_out channel)
     (fun () -> output_string channel text)
 
+let header_fields path =
+  let channel = open_in_bin path in
+  let line =
+    Fun.protect
+      ~finally:(fun () -> close_in channel)
+      (fun () -> input_line channel)
+  in
+  match Yojson.Basic.from_string line with
+  | `Assoc fields -> fields
+  | _ -> failwith "session header is not an object"
+
+let with_env name value f =
+  let previous = Sys.getenv_opt name in
+  Unix.putenv name (match value with Some value -> value | None -> "");
+  Fun.protect
+    ~finally:(fun () ->
+      match previous with
+      | Some value -> Unix.putenv name value
+      | None -> Unix.putenv name "")
+    f
+
+let with_project_env directory read_only f =
+  with_env "OCAML_AGENT_PROJECT_DIR" (Some directory) (fun () ->
+    with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some read_only) f)
+
+let without_project_env f =
+  with_env "OCAML_AGENT_PROJECT_DIR" None (fun () ->
+    with_env "OCAML_AGENT_PROJECT_READ_ONLY" None f)
+
+let assert_header_project path directory read_only =
+  let fields = header_fields path in
+  assert (List.assoc_opt "projectDir" fields = Some (`String directory));
+  assert (List.assoc_opt "projectReadOnly" fields = Some (`Bool read_only))
+
+let assert_header_project_absent path =
+  let fields = header_fields path in
+  assert (List.assoc_opt "projectDir" fields = None);
+  assert (List.assoc_opt "projectReadOnly" fields = None)
+
 let contains text fragment =
   let fragment_length = String.length fragment in
   let rec loop index =
@@ -80,6 +119,117 @@ let test_create_append_and_view () =
       assert (contains markdown "hello world");
       assert (contains markdown "## user");
       assert (String.length (read_bytes path) > 0))
+
+let test_create_records_project_attachment () =
+  with_temp_dir (fun directory ->
+      let project = Filename.concat directory "project" in
+      Unix.mkdir project 0o755;
+      with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
+        with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "1") (fun () ->
+          let path =
+            ok (Store.create ~session_dir:directory ~id:"attached" ~cwd:"/tmp/work")
+          in
+          let fields = header_fields path in
+          assert
+            (List.assoc_opt "projectDir" fields
+            = Some (`String (Unix.realpath project)));
+          assert (List.assoc_opt "projectReadOnly" fields = Some (`Bool true));
+          assert (List.assoc_opt "cwd" fields = Some (`String "/tmp/work"));
+          let session = ok (Store.read ~session_dir:directory ~id:"attached") in
+          assert (Session.cwd session = Some "/tmp/work"))))
+
+let test_create_omits_project_attachment_by_default () =
+  with_temp_dir (fun directory ->
+      with_env "OCAML_AGENT_PROJECT_DIR" None (fun () ->
+        with_env "OCAML_AGENT_PROJECT_READ_ONLY" None (fun () ->
+          let path =
+            ok (Store.create ~session_dir:directory ~id:"isolated" ~cwd:"/tmp/work")
+          in
+          let fields = header_fields path in
+          assert (List.assoc_opt "projectDir" fields = None);
+          assert (List.assoc_opt "projectReadOnly" fields = None))))
+
+let test_fork_records_invocation_project () =
+  with_temp_dir (fun directory ->
+      let project = Filename.concat directory "project" in
+      Unix.mkdir project 0o755;
+      without_project_env (fun () ->
+        let _ =
+          ok (Store.create ~session_dir:directory ~id:"source" ~cwd:"/tmp/work")
+        in
+        let entry_id =
+          ok (Store.append_message ~session_dir:directory ~id:"source" ~role:"user" ~text:"hello")
+        in
+        with_project_env project "false" (fun () ->
+          let path =
+            ok (Store.fork ~session_dir:directory ~source_id:"source" ~entry_id ~new_id:"fork-rw")
+          in
+          assert_header_project path (Unix.realpath project) false);
+        with_project_env project "true" (fun () ->
+          let path =
+            ok (Store.fork ~session_dir:directory ~source_id:"source" ~entry_id ~new_id:"fork-ro")
+          in
+          assert_header_project path (Unix.realpath project) true)))
+
+let test_fork_does_not_restore_header_project () =
+  with_temp_dir (fun directory ->
+      let project = Filename.concat directory "project" in
+      Unix.mkdir project 0o755;
+      with_project_env project "true" (fun () ->
+        let _source_path =
+          ok (Store.create ~session_dir:directory ~id:"source" ~cwd:"/tmp/work")
+        in
+        let entry_id =
+          ok (Store.append_message ~session_dir:directory ~id:"source" ~role:"user" ~text:"hello")
+        in
+        without_project_env (fun () ->
+          let path =
+            ok (Store.fork ~session_dir:directory ~source_id:"source" ~entry_id ~new_id:"fork-isolated")
+          in
+          assert_header_project_absent path)))
+
+let test_import_records_invocation_project () =
+  with_temp_dir (fun directory ->
+      let project = Filename.concat directory "project" in
+      let pi_dir = Filename.concat directory "pi" in
+      let imported_dir = Filename.concat directory "imported" in
+      Unix.mkdir project 0o755;
+      without_project_env (fun () ->
+        let source_path =
+          ok (Store.create ~session_dir:pi_dir ~id:"pi" ~cwd:"/tmp/work")
+        in
+        let _ =
+          ok (Store.append_message ~session_dir:pi_dir ~id:"pi" ~role:"user" ~text:"hello")
+        in
+        with_project_env project "false" (fun () ->
+          let path =
+            ok (Store.import_pi ~session_dir:imported_dir ~source_path ~new_id:"imported-rw")
+          in
+          assert_header_project path (Unix.realpath project) false);
+        with_project_env project "true" (fun () ->
+          let path =
+            ok (Store.import_pi ~session_dir:imported_dir ~source_path ~new_id:"imported-ro")
+          in
+          assert_header_project path (Unix.realpath project) true)))
+
+let test_import_does_not_restore_header_project () =
+  with_temp_dir (fun directory ->
+      let project = Filename.concat directory "project" in
+      let pi_dir = Filename.concat directory "pi" in
+      let imported_dir = Filename.concat directory "imported" in
+      Unix.mkdir project 0o755;
+      with_project_env project "true" (fun () ->
+        let source_path =
+          ok (Store.create ~session_dir:pi_dir ~id:"pi" ~cwd:"/tmp/work")
+        in
+        let _ =
+          ok (Store.append_message ~session_dir:pi_dir ~id:"pi" ~role:"user" ~text:"hello")
+        in
+        without_project_env (fun () ->
+          let path =
+            ok (Store.import_pi ~session_dir:imported_dir ~source_path ~new_id:"imported-isolated")
+          in
+          assert_header_project_absent path)))
 
 let test_fork_preserves_source () =
   with_temp_dir (fun directory ->
@@ -1465,6 +1615,12 @@ let test_usage_metadata () =
 let () =
   test_usage_metadata ();
   test_create_append_and_view ();
+  test_create_records_project_attachment ();
+  test_create_omits_project_attachment_by_default ();
+  test_fork_records_invocation_project ();
+  test_fork_does_not_restore_header_project ();
+  test_import_records_invocation_project ();
+  test_import_does_not_restore_header_project ();
   test_fork_preserves_source ();
   test_import_pi_preserves_input ();
   test_import_pi_accepts_all_versions ();

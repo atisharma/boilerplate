@@ -107,6 +107,21 @@ let test_blank_jsonl_lines_are_ignored () =
       | Error error -> failwith error
       | Ok values -> assert (List.length values = 1))
 
+let test_header_project_fields_are_preserved () =
+  let raw =
+    "{\"type\":\"session\",\"id\":\"s\",\"version\":3,\"projectDir\":\"/tmp/project\",\"projectReadOnly\":true,\"future\":\"kept\"}"
+  in
+  let header_value = value (Yojson.Basic.from_string raw) in
+  let header_value = { header_value with Jsonl.raw = raw } in
+  let session = parse [header_value] in
+  assert (session.Session.header.raw.Jsonl.raw = raw);
+  assert
+    (Ocaml_agent.Util.field "projectDir" session.Session.header.raw.Jsonl.json
+    = Some (`String "/tmp/project"));
+  assert
+    (Ocaml_agent.Util.field "projectReadOnly" session.Session.header.raw.Jsonl.json
+    = Some (`Bool true))
+
 let test_non_string_header_cwd_is_rejected () =
   let invalid_header =
     value
@@ -602,6 +617,11 @@ let test_session_constructors () =
   assert
     (json
        (Session.header_json ~id:"s" ~cwd:"/tmp/work" ~timestamp:"T"
+          ~project_dir:"/tmp/project" ~project_read_only:false ())
+     = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"T\",\"cwd\":\"/tmp/work\",\"projectDir\":\"/tmp/project\",\"projectReadOnly\":false}");
+  assert
+    (json
+       (Session.header_json ~id:"s" ~cwd:"/tmp/work" ~timestamp:"T"
           ~parent_session:"parent.jsonl" ())
      = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"T\",\"cwd\":\"/tmp/work\",\"parentSession\":\"parent.jsonl\"}");
   assert
@@ -902,6 +922,7 @@ let test_parse_validation_by_version () =
 let () =
   test_reads_one_jsonl_record ();
   test_blank_jsonl_lines_are_ignored ();
+  test_header_project_fields_are_preserved ();
   test_non_string_header_cwd_is_rejected ();
   test_header_only_session_has_empty_active_path ();
   test_active_path_uses_last_entry_as_leaf ();

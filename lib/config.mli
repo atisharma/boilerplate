@@ -4,8 +4,9 @@
     [~path] or [OCAML_AGENT_CONFIG]. Values from the file become process
     environment variables only when the same variable is absent or empty, so
     explicit non-empty environment overrides retain precedence. Empty mapped
-    values are treated as unset and are not written. Configuration is read
-    once at startup; hot reload and reconciliation are out of scope. *)
+    values are treated as unset and are not written, except that an explicitly
+    empty [agent] project_dir is rejected. Configuration is read once at
+    startup; hot reload and reconciliation are out of scope. *)
 
 type value =
   | String of string
@@ -29,7 +30,9 @@ val parse : string -> (document, string) result
 val parse_file : string -> (document, string) result
 
 (** Convert a parsed document to environment assignments, validating known
-    keys and value types. In addition to the flat keys, [profiles.NAME.FIELD]
+    keys and value types. Boolean values map to true/false environment strings;
+    [agent] project_dir and project_read_only select an optional project
+    attachment. In addition to the flat keys, [profiles.NAME.FIELD]
     entries are collected into the JSON object in [OCAML_AGENT_PROFILES].
     Profile names, fields, string types, and thinking vocabulary are validated;
     unknown keys are rejected and validation errors do not echo credential
@@ -48,5 +51,6 @@ val default_path : unit -> string option
     selected missing file is an error; an absent default path means no
     configuration file. Sets [OCAML_AGENT_CONFIG] to the selected file and
     applies each non-empty mapping only when its environment variable is
-    absent or empty. Empty mapped values are skipped. *)
+    absent or empty. Empty mapped values are skipped except for an explicitly
+    empty [agent] project_dir, which is an error. *)
 val apply : ?path:string -> unit -> (string option, string) result

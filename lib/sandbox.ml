@@ -87,7 +87,15 @@ let validate_sandbox sandbox = Util.validate_executable ~label:sandbox sandbox
 let execute ~session_dir ~id ~argv =
   if argv = [] then Error "no command supplied"
   else
-    let* session_dir, workspace = canonical_workspace session_dir id in
+    let* project = Project.of_env () in
+    let* session_dir, workspace =
+      match project with
+      | Some attachment -> (
+        let* session_dir = canonical_directory session_dir in
+        let* () = Project.validate_session_dir attachment ~session_dir in
+        Ok (session_dir, Filename.concat session_dir (id ^ ".workspace")))
+      | None -> canonical_workspace session_dir id
+    in
     let* sandbox =
       match Sys.getenv_opt "OCAML_AGENT_SANDBOX" with
       | Some sandbox -> validate_sandbox sandbox

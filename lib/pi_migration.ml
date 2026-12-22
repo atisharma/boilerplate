@@ -168,13 +168,18 @@ let id_map identified =
       | None -> None)
     identified
 
-let output_header session ~new_id ~parent_session ~timestamp ~fallback_cwd =
+let output_header session ~new_id ~parent_session ~timestamp ~fallback_cwd ?project () =
   let cwd =
     match session.Session.header.cwd with
     | Some cwd -> cwd
     | None -> fallback_cwd
   in
-  Session.header_json ~id:new_id ~cwd ~timestamp ~parent_session ()
+  match project with
+  | None -> Session.header_json ~id:new_id ~cwd ~timestamp ~parent_session ()
+  | Some attachment ->
+    Session.header_json ~id:new_id ~cwd ~timestamp ~parent_session
+      ~project_dir:attachment.Project.directory
+      ~project_read_only:attachment.Project.read_only ()
 
 let convert_v1 ~id_map identified =
   let rec loop previous acc = function
@@ -206,11 +211,18 @@ let raw_body entries =
   String.concat ""
     (List.map (fun (entry : Session.entry) -> raw_of_entry entry ^ "\n") entries)
 
-let convert ~new_id ~parent_session ~timestamp ~fallback_cwd values =
+let convert ?project ~new_id ~parent_session ~timestamp ~fallback_cwd values =
   if not (valid_id new_id) then errorf "invalid new session id %s" new_id
   else
     let* session = Session.parse_values values in
-    let header = output_header session ~new_id ~parent_session ~timestamp ~fallback_cwd in
+    let* project =
+      match project with
+      | Some attachment -> Ok (Some attachment)
+      | None -> Project.of_env ()
+    in
+    let header =
+      output_header session ~new_id ~parent_session ~timestamp ~fallback_cwd ?project ()
+    in
     match session.Session.header.version with
     | 1 -> (
       let* identified = assign_v1_ids ~new_id session in

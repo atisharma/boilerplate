@@ -83,9 +83,19 @@ let make_workspace session_dir id =
 let use_fake_sandbox session_dir =
   let sandbox = Filename.concat session_dir "fake-sandbox" in
   write sandbox
-    "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\ncd \"$workspace\"\nexec \"$@\"\n";
+    "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\nif [ -n \"${OCAML_AGENT_PROJECT_DIR:-}\" ]; then\n  workspace=$OCAML_AGENT_PROJECT_DIR\nfi\ncd \"$workspace\"\nexec \"$@\"\n";
   Unix.chmod sandbox 0o755;
   Unix.putenv "OCAML_AGENT_SANDBOX" sandbox
+
+let with_fake_sandbox session_dir f =
+  let previous = Sys.getenv_opt "OCAML_AGENT_SANDBOX" in
+  use_fake_sandbox session_dir;
+  Fun.protect
+    ~finally:(fun () ->
+      match previous with
+      | Some value -> Unix.putenv "OCAML_AGENT_SANDBOX" value
+      | None -> Unix.putenv "OCAML_AGENT_SANDBOX" "")
+    f
 
 let expect_error fragment result =
   match result with
@@ -258,6 +268,49 @@ let test_file_tools () =
       with
       | Error _ -> ()
       | Ok _ -> failwith "file-tool traversal was accepted")
+
+let test_project_file_tools () =
+  with_temp_dir (fun directory ->
+      let id = "project-files" in
+      let workspace = make_workspace directory id in
+      let project = Filename.concat directory "project" in
+      Unix.mkdir project 0o755;
+      with_fake_sandbox directory (fun () ->
+        with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
+          with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "false") (fun () ->
+            let write_result =
+              ok
+                (Tools.execute ~session_dir:directory ~id
+                   ~call:
+                     (call "write_file"
+                        (`Assoc
+                           ["path", `String "note.txt";
+                            "content", `String "project text"])))
+            in
+            assert (write_result.Tool.exit_code = 0);
+            assert (read (Filename.concat project "note.txt") = "project text");
+            assert (not (Sys.file_exists (Filename.concat workspace "note.txt")));
+            let read_result =
+              ok
+                (Tools.execute ~session_dir:directory ~id
+                   ~call:(call "read_file" (`Assoc ["path", `String "note.txt"])))
+            in
+            assert (read_result.Tool.stdout = "project text");
+            let shell_result =
+              ok
+                (Tools.execute ~session_dir:directory ~id
+                   ~call:
+                     (call "shell"
+                        (`Assoc ["command", `String "printf shell > shell.txt"])))
+            in
+            assert (shell_result.Tool.exit_code = 0);
+            assert (read (Filename.concat project "shell.txt") = "shell");
+            let search_result =
+              ok
+                (Tools.execute ~session_dir:directory ~id
+                   ~call:(call "search_files" (`Assoc ["pattern", `String "project"])))
+            in
+            assert (contains search_result.Tool.stdout "note.txt")))))
 
 let test_edit_file_schema () =
   let schema =
@@ -531,6 +584,98 @@ let test_edit_file_rejects_oversized_files () =
               ["path", `String "large.txt";
                "oldText", `String "x"; "newText", `String "y"]));
       assert ((Unix.lstat path).Unix.st_size = size))
+
+let test_edit_file_project_read_write () =
+  with_temp_dir (fun directory ->
+      let id = "project-edit" in
+      let workspace = make_workspace directory id in
+      let project = Filename.concat directory "project" in
+      Unix.mkdir project 0o755;
+      let project_path = Filename.concat project "note.txt" in
+      let workspace_path = Filename.concat workspace "note.txt" in
+      write project_path "old";
+      write workspace_path "workspace old";
+      with_fake_sandbox directory (fun () ->
+        with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
+          with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "0") (fun () ->
+            let output =
+              ok
+                (edit ~session_dir:directory ~id
+                   (`Assoc
+                      ["path", `String "note.txt";
+                       "oldText", `String "old"; "newText", `String "new";
+                       "lint", `String "printf '%s' \"$PWD\""]))
+            in
+            assert (output.Tool.exit_code = 0);
+            assert (contains output.Tool.stdout project);
+            assert (read project_path = "new");
+            assert (read workspace_path = "workspace old")))))
+
+let test_edit_file_project_without_workspace () =
+  with_temp_dir (fun directory ->
+      let id = "project-no-workspace" in
+      let workspace = make_workspace directory id in
+      Unix.rmdir workspace;
+      let project = Filename.concat directory "project" in
+      Unix.mkdir project 0o755;
+      let path = Filename.concat project "note.txt" in
+      write path "old";
+      with_fake_sandbox directory (fun () ->
+        with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
+          with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "false") (fun () ->
+            let output =
+              ok
+                (edit ~session_dir:directory ~id
+                   (`Assoc
+                      ["path", `String "note.txt";
+                       "oldText", `String "old"; "newText", `String "new";
+                       "lint", `String "printf '%s' \"$PWD\""]))
+            in
+            assert (output.Tool.exit_code = 0);
+            assert (contains output.Tool.stdout project);
+            assert (read path = "new")))))
+
+let test_edit_file_project_read_only () =
+  with_temp_dir (fun directory ->
+      let id = "project-read-only" in
+      let _workspace = make_workspace directory id in
+      let project = Filename.concat directory "project" in
+      Unix.mkdir project 0o755;
+      let path = Filename.concat project "note.txt" in
+      write path "old";
+      with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
+        with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "true") (fun () ->
+          expect_error_exact "project is read-only"
+            (edit ~session_dir:directory ~id
+               (`Assoc
+                  ["path", `String "note.txt";
+                   "oldText", `String "old"; "newText", `String "new"]));
+          assert (read path = "old"))))
+
+let test_edit_file_project_rejects_unsafe_paths () =
+  with_temp_dir (fun directory ->
+      let id = "project-unsafe" in
+      let _workspace = make_workspace directory id in
+      let project = Filename.concat directory "project" in
+      let outside = Filename.concat directory "outside" in
+      Unix.mkdir project 0o755;
+      Unix.mkdir outside 0o755;
+      let outside_file = Filename.concat outside "secret.txt" in
+      write outside_file "old";
+      Unix.symlink outside (Filename.concat project "escape");
+      Unix.symlink outside_file (Filename.concat project "link.txt");
+      with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
+        with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "false") (fun () ->
+          let run path =
+            edit ~session_dir:directory ~id
+              (`Assoc
+                 ["path", `String path;
+                  "oldText", `String "old"; "newText", `String "new"])
+          in
+          expect_error "tool path contains traversal" (run "../outside/secret.txt");
+          expect_error "tool path escapes the project" (run "escape/secret.txt");
+          expect_error "is not a regular file" (run "link.txt");
+          assert (read outside_file = "old"))))
 
 let test_edit_file_lint_success () =
   with_temp_dir (fun directory ->
@@ -1177,6 +1322,7 @@ let () =
   test_output_text ();
   test_path_and_array_validation ();
   test_file_tools ();
+  test_project_file_tools ();
   test_edit_file_schema ();
   test_edit_file_unique_replace ();
   test_edit_file_rejects_ambiguous_replacement ();
@@ -1190,6 +1336,10 @@ let () =
   test_edit_file_accepts_aliases ();
   test_edit_file_rejects_wrong_optional_types ();
   test_edit_file_rejects_oversized_files ();
+  test_edit_file_project_read_write ();
+  test_edit_file_project_without_workspace ();
+  test_edit_file_project_read_only ();
+  test_edit_file_project_rejects_unsafe_paths ();
   test_edit_file_lint_success ();
   test_edit_file_lint_failure_keeps_edit ();
   test_edit_file_lint_execution_error_keeps_edit ();

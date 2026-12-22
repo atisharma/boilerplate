@@ -24,21 +24,21 @@ let function_schema name description properties required =
 let string_property = `Assoc ["type", `String "string"]
 
 let shell_schema =
-  function_schema "shell" "Run a shell command in the session workspace"
+  function_schema "shell" "Run a shell command in the attached project or session workspace"
     (`Assoc ["command", string_property]) [`String "command"]
 
 let read_schema =
-  function_schema "read_file" "Read a file from the session workspace"
+  function_schema "read_file" "Read a file from the attached project or session workspace"
     (`Assoc ["path", string_property]) [`String "path"]
 
 let write_schema =
-  function_schema "write_file" "Write a file in the session workspace"
+  function_schema "write_file" "Write a file in the attached project or session workspace"
     (`Assoc ["path", string_property; "content", string_property])
     [`String "path"; `String "content"]
 
 let edit_schema =
   function_schema "edit_file"
-    "Replace exact text in a workspace file; optionally run a lint command after editing"
+    "Replace exact text in an attached project or workspace file; optionally run a lint command after editing"
     (`Assoc
        ["path", string_property;
         "oldText", string_property;
@@ -49,7 +49,7 @@ let edit_schema =
     [`String "path"; `String "oldText"; `String "newText"]
 
 let search_schema =
-  function_schema "search_files" "Search files in the session workspace"
+  function_schema "search_files" "Search files in the attached project or session workspace"
     (`Assoc ["pattern", string_property; "path", string_property])
     [`String "pattern"]
 
@@ -339,8 +339,8 @@ let path_within root path =
 let unix_error operation argument error =
   Printf.sprintf "%s %s: %s" operation argument (Unix.error_message error)
 
-let resolve_edit_path ~workspace path =
-  let candidate = Filename.concat workspace path in
+let resolve_edit_path ~root ~root_label path =
+  let candidate = Filename.concat root path in
   let parent = Filename.dirname candidate in
   let* resolved_parent =
     try Ok (Unix.realpath parent) with
@@ -349,8 +349,8 @@ let resolve_edit_path ~workspace path =
         (Printf.sprintf "%s: %s" parent (unix_error operation argument error))
     | Sys_error message -> Error message
   in
-  if not (path_within workspace resolved_parent) then
-    Error "tool path escapes the workspace"
+  if not (path_within root resolved_parent) then
+    Error ("tool path escapes the " ^ root_label)
   else
     let resolved = Filename.concat resolved_parent (Filename.basename candidate) in
     try
@@ -518,8 +518,24 @@ let execute_edit_file ~session_dir ~id arguments =
   let* () =
     if old_text = "" then Error "oldText must be a non-empty string" else Ok ()
   in
-  let* session_dir, workspace = canonical_workspace session_dir id in
-  let* resolved_path, mode = resolve_edit_path ~workspace path in
+  let* project = Project.of_env () in
+  let* () =
+    match project with
+    | Some attachment when attachment.Project.read_only ->
+      Error "project is read-only"
+    | _ -> Ok ()
+  in
+  let* session_dir, root, root_label =
+    match project with
+    | None -> (
+      let* session_dir, workspace = canonical_workspace session_dir id in
+      Ok (session_dir, workspace, "workspace"))
+    | Some attachment -> (
+      let* session_dir = canonical_directory session_dir in
+      let* () = Project.validate_session_dir attachment ~session_dir in
+      Ok (session_dir, attachment.Project.directory, "project"))
+  in
+  let* resolved_path, mode = resolve_edit_path ~root ~root_label path in
   let* original =
     Util.read_text ~max_bytes:edit_max_bytes
       ~max_message:(Printf.sprintf "%s exceeds %d bytes" path edit_max_bytes)

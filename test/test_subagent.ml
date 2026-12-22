@@ -35,6 +35,16 @@ let read path =
 
 let read_file = read
 
+let with_env name value f =
+  let previous = Sys.getenv_opt name in
+  Unix.putenv name (match value with Some value -> value | None -> "");
+  Fun.protect
+    ~finally:(fun () ->
+      match previous with
+      | Some value -> Unix.putenv name value
+      | None -> Unix.putenv name "")
+    f
+
 let json_field name = function
   | `Assoc fields -> List.assoc_opt name fields
   | _ -> None
@@ -1133,6 +1143,53 @@ let test_subagent_nested_timeout_kills_grandchild () =
                   (Sys.file_exists
                      (Filename.concat directory "nested-count/survived"))))))
 
+let test_subagent_inherits_project_attachment () =
+  with_temp_dir (fun directory ->
+      let config = write_config directory in
+      let project = Filename.concat directory "project" in
+      let log = Filename.concat directory "project-environment" in
+      Unix.mkdir project 0o755;
+      let response = model_response "project child" [] |> Yojson.Basic.to_string in
+      let _ =
+        write_curl directory "project-curl"
+          ("#!/bin/sh\nprintf '%s\\n' \"$OCAML_AGENT_PROJECT_DIR\" \"$OCAML_AGENT_PROJECT_READ_ONLY\" > \"$PROJECT_ENV_LOG\"\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '" ^ response ^ "' > \"$out\"\n")
+      in
+      with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
+        with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "true") (fun () ->
+          with_env "PROJECT_ENV_LOG" (Some log) (fun () ->
+            Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+            Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "1";
+            Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
+            Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+            let output =
+              ok
+                (Subagent.execute ~session_dir:directory ~parent_id:"parent"
+                   ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                   ["work"])
+            in
+            assert (contains output.Tool.stdout "project child");
+            assert (read log = Unix.realpath project ^ "\ntrue\n");
+            let sessions =
+              Sys.readdir directory
+              |> Array.to_list
+              |> List.filter (fun name -> Filename.check_suffix name ".jsonl")
+            in
+            assert (List.length sessions = 1);
+            let path = Filename.concat directory (List.hd sessions) in
+            let channel = open_in_bin path in
+            let line =
+              Fun.protect
+                ~finally:(fun () -> close_in channel)
+                (fun () -> input_line channel)
+            in
+            match Yojson.Basic.from_string line with
+            | `Assoc fields ->
+              assert
+                (List.assoc_opt "projectDir" fields
+                = Some (`String (Unix.realpath project)));
+              assert (List.assoc_opt "projectReadOnly" fields = Some (`Bool true))
+            | _ -> failwith "child session header is not an object"))))
+
 let () =
   Test_support.run_tests
     [ test_subagent_child_model_load_failure;
@@ -1160,5 +1217,6 @@ let () =
       test_subagent_grandchild_depth_exhaustion_through_tools;
       test_subagent_child_summary_depth;
       test_subagent_custom_capability_preserves_nested_guard;
-      test_subagent_nested_timeout_kills_grandchild ];
+      test_subagent_nested_timeout_kills_grandchild;
+      test_subagent_inherits_project_attachment ];
   print_endline "test_subagent: ok"

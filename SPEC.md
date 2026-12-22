@@ -38,7 +38,7 @@ Agents may choose among these design features while preserving the invariants an
 
 - **Session**: one JSONL file with a versioned header and `id`/`parentId` entry tree.
 - **Projection**: active-branch, compacted-context, and Markdown views derived from raw entries.
-- **Workspace**: the only writable data tree for one session's tools.
+- **Workspace**: the isolated per-session data tree used when no project is attached; an explicitly attached project replaces it at `/workspace` in the sandbox.
 - **Reranker**: a local cross-encoder loaded only from a configured weights directory, invoked once per non-empty web search.
 - **Component**: a replaceable unit with an explicit lifecycle and owned registrations.
 - **Service context**: named services with declared dependencies.
@@ -58,7 +58,7 @@ Agents may choose among these design features while preserving the invariants an
 ### Interface
 
 ```text
-ocaml-agent [--config FILE] [--session-dir DIR] <command> ...
+ocaml-agent [--config FILE] [--session-dir DIR] [--project DIR | --project-read-only DIR] <command> ...
 ```
 
 Commands include session creation, append/continue, model run and tool run, display/page/search, fork/rollback/compact, pi import, skill and pi-mem reads, and web search.
@@ -66,7 +66,7 @@ Commands include session creation, append/continue, model run and tool run, disp
 ### Configuration
 
 - Settings are loaded from an optional TOML file selected by `--config FILE`, `OCAML_AGENT_CONFIG`, or the standard user path `$XDG_CONFIG_HOME/ocaml-agent/config.toml` (falling back to `$HOME/.config/ocaml-agent/config.toml`). An explicitly selected missing file is an error; an absent default file is allowed.
-- Supported tables are `[agent]` (`session_dir`, `max_turns`, `system_prompt_file`, `append_system_prompt_file`, `context_dir`), `[models]` (`registry`, `default`, `profile`, `connect_timeout_seconds`, `timeout_seconds`), named `[profiles.<name>]` (`provider`, `model`, `thinking`), `[sandbox]` (`wrapper`, `tool_timeout_seconds`), `[search]` (`url`, `cache_dir`, `stats_path`, `ddg_python`, `ddg_script`, `ddg_timeout_seconds`, `kagi_api_key`, `mojeek_api_key`), `[rerank]` (`python`, `script`, `model_dir`, `timeout_seconds`, `threads`), `[runtime]` (`curl`, `pager`), `[inputs]` (`skills`, `memory`), `[subagent]` (`timeout_seconds`, `max_depth`), `[rpc]` (`binary`), and `[terminal]` (`color`). Unknown keys, duplicate keys, malformed TOML, and wrong types or non-positive integers fail closed without echoing values.
+- Supported tables are `[agent]` (`session_dir`, `project_dir`, `project_read_only`, `max_turns`, `system_prompt_file`, `append_system_prompt_file`, `context_dir`), `[models]` (`registry`, `default`, `profile`, `connect_timeout_seconds`, `timeout_seconds`), named `[profiles.<name>]` (`provider`, `model`, `thinking`), `[sandbox]` (`wrapper`, `tool_timeout_seconds`), `[search]` (`url`, `cache_dir`, `stats_path`, `ddg_python`, `ddg_script`, `ddg_timeout_seconds`, `kagi_api_key`, `mojeek_api_key`), `[rerank]` (`python`, `script`, `model_dir`, `timeout_seconds`, `threads`), `[runtime]` (`curl`, `pager`), `[inputs]` (`skills`, `memory`), `[subagent]` (`timeout_seconds`, `max_depth`), `[rpc]` (`binary`), and `[terminal]` (`color`). Unknown keys, duplicate keys, malformed TOML, and wrong types or non-positive integers fail closed without echoing values.
 - `[terminal] color` maps to `OCAML_AGENT_COLOR` and accepts `auto` (the default), `always`, and `never`; `true`/`on`/`yes` and `false`/`off`/`no` are accepted aliases. `always` enables ANSI styling, `never` disables it, and `auto` enables it only when stdout is a TTY, `TERM` is not `dumb`, and `NO_COLOR` is absent or empty. Non-TTY output remains plain in the default mode.
 - The TOML parser accepts a restricted, line-based subset with backslash, quote,
   newline, carriage-return, and tab escapes; multiline strings and quoted keys
@@ -79,6 +79,68 @@ Commands include session creation, append/continue, model run and tool run, disp
   its configured endpoint. Model selection and registry location must be
   configured explicitly or supplied on the command line. Model registry format
   remains JSON with a top-level `providers` object.
+
+### Project attachment
+
+- `[agent] project_dir` maps to `OCAML_AGENT_PROJECT_DIR`; `[agent] project_read_only`
+  maps to `OCAML_AGENT_PROJECT_READ_ONLY` as the Boolean environment strings
+  `true` or `false`. The environment accepts `true`/`false` and `1`/`0`,
+  case-insensitively and with surrounding whitespace. Unset or empty values
+  default to read-write, and normalized output is `true` or `false`. Invalid
+  read-only values are errors even when no project directory is present. An
+  explicitly empty TOML `project_dir` is an error. Non-empty environment values
+  retain the normal configuration precedence over TOML.
+- Global `--project DIR` selects an explicit read-write attachment and
+  `--project-read-only DIR` selects an explicit read-only attachment. The
+  options are mutually exclusive, may appear anywhere in the global command
+  line, and may each be specified at most once; duplicate same-mode options are
+  rejected. They override both configuration values. Thus `--project`
+  explicitly selects read-write access even when configuration says read-only;
+  with neither option, the environment/config values apply.
+- CLI project paths are validated for every command. For session commands, the
+  canonical session directory must be outside the attached project: equality
+  and a project ancestor of the session directory are rejected, while project
+  descendants, including the session workspace itself, are allowed. Configured
+  project paths are validated for session commands; non-session commands such
+  as `web-search` and `skills-list` do not fail solely because a configured
+  project path is missing or invalid. This exemption covers path validation
+  only. Malformed TOML, wrong value types, explicitly empty `project_dir`, and
+  invalid read-only values remain configuration errors. Empty, nonexistent,
+  non-directory, and filesystem-root paths are rejected. The canonical
+  directory and normalized read-only mode are written back to the process
+  environment after `Config.apply`, so RPC servers, terminal clients, shell
+  execution, and subagent children inherit them.
+- `Store.create`, `Store.fork_jsonl`, and pi import additively record the current
+  `Project.of_env` attachment as `projectDir` and `projectReadOnly` in new
+  version-3 headers. `Pi_migration.convert` uses the same current invocation
+  environment, with an optional explicit attachment for callers that supply
+  one. Header parsing ignores and preserves unknown fields, and headers created
+  without a project retain their previous shape. Metadata is per invocation:
+  a later invocation without a project does not restore an attachment from an
+  older or source header. The header `cwd` remains the process working
+  directory; project attachment is separate metadata.
+- When `OCAML_AGENT_PROJECT_DIR` is set, `sandbox.sh` validates and
+  canonicalizes that directory and binds it at `/workspace` instead of the
+  session workspace. It applies the same session-directory overlap rule as the
+  CLI. Read-write mode uses `--bind` and `HOME=/workspace`; read-only mode uses
+  `--ro-bind` and `HOME=/tmp`. The command starts in `/workspace`, network and
+  host environment isolation remain unchanged, and no other host data tree is
+  mounted. Without a project, the existing session workspace bind and
+  `HOME=/workspace` behavior is unchanged. Project mode does not require the
+  canonical session workspace to exist.
+- Workspace `shell`, `read_file`, `write_file`, `search_files`, and post-edit
+  lint execution use the project bind. Host-side `edit_file` confinement uses
+  the same canonical project root, rejects traversal and symlink escapes, and
+  returns `project is read-only` before writing when read-only mode is active.
+  New session workspaces are still created, but project edits and other
+  project-mode tools do not require a missing workspace to be recreated.
+  Subagent children inherit the same project mount and read-only policy while
+  retaining distinct session workspaces.
+- Attaching system directories, home directories, or other sensitive trees is
+  an explicit operator choice; only the filesystem root is rejected
+  automatically. Canonicalization and subsequent bind or edit operations are
+  separate steps, so path replacement between them remains a TOCTOU residual.
+  Bubblewrap is filesystem containment, not a hard security boundary.
 
 ### System prompts and early context
 
@@ -100,7 +162,7 @@ Commands include session creation, append/continue, model run and tool run, disp
 - `[agent] max_turns` (or `OCAML_AGENT_MAX_TURNS`) configures the tool-loop turn limit. It defaults to 20 and must be a positive integer.
 - Model requests use OpenAI-compatible SSE streaming (`stream: true`) and request usage with `stream_options: {include_usage: true}`. Configured endpoints MUST terminate streams with a `[DONE]` data event, and each streamed choice MUST include a `delta` object. Text deltas emit live `message_update` events as they arrive; `message_end` carries the final assistant reply and is not emitted for intermediate tool-call turns; exactly one `agent_settled` ends a prompt.
 - Each tool run with at least one model call appends one durable `type:"usage"` entry after its model turns, containing the aggregate `modelCalls` and a `usage` object with `promptTokens`, `completionTokens`, `totalTokens`, `cachedPromptTokens`, and `cacheCreationTokens` when reported. Usage entries are excluded from the model-visible active path but remain in raw session history. A failed tool execution, including an unknown tool, execution error, or nonzero exit, is returned to the model as a failed tool result and the loop continues; only fatal store, model, usage-append, or tool-loop errors abort the run.
-- The `edit_file` tool accepts required string `path`, `oldText`, and `newText`, optional boolean `replaceAll` (default `false`), and optional string `lint`. The aliases `old_string`, `new_string`, and `replace_all` are accepted. It replaces exact, non-overlapping occurrences in a regular workspace file, requires a unique match unless `replaceAll` is true, rejects empty search text and unsafe paths, and writes through a temporary file plus atomic rename while preserving permissions. Files are limited to 16 MiB. A non-empty `lint` command runs after the edit in the session sandbox; lint failure is reported with the edit retained and does not roll back the write.
+- The `edit_file` tool accepts required string `path`, `oldText`, and `newText`, optional boolean `replaceAll` (default `false`), and optional string `lint`. The aliases `old_string`, `new_string`, and `replace_all` are accepted. It replaces exact, non-overlapping occurrences in a regular file in the attached project or isolated workspace, requires a unique match unless `replaceAll` is true, rejects empty search text and unsafe paths, and writes through a temporary file plus atomic rename while preserving permissions. Files are limited to 16 MiB. A non-empty `lint` command runs after the edit in the same project or session sandbox; lint failure is reported with the edit retained and does not roll back the write. A read-only project rejects the edit with `project is read-only`.
 - `memory_read` supports long-term, scratchpad, daily, note, arbitrary root-file, and listing targets. `memory_write` supports long-term, daily, and note targets with append or atomic overwrite; note paths are relative to `notes/`. Daily logs use UTC dates by default and accept explicit valid `YYYY-MM-DD` dates. Appends preserve blank-line separation, writes are bounded, and atomic replacement preserves permissions.
 - Relative and symlinked memory roots are canonicalised before confinement checks. A final memory symlink is followed only when its target is a regular file inside the configured root; writes replace that target and leave the symlink in place, while escaping and dangling final symlinks are rejected rather than replaced. Atomic replacement uses a temporary file and rename but does not fsync the file or containing directory, so crash durability is not guaranteed. Read, list, and search operations require an existing memory root and report an error when it is absent; writes and mutating scratchpad actions create missing roots and directories. Directory enumeration and metadata failures during memory traversal are fatal and returned as errors; individual file read failures during search are diagnosed and skipped. `memory_write` confirmations and tool-result summaries report input content bytes, excluding append separators, rather than resulting file size.
 - `scratchpad` maintains `SCRATCHPAD.md` checkbox items with add, done, undo, clear-done, and list actions. `memory_search` recursively searches non-hidden Markdown files with bounded reads and results, using case-insensitive ASCII whole-word matching with simple `s`/`es` stemming.
@@ -119,7 +181,7 @@ Commands include session creation, append/continue, model run and tool run, disp
 - Web search tries keyless mwmbl first, then Mojeek when `MOJEEK_API_KEY` (or `[search] mojeek_api_key`) is configured, then Kagi when `KAGI_API_KEY` (or `[search] kagi_api_key`) is configured, then keyless DuckDuckGo, and finally SearXNG. Kagi is paid and is used only when explicitly configured; its bearer token is kept in a temporary curl config file rather than process arguments. Mojeek credentials are kept in a temporary curl config file rather than process arguments. DuckDuckGo HTML is normalized by `OCAML_AGENT_DDG_PYTHON` and `OCAML_AGENT_DDG_SCRIPT` (or `[search] ddg_python` and `[search] ddg_script`). If either is unset, DDG is skipped with a `ddg: not configured` note; `OCAML_AGENT_DDG_TIMEOUT` / `[search] ddg_timeout_seconds` defaults to 30 seconds. Web reranking uses the configured cross-encoder. `OCAML_AGENT_RERANKER_MODEL` / `[rerank] model_dir` names the local weights directory, defaulting to `./models/cross-encoder/ms-marco-MiniLM-L6-v2`; weights are provisioned into that directory by the separate manual script `scripts/fetch_rerank_model.py` and are never fetched during a search. Model-score order is primary, original position breaks ties, and lexical ranking is not a fallback.
 - `web_search` supports `includeContent: true` for single or multiple queries and single or multiple providers. It fetches selected result URLs through the existing fetcher and appends retained content, with per-query and per-provider errors.
 - `fetch_content` accepts either `url` or `urls` as an array of strings or a JSON array string. A JSON array string in `url` is also expanded. Multiple URLs are fetched sequentially and report errors per URL; an empty URL list is rejected. `Fetch.details` and `Fetch.details_for_results` expose pi-shaped response and per-URL metadata. `Fetch.combined_details_for_results` stores combined content and supplies a combined response ID. `Tools.combined_search_details` combines per-query results and errors with combined search and fetch IDs. `Tools.execute_with_models_detailed` aggregates metadata for multi-query and provider-array searches. Tool-result details are stored in session JSONL, included in RPC `get_messages`, and emitted as RPC `tool_result` events during prompts. Prompt execution converts exceptions into `agent_settled` errors, always resets prompt state, and emits at most one settlement event.
-- Shell and file tools run in the session workspace with no shared network or host environment.
+- Shell and workspace file tools run in the attached project or isolated session workspace with no shared network or host environment. Read-only project mounts reject project writes; the isolated default remains unchanged.
 - Web search and fetching use an explicit network exception with query-only egress and no workspace data; runtime reranking uses only provisioned local weights and never downloads. Explicit reranker weight provisioning through `scripts/fetch_rerank_model.py` is a separate manual setup operation and may download weights into the configured local directory. Fetching accepts only public IPv4 destinations, pins curl to validated addresses, and rejects redirects in this checkpoint.
 - The Python interpreter, reranker script, and weights directory are configurable and validated when reranking is invoked. Sandbox paths must be absolute and validated; the reranker weights directory is validated for weights. Timeouts and output limits apply.
 - Malformed search entries are skipped with engine notes while raw JSONL is preserved.
@@ -419,7 +481,8 @@ Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, 
 - Web search applies endpoint validation, bounded result processing, and neural reranking without losing raw results. `Web.search_details` and `Tools.execute_with_models_detailed` expose pi-shaped `responseId`, `fetchId`, query, provider, and result metadata for detailed searches; Single `includeContent` searches populate `fetchId` with the combined retained content ID. Multi-query or provider-array `includeContent` details keep first-seen query order, execution-order results, sorted unique providers, and joined per-query errors; each query with at least one fetch attempt carries a `fetches` object built with `Fetch.combined_details_for_results` containing its per-URL content or error and `responseId`, while top-level `responseId` and `fetchId` remain unchanged and the single-query/single-provider `Web.search_details_with_fetch` shape is unchanged.
 - Fetching downloads bounded HTML from public IPv4 destinations and converts it to plain text with pandoc. Redirects are rejected in this checkpoint.
 - Search and fetch results are cached as JSON files under `OCAML_AGENT_SEARCH_CACHE`. Cache writes are best-effort and parent directories are created recursively. `get_search_results` retrieves a prior search, and `get_search_content` pages through or finds retained fetched text. Find mode honors offset and limit and supports `exact` and `case-insensitive` matching (the default), with ASCII case folding for case-insensitive mode. A limit of `0` means unlimited. Standalone search-attempt usage records include a UTC timestamp; aggregate search records retain their attempt details.
-- Sandbox commands cannot write outside the workspace, read pi credentials, or inherit host environment variables.
+- Sandbox commands cannot write outside the attached project or isolated workspace, read pi credentials, or inherit host environment variables. Project read-write and read-only binds, canonical `edit_file` confinement, current-invocation metadata on create/fork/import, session-directory overlap rejection, missing-workspace project edits, CLI precedence, and inherited subagent/RPC policy pass focused tests; the no-project default remains isolated.
+
 - Model output streams incrementally: a delayed second SSE chunk is emitted as a `message_update` before the model process exits, and plain JSON responses remain accepted when the endpoint ignores the streaming request.
 - RPC client callbacks receive complete lines before server exit, `rpc-client` prints callback lines once, and `run-tools --stream` prints deltas without duplicating the final reply while preserving durable history and errors.
 - Bounded tool output retains at most 1_048_576 bytes per stream, appends the truncation marker and sets `truncated` on overflow, preserves real exit status, and continues draining the child.
@@ -467,14 +530,6 @@ no folder auto-scan parity with Pi core is claimed.
 These checklists describe proposed future behaviour only. Implemented system
 prompts, model/thinking profiles, bounded nested subagents, skills, memory, and
 session recall are not repeated here.
-
-#### Orchestration
-
-- [ ] Add explicit project attachment/mount: `--project DIR` or a configuration
-  policy attaching a real project root consistently for all tools, including
-  sandbox and `edit_file`. Record the read-only/write policy and allowed roots
-  in session metadata. Preserve the isolated default; this item is planned,
-  not implemented.
 
 #### Clients
 
@@ -566,6 +621,16 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
   timeout inheritance, additive capability metadata, and depth-aware summaries.
 - 2026-12-22: Recorded the pi-mem automatic-injection decision and added explicit
   project attachment as a planned, unimplemented roadmap item.
+- 2026-12-22: Implemented explicit project attachment with TOML/environment and
+  global CLI selection, canonical validation and precedence, additive session
+  header metadata, read-write/read-only sandbox binds, project-aware
+  `edit_file` confinement, inherited RPC/subagent policy, focused tests, and
+  documentation. The isolated per-session workspace remains the default.
+- 2026-12-22: Review fixes preserved current project metadata on fork and pi
+  import, rejected project/session-directory overlap in CLI and sandbox paths,
+  normalized read-only parsing, allowed project edits without a session
+  workspace, added inheritance and path regressions, and documented
+  invocation-scoped metadata and TOCTOU residuals.
 - 2026-12-22: Fixed nested timeout and abort cleanup to terminate procfs
   descendant trees leaf-first with a process-group fallback, enforced strict
   lineage invariants, and clarified per-level timeout and kill-tree semantics.

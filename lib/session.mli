@@ -29,7 +29,8 @@ val header_id : t -> string
 val cwd : t -> string option
 val header_version : t -> int
 val header_json :
-  id:string -> cwd:string -> timestamp:string -> ?parent_session:string -> unit -> Yojson.Basic.t
+  id:string -> cwd:string -> timestamp:string -> ?parent_session:string ->
+  ?project_dir:string -> ?project_read_only:bool -> unit -> Yojson.Basic.t
 val message_json :
   id:string -> parent_id:string option -> timestamp:string -> role:string -> text:string ->
   message_timestamp:int -> Yojson.Basic.t

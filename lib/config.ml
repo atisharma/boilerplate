@@ -255,6 +255,10 @@ let positive_int_value key = function
   | Integer _ -> Error (key ^ " must be a positive integer")
   | _ -> Error (key ^ " must be an integer")
 
+let boolean_value key = function
+  | Boolean value -> Ok (string_of_bool value)
+  | _ -> Error (key ^ " must be a boolean")
+
 let color_value key = function
   | String value -> (
     match String.lowercase_ascii (String.trim value) with
@@ -268,6 +272,8 @@ let color_value key = function
 let schema =
   [
     ("agent.session_dir", "OCAML_AGENT_SESSION_DIR", `String);
+    ("agent.project_dir", "OCAML_AGENT_PROJECT_DIR", `String);
+    ("agent.project_read_only", "OCAML_AGENT_PROJECT_READ_ONLY", `Boolean);
     ("agent.max_turns", "OCAML_AGENT_MAX_TURNS", `Positive_int);
     ("agent.system_prompt_file", "OCAML_AGENT_SYSTEM_PROMPT_FILE", `String);
     ("agent.append_system_prompt_file", "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE", `String);
@@ -309,6 +315,7 @@ let mapping_value kind key value =
   match kind with
   | `String -> string_value key value
   | `Positive_int -> positive_int_value key value
+  | `Boolean -> boolean_value key value
   | `Color -> color_value key value
 
 let profile_key key =
@@ -376,6 +383,11 @@ let mappings document =
           | None -> Error (Printf.sprintf "unknown configuration key %s" key)
           | Some (_, env_name, kind) ->
             let* mapped = mapping_value kind key value in
+            let* () =
+              if key = "agent.project_dir" && String.trim mapped = "" then
+                Error "agent.project_dir must not be empty"
+              else Ok ()
+            in
             loop (key :: seen) profile_assignments ((env_name, mapped) :: assignments) rest))
   in
   loop [] [] [] document

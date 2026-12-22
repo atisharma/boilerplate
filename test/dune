@@ -6,6 +6,11 @@
  (libraries ocaml_agent yojson unix test_support))
 
 (test
+ (name test_project)
+ (modules test_project)
+ (libraries ocaml_agent unix))
+
+(test
  (name test_prompt_runtime)
  (modules test_prompt_runtime)
  (libraries ocaml_agent yojson unix test_support))

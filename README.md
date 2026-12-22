@@ -32,13 +32,15 @@ The JSON dependency is `yojson` 3.0.0 (BSD-3-Clause), and URL parsing uses
 ```text
 SESSION_DIR/
   ID.jsonl             authoritative session entries
-  ID.workspace/        writable workspace for one session
+  ID.workspace/        isolated workspace used when no project is attached
   ID.jsonl.lock        mutation lock
 ```
 
 Sessions use versioned headers and `id`/`parentId` entry links. Rollback appends a custom
 navigation marker instead of deleting history. Compaction appends a checkpoint and changes
-the model-visible context projection without rewriting earlier entries.
+the model-visible context projection without rewriting earlier entries. An attached project
+is recorded additively as `projectDir` and `projectReadOnly` in the session header; the
+header's `cwd` remains the process working directory.
 
 Session-using commands create a missing session directory. `rpc` and `terminal` create an
 absent bound session file and workspace on the server; existing corrupt files are not
@@ -62,8 +64,8 @@ is an error; an absent default file leaves environment variables in effect.
 to the process environment only when the corresponding environment variable is
 absent or empty, so explicit environment variables keep precedence. Unknown keys,
 duplicate keys, invalid TOML, and invalid value types fail closed. See the file for
-`[agent]` (`session_dir`, `max_turns`, `system_prompt_file`,
-`append_system_prompt_file`, `context_dir`), `[models]` (`registry`, `default`,
+`[agent]` (`session_dir`, `project_dir`, `project_read_only`, `max_turns`,
+`system_prompt_file`, `append_system_prompt_file`, `context_dir`), `[models]` (`registry`, `default`,
 `profile`, timeout settings), named `[profiles.<name>]` (`provider`, `model`,
 `thinking`), `[sandbox]` (`wrapper`, tool timeout), `[search]`, `[rerank]`
 (`script`, `python`, `model_dir`, `timeout_seconds`, `threads`), `[runtime]`
@@ -178,6 +180,59 @@ with shell metacharacters rejected. The registry and its credential commands are
 trusted configuration. Web search uses `[search] url` (or
 `OCAML_AGENT_SEARCH_URL` / `SEARXNG_URL`) and sends only the query to that endpoint.
 
+## Project attachment
+
+Use `--project DIR` for an explicit read-write project or
+`--project-read-only DIR` for a read-only project. The options are mutually
+exclusive, may appear anywhere in the global command line, and may each be
+specified at most once; duplicate same-mode options are rejected. They override
+`[agent] project_dir` and `project_read_only`, including a configured read-only
+value. Without either CLI option, the environment/config values apply.
+`OCAML_AGENT_PROJECT_DIR` selects the directory. `OCAML_AGENT_PROJECT_READ_ONLY`
+accepts `true`/`false` or `1`/`0`, case-insensitively and with surrounding
+whitespace; unset or empty values default to read-write. The normalized
+environment value is `true` or `false`. Invalid read-only values are errors even
+without a project directory, including for non-session commands, unless an
+explicit CLI project option replaces them.
+
+The project directory must exist, be a directory, and is canonicalized with
+`realpath`. The filesystem root is rejected. CLI project paths are validated
+for every command. For session commands, the canonical session directory must
+be outside the attached project: equality and a project that is an ancestor of
+the session directory are rejected, while project descendants, including the
+session workspace itself, are allowed. Configured project paths are validated
+for session commands; non-session commands such as `web-search` and `skills-list`
+do not fail solely because a configured project path is missing or invalid.
+This exemption covers path validation only. Malformed TOML, wrong value types,
+an explicitly empty `project_dir`, and invalid read-only values remain
+configuration errors.
+
+Project metadata is per invocation. `Store.create`, fork, and import record the
+current `Project.of_env` attachment as `projectDir` and `projectReadOnly`; they
+do not restore an attachment from a source header. A later invocation without a
+project uses the isolated workspace even when an older header contains project
+fields.
+
+When attached, `sandbox.sh` binds the canonical project at `/workspace` instead
+of the session workspace. Read-write mode uses a writable bind and
+`HOME=/workspace`; read-only mode uses `--ro-bind` and `HOME=/tmp`. Commands
+start in `/workspace`, network and host environment isolation remain in force,
+and no additional host data tree is mounted. New session workspaces are still
+created, but project file, shell, search, lint, and `edit_file` operations do not
+require the canonical session workspace to exist. The host-side `edit_file`
+confinement uses the same canonical root and rejects `project is read-only`
+before writing. Subagent children and spawned RPC or terminal servers inherit
+the project environment and policy.
+
+Attaching system directories, home directories, or other sensitive trees is an
+explicit operator choice; only the filesystem root is rejected automatically.
+Canonicalization and subsequent bind or edit operations are separate steps, so
+path replacement between them remains a TOCTOU residual. Bubblewrap is
+filesystem containment, not a hard security boundary.
+
+Without a project attachment, the existing isolated per-session workspace
+behavior is unchanged.
+
 ## CLI examples
 
 After building with the commands above, the executable is
@@ -195,6 +250,8 @@ After building with the commands above, the executable is
 ./ocaml-agent --session-dir ./sessions show --context demo
 ./ocaml-agent --session-dir ./sessions show demo | less
 ./ocaml-agent --session-dir ./sessions shell demo 'printf hello > result.txt'
+./ocaml-agent --session-dir ./sessions --project ./project new project-demo
+./ocaml-agent --session-dir ./sessions --project-read-only ./project shell project-demo 'dune build'
 ./ocaml-agent web-search 'OCaml JSONL'
 ./ocaml-agent get-search-results SEARCH_ID
 ./ocaml-agent get-search-content RESPONSE_ID [OFFSET] [LIMIT] [FIND_TEXT]
@@ -205,7 +262,8 @@ it. It is intentionally incomplete: the model, sandbox, search, rerank, and opti
 input-root fields needed to enable those integrations are commented, so copying it
 unchanged does not enable them. `run` accepts a configured `provider/model`; model selection is
 config-driven. Model-specific `baseUrl` overrides are supported.
-The `edit_file` tool replaces exact text in a workspace file using `path`,
+The `edit_file` tool replaces exact text in an attached project or isolated
+workspace file using `path`,
 `oldText`, and `newText`, with optional `replaceAll` and a post-edit sandboxed
 `lint` command. The aliases `old_string`, `new_string`, and `replace_all` are
 also accepted. Writes are atomic and preserve permissions; a lint failure is
@@ -352,7 +410,7 @@ Implemented:
 - Built-in and file-driven system prompts with replacement/append precedence,
   bounded deterministic early-context loading, and the stable skill catalogue
   injected as an ephemeral system section on every model request.
-- Model-driven shell, workspace file read/write/edit/search, and mwmbl → Mojeek →
+- Model-driven shell and project/workspace file read/write/edit/search, and mwmbl → Mojeek →
   Kagi (opt-in) → DuckDuckGo → SearXNG fallback web search with single or
   multiple queries, a bounded 20-turn loop, persisted tool results, recoverable
   tool errors, durable usage records, and CPU MiniLM reranking.
@@ -360,6 +418,9 @@ Implemented:
   validation, and redirect rejection.
 - File-backed search and fetch caches with result retrieval, paging, and find-text
   commands.
+- Optional explicit project attachment with read-write/read-only sandbox binds,
+  canonical host-side `edit_file` confinement, session-header metadata, and
+  inherited CLI/RPC/subagent policy, while preserving the isolated default.
 - A session-scoped bubblewrap wrapper with no shared network or host environment, plus
   captured shell execution with timeout and output limits.
 - Parallel model subagents with bounded task execution, result aggregation,
@@ -394,7 +455,6 @@ Planned, not yet implemented:
 - Terminal Markdown rendering (deferred).
 - Web client beyond the CLI, terminal, and JSONL RPC client (requires an individual specification requirement).
 - Integration/wiring of the pure component, service-context, and profile-patch modules into the runtime; configuration reconciliation and hot reload remain gated; untrusted plugins are not enabled. Named model/thinking profiles are implemented separately.
-- Explicit project attachment/mount with `--project DIR` or a configuration policy attaching a real project root consistently for all tools, including sandbox and `edit_file`. Record read-only/write policy and allowed roots in session metadata. The isolated default is preserved; this is planned, not implemented.
 
 The sandbox provides filesystem containment, not a hard security boundary. A fatal store,
 model, usage-record, or tool-loop failure can leave a partial turn for inspection and resume.

@@ -10,25 +10,53 @@ module Fetch = Ocaml_agent.Fetch
 module Search_store = Ocaml_agent.Search_store
 module Rpc = Ocaml_agent.Rpc
 module Config = Ocaml_agent.Config
+module Project = Ocaml_agent.Project
 module Model_profile = Ocaml_agent.Model_profile
 module Terminal_style = Ocaml_agent.Terminal_style
 
 exception Usage of string
 
+type project_selection = {
+  directory : string;
+  read_only : bool;
+}
+
 let usage () =
   prerr_endline
-    "usage: ocaml-agent [--config FILE] [--session-dir DIR] <new|append|continue|run|run-tools|rpc|rpc-client|terminal|shell|web-search|fetch-content|get-search-results|get-search-content|skills-list|skill|memory|show|page|search|fork|rollback|context-edit|branch-summary|custom-message|compact|compact-auto|import-pi|list> ..."
+    "usage: ocaml-agent [--config FILE] [--session-dir DIR] [--project DIR | --project-read-only DIR] <new|append|continue|run|run-tools|rpc|rpc-client|terminal|shell|web-search|fetch-content|get-search-results|get-search-content|skills-list|skill|memory|show|page|search|fork|rollback|context-edit|branch-summary|custom-message|compact|compact-auto|import-pi|list> ..."
 
-let rec parse_global config directory = function
-  | [] -> (config, directory, [])
-  | "--config" :: path :: rest -> parse_global (Some path) directory rest
+let select_project project directory read_only =
+  match project with
+  | Some selection when selection.read_only <> read_only ->
+    raise (Usage "--project and --project-read-only are mutually exclusive")
+  | Some _ -> raise (Usage "duplicate project option")
+  | _ ->
+    if String.trim directory = "" then
+      raise (Usage "project directory must not be empty");
+    { directory; read_only }
+
+let rec parse_global config directory project = function
+  | [] -> (config, directory, project, [])
+  | "--config" :: path :: rest ->
+    parse_global (Some path) directory project rest
   | "--config" :: [] -> raise (Usage "--config requires a file")
   | "--session-dir" :: directory :: rest ->
-    parse_global config (Some directory) rest
+    parse_global config (Some directory) project rest
   | "--session-dir" :: [] -> raise (Usage "--session-dir requires a directory")
+  | "--project" :: project_directory :: rest ->
+    let project = Some (select_project project project_directory false) in
+    parse_global config directory project rest
+  | "--project" :: [] -> raise (Usage "--project requires a directory")
+  | "--project-read-only" :: project_directory :: rest ->
+    let project = Some (select_project project project_directory true) in
+    parse_global config directory project rest
+  | "--project-read-only" :: [] ->
+    raise (Usage "--project-read-only requires a directory")
   | first :: rest ->
-    let config, directory, arguments = parse_global config directory rest in
-    (config, directory, first :: arguments)
+    let config, directory, project, arguments =
+      parse_global config directory project rest
+    in
+    (config, directory, project, first :: arguments)
 
 let configured_models_path () =
   match Sys.getenv_opt "OCAML_AGENT_MODELS" with
@@ -848,6 +876,40 @@ let ensure_command_session_dir session_dir = function
     Store.ensure_session_dir ~session_dir
   | _ -> Ok ()
 
+let validate_read_only_env () =
+  match Sys.getenv_opt "OCAML_AGENT_PROJECT_READ_ONLY" with
+  | None | Some "" -> Ok ()
+  | Some value -> Result.map (fun _ -> ()) (Project.parse_read_only value)
+
+let configure_project ~session_dir ~command selection =
+  let is_session =
+    match command with
+    | command :: _ -> List.mem command session_commands
+    | [] -> false
+  in
+  let validate attachment =
+    if is_session then Project.validate_session_dir attachment ~session_dir
+    else Ok ()
+  in
+  match selection with
+  | Some selection -> (
+    let* directory = Project.canonical_directory selection.directory in
+    let attachment = { Project.directory = directory; read_only = selection.read_only } in
+    let* () = validate attachment in
+    Project.set_env attachment;
+    Ok ())
+  | None -> (
+    let* () = validate_read_only_env () in
+    if not is_session then Ok ()
+    else
+      let* project = Project.of_env () in
+      match project with
+      | None -> Ok ()
+      | Some attachment -> (
+        let* () = validate attachment in
+        Project.set_env attachment;
+        Ok ()))
+
 let execute session_dir = function
   | "rpc-client" :: arguments -> (
     let option_arguments, prompt_words = split_rpc_options arguments in
@@ -1080,8 +1142,8 @@ let execute session_dir = function
 let () =
   try
     let arguments = List.tl (Array.to_list Sys.argv) in
-    let config_path, session_dir_option, command =
-      parse_global None None arguments
+    let config_path, session_dir_option, project_option, command =
+      parse_global None None None arguments
     in
     (match Config.apply ?path:config_path () with
      | Error error ->
@@ -1101,13 +1163,18 @@ let () =
          prerr_endline error;
          exit 1
        | Ok () -> (
-         match execute session_dir command with
-         | Ok () -> ()
+         match configure_project ~session_dir ~command project_option with
          | Error error ->
-           (match command with
-            | "terminal" :: _ -> terminal_print_error error
-            | _ -> prerr_endline error);
-           exit 1))
+           prerr_endline error;
+           exit 1
+         | Ok () -> (
+           match execute session_dir command with
+           | Ok () -> ()
+           | Error error ->
+             (match command with
+              | "terminal" :: _ -> terminal_print_error error
+              | _ -> prerr_endline error);
+             exit 1)))
   with
   | Usage message ->
     prerr_endline message;

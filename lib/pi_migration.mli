@@ -1,4 +1,5 @@
 val convert :
+  ?project:Project.attachment ->
   new_id:string ->
   parent_session:string ->
   timestamp:string ->

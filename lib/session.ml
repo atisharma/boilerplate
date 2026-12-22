@@ -435,16 +435,24 @@ let header_id session = session.header.id
 let cwd session = session.header.cwd
 let header_version session = session.header.version
 
-let header_json ~id ~cwd ~timestamp ?parent_session () =
+let header_json ~id ~cwd ~timestamp ?parent_session ?project_dir
+    ?project_read_only () =
   let parent =
     match parent_session with
     | None -> []
     | Some path -> ["parentSession", `String path]
   in
+  let project =
+    match project_dir with
+    | None -> []
+    | Some directory ->
+      ["projectDir", `String directory;
+       "projectReadOnly", `Bool (Option.value project_read_only ~default:false)]
+  in
   `Assoc
     (["type", `String "session"; "version", `Int 3; "id", `String id;
       "timestamp", `String timestamp; "cwd", `String cwd]
-     @ parent)
+     @ project @ parent)
 
 let message_json ~id ~parent_id ~timestamp ~role ~text ~message_timestamp =
   let content =

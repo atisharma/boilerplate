@@ -16,6 +16,15 @@
 
 [agent]
 session_dir = "./sessions"
+# Optional project attachment. The directory must exist and is canonicalized
+# for session commands. The session directory must be outside the project;
+# equal paths and project ancestors are rejected. OCAML_AGENT_PROJECT_DIR and
+# OCAML_AGENT_PROJECT_READ_ONLY are the environment equivalents. CLI --project
+# selects read-write access; --project-read-only selects read-only access and
+# overrides both configuration values. Each CLI option may be given at most
+# once. With no project, tools use the isolated per-session workspace.
+# project_dir = "./project"
+# project_read_only = false
 max_turns = 20
 # Optional prompt files and early-context directory (environment equivalents:
 # OCAML_AGENT_SYSTEM_PROMPT_FILE, OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE, and

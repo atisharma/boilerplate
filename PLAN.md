@@ -13,9 +13,12 @@ framing and incremental delivery, signal status handling, reranker provisioning 
 capability seams, profile patches, bounded tool output, multi-item search
 metadata, pi migration/context-edit semantics, persistent RPC, terminal client,
 durable usage metrics, terminal colour/state labels, recoverable tool errors,
-atomic `edit_file` writes with summaries, system prompts and early-context
-directories, named model/thinking profiles, bounded nested subagents with
-depth/lineage controls and capability metadata, the agentskills.io-compliant
+explicit read-write/read-only project attachment with canonical sandbox,
+session-directory overlap checks, fork/import metadata, and `edit_file`
+confinement, atomic `edit_file` writes with summaries, system
+prompts and early-context directories, named model/thinking profiles, bounded
+nested subagents with depth/lineage controls and capability metadata, the
+agentskills.io-compliant
 read-only skill catalogue, and confined model-facing memory tools with read-only
 session recall. The stable skill catalogue is injected into CLI, RPC, and
 subagent system prompts.
@@ -40,14 +43,6 @@ The early-context prompt directory and memory tools are implemented. Automatic
 pi-mem daily-log and `contextMode` injection is intentionally outside the target;
 no folder auto-scan parity with Pi core is claimed.
 
-### Orchestration
-
-- [ ] Add explicit project attachment/mount with `--project DIR` or a
-  configuration policy attaching a real project root consistently for all
-  tools, including sandbox and `edit_file`. Record read-only/write policy and
-  allowed roots in session metadata. Preserve the isolated default; this item
-  is planned, not implemented.
-
 ### Clients
 
 - [ ] Terminal Markdown rendering remains deferred.
@@ -60,6 +55,20 @@ no folder auto-scan parity with Pi core is claimed.
   into the runtime. Configuration reconciliation and hot reload remain gated.
 
 ## Completed Goals
+
+### Project attachment — COMPLETED
+
+- [x] Add `--project DIR` and `--project-read-only DIR`, TOML/environment
+  configuration, canonical validation, explicit CLI precedence, additive
+  current-invocation metadata on create/fork/import, read-write/read-only
+  sandbox binds, session-directory overlap rejection, project-aware `edit_file`
+  confinement without a workspace requirement, and inherited RPC/subagent
+  policy.
+- [x] Preserve the isolated per-session workspace default and keep terminal
+  Markdown, web client, pure module wiring, and hot reload planned.
+- **Verified:** Focused configuration, CLI, project, session, store, migration,
+  tool, RPC/subagent inheritance, and real bubblewrap tests pass with the full
+  verification suite.
 
 ### System prompts, profiles, subagent tools, and skills — COMPLETED
 

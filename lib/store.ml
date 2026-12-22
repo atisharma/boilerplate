@@ -202,12 +202,22 @@ let fresh_entry_id session =
   in
   fresh_entry_id_against used
 
+let session_header ~id ~cwd ~timestamp ?parent_session () =
+  let* project = Project.of_env () in
+  match project with
+  | None -> Ok (Session.header_json ~id ~cwd ~timestamp ?parent_session ())
+  | Some attachment ->
+    Ok
+      (Session.header_json ~id ~cwd ~timestamp ?parent_session
+         ~project_dir:attachment.Project.directory
+         ~project_read_only:attachment.Project.read_only ())
+
 let create_jsonl ~session_dir ~id ~cwd =
   if not (valid_id id) then errorf "invalid session id %s" id
   else
+    let* header = session_header ~id ~cwd ~timestamp:(timestamp ()) () in
     let* () = ensure_dir session_dir in
     let path = session_path session_dir id in
-    let header = Session.header_json ~id ~cwd ~timestamp:(timestamp ()) () in
     write_new_file_with_workspace ~session_dir ~id ~path
       ~contents:(Jsonl.encode header)
 
@@ -538,8 +548,8 @@ let fork_jsonl ~session_dir ~source_id ~entry_id ~new_id =
           if path = [] then Error "cannot fork an empty session"
           else
             let* () = check_destination_id new_id path in
-            let header =
-              Session.header_json ~id:new_id ~cwd:(source_cwd source)
+            let* header =
+              session_header ~id:new_id ~cwd:(source_cwd source)
                 ~timestamp:(timestamp ()) ~parent_session:source_path ()
             in
             let candidate_values =
