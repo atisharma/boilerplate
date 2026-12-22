@@ -4,6 +4,7 @@ module Tool = Ocaml_agent.Tool
 module Fetch = Ocaml_agent.Fetch
 module Web = Ocaml_agent.Web
 module Rerank = Ocaml_agent.Rerank
+module Agent_loop = Ocaml_agent.Agent_loop
 
 let ok = function
   | Ok value -> value
@@ -20,6 +21,18 @@ let with_temp_dir f =
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
+
+let with_env name value f =
+  let previous = Sys.getenv_opt name in
+  (match value with
+   | Some value -> Unix.putenv name value
+   | None -> Unix.putenv name "");
+  Fun.protect
+    ~finally:(fun () ->
+      match previous with
+      | Some value -> Unix.putenv name value
+      | None -> Unix.putenv name "")
+    (fun () -> f ())
 
 let write path text =
   let channel = open_out_bin path in
@@ -58,6 +71,31 @@ let find_on_path name =
   search (String.split_on_char ':' path)
 
 let call name arguments = { Model.id = "call"; name; arguments }
+
+let edit ~session_dir ~id arguments =
+  Tools.execute ~session_dir ~id ~call:(call "edit_file" arguments)
+
+let make_workspace session_dir id =
+  let workspace = Filename.concat session_dir (id ^ ".workspace") in
+  Unix.mkdir workspace 0o755;
+  workspace
+
+let use_fake_sandbox session_dir =
+  let sandbox = Filename.concat session_dir "fake-sandbox" in
+  write sandbox
+    "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\ncd \"$workspace\"\nexec \"$@\"\n";
+  Unix.chmod sandbox 0o755;
+  Unix.putenv "OCAML_AGENT_SANDBOX" sandbox
+
+let expect_error fragment result =
+  match result with
+  | Error error -> assert (contains error fragment)
+  | Ok _ -> failwith ("expected Error containing: " ^ fragment)
+
+let expect_error_exact expected result =
+  match result with
+  | Error error -> assert (error = expected)
+  | Ok _ -> failwith ("expected Error: " ^ expected)
 
 let json_field name = function
   | `Assoc fields -> List.assoc_opt name fields
@@ -221,6 +259,347 @@ let test_file_tools () =
       | Error _ -> ()
       | Ok _ -> failwith "file-tool traversal was accepted")
 
+let test_edit_file_schema () =
+  let schema =
+    List.find_opt
+      (fun schema ->
+        match json_field "function" schema with
+        | Some function_json -> (
+          match json_field "name" function_json with
+          | Some (`String "edit_file") -> true
+          | _ -> false)
+        | None -> false)
+      Tools.schemas
+  in
+  match schema with
+  | None -> failwith "edit_file schema is missing"
+  | Some schema ->
+    let function_json =
+      match json_field "function" schema with
+      | Some value -> value
+      | None -> failwith "edit_file function schema is missing"
+    in
+    let description = json_string_field "description" function_json in
+    assert (contains description "Replace exact text");
+    assert (contains description "lint");
+    let parameters =
+      match json_field "parameters" function_json with
+      | Some value -> value
+      | None -> failwith "edit_file parameters are missing"
+    in
+    let properties =
+      match json_field "properties" parameters with
+      | Some (`Assoc fields) -> fields
+      | _ -> failwith "edit_file properties are missing"
+    in
+    let property_type name =
+      match List.assoc_opt name properties with
+      | Some (`Assoc fields) -> (
+        match List.assoc_opt "type" fields with
+        | Some (`String value) -> value
+        | _ -> failwith ("edit_file property has no type: " ^ name))
+      | _ -> failwith ("edit_file property is missing: " ^ name)
+    in
+    assert (property_type "path" = "string");
+    assert (property_type "oldText" = "string");
+    assert (property_type "newText" = "string");
+    assert (property_type "replaceAll" = "boolean");
+    assert (property_type "lint" = "string");
+    assert (List.length properties = 5);
+    assert (List.assoc_opt "old_string" properties = None);
+    assert (List.assoc_opt "new_string" properties = None);
+    assert (List.assoc_opt "replace_all" properties = None);
+    (match List.assoc_opt "replaceAll" properties with
+     | Some (`Assoc fields) ->
+       assert (List.assoc_opt "default" fields = Some (`Bool false))
+     | _ -> failwith "replaceAll property is missing");
+    assert
+      (json_list_field "required" parameters =
+       [`String "path"; `String "oldText"; `String "newText"])
+
+let test_edit_file_unique_replace () =
+  with_temp_dir (fun directory ->
+      let id = "edit-unique" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "first\nold second\nlast\n";
+      Unix.putenv "OCAML_AGENT_SANDBOX" "";
+      let output =
+        ok
+          (edit ~session_dir:directory ~id
+             (`Assoc
+                ["path", `String "note.txt";
+                 "oldText", `String "old";
+                 "newText", `String "new";
+                 "lint", `String ""]))
+      in
+      assert (output.Tool.exit_code = 0);
+      assert (output.Tool.stderr = "");
+      assert
+        (output.Tool.stdout =
+         "edited note.txt: replaced 1 occurrence(s); first at line 2\n");
+      assert (read path = "first\nnew second\nlast\n"))
+
+let test_edit_file_rejects_ambiguous_replacement () =
+  with_temp_dir (fun directory ->
+      let id = "edit-ambiguous" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "old old";
+      expect_error_exact
+        "oldText occurs 2 times in note.txt; provide more context or set replaceAll=true"
+        (edit ~session_dir:directory ~id
+           (`Assoc
+              ["path", `String "note.txt";
+               "oldText", `String "old"; "newText", `String "new"]));
+      assert (read path = "old old"))
+
+let test_edit_file_rejects_missing_old_text () =
+  with_temp_dir (fun directory ->
+      let id = "edit-missing-old" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "content";
+      expect_error_exact "oldText was not found in note.txt"
+        (edit ~session_dir:directory ~id
+           (`Assoc
+              ["path", `String "note.txt";
+               "oldText", `String "absent"; "newText", `String "new"]));
+      expect_error "oldText must be a string"
+        (edit ~session_dir:directory ~id
+           (`Assoc ["path", `String "note.txt"; "newText", `String "new"]));
+      assert (read path = "content"))
+
+let test_edit_file_rejects_empty_old_text () =
+  with_temp_dir (fun directory ->
+      let id = "edit-empty-old" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "content";
+      expect_error_exact "oldText must be a non-empty string"
+        (edit ~session_dir:directory ~id
+           (`Assoc
+              ["path", `String "note.txt";
+               "oldText", `String ""; "newText", `String "new"]));
+      assert (read path = "content"))
+
+let test_edit_file_replace_all () =
+  with_temp_dir (fun directory ->
+      let id = "edit-replace-all" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "old\nold old\n";
+      let output =
+        ok
+          (edit ~session_dir:directory ~id
+             (`Assoc
+                ["path", `String "note.txt";
+                 "oldText", `String "old"; "newText", `String "new";
+                 "replaceAll", `Bool true]))
+      in
+      assert (output.Tool.exit_code = 0);
+      assert (contains output.Tool.stdout "replaced 3 occurrence(s)");
+      assert (contains output.Tool.stdout "first at line 1");
+      assert (read path = "new\nnew new\n"))
+
+let test_edit_file_deletes_text () =
+  with_temp_dir (fun directory ->
+      let id = "edit-delete" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "before old after";
+      let output =
+        ok
+          (edit ~session_dir:directory ~id
+             (`Assoc
+                ["path", `String "note.txt";
+                 "oldText", `String "old"; "newText", `String ""]))
+      in
+      assert (output.Tool.exit_code = 0);
+      assert (read path = "before  after"))
+
+let test_edit_file_rejects_unsafe_paths () =
+  with_temp_dir (fun directory ->
+      let id = "edit-unsafe" in
+      let workspace = make_workspace directory id in
+      let outside = Filename.concat directory "outside" in
+      Unix.mkdir outside 0o755;
+      let outside_file = Filename.concat outside "secret.txt" in
+      write outside_file "old";
+      let target = Filename.concat workspace "target.txt" in
+      write target "old";
+      Unix.symlink "target.txt" (Filename.concat workspace "link.txt");
+      Unix.symlink outside (Filename.concat workspace "escape");
+      let run path =
+        edit ~session_dir:directory ~id
+          (`Assoc
+             ["path", `String path;
+              "oldText", `String "old"; "newText", `String "new"])
+      in
+      expect_error "tool path contains traversal" (run "../outside/secret.txt");
+      expect_error "tool path must be a non-empty relative path"
+        (run outside_file);
+      expect_error "tool path must be a non-empty relative path" (run "");
+      expect_error "is not a regular file" (run "link.txt");
+      expect_error "tool path escapes the workspace" (run "escape/secret.txt");
+      assert (read outside_file = "old");
+      assert (read target = "old"))
+
+let test_edit_file_rejects_non_regular_and_missing_files () =
+  with_temp_dir (fun directory ->
+      let id = "edit-file-types" in
+      let workspace = make_workspace directory id in
+      Unix.mkdir (Filename.concat workspace "folder") 0o755;
+      let run path =
+        edit ~session_dir:directory ~id
+          (`Assoc
+             ["path", `String path;
+              "oldText", `String "old"; "newText", `String "new"])
+      in
+      expect_error "folder is not a regular file" (run "folder");
+      expect_error "missing.txt" (run "missing.txt");
+      assert (not (Sys.file_exists (Filename.concat workspace "missing.txt"))))
+
+let test_edit_file_preserves_permissions () =
+  with_temp_dir (fun directory ->
+      let id = "edit-permissions" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "old";
+      Unix.chmod path 0o640;
+      ignore
+        (ok
+           (edit ~session_dir:directory ~id
+              (`Assoc
+                 ["path", `String "note.txt";
+                  "oldText", `String "old"; "newText", `String "new"])));
+      assert ((Unix.lstat path).Unix.st_perm = 0o640);
+      assert (read path = "new"))
+
+let test_edit_file_accepts_aliases () =
+  with_temp_dir (fun directory ->
+      let id = "edit-aliases" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "old old";
+      let output =
+        ok
+          (edit ~session_dir:directory ~id
+             (`Assoc
+                ["path", `String "note.txt";
+                 "old_string", `String "old"; "new_string", `String "new";
+                 "replace_all", `Bool true]))
+      in
+      assert (output.Tool.exit_code = 0);
+      assert (contains output.Tool.stdout "replaced 2 occurrence(s)");
+      assert (read path = "new new"))
+
+let test_edit_file_rejects_wrong_optional_types () =
+  with_temp_dir (fun directory ->
+      let id = "edit-optional-types" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "old";
+      let run extra =
+        edit ~session_dir:directory ~id
+          (`Assoc
+             (["path", `String "note.txt"; "oldText", `String "old";
+               "newText", `String "new"] @ extra))
+      in
+      expect_error_exact "replaceAll must be a boolean" (run ["replaceAll", `Int 1]);
+      expect_error_exact "replaceAll must be a boolean"
+        (run ["replace_all", `String "yes"]);
+      expect_error_exact "lint must be a string" (run ["lint", `Bool true]);
+      assert (read path = "old"))
+
+let test_edit_file_rejects_oversized_files () =
+  with_temp_dir (fun directory ->
+      let id = "edit-oversized" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "large.txt" in
+      let fd = Unix.openfile path [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC] 0o600 in
+      Fun.protect
+        ~finally:(fun () -> Unix.close fd)
+        (fun () ->
+          ignore (Unix.lseek fd (16 * 1024 * 1024) Unix.SEEK_SET);
+          assert (Unix.write fd (Bytes.of_string "x") 0 1 = 1));
+      let size = (Unix.lstat path).Unix.st_size in
+      assert (size > 16 * 1024 * 1024);
+      expect_error "large.txt exceeds 16777216 bytes"
+        (edit ~session_dir:directory ~id
+           (`Assoc
+              ["path", `String "large.txt";
+               "oldText", `String "x"; "newText", `String "y"]));
+      assert ((Unix.lstat path).Unix.st_size = size))
+
+let test_edit_file_lint_success () =
+  with_temp_dir (fun directory ->
+      let id = "edit-lint-success" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "old";
+      use_fake_sandbox directory;
+      let output =
+        ok
+          (edit ~session_dir:directory ~id
+             (`Assoc
+                ["path", `String "note.txt";
+                 "oldText", `String "old"; "newText", `String "new";
+                 "lint", `String "printf 'lint-ok:%s' \"$PWD\""]))
+      in
+      assert (output.Tool.exit_code = 0);
+      assert (output.Tool.stderr = "");
+      assert (contains output.Tool.stdout "edited note.txt");
+      assert (contains output.Tool.stdout "lint: lint-ok:");
+      assert (contains output.Tool.stdout workspace);
+      assert (read path = "new"))
+
+let test_edit_file_lint_failure_keeps_edit () =
+  with_temp_dir (fun directory ->
+      let id = "edit-lint-failure" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "old";
+      use_fake_sandbox directory;
+      let output =
+        ok
+          (edit ~session_dir:directory ~id
+             (`Assoc
+                ["path", `String "note.txt";
+                 "oldText", `String "old"; "newText", `String "new";
+                 "lint",
+                 `String "printf 'lint-out'; printf 'lint-err' >&2; exit 7"]))
+      in
+      assert (output.Tool.exit_code = 7);
+      assert (contains output.Tool.stdout "edited note.txt");
+      assert (contains output.Tool.stdout "lint: lint-out");
+      assert (contains output.Tool.stderr "lint: lint-err");
+      assert (read path = "new"))
+
+let test_edit_file_lint_execution_error_keeps_edit () =
+  with_temp_dir (fun directory ->
+      let id = "edit-lint-error" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "old";
+      let missing_sandbox = Filename.concat directory "missing-sandbox" in
+      Unix.putenv "OCAML_AGENT_SANDBOX" missing_sandbox;
+      let output =
+        ok
+          (edit ~session_dir:directory ~id
+             (`Assoc
+                ["path", `String "note.txt";
+                 "oldText", `String "old"; "newText", `String "new";
+                 "lint", `String "printf should-not-run"]))
+      in
+      assert (output.Tool.exit_code = 125);
+      assert
+        (output.Tool.stderr =
+         Printf.sprintf "lint: %s must be an absolute existing executable"
+           missing_sandbox);
+      assert (not (contains output.Tool.stdout "should-not-run"));
+      assert (read path = "new"))
+
 let test_output_text () =
   let output ~truncated ~stdout ~stderr ~exit_code =
     { Tool.stdout; stderr; exit_code; truncated }
@@ -297,6 +676,60 @@ let test_web_search_schema () =
   assert (contains (Yojson.Basic.to_string Tools.web_search_schema) "includeContent");
   assert (contains (Yojson.Basic.to_string Tools.web_search_schema) "domainFilter");
   assert (contains (Yojson.Basic.to_string Tools.web_search_schema) "recencyFilter")
+
+let test_memory_recall_schemas () =
+  let names =
+    List.filter_map
+      (fun schema ->
+        match json_field "function" schema with
+        | Some function_json -> (
+          match json_field "name" function_json with
+          | Some (`String name) -> Some name
+          | _ -> None)
+        | None -> None)
+      Tools.schemas
+  in
+  List.iter
+    (fun name -> assert (List.mem name names))
+    ["memory_read"; "memory_write"; "scratchpad"; "memory_search";
+     "session_list"; "session_search"; "session_read"];
+  let write_text = Yojson.Basic.to_string Tools.memory_write_schema in
+  assert (contains write_text "long_term");
+  assert (contains write_text "overwrite");
+  assert (contains write_text "content");
+  let search_text = Yojson.Basic.to_string Tools.memory_search_schema in
+  assert (contains search_text "minimum");
+  assert (contains search_text "20");
+  let read_text = Yojson.Basic.to_string Tools.session_read_schema in
+  assert (contains read_text "offset");
+  assert (contains read_text "50")
+
+let test_memory_recall_dispatch () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      Unix.putenv "OCAML_AGENT_MEMORY" root;
+      let written =
+        ok
+          (Tools.execute ~session_dir:directory ~id:"demo"
+             ~call:(call "memory_write"
+                      (`Assoc
+                         ["target", `String "note"; "path", `String "tool.md";
+                          "content", `String "dispatch"])))
+      in
+      assert (written.Tool.exit_code = 0);
+      assert (read (Filename.concat root "notes/tool.md") = "dispatch");
+      let listed =
+        ok
+          (Tools.execute ~session_dir:directory ~id:"demo"
+             ~call:(call "session_list" (`Assoc [])))
+      in
+      assert (contains listed.Tool.stdout "No sessions found.");
+      let searched =
+        ok
+          (Tools.execute ~session_dir:directory ~id:"demo"
+             ~call:(call "session_search" (`Assoc ["query", `String "absent"])))
+      in
+      assert (searched.Tool.stdout = "No matches found.\n"))
 
 let test_default_capability () =
   let { Tools.schemas = capability_schemas;
@@ -496,11 +929,274 @@ let test_single_search_details_shape () =
         assert (json_string_field "provider" entry = "searxng");
         assert (result_urls entry = ["https://93.184.216.34"]))
 
+let test_subagent_schema_allowlist_and_summary () =
+  let schema =
+    List.find_opt
+      (fun schema ->
+        match json_field "function" schema with
+        | Some function_json -> json_string_field "name" function_json = "subagent"
+        | None -> false)
+      Tools.schemas
+  in
+  match schema with
+  | None -> failwith "subagent schema is missing"
+  | Some schema ->
+    let function_json =
+      match json_field "function" schema with
+      | Some value -> value
+      | None -> failwith "subagent function schema is missing"
+    in
+    let parameters =
+      match json_field "parameters" function_json with
+      | Some value -> value
+      | None -> failwith "subagent parameters are missing"
+    in
+    let properties =
+      match json_field "properties" parameters with
+      | Some (`Assoc fields) -> fields
+      | _ -> failwith "subagent properties are missing"
+    in
+    (match List.assoc_opt "tools" properties with
+     | Some (`Assoc fields) -> (
+       match List.assoc_opt "type" fields with
+       | Some (`String "array") -> (
+         match List.assoc_opt "items" fields with
+         | Some (`Assoc items) ->
+           assert (List.assoc_opt "type" items = Some (`String "string"))
+         | _ -> failwith "subagent tools items schema is missing")
+       | _ -> failwith "subagent tools must be an array")
+     | _ -> failwith "subagent tools property is missing");
+    assert (json_list_field "required" parameters = [`String "tasks"]);
+    let capability =
+      ok (Tools.subagent_capability ~tools:["shell"; "read_file"])
+    in
+    let names =
+      List.filter_map
+        (fun schema ->
+          match json_field "function" schema with
+          | Some function_json -> (
+            match json_field "name" function_json with
+            | Some (`String name) -> Some name
+            | _ -> None)
+          | None -> None)
+        capability.Agent_loop.schemas
+    in
+    assert (names = ["shell"; "read_file"]);
+    expect_error "unknown subagent tool: not_a_tool"
+      (Tools.subagent_capability ~tools:["not_a_tool"]);
+    expect_error "nested subagent delegation is not allowed"
+      (Tools.subagent_capability ~tools:["subagent"]);
+    let read_only = ok (Tools.subagent_capability ~tools:["read_file"]) in
+    with_temp_dir (fun directory ->
+        let marker = Filename.concat directory "must-not-exist" in
+        let shell_call =
+          call "shell"
+            (`Assoc ["command", `String ("printf bad > " ^ marker)])
+        in
+        expect_error "subagent tool is not allowed: shell"
+          (read_only.Agent_loop.execute_detailed ~provider_model:"p/m"
+             ~models_path:"unused" ~session_dir:directory ~id:"child"
+             ~call:shell_call);
+        expect_error "nested subagent delegation is not allowed"
+          (read_only.Agent_loop.execute_detailed ~provider_model:"p/m"
+             ~models_path:"unused" ~session_dir:directory ~id:"child"
+             ~call:(call "subagent" (`Assoc [])));
+        assert (not (Sys.file_exists marker)));
+    let subagent_call tools =
+      { Model.id = "call"; name = "subagent";
+        arguments =
+          `Assoc
+            ["tasks", `List [`String "one"; `String "two"];
+             "tools", `List tools] }
+    in
+    let output = { Tool.stdout = ""; stderr = ""; exit_code = 0; truncated = false } in
+    assert
+      (Agent_loop.tool_result_summary
+         (subagent_call [`String "read_file"; `String "edit_file"]) output
+       = Some "subagent tasks=2 tools=read_file,edit_file (ok)");
+    assert
+      (Agent_loop.tool_result_summary (subagent_call []) output
+       = Some "subagent tasks=2 tools=0 (ok)");
+    assert
+      (Agent_loop.tool_result_summary
+         (subagent_call [`String "bad\\nname"]) output
+       = Some "subagent tasks=2 tools=invalid (ok)");
+    assert
+      (Agent_loop.tool_result_summary
+         (subagent_call (List.init 20 (fun _ -> `String "shell"))) output
+       = Some "subagent tasks=2 tools=invalid (ok)");
+    with_temp_dir (fun directory ->
+        let execute tools =
+          Tools.execute_with_models_detailed ~provider_model:""
+            ~models_path:"" ~session_dir:directory ~id:"parent"
+            ~call:
+              (call "subagent"
+                 (`Assoc
+                    ["tasks", `List [`String "x"];
+                     "tools", tools]))
+        in
+        expect_error "unknown subagent tool: not_a_tool"
+          (execute (`List [`String "not_a_tool"]));
+        expect_error "nested subagent delegation is not allowed"
+          (execute (`List [`String "subagent"]));
+        expect_error "subagent tools must be an array of strings"
+          (execute (`String "shell")))
+
+let test_subagent_profile_validation () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let config = Filename.concat directory "models.json" in
+          write config
+            "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"model\"}]}}}";
+          Unix.putenv "OCAML_AGENT_PROFILE" "";
+          Unix.putenv "OCAML_AGENT_PROFILES"
+            "{\"routine\":{\"provider\":\"local\",\"model\":\"model\",\"thinking\":\"off\"}}";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          let curl = Filename.concat directory "fake-curl" in
+          write curl
+            "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}' > \"$out\"\n";
+          Unix.chmod curl 0o755;
+          Unix.putenv "CURL" curl;
+          let call profile =
+            { Model.id = "call"; name = "subagent";
+              arguments =
+                `Assoc
+                  ["tasks", `List [`String "task"];
+                   "profile", `String profile] }
+          in
+          (match
+             Tools.execute_with_models ~provider_model:"" ~models_path:config
+               ~session_dir:directory ~id:"parent" ~call:(call "missing")
+           with
+           | Error error -> assert (contains error "unknown model profile")
+           | Ok _ -> failwith "unknown subagent profile was accepted");
+          let schema = Yojson.Basic.to_string Tools.subagent_schema in
+          assert (contains schema "\"profile\"");
+          assert (contains schema "\"thinking\"");
+          (match
+             Tools.execute_with_models ~provider_model:"local/model" ~models_path:config
+               ~session_dir:directory ~id:"parent" ~call:(call "BAD!!")
+           with
+           | Error error -> assert (contains error "invalid profile name")
+           | Ok _ -> failwith "invalid subagent profile was accepted");
+          (match
+             Tools.execute_with_models ~provider_model:"local/model" ~models_path:config
+               ~session_dir:directory ~id:"parent" ~call:(call "missing")
+           with
+           | Error error -> assert (contains error "unknown model profile")
+           | Ok _ -> failwith "unknown subagent profile was accepted");
+          let output =
+            ok
+              (Tools.execute_with_models ~provider_model:"local/model"
+                 ~models_path:config ~session_dir:directory ~id:"parent"
+                 ~call:(call "routine"))
+          in
+          assert (contains output.Tool.stdout "ok")))
+
+let test_skill_schemas () =
+  let names =
+    List.map
+      (fun schema ->
+        match json_field "function" schema with
+        | Some function_json -> json_string_field "name" function_json
+        | None -> failwith "tool schema has no function")
+      Tools.schemas
+  in
+  assert
+    (names =
+       ["shell"; "read_file"; "write_file"; "edit_file"; "search_files";
+        "web_search"; "fetch_content"; "get_search_results";
+        "get_search_content"; "subagent"; "skill_list"; "skill_read";
+        "memory_read"; "memory_write"; "scratchpad"; "memory_search";
+        "session_list"; "session_search"; "session_read"]);
+  let parameters schema =
+    match json_field "function" schema with
+    | Some function_json -> (
+      match json_field "parameters" function_json with
+      | Some parameters -> parameters
+      | None -> failwith "parameters are missing")
+    | None -> failwith "function is missing"
+  in
+  assert (json_list_field "required" (parameters Tools.skill_list_schema) = []);
+  assert (json_list_field "required" (parameters Tools.skill_read_schema) =
+            [`String "name"])
+
+let test_skill_tools () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "skills" in
+      Unix.mkdir root 0o755;
+      let demo = Filename.concat root "demo" in
+      Unix.mkdir demo 0o755;
+      write (Filename.concat demo "SKILL.md")
+        "---\nname: demo\ndescription: Demo skill\n---\nDemo instructions.\n";
+      let references = Filename.concat demo "references" in
+      Unix.mkdir references 0o755;
+      write (Filename.concat references "ref.txt") "reference text";
+      let invalid = Filename.concat root "Invalid" in
+      Unix.mkdir invalid 0o755;
+      write (Filename.concat invalid "SKILL.md")
+        "---\nname: Invalid\ndescription: Invalid skill\n---\n";
+      with_env "OCAML_AGENT_SKILLS" (Some root) (fun () ->
+          let list_output =
+            ok
+              (Tools.execute ~session_dir:directory ~id:"skills"
+                 ~call:(call "skill_list" (`Assoc [])))
+          in
+          assert (list_output.Tool.exit_code = 0);
+          assert (contains list_output.Tool.stdout "## Skills");
+          assert (contains list_output.Tool.stdout "- demo: Demo skill");
+          assert (contains list_output.Tool.stdout "Diagnostics:");
+          assert (contains list_output.Tool.stdout "Invalid:");
+          let read_output =
+            ok
+              (Tools.execute ~session_dir:directory ~id:"skills"
+                 ~call:(call "skill_read" (`Assoc ["name", `String "demo"])))
+          in
+          assert (contains read_output.Tool.stdout "Demo instructions.");
+          let resource_output =
+            ok
+              (Tools.execute ~session_dir:directory ~id:"skills"
+                 ~call:(call "skill_read"
+                          (`Assoc ["name", `String "demo";
+                                   "path", `String "references/ref.txt"])))
+          in
+          assert (resource_output.Tool.stdout = "reference text");
+          expect_error "name must be a string"
+            (Tools.execute ~session_dir:directory ~id:"skills"
+               ~call:(call "skill_read" (`Assoc [])));
+          expect_error "traversal"
+            (Tools.execute ~session_dir:directory ~id:"skills"
+               ~call:(call "skill_read"
+                        (`Assoc ["name", `String "demo";
+                                 "path", `String "../secret"])))))
+
 let () =
+  test_skill_schemas ();
+  test_skill_tools ();
+  test_subagent_profile_validation ();
   test_output_text ();
   test_path_and_array_validation ();
   test_file_tools ();
+  test_edit_file_schema ();
+  test_edit_file_unique_replace ();
+  test_edit_file_rejects_ambiguous_replacement ();
+  test_edit_file_rejects_missing_old_text ();
+  test_edit_file_rejects_empty_old_text ();
+  test_edit_file_replace_all ();
+  test_edit_file_deletes_text ();
+  test_edit_file_rejects_unsafe_paths ();
+  test_edit_file_rejects_non_regular_and_missing_files ();
+  test_edit_file_preserves_permissions ();
+  test_edit_file_accepts_aliases ();
+  test_edit_file_rejects_wrong_optional_types ();
+  test_edit_file_rejects_oversized_files ();
+  test_edit_file_lint_success ();
+  test_edit_file_lint_failure_keeps_edit ();
+  test_edit_file_lint_execution_error_keeps_edit ();
   test_web_search_schema ();
+  test_subagent_schema_allowlist_and_summary ();
+  test_memory_recall_schemas ();
+  test_memory_recall_dispatch ();
   test_default_capability ();
   test_combined_search_details_grouping ();
   test_combined_search_details_fetch_attribution ();

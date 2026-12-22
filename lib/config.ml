@@ -1,0 +1,430 @@
+type value =
+  | String of string
+  | Integer of int
+  | Boolean of bool
+  | Array of value list
+
+type assignment = string * value
+type document = assignment list
+
+let ( let* ) = Result.bind
+
+let is_ws = function ' ' | '\t' | '\r' -> true | _ -> false
+
+let rec skip_ws text index =
+  if index < String.length text && is_ws text.[index] then
+    skip_ws text (index + 1)
+  else index
+
+let valid_key_segment segment =
+  segment <> ""
+  && String.for_all
+       (function
+         | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' | '-' -> true
+         | _ -> false)
+       segment
+
+let split_key key =
+  let segments = String.split_on_char '.' key in
+  if List.for_all valid_key_segment segments then Some segments else None
+
+let parse_escape line text index =
+  if index >= String.length text then
+    Error (Printf.sprintf "line %d: unterminated string escape" line)
+  else
+    let decoded =
+      match text.[index] with
+      | '\\' -> Some '\\'
+      | '"' -> Some '"'
+      | 'n' -> Some '\n'
+      | 'r' -> Some '\r'
+      | 't' -> Some '\t'
+      | _ -> None
+    in
+    match decoded with
+    | Some character -> Ok (character, index + 1)
+    | None ->
+      Error (Printf.sprintf "line %d: unsupported string escape" line)
+
+let parse_string line text index quote =
+  let buffer = Buffer.create 32 in
+  let rec loop index =
+    if index >= String.length text then
+      Error (Printf.sprintf "line %d: unterminated string" line)
+    else if text.[index] = quote then Ok (String (Buffer.contents buffer), index + 1)
+    else if quote = '"' && text.[index] = '\\' then
+      let* character, next = parse_escape line text (index + 1) in
+      Buffer.add_char buffer character;
+      loop next
+    else (
+      Buffer.add_char buffer text.[index];
+      loop (index + 1))
+  in
+  loop (index + 1)
+
+let rec parse_array line text index =
+  let rec loop index values =
+    let index = skip_ws text index in
+    if index >= String.length text then
+      Error (Printf.sprintf "line %d: unterminated array" line)
+    else if text.[index] = ']' then
+      Ok (Array (List.rev values), index + 1)
+    else
+      let* value, next = parse_value line text index in
+      let next = skip_ws text next in
+      if next >= String.length text then
+        Error (Printf.sprintf "line %d: unterminated array" line)
+      else
+        match text.[next] with
+        | ',' ->
+          let next = skip_ws text (next + 1) in
+          if next < String.length text && text.[next] = ']' then
+            Ok (Array (List.rev (value :: values)), next + 1)
+          else loop next (value :: values)
+        | ']' -> Ok (Array (List.rev (value :: values)), next + 1)
+        | _ -> Error (Printf.sprintf "line %d: expected ',' or ']' in array" line)
+  in
+  loop (index + 1) []
+
+and parse_bare_value line text index =
+  let rec finish cursor =
+    if cursor >= String.length text then cursor
+    else
+      match text.[cursor] with
+      | ' ' | '\t' | '\r' | ',' | ']' | '#' -> cursor
+      | _ -> finish (cursor + 1)
+  in
+  let end_index = finish index in
+  let token = String.sub text index (end_index - index) in
+  let value =
+    match token with
+    | "true" -> Ok (Boolean true)
+    | "false" -> Ok (Boolean false)
+    | _ -> (
+      match int_of_string_opt token with
+      | Some number -> Ok (Integer number)
+      | None -> Error (Printf.sprintf "line %d: invalid value" line))
+  in
+  let* value = value in
+  Ok (value, end_index)
+
+and parse_value line text index =
+  let index = skip_ws text index in
+  if index >= String.length text then
+    Error (Printf.sprintf "line %d: missing value" line)
+  else
+    match text.[index] with
+    | '"' | '\'' as quote -> parse_string line text index quote
+    | '[' -> parse_array line text index
+    | _ -> parse_bare_value line text index
+
+let strip_cr line =
+  let length = String.length line in
+  if length > 0 && line.[length - 1] = '\r' then
+    String.sub line 0 (length - 1)
+  else line
+
+let strip_bom line =
+  if String.starts_with ~prefix:"\239\187\191" line then
+    String.sub line 3 (String.length line - 3)
+  else line
+
+let parse_table line_no line =
+  let trimmed = String.trim line in
+  match String.index_opt trimmed ']' with
+  | None -> Error (Printf.sprintf "line %d: malformed table header" line_no)
+  | Some close ->
+    let tail =
+      String.sub trimmed (close + 1) (String.length trimmed - close - 1)
+      |> String.trim
+    in
+    if not (tail = "" || tail.[0] = '#') then
+      Error (Printf.sprintf "line %d: trailing data after table header" line_no)
+    else
+      let inner = String.sub trimmed 1 (close - 1) |> String.trim in
+      match split_key inner with
+      | Some segments -> Ok segments
+      | None -> Error (Printf.sprintf "line %d: invalid table name" line_no)
+
+let parse_assignment line_no current_table line =
+  match String.index_opt line '=' with
+  | None -> Error (Printf.sprintf "line %d: expected key = value" line_no)
+  | Some equals ->
+    let key = String.sub line 0 equals |> String.trim in
+    let* key_segments =
+      match split_key key with
+      | Some segments -> Ok segments
+      | None -> Error (Printf.sprintf "line %d: invalid key" line_no)
+    in
+    let value_start = skip_ws line (equals + 1) in
+    if value_start >= String.length line then
+      Error (Printf.sprintf "line %d: missing value" line_no)
+    else
+      let* value, next = parse_value line_no line value_start in
+      let next = skip_ws line next in
+      if next < String.length line && line.[next] <> '#' then
+        Error (Printf.sprintf "line %d: trailing data after value" line_no)
+      else
+        let full_key = String.concat "." (current_table @ key_segments) in
+        Ok (full_key, value)
+
+let empty_profile_table table seen =
+  match table with
+  | ["profiles"; name] ->
+    not
+      (List.exists
+         (fun key ->
+           match String.split_on_char '.' key with
+           | "profiles" :: profile :: _ -> profile = name
+           | _ -> false)
+         seen)
+  | _ -> false
+
+let validate_profile_table line_no table =
+  match table with
+  | ["profiles"] ->
+    Error (Printf.sprintf "line %d: profiles table requires a name" line_no)
+  | "profiles" :: _ when List.length table <> 2 ->
+    Error (Printf.sprintf "line %d: profile table must be [profiles.<name>]" line_no)
+  | _ -> Ok ()
+
+let parse text =
+  let lines = String.split_on_char '\n' text in
+  let rec loop line_no current_table seen tables assignments = function
+    | [] ->
+      let* () =
+        if empty_profile_table current_table seen then
+          Error
+            (Printf.sprintf "line %d: empty profile table %s" line_no
+               (String.concat "." current_table))
+        else Ok ()
+      in
+      Ok (List.rev assignments)
+    | raw_line :: rest ->
+      let line = strip_cr raw_line |> strip_bom in
+      let trimmed = String.trim line in
+      if trimmed = "" || trimmed.[0] = '#' then
+        loop (line_no + 1) current_table seen tables assignments rest
+      else if trimmed.[0] = '[' then
+        let* table = parse_table line_no trimmed in
+        let* () = validate_profile_table line_no table in
+        let* () =
+          if empty_profile_table current_table seen then
+            Error
+              (Printf.sprintf "line %d: empty profile table %s" line_no
+                 (String.concat "." current_table))
+          else Ok ()
+        in
+        if List.mem table tables then
+          Error
+            (Printf.sprintf "line %d: duplicate table %s" line_no
+               (String.concat "." table))
+        else
+          loop (line_no + 1) table seen (table :: tables) assignments rest
+      else
+        let* key, value = parse_assignment line_no current_table trimmed in
+        if List.mem key seen then
+          Error (Printf.sprintf "line %d: duplicate key %s" line_no key)
+        else
+          loop (line_no + 1) current_table (key :: seen) tables
+            ((key, value) :: assignments) rest
+  in
+  loop 1 [] [] [] [] lines
+
+let parse_file path =
+  try
+    let channel = open_in_bin path in
+    let text =
+      Fun.protect
+        ~finally:(fun () -> close_in channel)
+        (fun () -> really_input_string channel (in_channel_length channel))
+    in
+    match parse text with
+    | Ok document -> Ok document
+    | Error error -> Error (Printf.sprintf "%s: %s" path error)
+  with Sys_error message -> Error message
+
+let string_value key = function
+  | String value ->
+    if String.contains value '\000' then Error (key ^ " contains a NUL byte")
+    else Ok value
+  | _ -> Error (key ^ " must be a string")
+
+let positive_int_value key = function
+  | Integer number when number > 0 -> Ok (string_of_int number)
+  | Integer _ -> Error (key ^ " must be a positive integer")
+  | _ -> Error (key ^ " must be an integer")
+
+let color_value key = function
+  | String value -> (
+    match String.lowercase_ascii (String.trim value) with
+    | "" -> Ok ""
+    | "auto" -> Ok "auto"
+    | "always" | "true" | "on" | "yes" -> Ok "always"
+    | "never" | "false" | "off" | "no" -> Ok "never"
+    | _ -> Error (key ^ " must be auto, always, or never"))
+  | _ -> Error (key ^ " must be a string")
+
+let schema =
+  [
+    ("agent.session_dir", "OCAML_AGENT_SESSION_DIR", `String);
+    ("agent.max_turns", "OCAML_AGENT_MAX_TURNS", `Positive_int);
+    ("agent.system_prompt_file", "OCAML_AGENT_SYSTEM_PROMPT_FILE", `String);
+    ("agent.append_system_prompt_file", "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE", `String);
+    ("agent.context_dir", "OCAML_AGENT_CONTEXT_DIR", `String);
+    ("models.registry", "OCAML_AGENT_MODELS", `String);
+    ("models.default", "OCAML_AGENT_MODEL", `String);
+    ("models.profile", "OCAML_AGENT_PROFILE", `String);
+    ("models.connect_timeout_seconds", "OCAML_AGENT_MODEL_CONNECT_TIMEOUT", `Positive_int);
+    ("models.timeout_seconds", "OCAML_AGENT_MODEL_TIMEOUT", `Positive_int);
+    ("sandbox.wrapper", "OCAML_AGENT_SANDBOX", `String);
+    ("sandbox.tool_timeout_seconds", "OCAML_AGENT_TOOL_TIMEOUT", `Positive_int);
+    ("search.url", "OCAML_AGENT_SEARCH_URL", `String);
+    ("search.cache_dir", "OCAML_AGENT_SEARCH_CACHE", `String);
+    ("search.stats_path", "SEARCH_STATS_PATH", `String);
+    ("search.ddg_python", "OCAML_AGENT_DDG_PYTHON", `String);
+    ("search.ddg_script", "OCAML_AGENT_DDG_SCRIPT", `String);
+    ("search.ddg_timeout_seconds", "OCAML_AGENT_DDG_TIMEOUT", `Positive_int);
+    ("search.kagi_api_key", "KAGI_API_KEY", `String);
+    ("search.mojeek_api_key", "MOJEEK_API_KEY", `String);
+    ("rerank.python", "OCAML_AGENT_PYTHON", `String);
+    ("rerank.script", "OCAML_AGENT_RERANK", `String);
+    ("rerank.model_dir", "OCAML_AGENT_RERANKER_MODEL", `String);
+    ("rerank.timeout_seconds", "OCAML_AGENT_RERANK_TIMEOUT", `Positive_int);
+    ("rerank.threads", "OCAML_AGENT_RERANK_THREADS", `Positive_int);
+    ("runtime.curl", "CURL", `String);
+    ("runtime.pager", "PAGER", `String);
+    ("inputs.skills", "OCAML_AGENT_SKILLS", `String);
+    ("inputs.memory", "OCAML_AGENT_MEMORY", `String);
+    ("subagent.timeout_seconds", "OCAML_AGENT_SUBAGENT_TIMEOUT", `Positive_int);
+    ("rpc.binary", "OCAML_AGENT_BIN", `String);
+    ("terminal.color", "OCAML_AGENT_COLOR", `Color);
+  ]
+
+let lookup_schema key =
+  List.find_opt (fun (name, _, _) -> name = key) schema
+
+let mapping_value kind key value =
+  match kind with
+  | `String -> string_value key value
+  | `Positive_int -> positive_int_value key value
+  | `Color -> color_value key value
+
+let profile_key key =
+  match String.split_on_char '.' key with
+  | ["profiles"; name; field] -> Some (name, field)
+  | _ -> None
+
+let add_profile_assignment groups (name, field, value) =
+  let fields = match List.assoc_opt name groups with Some fields -> fields | None -> [] in
+  if List.mem_assoc field fields then
+    Error (Printf.sprintf "duplicate configuration key profiles.%s.%s" name field)
+  else
+    let fields = (field, `String value) :: fields in
+    let groups = List.remove_assoc name groups in
+    Ok ((name, fields) :: groups)
+
+let profiles_json assignments =
+  let rec loop groups = function
+    | [] ->
+      let groups =
+        List.map (fun (name, fields) -> name, `Assoc fields) groups
+      in
+      (match Model_profile.parse_json (`Assoc groups) with
+      | Error error -> Error error
+      | Ok profiles -> Model_profile.encode profiles)
+    | assignment :: rest -> (
+      match add_profile_assignment groups assignment with
+      | Error error -> Error error
+      | Ok groups -> loop groups rest)
+  in
+  loop [] assignments
+
+let mappings document =
+  let rec loop seen profile_assignments assignments = function
+    | [] -> (
+      match profile_assignments with
+      | [] -> Ok (List.rev assignments)
+      | _ -> (
+        match profiles_json (List.rev profile_assignments) with
+        | Error error -> Error error
+        | Ok json ->
+          Ok
+            (List.rev
+               (("OCAML_AGENT_PROFILES", Yojson.Basic.to_string json) :: assignments))))
+    | (key, value) :: rest -> (
+      if List.mem key seen then
+        Error (Printf.sprintf "duplicate configuration key %s" key)
+      else
+        match profile_key key with
+        | Some (name, field) ->
+          if not (Model_profile.valid_name name) then
+            Error (Printf.sprintf "invalid profile name %s" name)
+          else if not (List.mem field ["provider"; "model"; "thinking"]) then
+            Error (Printf.sprintf "unknown configuration key %s" key)
+          else
+            let* value = string_value key value in
+            if value = "" then Error (key ^ " must not be empty") else
+            if field = "thinking" && not (Model_profile.valid_thinking value) then
+              Error (key ^ " has unsupported thinking level; expected off|minimal|low|medium|high|xhigh|max")
+            else
+              loop (key :: seen) ((name, field, value) :: profile_assignments)
+                assignments rest
+        | None -> (
+          match lookup_schema key with
+          | None -> Error (Printf.sprintf "unknown configuration key %s" key)
+          | Some (_, env_name, kind) ->
+            let* mapped = mapping_value kind key value in
+            loop (key :: seen) profile_assignments ((env_name, mapped) :: assignments) rest))
+  in
+  loop [] [] [] document
+
+let default_path () =
+  match Sys.getenv_opt "XDG_CONFIG_HOME" with
+  | Some directory when directory <> "" ->
+    Some (Filename.concat directory "ocaml-agent/config.toml")
+  | _ -> (
+    match Sys.getenv_opt "HOME" with
+    | Some home when home <> "" ->
+      Some (Filename.concat home ".config/ocaml-agent/config.toml")
+    | _ -> None)
+
+let select_path = function
+  | Some path when String.trim path <> "" -> Ok (Some path)
+  | Some _ -> Error "configuration path must not be empty"
+  | None -> (
+    match Sys.getenv_opt "OCAML_AGENT_CONFIG" with
+    | Some "" -> Ok None
+    | Some path when String.trim path <> "" -> Ok (Some path)
+    | Some _ -> Error "configuration path must not be empty"
+    | None -> (
+      match default_path () with
+      | Some path when Sys.file_exists path -> Ok (Some path)
+      | _ -> Ok None))
+
+let load ?path () =
+  let* path = select_path path in
+  match path with
+  | None -> Ok (None, [])
+  | Some path ->
+    let* document = parse_file path in
+    let* assignments =
+      match mappings document with
+      | Ok assignments -> Ok assignments
+      | Error error -> Error (Printf.sprintf "%s: %s" path error)
+    in
+    Ok (Some path, assignments)
+
+let apply ?path () =
+  let* path, assignments = load ?path () in
+  (match path with
+  | Some path -> Unix.putenv "OCAML_AGENT_CONFIG" path
+  | None -> ());
+  List.iter
+    (fun (name, value) ->
+      match Sys.getenv_opt name with
+      | None | Some "" ->
+        if value <> "" then Unix.putenv name value
+      | Some _ -> ())
+    assignments;
+  Ok path

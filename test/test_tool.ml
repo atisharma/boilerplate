@@ -273,5 +273,5 @@ let () =
   test_sandbox_path_must_be_absolute ();
   test_execute_validation ();
   test_execute_timeout_validation ();
-  test_execute_sandbox_unset_via_child ();
+  Test_support.run_isolated test_execute_sandbox_unset_via_child;
   print_endline "test_tool: ok"

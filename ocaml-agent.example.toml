@@ -1,0 +1,92 @@
+# Example ocaml-agent TOML configuration.
+#
+# Use this file as a starting point at $XDG_CONFIG_HOME/ocaml-agent/config.toml
+# (or $HOME/.config/ocaml-agent/config.toml), or pass --config FILE, or set
+# OCAML_AGENT_CONFIG=FILE. A non-empty environment variable overrides the
+# corresponding TOML value. The file is intentionally incomplete: model,
+# sandbox, search, and rerank fields needed to enable those integrations are
+# commented, so copying it unchanged does not enable them.
+#
+# There is no built-in LLM provider, model, registry, or baseUrl default.
+# Configure those explicitly, or pass --models-path and --provider-model on
+# the rpc/terminal commands. Fixed public web-search provider endpoints for
+# mwmbl, Mojeek, DuckDuckGo, and Kagi are exceptions; SearXNG uses its configured
+# endpoint. Reranker weights default to
+# ./models/cross-encoder/ms-marco-MiniLM-L6-v2.
+
+[agent]
+session_dir = "./sessions"
+max_turns = 20
+# Optional prompt files and early-context directory (environment equivalents:
+# OCAML_AGENT_SYSTEM_PROMPT_FILE, OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE, and
+# OCAML_AGENT_CONTEXT_DIR). Replacement takes precedence over the built-in base;
+# append is added after a blank line; context files are sorted by filename.
+# system_prompt_file = "./prompts/system.md"
+# append_system_prompt_file = "./prompts/append.md"
+# context_dir = "./prompts/context"
+
+[models]
+# Models are supplied by a JSON registry with a top-level "providers" object.
+# default = "provider/model"
+# profile = "routine"
+# registry = "./models.json"
+connect_timeout_seconds = 10
+timeout_seconds = 300
+
+# Named profiles contain exactly provider, model, and thinking. The thinking
+# vocabulary is off, minimal, low, medium, high, xhigh, or max. Select one with
+# --profile NAME or the commented [models] profile setting above. A valid profile
+# is ignored only when explicit provider/model selection wins; invalid or unknown
+# profiles still fail closed.
+# [profiles.routine]
+# provider = "ninfer-jupiter"
+# model = "nemochonk-nano"
+# thinking = "medium"
+# [profiles.deep]
+# provider = "ninfer-jupiter"
+# model = "nemochonk-nano"
+# thinking = "high"
+
+[sandbox]
+# Absolute or working-directory-relative wrapper executable.
+# wrapper = "./sandbox.sh"
+tool_timeout_seconds = 30
+
+[runtime]
+# curl = "/usr/bin/curl"
+# pager = "less"
+
+[search]
+# url = "http://127.0.0.1:8080/search"
+cache_dir = "./search-cache"
+# stats_path = "./search-stats.jsonl"
+# ddg_python = "/path/to/python"
+# ddg_script = "./scripts/ddg_search.py"
+ddg_timeout_seconds = 30
+# kagi_api_key = ""
+# mojeek_api_key = ""
+
+[rerank]
+# python = "/path/to/python"
+# script = "./scripts/rerank.py"
+model_dir = "./models/cross-encoder/ms-marco-MiniLM-L6-v2"
+timeout_seconds = 30
+threads = 2
+
+[inputs]
+# Optional agentskills.io and memory roots. Skills and recall reads are read-only;
+# memory writes are confined to the memory and scratchpad tools. Direct skill
+# directories and per-skill symlinks into a shared tree are supported;
+# environment variables override these values. Defaults remain ./skills and ./memory.
+# skills = "./skills"
+# memory = "./memory"
+
+[subagent]
+timeout_seconds = 60
+
+[rpc]
+# binary = "./ocaml-agent"
+
+[terminal]
+# ANSI colour mode: auto, always, or never (OCAML_AGENT_COLOR).
+color = "auto"

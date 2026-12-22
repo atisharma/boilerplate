@@ -9,22 +9,36 @@ module Web = Ocaml_agent.Web
 module Fetch = Ocaml_agent.Fetch
 module Search_store = Ocaml_agent.Search_store
 module Rpc = Ocaml_agent.Rpc
+module Config = Ocaml_agent.Config
+module Model_profile = Ocaml_agent.Model_profile
+module Terminal_style = Ocaml_agent.Terminal_style
 
 exception Usage of string
 
 let usage () =
   prerr_endline
-    "usage: ocaml-agent [--session-dir DIR] <new|append|continue|run|run-tools|rpc|rpc-client|terminal|shell|web-search|fetch-content|get-search-results|get-search-content|skills-list|skill|memory|show|page|search|fork|rollback|context-edit|branch-summary|custom-message|compact|compact-auto|import-pi|list> ..."
+    "usage: ocaml-agent [--config FILE] [--session-dir DIR] <new|append|continue|run|run-tools|rpc|rpc-client|terminal|shell|web-search|fetch-content|get-search-results|get-search-content|skills-list|skill|memory|show|page|search|fork|rollback|context-edit|branch-summary|custom-message|compact|compact-auto|import-pi|list> ..."
 
-let rec parse_global directory = function
-  | [] -> (directory, [])
-  | "--session-dir" :: directory :: rest -> parse_global directory rest
+let rec parse_global config directory = function
+  | [] -> (config, directory, [])
+  | "--config" :: path :: rest -> parse_global (Some path) directory rest
+  | "--config" :: [] -> raise (Usage "--config requires a file")
+  | "--session-dir" :: directory :: rest ->
+    parse_global config (Some directory) rest
   | "--session-dir" :: [] -> raise (Usage "--session-dir requires a directory")
   | first :: rest ->
-    let directory, arguments = parse_global directory rest in
-    (directory, first :: arguments)
+    let config, directory, arguments = parse_global config directory rest in
+    (config, directory, first :: arguments)
+
+let configured_models_path () =
+  match Sys.getenv_opt "OCAML_AGENT_MODELS" with
+  | Some path when path <> "" -> Ok path
+  | _ -> Error "no model registry configured: set [models] registry or OCAML_AGENT_MODELS"
 
 let join_words words = String.concat " " words
+
+let require_non_empty label value =
+  if String.trim value = "" then Error (label ^ " must not be empty") else Ok ()
 
 let read_json_file path =
   try
@@ -55,20 +69,225 @@ let terminal_error_text record =
   | Some error -> error
   | None -> "RPC command failed"
 
+let terminal_ansi code text = "\027[" ^ code ^ "m" ^ text ^ "\027[0m"
+
+let parse_terminal_color_mode value =
+  match String.lowercase_ascii (String.trim value) with
+  | "" | "auto" -> Ok Terminal_style.Auto
+  | "always" | "true" | "on" | "yes" -> Ok Terminal_style.Always
+  | "never" | "false" | "off" | "no" -> Ok Terminal_style.Never
+  | _ -> Error "OCAML_AGENT_COLOR must be auto, always, or never"
+
+let configured_terminal_color_mode () =
+  match Sys.getenv_opt "OCAML_AGENT_COLOR" with
+  | None | Some "" -> Ok Terminal_style.Auto
+  | Some value -> parse_terminal_color_mode value
+
+let terminal_mode_enables_color mode =
+  let stdout_is_tty = try Unix.isatty Unix.stdout with _ -> false in
+  Terminal_style.color_enabled ~mode ~stdout_isatty:stdout_is_tty
+    ~term:(Sys.getenv_opt "TERM") ~no_color:(Sys.getenv_opt "NO_COLOR")
+
+let terminal_styling = ref false
+
 let terminal_print_error message =
-  prerr_endline message;
+  if !terminal_styling then prerr_endline (terminal_ansi "31" message)
+  else prerr_endline message;
   flush stderr
 
+let terminal_sanitize_notice text =
+  let buffer = Buffer.create (String.length text) in
+  String.iter
+    (fun character ->
+      match character with
+      | '\n' -> Buffer.add_string buffer "\\n"
+      | '\r' -> Buffer.add_string buffer "\\r"
+      | '\t' -> Buffer.add_string buffer "\\t"
+      | character ->
+        let code = Char.code character in
+        if code < 32 || code = 127 then
+          Buffer.add_string buffer (Printf.sprintf "\\x%02X" code)
+        else Buffer.add_char buffer character)
+    text;
+  Buffer.contents buffer
+
+let terminal_ends_with suffix text =
+  let suffix_length = String.length suffix in
+  let text_length = String.length text in
+  text_length >= suffix_length
+  && String.sub text (text_length - suffix_length) suffix_length = suffix
+
+let terminal_style_status text =
+  let length = String.length text in
+  if terminal_ends_with "(ok)" text then
+    let start = length - String.length "(ok)" in
+    String.sub text 0 start ^ terminal_ansi "32" "(ok)"
+  else if length > 0 && text.[length - 1] = ')' then
+    let rec find_exit index =
+      if index < 0 then None
+      else if index + 7 <= length
+              && String.sub text index 7 = " (exit "
+      then Some index
+      else find_exit (index - 1)
+    in
+    match find_exit (length - 7) with
+    | Some index ->
+      let start = index + 1 in
+      String.sub text 0 start
+      ^ terminal_ansi "31" (String.sub text start (length - start))
+    | None -> text
+  else text
+
+let terminal_style_tool_notice notice =
+  let label = "tool_result:" in
+  if String.starts_with ~prefix:label notice then
+    let rest =
+      String.sub notice (String.length label)
+        (String.length notice - String.length label)
+    in
+    terminal_ansi "36" label ^ terminal_style_status rest
+  else terminal_ansi "36" notice
+
 let terminal_print_json json =
-  print_endline (Yojson.Basic.to_string json);
+  print_endline (Yojson.Basic.pretty_to_string json);
   flush stdout
 
-let terminal_print_data_response record =
+let terminal_value_text json =
+  match json with
+  | `String value -> value
+  | `Bool value -> string_of_bool value
+  | `Int value -> string_of_int value
+  | `Float value -> string_of_float value
+  | `Null -> "null"
+  | _ -> Yojson.Basic.to_string json
+
+let terminal_state_label key =
+  match key with
+  | "sessionId" -> "session"
+  | "sessionFile" -> "file"
+  | "isStreaming" -> "prompt active"
+  | "tokenStreaming" -> "token streaming"
+  | "promptTokens" -> "prompt tokens"
+  | "completionTokens" -> "completion tokens"
+  | "totalTokens" -> "total tokens"
+  | "cachedPromptTokens" -> "cached prompt tokens"
+  | "cacheCreationTokens" -> "cache creation tokens"
+  | "cacheHitRate" -> "cache hit rate"
+  | "modelCalls" -> "model calls"
+  | "contextMessages" -> "context messages"
+  | "sessionEntries" -> "session entries"
+  | "usageRecords" -> "usage records"
+  | "lastModel" -> "last model"
+  | "profile" -> "profile"
+  | "thinking" -> "thinking"
+  | _ -> key
+
+let terminal_model_text json =
+  match json with
+  | `Assoc fields -> (
+    match List.assoc_opt "provider" fields, List.assoc_opt "modelId" fields with
+    | Some (`String provider), Some (`String model_id) ->
+      let profile =
+        match List.assoc_opt "profile" fields with
+        | Some (`String profile) -> " profile=" ^ profile
+        | _ -> ""
+      in
+      let thinking =
+        match List.assoc_opt "thinking" fields with
+        | Some (`String thinking) -> " thinking=" ^ thinking
+        | _ -> ""
+      in
+      provider ^ "/" ^ model_id ^ profile ^ thinking
+    | _ -> Yojson.Basic.to_string json)
+  | _ -> terminal_value_text json
+
+let terminal_state_value key json =
+  match key, json with
+  | "tokenStreaming", `Bool enabled -> if enabled then "enabled" else "disabled"
+  | "cacheHitRate", `Float rate -> Printf.sprintf "%.1f%%" (rate *. 100.0)
+  | "cacheHitRate", `Null -> "n/a"
+  | _ -> terminal_value_text json
+
+let terminal_print_state data =
+  match data with
+  | `Assoc fields when fields <> [] ->
+    List.iter
+      (fun (key, json) ->
+        let value =
+          if key = "model" || key = "lastModel" then terminal_model_text json
+          else terminal_state_value key json
+        in
+        if !terminal_styling then
+          let label = terminal_sanitize_notice (terminal_state_label key) in
+          let value = terminal_sanitize_notice value in
+          print_endline (terminal_ansi "2" label ^ ": " ^ value)
+        else
+          print_endline
+            (terminal_sanitize_notice (terminal_state_label key ^ ": " ^ value)))
+      fields;
+    flush stdout
+  | _ -> terminal_print_json data
+
+let terminal_content_block block =
+  match block with
+  | `Assoc fields -> (
+    match List.assoc_opt "type" fields, List.assoc_opt "text" fields with
+    | Some (`String "text"), Some (`String text) -> `Text text
+    | _ -> `Json block)
+  | _ -> `Json block
+
+let terminal_print_content_text text =
+  print_string text;
+  if text = "" || text.[String.length text - 1] <> '\n' then print_newline ()
+
+let terminal_print_message_content content =
+  match content with
+  | `String text -> terminal_print_content_text text
+  | `List blocks ->
+    List.iter
+      (fun block ->
+        match terminal_content_block block with
+        | `Text text -> terminal_print_content_text text
+        | `Json json -> print_endline (Yojson.Basic.to_string json))
+      blocks
+  | json -> print_endline (Yojson.Basic.to_string json)
+
+let terminal_print_message_entry index message =
+  match message with
+  | `Assoc fields -> (
+    match List.assoc_opt "role" fields, List.assoc_opt "content" fields with
+    | Some (`String role), Some content ->
+      let header =
+        Printf.sprintf "[%d] %s" index (terminal_sanitize_notice role)
+      in
+      if !terminal_styling then print_endline (terminal_ansi "1;36" header)
+      else print_endline header;
+      terminal_print_message_content content
+    | _ -> print_endline (Yojson.Basic.pretty_to_string message))
+  | _ -> print_endline (Yojson.Basic.pretty_to_string message)
+
+let terminal_print_messages data =
+  match terminal_field "messages" data with
+  | Some (`List []) ->
+    print_endline "No messages.";
+    flush stdout
+  | Some (`List messages) ->
+    List.iteri
+      (fun index message -> terminal_print_message_entry (index + 1) message)
+      messages;
+    flush stdout
+  | _ -> terminal_print_json data
+
+let terminal_print_data_response ~command record =
   match terminal_field "success" record with
   | Some (`Bool false) -> terminal_print_error (terminal_error_text record)
   | Some (`Bool true) -> (
     match terminal_field "data" record with
-    | Some data -> terminal_print_json data
+    | Some data -> (
+      match command with
+      | Some "get_state" -> terminal_print_state data
+      | Some "get_messages" -> terminal_print_messages data
+      | _ -> terminal_print_json data)
     | None -> terminal_print_error "RPC response has no data")
   | _ -> terminal_print_error "RPC response has no success status"
 
@@ -107,7 +326,9 @@ let terminal_request connection ~entry_id request =
     | Error error -> Error error
     | Ok response ->
       if entry_id then terminal_print_entry_response response
-      else terminal_print_data_response response;
+      else
+        terminal_print_data_response
+          ~command:(terminal_string_field "type" request) response;
       Ok ())
 
 let terminal_texts content =
@@ -116,12 +337,9 @@ let terminal_texts content =
   | `List blocks ->
     List.filter_map
       (fun block ->
-        match block with
-        | `Assoc fields -> (
-          match List.assoc_opt "type" fields, List.assoc_opt "text" fields with
-          | Some (`String "text"), Some (`String text) -> Some text
-          | _ -> None)
-        | _ -> None)
+        match terminal_content_block block with
+        | `Text text -> Some text
+        | `Json _ -> None)
       blocks
   | _ -> []
 
@@ -132,31 +350,74 @@ let terminal_message_texts record =
                      | None -> [])
   | None -> []
 
-let terminal_print_deltas record final_delta =
+type terminal_prompt_state = {
+  mutable line_open : bool;
+  mutable has_output : bool;
+  mutable final_delta : bool;
+  mutable agent_prefix_pending : bool;
+}
+
+let new_terminal_prompt_state () =
+  { line_open = false; has_output = false; final_delta = false;
+    agent_prefix_pending = !terminal_styling }
+
+let terminal_print_text state text =
+  if text <> "" then (
+    print_string text;
+    state.has_output <- true;
+    state.line_open <- text.[String.length text - 1] <> '\n';
+    flush stdout)
+
+let terminal_close_line state =
+  if state.line_open then (
+    print_newline ();
+    state.line_open <- false;
+    flush stdout)
+
+let terminal_print_assistant_text state text =
+  if text <> "" then (
+    if !terminal_styling && state.agent_prefix_pending then (
+      print_string (terminal_ansi "1;36" "agent> ");
+      state.agent_prefix_pending <- false;
+      flush stdout);
+    terminal_print_text state text)
+
+let terminal_print_deltas record state =
   List.iter
     (fun text ->
       if text <> "" then (
-        print_string text;
-        flush stdout;
-        final_delta := true))
+        terminal_print_assistant_text state text;
+        state.final_delta <- true))
     (terminal_message_texts record)
 
-let terminal_print_final_text record final_delta =
-  if not !final_delta then
-    let texts = terminal_message_texts record in
-    if texts <> [] then (
-      List.iter print_string texts;
-      print_newline ();
-      flush stdout)
+let terminal_print_final_text record state =
+  if not state.final_delta then
+    List.iter (terminal_print_assistant_text state) (terminal_message_texts record);
+  terminal_close_line state
 
-let terminal_print_tool_result record final_delta =
-  final_delta := false;
-  (match terminal_string_field "toolName" record with
-   | Some tool_name -> print_endline ("tool_result: " ^ tool_name)
-   | None -> print_endline "tool_result");
+let terminal_print_tool_result record state =
+  terminal_close_line state;
+  state.final_delta <- false;
+  state.agent_prefix_pending <- !terminal_styling;
+  let notice =
+    match terminal_string_field "summary" record with
+    | Some summary when summary <> "" -> "tool_result: " ^ summary
+    | _ -> (
+      match terminal_string_field "toolName" record with
+      | Some tool_name -> "tool_result: " ^ tool_name
+      | None -> "tool_result")
+  in
+  let notice = terminal_sanitize_notice notice in
+  if !terminal_styling then
+    terminal_print_text state (terminal_style_tool_notice notice ^ "\n")
+  else terminal_print_text state (notice ^ "\n")
+
+let terminal_settle_prompt state =
+  terminal_close_line state;
+  if state.has_output then print_newline ();
   flush stdout
 
-let rec terminal_read_prompt connection final_delta =
+let rec terminal_read_prompt connection state =
   match Rpc.read_line connection with
   | Error error -> Error error
   | Ok None -> Error "RPC server closed the connection"
@@ -164,31 +425,32 @@ let rec terminal_read_prompt connection final_delta =
     (match Yojson.Basic.from_string line with
      | exception Yojson.Json_error message ->
        Error ("invalid RPC response: " ^ message)
-     | record -> terminal_handle_prompt_record connection final_delta record)
+     | record -> terminal_handle_prompt_record connection state record)
 
-and terminal_handle_prompt_record connection final_delta record =
+and terminal_handle_prompt_record connection state record =
   match terminal_field "type" record with
   | Some (`String "response") -> (
     match terminal_field "success" record with
     | Some (`Bool false) ->
       terminal_print_error (terminal_error_text record);
+      terminal_settle_prompt state;
       Ok ()
-    | _ -> terminal_read_prompt connection final_delta)
+    | _ -> terminal_read_prompt connection state)
   | Some (`String "message_update") ->
-    terminal_print_deltas record final_delta;
-    terminal_read_prompt connection final_delta
+    terminal_print_deltas record state;
+    terminal_read_prompt connection state
   | Some (`String "tool_result") ->
-    terminal_print_tool_result record final_delta;
-    terminal_read_prompt connection final_delta
+    terminal_print_tool_result record state;
+    terminal_read_prompt connection state
   | Some (`String "message_end") ->
-    terminal_print_final_text record final_delta;
-    terminal_read_prompt connection final_delta
+    terminal_print_final_text record state;
+    terminal_read_prompt connection state
   | Some (`String "agent_settled") ->
     if terminal_field "aborted" record = Some (`Bool true) then
-      terminal_print_error (terminal_error_text record)
-    else ();
+      terminal_print_error (terminal_error_text record);
+    terminal_settle_prompt state;
     Ok ()
-  | _ -> terminal_read_prompt connection final_delta
+  | _ -> terminal_read_prompt connection state
 
 let rec terminal_skip_separators line index =
   if index < String.length line then
@@ -282,12 +544,20 @@ let terminal_handle_slash connection line =
     Terminal_continue
   | [] -> Terminal_continue
 
-let run_terminal ~session_dir ~id ~provider_model ~models_path =
-  match Rpc.open_connection ~session_dir ~id ~provider_model ~models_path with
+let run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinking =
+  match
+    Rpc.open_connection_with_options ~session_dir ~id ~provider_model ~models_path ~profile
+      ~thinking
+  with
   | Error error -> Error error
   | Ok connection ->
     let next_prompt = ref 0 in
+    let stdin_is_tty = try Unix.isatty Unix.stdin with _ -> false in
     let rec loop () =
+      if stdin_is_tty then (
+        if !terminal_styling then print_string (terminal_ansi "1;32" "you> ")
+        else print_string "you> ";
+        flush stdout);
       let input =
         try Some (input_line stdin) with End_of_file -> None
       in
@@ -302,7 +572,7 @@ let run_terminal ~session_dir ~id ~provider_model ~models_path =
       | Some line ->
         incr next_prompt;
         let request_id = Printf.sprintf "terminal-%d" !next_prompt in
-        let final_delta = ref false in
+        let state = new_terminal_prompt_state () in
         let request =
           `Assoc ["id", `String request_id; "type", `String "prompt";
                   "message", `String line]
@@ -310,7 +580,7 @@ let run_terminal ~session_dir ~id ~provider_model ~models_path =
         (match Rpc.send_request connection request with
          | Error error -> Error error
          | Ok () -> (
-           match terminal_read_prompt connection final_delta with
+           match terminal_read_prompt connection state with
            | Ok () -> loop ()
            | Error error -> Error error))
     in
@@ -391,45 +661,206 @@ let list_sessions session_dir =
   with Sys_error message -> Error message
 
 let parse_rpc_options arguments =
+  let default_provider_model =
+    match Sys.getenv_opt "OCAML_AGENT_MODEL" with
+    | Some model when model <> "" -> Some model
+    | _ -> None
+  in
+  let default_profile =
+    match Sys.getenv_opt "OCAML_AGENT_PROFILE" with
+    | Some profile when profile <> "" -> Some profile
+    | _ -> None
+  in
   let default_models_path =
     match Sys.getenv_opt "OCAML_AGENT_MODELS" with
-    | Some path -> path
-    | None -> "/pi/shared/models.json"
+    | Some path when path <> "" -> Some path
+    | _ -> None
   in
-  let rec loop id provider_model models_path = function
-    | [] -> Ok (id, provider_model, models_path)
-    | "--id" :: value :: rest -> loop value provider_model models_path rest
-    | "--provider-model" :: value :: rest -> loop id value models_path rest
-    | "--models-path" :: value :: rest -> loop id provider_model value rest
+  let rec loop id provider_model models_path profile thinking = function
+    | [] ->
+      let* provider_model =
+        match provider_model with
+        | Some model -> Ok model
+        | None when profile <> None -> Ok ""
+        | None -> (
+          match default_provider_model with
+          | Some model -> Ok model
+          | None ->
+            Error
+              "no default model configured: use --provider-model, --profile, or set [models] default/profile")
+      in
+      let* models_path =
+        match models_path with
+        | Some path -> Ok path
+        | None ->
+          Error
+            "no model registry configured: use --models-path or set [models] registry"
+      in
+      Ok (id, provider_model, models_path, profile, thinking)
+    | "--id" :: value :: rest ->
+      let* () = require_non_empty "--id" value in
+      loop value provider_model models_path profile thinking rest
+    | "--provider-model" :: value :: rest ->
+      let* () = require_non_empty "--provider-model" value in
+      loop id (Some value) models_path profile thinking rest
+    | "--models-path" :: value :: rest ->
+      let* () = require_non_empty "--models-path" value in
+      loop id provider_model (Some value) profile thinking rest
+    | "--profile" :: value :: rest ->
+      let* () = require_non_empty "--profile" value in
+      if not (Model_profile.valid_name value) then
+        Error ("invalid profile name " ^ value)
+      else loop id provider_model models_path (Some value) thinking rest
+    | "--thinking" :: value :: rest ->
+      let* () = require_non_empty "--thinking" value in
+      if not (Model_profile.valid_thinking value) then
+        Error "thinking must be off|minimal|low|medium|high|xhigh|max"
+      else loop id provider_model models_path profile (Some value) rest
     | _ -> Error "invalid RPC options"
   in
-  loop "default" "ninfer-jupiter/nemochonk-nano" default_models_path arguments
+  loop "default" None default_models_path default_profile None arguments
 
 let split_rpc_options arguments =
   let rec loop acc = function
     | [] -> (List.rev acc, [])
-    | ((("--id" | "--provider-model" | "--models-path") as option) :: value :: rest) ->
+    | ((("--id" | "--provider-model" | "--models-path" | "--profile" | "--thinking") as option) :: value :: rest) ->
       let options, prompt = loop (value :: option :: acc) rest in
       (options, prompt)
-    | (("--id" | "--provider-model" | "--models-path") as option) :: rest ->
+    | (("--id" | "--provider-model" | "--models-path" | "--profile" | "--thinking") as option) :: rest ->
       loop (option :: acc) rest
     | first :: rest -> (List.rev acc, first :: rest)
   in
   loop [] arguments
+
+type model_options = {
+  option_provider_model : string option;
+  option_models_path : string option;
+  option_profile : string option;
+  option_thinking : string option;
+}
+
+type model_command = {
+  command_id : string;
+  provider_model : string;
+  models_path : string option;
+  profile : string option;
+  thinking : string option;
+  prompt : string;
+}
+
+let empty_model_options : model_options =
+  { option_provider_model = None; option_models_path = None; option_profile = None;
+    option_thinking = None }
+
+let parse_model_options (options : model_options) arguments =
+  let rec loop options = function
+    | [] -> Ok (options, [])
+    | (option :: value :: rest)
+      when List.mem option
+             ["--provider-model"; "--models-path"; "--profile"; "--thinking"] ->
+      let* () = require_non_empty option value in
+      let options =
+        match option with
+        | "--provider-model" -> { options with option_provider_model = Some value }
+        | "--models-path" -> { options with option_models_path = Some value }
+        | "--profile" ->
+          if not (Model_profile.valid_name value) then
+            raise (Usage ("invalid profile name " ^ value));
+          { options with option_profile = Some value }
+        | "--thinking" ->
+          if not (Model_profile.valid_thinking value) then
+            raise (Usage "thinking must be off|minimal|low|medium|high|xhigh|max");
+          { options with option_thinking = Some value }
+        | _ -> options
+      in
+      loop options rest
+    | option :: _
+      when List.mem option
+             ["--provider-model"; "--models-path"; "--profile"; "--thinking"] ->
+      Error (option ^ " requires a value")
+    | rest -> Ok (options, rest)
+  in
+  loop options arguments
+
+let parse_model_command command_name arguments =
+  let* options, rest = parse_model_options empty_model_options arguments in
+  match rest with
+  | [] -> Error (command_name ^ " requires id and prompt")
+  | command_id :: rest -> (
+    let* options, words = parse_model_options options rest in
+    if words = [] then Error (command_name ^ " requires id and prompt")
+    else
+      let default_selected =
+        options.option_provider_model <> None || options.option_profile <> None
+        || (match Sys.getenv_opt "OCAML_AGENT_MODEL" with
+           | Some value when value <> "" -> true
+           | _ -> false)
+        || (match Sys.getenv_opt "OCAML_AGENT_PROFILE" with
+           | Some value when value <> "" -> true
+           | _ -> false)
+      in
+      let first = List.hd words in
+      let legacy_provider =
+        options.option_provider_model = None
+        && (String.contains first '/'
+            || (first = "" && List.length words >= 2)
+            || (List.length words >= 2 && not default_selected))
+      in
+      let positional_provider, prompt_words =
+        if legacy_provider then Some first, List.tl words else None, words
+      in
+      let* provider_model =
+        match positional_provider, options.option_provider_model with
+        | Some value, _ ->
+          let* () = require_non_empty "provider model" value in
+          Ok value
+        | None, Some value -> Ok value
+        | None, None -> (
+          if options.option_profile <> None then Ok ""
+          else
+            match Sys.getenv_opt "OCAML_AGENT_PROFILE" with
+            | Some profile when profile <> "" -> Ok ""
+            | _ -> (
+              match Sys.getenv_opt "OCAML_AGENT_MODEL" with
+              | Some model when model <> "" -> Ok model
+              | _ -> Ok ""))
+      in
+      let* () =
+        if prompt_words = [] then Error (command_name ^ " requires id and prompt")
+        else Ok ()
+      in
+      Ok
+        { command_id;
+          provider_model;
+          models_path = options.option_models_path;
+          profile = options.option_profile;
+          thinking = options.option_thinking;
+          prompt = join_words prompt_words })
+
+let session_commands =
+  [ "new"; "append"; "continue"; "run"; "run-tools"; "rpc"; "rpc-client";
+    "terminal"; "shell"; "show"; "page"; "search"; "fork"; "rollback";
+    "context-edit"; "branch-summary"; "custom-message"; "compact";
+    "compact-auto"; "import-pi"; "list" ]
+
+let ensure_command_session_dir session_dir = function
+  | command :: _ when List.mem command session_commands ->
+    Store.ensure_session_dir ~session_dir
+  | _ -> Ok ()
 
 let execute session_dir = function
   | "rpc-client" :: arguments -> (
     let option_arguments, prompt_words = split_rpc_options arguments in
     match parse_rpc_options option_arguments with
     | Error error -> Error error
-    | Ok (id, provider_model, models_path) -> (
+    | Ok (id, provider_model, models_path, profile, thinking) -> (
       if prompt_words = [] then Error "rpc-client requires a prompt"
       else
         let* _ =
-          Rpc.client_with_callback ~on_line:(fun line ->
+          Rpc.client_with_callback_and_options ~on_line:(fun line ->
               print_endline line;
               flush stdout)
-            ~session_dir ~id ~provider_model ~models_path
+            ~session_dir ~id ~provider_model ~models_path ~profile ~thinking
             ~prompt:(join_words prompt_words)
         in
         Ok ()))
@@ -437,14 +868,19 @@ let execute session_dir = function
   | "rpc" :: arguments -> (
     match parse_rpc_options arguments with
     | Error error -> Error error
-    | Ok (id, provider_model, models_path) ->
-      Rpc.serve ~session_dir ~id ~provider_model ~models_path)
+    | Ok (id, provider_model, models_path, profile, thinking) ->
+      Rpc.serve_with_options ~session_dir ~id ~provider_model ~models_path ~profile
+        ~thinking)
 
   | "terminal" :: arguments -> (
-    match parse_rpc_options arguments with
+    match configured_terminal_color_mode () with
     | Error error -> Error error
-    | Ok (id, provider_model, models_path) ->
-      run_terminal ~session_dir ~id ~provider_model ~models_path)
+    | Ok mode ->
+      terminal_styling := terminal_mode_enables_color mode;
+      (match parse_rpc_options arguments with
+       | Error error -> Error error
+       | Ok (id, provider_model, models_path, profile, thinking) ->
+         run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinking))
 
   | ["new"; id] ->
     let* path = Store.create ~session_dir ~id ~cwd:(Sys.getcwd ()) in
@@ -458,20 +894,20 @@ let execute session_dir = function
       Store.append_message ~session_dir ~id ~role:"user" ~text:(join_words words)
     in
     Ok ()
-  | "run-tools" :: "--stream" :: id :: provider_model :: words when words <> [] ->
-    let models_path =
-      match Sys.getenv_opt "OCAML_AGENT_MODELS" with
-      | Some path -> path
-      | None -> "/pi/shared/models.json"
+  | "run-tools" :: "--stream" :: arguments ->
+    let* command = parse_model_command "run-tools --stream" arguments in
+    let* models_path =
+      match command.models_path with
+      | Some path -> Ok path
+      | None -> configured_models_path ()
     in
     let* run =
-      Runner.run_tools_with_callback
+      Runner.run_tools_with_options ~profile:command.profile ~thinking:command.thinking
         ~on_text_delta:(fun delta ->
           print_string delta;
           flush stdout)
-        ~on_tool_result:(fun _ -> ())
-        ~session_dir ~id ~provider_model ~models_path
-        ~prompt:(join_words words)
+        ~on_tool_result:(fun _ -> ()) ~session_dir ~id:command.command_id
+        ~provider_model:command.provider_model ~models_path ~prompt:command.prompt
     in
     (match run.Runner.error with
      | Some error -> Error error
@@ -479,28 +915,37 @@ let execute session_dir = function
        match run.Runner.reply with
        | Some _ -> Ok ()
        | None -> Error "tool run ended without a reply"))
-  | "run-tools" :: "--stream" :: _ ->
-    Error "run-tools --stream requires id, provider model, and prompt"
-  | "run-tools" :: id :: provider_model :: words when words <> [] ->
-    let models_path =
-      match Sys.getenv_opt "OCAML_AGENT_MODELS" with
-      | Some path -> path
-      | None -> "/pi/shared/models.json"
+  | "run-tools" :: arguments ->
+    let* command = parse_model_command "run-tools" arguments in
+    let* models_path =
+      match command.models_path with
+      | Some path -> Ok path
+      | None -> configured_models_path ()
+    in
+    let* run =
+      Runner.run_tools_detailed_with_options ~profile:command.profile
+        ~thinking:command.thinking ~session_dir ~id:command.command_id
+        ~provider_model:command.provider_model ~models_path ~prompt:command.prompt
+    in
+    (match run.Runner.error with
+     | Some error -> Error error
+     | None -> (
+       match run.Runner.reply with
+       | Some reply ->
+         print_endline reply;
+         Ok ()
+       | None -> Error "tool run ended without a reply"))
+  | "run" :: arguments ->
+    let* command = parse_model_command "run" arguments in
+    let* models_path =
+      match command.models_path with
+      | Some path -> Ok path
+      | None -> configured_models_path ()
     in
     let* reply =
-      Runner.run_tools ~session_dir ~id ~provider_model ~models_path
-        ~prompt:(join_words words)
-    in
-    print_endline reply;
-    Ok ()
-  | "run" :: id :: provider_model :: words when words <> [] ->
-    let models_path =
-      match Sys.getenv_opt "OCAML_AGENT_MODELS" with
-      | Some path -> path
-      | None -> "/pi/shared/models.json"
-    in
-    let* reply =
-      Runner.run ~session_dir ~id ~provider_model ~models_path ~prompt:(join_words words)
+      Runner.run_selected ~profile:command.profile ~thinking:command.thinking
+        ~session_dir ~id:command.command_id ~provider_model:command.provider_model
+        ~models_path ~prompt:command.prompt
     in
     print_endline reply;
     Ok ()
@@ -545,8 +990,8 @@ let execute session_dir = function
   | ["skills-list"] ->
     let root =
       match Sys.getenv_opt "OCAML_AGENT_SKILLS" with
-      | Some root -> root
-      | None -> "./skills"
+      | Some root when root <> "" -> root
+      | _ -> "./skills"
     in
     let* names = Inputs.list_skills ~root in
     List.iter print_endline names;
@@ -554,8 +999,8 @@ let execute session_dir = function
   | ["skill"; name] ->
     let root =
       match Sys.getenv_opt "OCAML_AGENT_SKILLS" with
-      | Some root -> root
-      | None -> "./skills"
+      | Some root when root <> "" -> root
+      | _ -> "./skills"
     in
     let* text = Inputs.read_skill ~root ~name in
     print_string text;
@@ -563,8 +1008,8 @@ let execute session_dir = function
   | ["memory"; relative_path] ->
     let root =
       match Sys.getenv_opt "OCAML_AGENT_MEMORY" with
-      | Some root -> root
-      | None -> "./memory"
+      | Some root when root <> "" -> root
+      | _ -> "./memory"
     in
     let* text = Inputs.read_memory ~root ~relative_path in
     print_string text;
@@ -635,12 +1080,34 @@ let execute session_dir = function
 let () =
   try
     let arguments = List.tl (Array.to_list Sys.argv) in
-    let session_dir, command = parse_global "./sessions" arguments in
-    (match execute session_dir command with
-     | Ok () -> ()
+    let config_path, session_dir_option, command =
+      parse_global None None arguments
+    in
+    (match Config.apply ?path:config_path () with
      | Error error ->
        prerr_endline error;
-       exit 1)
+       exit 1
+     | Ok _ ->
+       let session_dir =
+         match session_dir_option with
+         | Some directory -> directory
+         | None -> (
+           match Sys.getenv_opt "OCAML_AGENT_SESSION_DIR" with
+           | Some directory when directory <> "" -> directory
+           | _ -> "./sessions")
+       in
+       match ensure_command_session_dir session_dir command with
+       | Error error ->
+         prerr_endline error;
+         exit 1
+       | Ok () -> (
+         match execute session_dir command with
+         | Ok () -> ()
+         | Error error ->
+           (match command with
+            | "terminal" :: _ -> terminal_print_error error
+            | _ -> prerr_endline error);
+           exit 1))
   with
   | Usage message ->
     prerr_endline message;

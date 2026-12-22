@@ -1,28 +1,98 @@
 # PLAN — ocaml-agent
 
-B is retired. This is the sole writing session. Use local subagents where they
-add independent work, keep at most two going in parallel, and require fresh-eyes
-review with a different local model family before commits and merges.
+Use multiple local subagents in parallel for independent work; the model
+server handles about four subagents per model. Isolate writers by file or
+worktree, and require fresh-eyes review with a different local model family
+before commits and merges.
 
 ## Current State
 
-**Working:** Main is integrated and cleaned up. Directed configuration changes,
-SSE event framing, incremental SSE delivery, process signal-status handling,
-reranker provisioning policy, review fixes, and workspace tidy-up are on main.
+**Working:** The integration branch implements directed configuration changes,
+TOML startup configuration without `/pi` or LLM endpoint defaults, SSE event
+framing and incremental delivery, signal status handling, reranker provisioning policy,
+capability seams, profile patches, bounded tool output, multi-item search
+metadata, pi migration/context-edit semantics, persistent RPC, terminal client,
+durable usage metrics, terminal colour/state labels, recoverable tool errors,
+atomic `edit_file` writes with summaries, system prompts and early-context
+directories, named model/thinking profiles, tool-capable subagents with
+allowlists and metadata, the agentskills.io-compliant read-only skill catalogue,
+and confined model-facing memory tools with read-only session recall. The stable
+skill catalogue is injected into CLI, RPC, and subagent system prompts.
 
-**Known broken:** None in the Gate 0 integration scope.
+**Known broken:** None.
+
+**Deferred:** Web client awaits an individual specification requirement.
+Terminal Markdown rendering is future/deferred and is not implemented; the
+terminal currently renders text, readable state/messages, and defensive JSON.
 
 **Tests:** Use the commands in `README.md`; do not maintain test-count indexes.
 
 **Environment:** OCaml opam switch `default`.
 
+## Roadmap — planned, not implemented
+
+The following items remain future work. Implemented system prompts, model and
+thinking profiles, subagent tool allowlists, skills, memory, and session recall
+are not repeated here.
+
+### Context and continuity
+
+- [ ] Replace pi-mem's explicit ordered `contextFiles` array and avoid its
+  multiple automatic daily-log and `contextMode` injection blocks. Dynamic
+  memory, notes, scratchpad, and session recall are available through the
+  implemented model-facing tools; automatic prompt expansion remains separate.
+
+### Orchestration
+
+- [ ] If nested delegation is enabled, retain explicit depth, cycle, and timeout
+  limits. Tool-capable subagents without nested delegation are implemented.
+
+### Configuration lifecycle
+
+- [ ] Integrate the pure component, service-context, and profile-patch modules
+  into the runtime. Configuration reconciliation and hot reload remain gated.
+
 ## Completed Goals
+
+### System prompts, profiles, subagent tools, and skills — COMPLETED
+
+- [x] Add built-in/file-driven system prompts, deterministic early-context
+  directories, and stable skill-catalogue injection into CLI, RPC, and subagent
+  requests without durable system-message persistence.
+- [x] Add named model/thinking profiles, default and CLI/RPC/subagent selection,
+  strict registry thinking mapping, and durable effective usage/state metadata.
+- [x] Add per-invocation subagent tool allowlists with default deny, filtered
+  schemas, selected profiles, system prompts, and capability metadata.
+- [x] Implement validated direct-directory and shared-tree symlink discovery,
+  sorted catalogue entries with diagnostics, confined `SKILL.md` and resource
+  reads, size bounds, and read-only `skill_list`/`skill_read` tools. The stable
+  `Skills.catalogue_section` is included in system prompts; invalid-skill
+  diagnostics remain available through `skill_list`.
+
+### Memory and session recall — COMPLETED
+
+- [x] Implement confined model-facing memory read, write, search, durable notes,
+  daily logs, and scratchpad actions.
+- [x] Implement read-only session list, search, and message recall across earlier
+  sessions, subagent sessions, and workspace artifacts.
+- **Verified:** Focused memory/recall, tool-schema, dispatch, summary, and
+  combined integration tests pass with the full verification suite.
 
 ### Directed configuration integration — COMPLETED
 
 - [x] Absorb the directed model, turn-limit, and skills/memory changes into
   `SPEC.md` and integrate them into main.
 - **Verified:** Main `bc884b9` passes the full verification suite.
+
+### Configuration defaults cleanup — COMPLETED
+
+- [x] Replace hard-coded `/pi` and LLM provider/model/endpoint defaults with a
+  TOML configuration system, explicit model registry/model selection, and a
+  testing binary copy.
+- **Verified:** `Config` TOML parser/mapping/apply and CLI integration tests pass.
+  Full build and tests pass: unit suite, sandbox tests, Python tests, strict spec
+  lint, and diff checks. The testing copy `./ocaml-agent` will be created only
+  after final verification and commit.
 
 ### Gate 0: Integration and defects — COMPLETED
 
@@ -205,16 +275,22 @@ changing behaviour, verifying each seam before the next.
   - **Verified:** Fresh reviews approved after corrections; full verification
     will be rerun on the merged main tip.
 
-## Phase 12: Migration and clients (P3) — IN PROGRESS
+## Phase 12: Migration and clients (P3) — COMPLETED
 
 - [x] Specify pi v1/v2 entry shapes and complete branch/context-edit semantics
   in `SPEC.md` before implementing migration.
-  - **Verified:** Phase 12 contract and acceptance criteria defined in `SPEC.md`;
-    strict spec lint reports zero errors and warnings. Implementation pending.
-- [ ] Implement migration with byte-preservation and golden-fixture tests.
-- [ ] Freeze the RPC event surface, then add a terminal client.
+  - **Verified:** Phase 12 contract and acceptance criteria committed at
+    `bd9dcf7`; strict spec lint reports zero errors and warnings.
+- [x] Implement migration with byte-preservation and golden-fixture tests.
+  - **Verified:** Pure converter `6deed2e` with golden `v1_idless_dest_v1`
+    and tracked fixtures `cd1ab00`; wiring/validation/guards/fork `dd8a7a3`
+    and `67f5e1e`; context-edit operations `984bd6f`.
+- [x] Freeze the RPC event surface, then add a terminal client.
+  - **Verified:** Persistent RPC and terminal client `d992d33`, merged at
+    `8156c20`; frozen request/event tests and terminal REPL tests pass.
 - [ ] Add a web client only after an individual requirement is recorded in
-  `SPEC.md`.
+  `SPEC.md`. Deferred: no such requirement exists, and the current scope
+  explicitly keeps the web client out until one is written.
 
 ## Gated / do-not-build list
 

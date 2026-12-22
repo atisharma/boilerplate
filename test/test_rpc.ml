@@ -38,6 +38,18 @@ let read_all channel =
    with End_of_file -> ());
   Buffer.contents buffer
 
+let read_all_exact channel =
+  let buffer = Buffer.create 4096 in
+  let chunk = Bytes.create 4096 in
+  let rec drain () =
+    let count = input channel chunk 0 (Bytes.length chunk) in
+    if count = 0 then Buffer.contents buffer
+    else (
+      Buffer.add_subbytes buffer chunk 0 count;
+      drain ())
+  in
+  drain ()
+
 let read_file path =
   let channel = open_in_bin path in
   Fun.protect ~finally:(fun () -> close_in channel) (fun () -> read_all channel)
@@ -159,14 +171,21 @@ let test_rpc_process () =
       output_string missing_in "{\"id\":\"x\",\"type\":\"prompt\",\"message\":\"hello\"}\n";
       close_out missing_in;
       let missing_output = read_all missing_out in
+      let missing_errors = read_all missing_err in
       ignore (Unix.close_process_full (missing_out, missing_in, missing_err));
-      assert (contains missing_output "\"success\":false");
-      (match Rpc.client ~session_dir:directory ~id:"missing"
-               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
-               ~prompt:"hello"
-       with
-       | Error _ -> ()
-       | Ok _ -> failwith "failed RPC prompt was accepted");
+      assert (missing_errors = "");
+      assert (contains missing_output "\"command\":\"prompt\",\"success\":true");
+      assert (contains missing_output "\"aborted\":false");
+      assert (Sys.file_exists (Store.session_path directory "missing"));
+      assert (Sys.is_directory (Store.workspace_path directory "missing"));
+      let client_output =
+        ok
+          (Rpc.client ~session_dir:directory ~id:"missing"
+             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+             ~prompt:"hello")
+      in
+      assert (contains client_output "rpc reply");
+      assert (contains client_output "agent_settled");
       let parse_out, parse_in, parse_err = start_server "rpc" in
       output_string parse_in "not json\n";
       output_string parse_in "{\"id\":\"1\",\"type\":\"get_state\"}\n";
@@ -186,10 +205,21 @@ let test_tool_result_event () =
   assert (contains event "\"toolCallId\":\"call\"");
   assert (contains event "\"toolName\":\"web_search\"");
   assert (contains event "\"responseId\":\"abc\"");
+  assert (not (contains event "\"summary\""));
+  let with_summary =
+    Yojson.Basic.to_string
+      (Rpc.tool_result_event ~summary:"web_search query=\"OCaml JSONL\" (ok)"
+         "call" "web_search"
+         (Some (`Assoc ["responseId", `String "abc"])))
+  in
+  assert (contains with_summary "\"summary\"");
+  assert (contains with_summary "web_search query=");
+  assert (contains with_summary "(ok)");
   let without_details =
     Yojson.Basic.to_string (Rpc.tool_result_event "call" "web_search" None)
   in
-  assert (not (contains without_details "\"details\""))
+  assert (not (contains without_details "\"details\""));
+  assert (not (contains without_details "\"summary\""))
 
 let test_rpc_tool_prompt () =
   with_temp_dir (fun directory ->
@@ -202,18 +232,14 @@ let test_rpc_tool_prompt () =
       Unix.chmod curl 0o755;
       let reranker = Filename.concat directory "fake_reranker.py" in
       write reranker
-        "#!/pi/venvs/omnivoice/bin/python\nimport json, sys\nrequest = json.load(sys.stdin)\njson.dump({'scores': [{'position': result['position'], 'score': 0.0} for result in request['results']]}, sys.stdout)\n";
+        "#!/usr/bin/env python3\nimport json, sys\nrequest = json.load(sys.stdin)\njson.dump({'scores': [{'position': result['position'], 'score': 0.0} for result in request['results']]}, sys.stdout)\n";
       Unix.chmod reranker 0o755;
       Unix.putenv "CURL" curl;
       Unix.putenv "CURL_MODEL_COUNT" (Filename.concat directory "model-count");
       Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search";
       Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "OCAML_AGENT_RERANK" reranker;
-      let python =
-        match Sys.getenv_opt "OCAML_AGENT_PYTHON" with
-        | Some value -> value
-        | None -> "/pi/venvs/omnivoice/bin/python"
-      in
+      let python = Test_support.configure_python directory in
       Unix.putenv "OCAML_AGENT_PYTHON" python;
       let model_dir = Filename.concat directory "model" in
       Unix.mkdir model_dir 0o755;
@@ -243,6 +269,9 @@ let test_rpc_tool_prompt () =
       assert (contains output "\"type\":\"tool_result\"");
       assert (contains output "\"toolCallId\":\"call-1\"");
       assert (contains output "\"responseId\"");
+      assert
+        (contains output
+           "\"summary\":\"web_search query=\\\"test\\\" (ok)\"");
       assert (contains output "final reply");
       assert (contains output "get_messages");
       assert (index_of output "\"type\":\"tool_result\""
@@ -266,8 +295,9 @@ let test_rpc_tool_prompt () =
       let failure_output = read_all server_out in
       ignore (Unix.close_process_full (server_out, server_in, server_err));
       assert (contains failure_output "\"type\":\"tool_result\"");
-      assert (contains failure_output "\"aborted\":true");
-      assert (not (contains failure_output "\"type\":\"message_end\""));
+      assert (contains failure_output "\"aborted\":false");
+      assert (contains failure_output "\"type\":\"message_end\"");
+      assert (contains failure_output "final reply");
       assert (contains failure_output "\"isStreaming\":false");
       assert (index_of failure_output "\"type\":\"tool_result\""
               < index_of failure_output "\"type\":\"agent_settled\"");
@@ -373,6 +403,23 @@ let environment_without name =
   |> List.filter (fun entry -> not (String.starts_with ~prefix entry))
   |> Array.of_list
 
+let environment_with values =
+  let prefixes = List.map (fun (name, _) -> name ^ "=") values in
+  let base =
+    Array.to_list (Unix.environment ())
+    |> List.filter (fun entry ->
+           not (List.exists (fun prefix -> String.starts_with ~prefix entry) prefixes))
+  in
+  let additions =
+    List.filter_map
+      (fun (name, value) ->
+        match value with
+        | Some value -> Some (name ^ "=" ^ value)
+        | None -> None)
+      values
+  in
+  Array.append (Array.of_list base) (Array.of_list additions)
+
 let run_rpc_commands_with_provider_env ~env ~provider_model ~id ~directory ~config ~commands =
   let exe = main_exe () in
   let arguments =
@@ -404,6 +451,25 @@ let run_rpc_commands_with_env ~env ~id ~directory ~config ~commands =
 let run_rpc_commands ~id ~directory ~config ~commands =
   run_rpc_commands_with_provider ~provider_model:"ninfer-jupiter/nemochonk-nano"
     ~id ~directory ~config ~commands
+
+let run_rpc_commands_with_profile_env ~env ~profile ~id ~directory ~config ~commands =
+  let exe = main_exe () in
+  let arguments =
+    [| exe; "rpc"; "--session-dir"; directory; "--id"; id; "--profile"; profile;
+       "--models-path"; config |]
+  in
+  let server_out, server_in, server_err =
+    Unix.open_process_args_full exe arguments env
+  in
+  List.iter
+    (fun command -> output_string server_in command; output_char server_in '\n')
+    commands;
+  flush server_in;
+  close_out server_in;
+  let output = read_all server_out in
+  let errors = read_all server_err in
+  let status = Unix.close_process_full (server_out, server_in, server_err) in
+  output, errors, status
 
 let write_models_config directory =
   let config = Filename.concat directory "models.json" in
@@ -448,6 +514,204 @@ let write_sequence_curl directory responses =
      ^ "  *) printf '%s' '" ^ List.hd (List.rev responses) ^ "' > \"$out\" ;;\nesac\n");
   Unix.chmod curl 0o755;
   curl
+
+let test_rpc_system_prompt_reaches_request_only () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let prompt = Filename.concat directory "system.md" in
+      write prompt "rpc system marker";
+      let request_log = Filename.concat directory "request.json" in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        ("#!/bin/sh\nout=\nrequest=\n"
+         ^ "while [ $# -gt 0 ]; do\n"
+         ^ "  case \"$1\" in\n"
+         ^ "    --output) out=$2; shift 2 ;;\n"
+         ^ "    --data-binary) request=$2; shift 2 ;;\n"
+         ^ "    *) shift ;;\n"
+         ^ "  esac\ndone\n"
+         ^ "cp \"${request#@}\" \"$CURL_REQUEST_LOG\"\n"
+         ^ "printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"rpc reply\"}}]}' > \"$out\"\n");
+      Unix.chmod curl 0o755;
+      let id = "rpc-system" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let env =
+        environment_with
+          [ ("CURL", Some curl);
+            ("CURL_REQUEST_LOG", Some request_log);
+            ("OCAML_AGENT_SYSTEM_PROMPT_FILE", Some prompt) ]
+      in
+      let output, errors, status =
+        run_rpc_commands_with_env ~env ~id ~directory ~config
+          ~commands:
+            [ "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"hello\"}";
+              "{\"id\":\"2\",\"type\":\"get_messages\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (contains output "rpc reply");
+      assert (not (contains output "rpc system marker"));
+      let request = Yojson.Basic.from_string (read_file request_log) in
+      let messages =
+        match request with
+        | `Assoc fields -> (
+          match List.assoc_opt "messages" fields with
+          | Some (`List messages) -> messages
+          | _ -> failwith "model request has no messages array")
+        | _ -> failwith "model request is not an object"
+      in
+      assert
+        (List.hd messages
+        = `Assoc
+            ["role", `String "system";
+             "content", `String "rpc system marker"]);
+      let session = ok (Store.read ~session_dir:directory ~id) in
+      let durable = ok (Context.messages session) in
+      assert (List.map (fun message -> message.Context.role) durable
+              = ["user"; "assistant"]);
+      assert
+        (not
+           (contains (read_file (Store.session_path directory id))
+              "rpc system marker")))
+
+let test_rpc_prompt_snapshot_survives_file_changes () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let prompt = Filename.concat directory "system.md" in
+      write prompt "startup snapshot marker";
+      let request_dir = Filename.concat directory "requests" in
+      Unix.mkdir request_dir 0o755;
+      let count_file = Filename.concat directory "curl-count" in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        ("#!/bin/sh\nout=\nrequest=\ncount=0\n"
+         ^ "if [ -f \"$CURL_COUNT_FILE\" ]; then count=$(cat \"$CURL_COUNT_FILE\"); fi\n"
+         ^ "count=$((count + 1))\nprintf '%s' \"$count\" > \"$CURL_COUNT_FILE\"\n"
+         ^ "while [ $# -gt 0 ]; do\n"
+         ^ "  case \"$1\" in\n"
+         ^ "    --output) out=$2; shift 2 ;;\n"
+         ^ "    --data-binary) request=$2; shift 2 ;;\n"
+         ^ "    *) shift ;;\n"
+         ^ "  esac\ndone\n"
+         ^ "cp \"${request#@}\" \"$CURL_REQUEST_DIR/request-$count.json\"\n"
+         ^ "printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"snapshot reply\"}}]}' > \"$out\"\n");
+      Unix.chmod curl 0o755;
+      let id = "rpc-snapshot" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let env =
+        environment_with
+          [ ("CURL", Some curl);
+            ("CURL_COUNT_FILE", Some count_file);
+            ("CURL_REQUEST_DIR", Some request_dir);
+            ("OCAML_AGENT_SYSTEM_PROMPT_FILE", Some prompt) ]
+      in
+      let exe = main_exe () in
+      let arguments =
+        [| exe; "rpc"; "--session-dir"; directory; "--id"; id;
+           "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+           "--models-path"; config |]
+      in
+      let server_out, server_in, server_err =
+        Unix.open_process_args_full exe arguments env
+      in
+      let rec read_until_settled channel acc =
+        let line = input_line channel in
+        let acc = line :: acc in
+        if contains line "\"type\":\"agent_settled\"" then List.rev acc
+        else read_until_settled channel acc
+      in
+      output_string server_in
+        "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"first\"}\n";
+      flush server_in;
+      ignore (read_until_settled server_out []);
+      write prompt "changed snapshot marker";
+      output_string server_in
+        "{\"id\":\"2\",\"type\":\"prompt\",\"message\":\"second\"}\n";
+      flush server_in;
+      ignore (read_until_settled server_out []);
+      close_out server_in;
+      ignore (read_all server_out);
+      let errors = read_all server_err in
+      let status = Unix.close_process_full (server_out, server_in, server_err) in
+      assert_clean_exit status;
+      assert (errors = "");
+      let first = read_file (Filename.concat request_dir "request-1.json") in
+      let second = read_file (Filename.concat request_dir "request-2.json") in
+      assert (contains first "startup snapshot marker");
+      assert (not (contains first "changed snapshot marker"));
+      assert (contains second "startup snapshot marker");
+      assert (not (contains second "changed snapshot marker")))
+
+let test_rpc_serve_with_system_prompt_injection () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let request_log = Filename.concat directory "direct-request.json" in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        ("#!/bin/sh\nout=\nrequest=\n"
+         ^ "while [ $# -gt 0 ]; do\n"
+         ^ "  case \"$1\" in\n"
+         ^ "    --output) out=$2; shift 2 ;;\n"
+         ^ "    --data-binary) request=$2; shift 2 ;;\n"
+         ^ "    *) shift ;;\n"
+         ^ "  esac\ndone\n"
+         ^ "cp \"${request#@}\" \"$CURL_REQUEST_LOG\"\n"
+         ^ "printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"direct reply\"}}]}' > \"$out\"\n");
+      Unix.chmod curl 0o755;
+      let id = "rpc-direct-system" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let input_read, input_write = Unix.pipe () in
+      let output_read, output_write = Unix.pipe () in
+      match Unix.fork () with
+      | 0 ->
+        Unix.close input_write;
+        Unix.close output_read;
+        Unix.dup2 input_read Unix.stdin;
+        Unix.dup2 output_write Unix.stdout;
+        Unix.close input_read;
+        Unix.close output_write;
+        Unix.putenv "CURL" curl;
+        Unix.putenv "CURL_REQUEST_LOG" request_log;
+        (match
+           Rpc.serve_with_system_prompt ~system_prompt:"direct serve marker"
+             ~session_dir:directory ~id
+             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+         with
+         | Ok () -> Unix._exit 0
+         | Error _ -> Unix._exit 1)
+      | pid ->
+        Unix.close input_read;
+        Unix.close output_write;
+        let input = Unix.out_channel_of_descr input_write in
+        output_string input
+          "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"hello\"}\n";
+        close_out input;
+        let output = Unix.in_channel_of_descr output_read in
+        let transcript = read_all output in
+        close_in output;
+        let _, status = Test_support.wait_for pid in
+        assert_clean_exit status;
+        assert (contains transcript "\"type\":\"agent_settled\"");
+        let request = read_file request_log in
+        assert (contains request "direct serve marker");
+        assert (contains request "\"role\":\"system\""))
+
+let test_rpc_prompt_load_failure_is_returned () =
+  with_temp_dir (fun directory ->
+      let missing = Filename.concat directory "missing-rpc-prompt.md" in
+      Test_support.run_isolated (fun () ->
+          Unix.putenv "OCAML_AGENT_SYSTEM_PROMPT_FILE" missing;
+          match
+            Rpc.serve ~session_dir:directory ~id:"prompt-load-failure"
+              ~provider_model:"provider/model" ~models_path:"unused.json"
+          with
+          | Error error ->
+            assert (contains error "missing-rpc-prompt.md");
+            assert
+              (not
+                 (Sys.file_exists
+                    (Store.session_path directory "prompt-load-failure")))
+          | Ok () -> failwith "RPC server accepted a missing prompt file"))
 
 let test_rpc_prompt_success_resets_streaming () =
   with_temp_dir (fun directory ->
@@ -571,11 +835,13 @@ let test_rpc_command_errors_continue () =
       assert (not (contains output "agent_settled"));
       assert (not (contains output "\"disposition\":\"started\"")))
 
-let test_rpc_missing_session_prompt_continues () =
+let test_rpc_missing_session_prompt_creates () =
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
+      let _ = write_fake_curl directory ok_reply 0 in
+      let session_dir = Filename.concat directory "missing/nested/sessions" in
       let output, errors, status =
-        run_rpc_commands ~id:"missing" ~directory ~config
+        run_rpc_commands ~id:"missing" ~directory:session_dir ~config
           ~commands:
             [ "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"hello\"}";
               "{\"id\":\"2\",\"type\":\"get_state\"}";
@@ -583,11 +849,14 @@ let test_rpc_missing_session_prompt_continues () =
       in
       assert_clean_exit status;
       assert (errors = "");
-      assert (contains output "\"command\":\"prompt\",\"success\":false");
-      assert (contains output "\"command\":\"get_state\",\"success\":false");
-      assert (contains output "\"command\":\"get_messages\",\"success\":false");
-      assert (not (contains output "\"disposition\":\"started\""));
-      assert (not (contains output "agent_settled")))
+      assert (contains output "\"command\":\"prompt\",\"success\":true");
+      assert (contains output "\"command\":\"get_state\",\"success\":true");
+      assert (contains output "\"command\":\"get_messages\",\"success\":true");
+      assert (contains output "\"disposition\":\"started\"");
+      assert (contains output "\"aborted\":false");
+      assert (contains output "agent_settled");
+      assert (Sys.file_exists (Store.session_path session_dir "missing"));
+      assert (Sys.is_directory (Store.workspace_path session_dir "missing")))
 
 let test_rpc_corrupt_session_recovers () =
   with_temp_dir (fun directory ->
@@ -805,6 +1074,46 @@ let test_rpc_invalid_session_id () =
       assert (not (contains output "\"disposition\":\"started\""));
       assert (not (contains output "agent_settled")))
 
+let json_field name json =
+  match json with
+  | `Assoc fields -> List.assoc_opt name fields
+  | _ -> None
+
+let get_state_data output =
+  let line =
+    List.find
+      (fun line -> contains line "\"command\":\"get_state\"")
+      (String.split_on_char '\n' output)
+  in
+  match Yojson.Basic.from_string line with
+  | `Assoc fields -> (
+    match List.assoc_opt "data" fields with
+    | Some data -> data
+    | None -> failwith "get_state response has no data")
+  | _ -> failwith "get_state response is not an object"
+
+let test_usage prompt completion total cached creation =
+  { Model.prompt_tokens = prompt; completion_tokens = completion;
+    total_tokens = total; cached_prompt_tokens = cached;
+    cache_creation_tokens = creation }
+
+let write_raw_session directory id entries =
+  let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+  let header =
+    Session.header_json ~id ~cwd:"/tmp/work"
+      ~timestamp:"2026-12-22T00:00:00.000Z" ()
+  in
+  let lines = Yojson.Basic.to_string header :: List.map Yojson.Basic.to_string entries in
+  write (Store.session_path directory id) (String.concat "\n" lines ^ "\n")
+
+let raw_message id parent_id role text =
+  Session.message_json ~id ~parent_id ~timestamp:"2026-12-22T00:00:00.000Z"
+    ~role ~text ~message_timestamp:0
+
+let raw_usage id parent_id model_calls usage =
+  Session.usage_json ~id ~parent_id ~timestamp:"2026-12-22T00:00:00.000Z"
+    ~model_calls ~usage:(Model.usage_to_json usage)
+
 let test_rpc_get_state_metadata () =
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
@@ -829,9 +1138,87 @@ let test_rpc_get_state_metadata () =
       check "provider/" "\"provider\":\"unknown\",\"modelId\":\"unknown\"";
       check "/model" "\"provider\":\"unknown\",\"modelId\":\"unknown\"")
 
-let test_rpc_prompt_multiple_tool_failures_keep_first_error () =
-  (* Two unknown tools in one turn: both results are emitted, the settled
-     error names the first failure, and no second model turn runs. *)
+let test_rpc_get_state_empty_metrics () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let _ = ok (Store.create ~session_dir:directory ~id:"empty-metrics" ~cwd:"/tmp/work") in
+      let output, errors, status =
+        run_rpc_commands ~id:"empty-metrics" ~directory ~config
+          ~commands:[ "{\"id\":\"1\",\"type\":\"get_state\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      let data = get_state_data output in
+      assert (json_field "tokenStreaming" data = Some (`Bool true));
+      assert (json_field "isStreaming" data = Some (`Bool false));
+      assert (json_field "modelCalls" data = Some (`Int 0));
+      assert (json_field "promptTokens" data = Some (`Int 0));
+      assert (json_field "completionTokens" data = Some (`Int 0));
+      assert (json_field "totalTokens" data = Some (`Int 0));
+      assert (json_field "cachedPromptTokens" data = Some (`Int 0));
+      assert (json_field "cacheCreationTokens" data = Some (`Int 0));
+      assert (json_field "cacheHitRate" data = Some `Null);
+      assert (json_field "contextMessages" data = Some (`Int 0));
+      assert (json_field "sessionEntries" data = Some (`Int 0));
+      assert (json_field "usageRecords" data = Some (`Int 0)))
+
+let test_rpc_get_state_usage_metrics () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let first = test_usage (Some 10) (Some 4) None (Some 2) (Some 1) in
+      let inactive = test_usage (Some 5) (Some 3) (Some 8) None (Some 2) in
+      let last = test_usage (Some 2) (Some 1) (Some 3) (Some 1) None in
+      write_raw_session directory "usage-metrics"
+        [ raw_message "u1" None "user" "first";
+          raw_usage "usage-1" (Some "u1") 2 first;
+          raw_message "a1" (Some "u1") "assistant" "inactive";
+          raw_message "u2" (Some "u1") "user" "second";
+          raw_usage "usage-2" (Some "a1") 1 inactive;
+          raw_usage "usage-3" (Some "u2") 4 last ];
+      let output, errors, status =
+        run_rpc_commands ~id:"usage-metrics" ~directory ~config
+          ~commands:[ "{\"id\":\"1\",\"type\":\"get_state\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      let data = get_state_data output in
+      assert (json_field "modelCalls" data = Some (`Int 7));
+      assert (json_field "promptTokens" data = Some (`Int 17));
+      assert (json_field "completionTokens" data = Some (`Int 8));
+      assert (json_field "totalTokens" data = Some (`Int 11));
+      assert (json_field "cachedPromptTokens" data = Some (`Int 3));
+      assert (json_field "cacheCreationTokens" data = Some (`Int 3));
+      assert (json_field "contextMessages" data = Some (`Int 2));
+      assert (json_field "sessionEntries" data = Some (`Int 6));
+      assert (json_field "usageRecords" data = Some (`Int 3));
+      match json_field "cacheHitRate" data with
+      | Some (`Float rate) -> assert (abs_float (rate -. (3.0 /. 17.0)) < 0.0001)
+      | _ -> failwith "cacheHitRate was not a float")
+
+let test_rpc_get_state_derives_total_tokens () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let first = test_usage (Some 10) (Some 4) None None None in
+      let second = test_usage (Some 5) (Some 3) None None None in
+      write_raw_session directory "derived-total"
+        [ raw_message "u1" None "user" "hello";
+          raw_usage "usage-1" (Some "u1") 1 first;
+          raw_usage "usage-2" (Some "u1") 1 second ];
+      let output, errors, status =
+        run_rpc_commands ~id:"derived-total" ~directory ~config
+          ~commands:[ "{\"id\":\"1\",\"type\":\"get_state\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      let data = get_state_data output in
+      assert (json_field "promptTokens" data = Some (`Int 15));
+      assert (json_field "completionTokens" data = Some (`Int 7));
+      assert (json_field "totalTokens" data = Some (`Int 22));
+      assert (json_field "cacheHitRate" data = Some `Null))
+
+let test_rpc_prompt_multiple_tool_failures_allow_recovery () =
+  (* Two unknown tools in one turn both produce failed results; the model can
+     recover on the next turn. *)
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
       let counter = Filename.concat directory "curl-count" in
@@ -841,10 +1228,12 @@ let test_rpc_prompt_multiple_tool_failures_keep_first_error () =
          ^ "if [ -f \"$CURL_CALL_COUNT\" ]; then count=$(cat \"$CURL_CALL_COUNT\"); fi\n"
          ^ "count=$((count + 1))\nprintf '%s' \"$count\" > \"$CURL_CALL_COUNT\"\n"
          ^ "while [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\n"
-         ^ "printf '%s' '"
+         ^ "if [ \"$count\" -eq 1 ]; then\n"
+         ^ "  printf '%s' '"
          ^ "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\","
          ^ "\"tool_calls\":[{\"id\":\"call-1\",\"function\":{\"name\":\"first_bad\",\"arguments\":{}}},"
-         ^ "{\"id\":\"call-2\",\"function\":{\"name\":\"second_bad\",\"arguments\":{}}}]}}]}' > \"$out\"\n");
+         ^ "{\"id\":\"call-2\",\"function\":{\"name\":\"second_bad\",\"arguments\":{}}}]}}]}' > \"$out\"\n"
+         ^ "else\n  printf '%s' '" ^ ok_reply ^ "' > \"$out\"\nfi\n");
       Unix.chmod curl 0o755;
       with_env [ ("CURL", Some curl); ("CURL_CALL_COUNT", Some counter) ] (fun () ->
           let _ =
@@ -859,15 +1248,16 @@ let test_rpc_prompt_multiple_tool_failures_keep_first_error () =
           assert (errors = "");
           assert (occurrences output "\"type\":\"tool_result\"" = 2);
           assert (occurrences output "\"type\":\"agent_settled\"" = 1);
-          assert (contains output "\"error\":\"unsupported tool: first_bad\"");
+          assert (contains output "\"aborted\":false");
+          assert (contains output "\"type\":\"message_end\"");
+          assert (not (contains output "\"error\":\"unsupported tool: first_bad\""));
           assert (not (contains output "\"error\":\"unsupported tool: second_bad\""));
-          assert (not (contains output "\"type\":\"message_end\""));
           let channel = open_in_bin counter in
           let calls =
             Fun.protect ~finally:(fun () -> close_in channel) (fun () ->
                 int_of_string (String.trim (really_input_string channel (in_channel_length channel))))
           in
-          assert (calls = 1)))
+          assert (calls = 2)))
 
 let test_rpc_prompt_tool_failure_then_recovery () =
   (* A tool that exits nonzero records an error result but the model may
@@ -1249,16 +1639,17 @@ let test_run_tools_detailed_result_ordering () =
                     = [ "call-1"; "call-2" ])
           | Error error -> failwith ("run_tools_detailed failed: " ^ error)))
 
-let test_run_tools_detailed_unknown_tool_reports_error () =
-  (* An unknown tool is reported as Ok with error=Some and reply=None,
-     not as an Error from the detailed call. *)
+let test_run_tools_detailed_unknown_tool_allows_recovery () =
+  (* An unknown tool produces a failed result and the next model turn can
+     recover with a final reply. *)
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
       let counter = Filename.concat directory "curl-count" in
       let curl =
         write_sequence_curl directory
           [ "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\","
-            ^ "\"tool_calls\":[{\"id\":\"call-1\",\"function\":{\"name\":\"nope\",\"arguments\":{}}}]}}]}" ]
+            ^ "\"tool_calls\":[{\"id\":\"call-1\",\"function\":{\"name\":\"nope\",\"arguments\":{}}}]}}]}";
+            ok_reply ]
       in
       with_env
         [ ("CURL", Some curl); ("CURL_CALL_COUNT", Some counter) ]
@@ -1272,9 +1663,10 @@ let test_run_tools_detailed_unknown_tool_reports_error () =
               ~prompt:"go"
           with
           | Ok run ->
-            assert (run.Runner.reply = None);
-            assert (run.Runner.error = Some "unsupported tool: nope")
-          | Error error -> failwith ("expected Ok with error=Some, got Error: " ^ error)))
+            assert (run.Runner.reply = Some "ok reply");
+            assert (run.Runner.error = None);
+            assert (run.Runner.model_calls = 2)
+          | Error error -> failwith ("expected a recovered detailed run, got Error: " ^ error)))
 
 let injected_model_config : Model.config =
   { Model.provider = "injected";
@@ -1317,8 +1709,8 @@ let test_run_tools_injected_capabilities () =
       in
       let responses =
         ref
-          [ { Model.text = ""; tool_calls = [tool_call] };
-            { Model.text = "final reply"; tool_calls = [] } ]
+          [ { Model.text = ""; tool_calls = [tool_call]; usage = Model.empty_usage };
+            { Model.text = "final reply"; tool_calls = []; usage = Model.empty_usage } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -1353,7 +1745,7 @@ let test_run_tools_injected_capabilities () =
       assert
         (List.rev !forwarded =
          [("injected/provider", "injected-models.json", directory, id, tool_call)]);
-      assert (List.rev !callbacks = [("call-1", "injected", Some details)]);
+      assert (List.rev !callbacks = [("call-1", "injected", Some details, None)]);
       assert (List.rev !deltas = ["final reply"]);
       assert (run.Runner.reply = Some "final reply");
       assert (run.Runner.error = None);
@@ -1373,14 +1765,19 @@ let test_run_tools_injected_capabilities () =
         (contains (Yojson.Basic.to_string tool_message.Context.content)
            "injected:tool output"))
 
-let test_run_tools_injected_tool_error_stops_loop () =
+let test_run_tools_injected_tool_error_allows_retry () =
   with_temp_dir (fun directory ->
       let id = "injected-error" in
       let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
       let tool_call =
         { Model.id = "call-1"; name = "injected"; arguments = `Assoc [] }
       in
-      let responses = ref [{ Model.text = ""; tool_calls = [tool_call] }] in
+      let responses =
+        ref
+          [ { Model.text = ""; tool_calls = [tool_call];
+              usage = Model.empty_usage };
+            { Model.text = "recovered"; tool_calls = []; usage = Model.empty_usage } ]
+      in
       let completions = ref 0 in
       let received_schemas = ref [] in
       let model_capability =
@@ -1402,18 +1799,19 @@ let test_run_tools_injected_tool_error_stops_loop () =
              ~session_dir:directory ~id ~provider_model:"injected/provider"
              ~models_path:"injected-models.json" ~prompt:"go")
       in
-      assert (!completions = 1);
+      assert (!completions = 2);
       assert (!executions = 1);
-      assert (List.rev !received_schemas = [[injected_tool_schema]]);
-      assert (run.Runner.reply = None);
-      assert (run.Runner.error = Some "injected tool failure");
+      assert
+        (List.rev !received_schemas = [[injected_tool_schema]; [injected_tool_schema]]);
+      assert (run.Runner.reply = Some "recovered");
+      assert (run.Runner.error = None);
       assert (run.Runner.tool_results = [("call-1", "injected", None)]);
-      assert (List.rev !callbacks = [("call-1", "injected", None)]);
+      assert (List.rev !callbacks = [("call-1", "injected", None, None)]);
       let session = ok (Store.read ~session_dir:directory ~id) in
       let messages = ok (Context.messages session) in
       assert
         (List.map (fun message -> message.Context.role) messages
-         = ["user"; "assistant"; "toolResult"]);
+         = ["user"; "assistant"; "toolResult"; "assistant"]);
       let tool_message =
         List.find (fun message -> message.Context.role = "toolResult") messages
       in
@@ -1537,7 +1935,7 @@ let test_rpc_durable_live_event_boundary () =
         ["message_start"; "message_update"; "tool_result"; "message_end";
          "agent_settled"; "response"];
       let session = ok (Store.read ~session_dir:directory ~id) in
-      assert (List.length session.Session.entries = 5);
+      assert (List.length session.Session.entries = 6);
       let messages = ok (Context.messages session) in
       assert
         (List.map (fun message -> message.Context.role) messages
@@ -1619,7 +2017,7 @@ let test_rpc_live_event_failure_preserves_durable_history () =
         let after = read_file session_file in
         assert (String.starts_with ~prefix:before after);
         let session = ok (Store.read ~session_dir:directory ~id) in
-        assert (List.length session.Session.entries = 3);
+        assert (List.length session.Session.entries = 4);
         let messages = ok (Context.messages session) in
         assert
           (List.map (fun message -> message.Context.role) messages
@@ -1702,7 +2100,22 @@ let test_main_cli_argument_parsing () =
   expect_main_exit ["compact-auto"; "id"; "1"; "2"] 2
     "compact-auto accepts at most one keep count";
   expect_main_exit ["--session-dir"] 2 "--session-dir requires a directory";
-  expect_main_exit ["bogus-command"] 2 "invalid command or arguments"
+  expect_main_exit ["bogus-command"] 2 "invalid command or arguments";
+  expect_main_exit
+    ["rpc"; "--provider-model"; ""; "--models-path"; "x"] 1
+    "--provider-model must not be empty";
+  expect_main_exit
+    ["rpc"; "--provider-model"; "provider/model"; "--models-path"; ""] 1
+    "--models-path must not be empty";
+  expect_main_exit
+    ["rpc"; "--id"; ""; "--provider-model"; "provider/model";
+     "--models-path"; "x"] 1 "--id must not be empty";
+  expect_main_exit ["run"; "session"; ""; "hello"] 1
+    "provider model must not be empty";
+  expect_main_exit ["run-tools"; "session"; ""; "hello"] 1
+    "provider model must not be empty";
+  expect_main_exit ["run-tools"; "--stream"; "session"; ""; "hello"] 1
+    "provider model must not be empty"
 
 let expect_main_ok arguments fragment =
   let status, output, errors = run_main arguments in
@@ -1749,6 +2162,37 @@ let test_main_cli_session_commands () =
       expect_main_exit_zero ["--session-dir"; directory; "rollback"; "cli-forked"; first_id];
       expect_main_exit_zero ["--session-dir"; directory; "compact"; "cli-forked"; first_id; "summary"];
       expect_main_exit_zero ["--session-dir"; directory; "compact-auto"; "cli-fork"])
+
+let test_main_cli_list_creates_missing_session_dir () =
+  with_temp_dir (fun directory ->
+      let session_dir = Filename.concat directory "nested/sessions" in
+      let status, output, errors =
+        run_main ["--session-dir"; session_dir; "list"]
+      in
+      assert_clean_exit status;
+      assert (output = "");
+      assert (errors = "");
+      assert (Sys.is_directory session_dir))
+
+let test_main_cli_session_directory_scope () =
+  with_temp_dir (fun directory ->
+      let missing = Filename.concat directory "not-created" in
+      let status, _output, errors =
+        run_main ["--session-dir"; missing; "bogus-command"]
+      in
+      assert (status = Unix.WEXITED 2);
+      assert (contains errors "invalid command or arguments");
+      assert (not (Sys.file_exists missing));
+      let skills = Filename.concat directory "skills" in
+      Unix.mkdir skills 0o755;
+      Unix.putenv "OCAML_AGENT_SKILLS" skills;
+      let status, output, errors =
+        run_main ["--session-dir"; missing; "skills-list"]
+      in
+      assert_clean_exit status;
+      assert (output = "");
+      assert (errors = "");
+      assert (not (Sys.file_exists missing)))
 
 let test_run_tools_stream_prints_deltas_without_duplicate_reply () =
   with_temp_dir (fun directory ->
@@ -1815,9 +2259,47 @@ let run_main_filtered ~exclude arguments =
   let status = Unix.close_process_full (server_out, server_in, server_err) in
   status, output, errors
 
+let test_main_cli_required_model_errors () =
+  with_temp_dir (fun directory ->
+      Unix.putenv "OCAML_AGENT_CONFIG" "";
+      let exclude = ["OCAML_AGENT_MODEL="; "OCAML_AGENT_MODELS="] in
+      let status, _output, errors =
+        run_main_filtered ~exclude
+          ["rpc"; "--session-dir"; directory; "--id"; "required"]
+      in
+      assert (status = Unix.WEXITED 1);
+      assert (contains errors "no default model configured");
+      let status, _output, errors =
+        run_main_filtered ~exclude
+          ["rpc"; "--session-dir"; directory; "--id"; "required";
+           "--provider-model"; "provider/model"]
+      in
+      assert (status = Unix.WEXITED 1);
+      assert (contains errors "no model registry configured"))
+
+let test_main_prompt_file_errors_reach_all_run_commands () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let missing = Filename.concat directory "missing-prompt.md" in
+      with_env
+        [ ("OCAML_AGENT_MODELS", Some config);
+          ("OCAML_AGENT_SYSTEM_PROMPT_FILE", Some missing) ]
+        (fun () ->
+          List.iter
+            (fun command ->
+              let status, output, errors =
+                run_main (["--session-dir"; directory] @ command)
+              in
+              assert (status = Unix.WEXITED 1);
+              assert (output = "");
+              assert (contains errors "missing-prompt.md"))
+            [ ["run"; "demo"; "provider/model"; "hello"];
+              ["run-tools"; "demo"; "provider/model"; "hello"];
+              ["run-tools"; "--stream"; "demo"; "provider/model"; "hello"] ]))
+
 let test_main_cli_skills_memory_defaults () =
-  (* With no OCAML_AGENT_SKILLS or OCAML_AGENT_MEMORY set, skills and
-     memory resolve relative to the agent's working directory. *)
+  (* Absent and empty OCAML_AGENT_SKILLS/OCAML_AGENT_MEMORY values resolve
+     relative to the agent's working directory. *)
   with_temp_dir (fun directory ->
       let skills = Filename.concat directory "skills" in
       Unix.mkdir skills 0o755;
@@ -1832,13 +2314,18 @@ let test_main_cli_skills_memory_defaults () =
       output_string channel "memory text";
       close_out channel;
       let expect_ok arguments fragment =
-        let status, output, errors =
-          run_main_filtered ~exclude:["OCAML_AGENT_SKILLS="; "OCAML_AGENT_MEMORY="]
-            arguments
+        let check run =
+          let status, output, errors = run arguments in
+          assert (match status with Unix.WEXITED 0 -> true | _ -> false);
+          assert (errors = "");
+          assert (contains output fragment)
         in
-        assert (match status with Unix.WEXITED 0 -> true | _ -> false);
-        assert (errors = "");
-        assert (contains output fragment)
+        check
+          (run_main_filtered
+             ~exclude:["OCAML_AGENT_SKILLS="; "OCAML_AGENT_MEMORY="]);
+        Unix.putenv "OCAML_AGENT_SKILLS" "";
+        Unix.putenv "OCAML_AGENT_MEMORY" "";
+        check run_main
       in
       let previous_cwd = Sys.getcwd () in
       Unix.chdir directory;
@@ -2359,16 +2846,15 @@ let test_main_cli_branch_summary_and_custom_message () =
       assert (errors <> "");
       assert (read_file session_path = before))
 
-let run_main_with_input input arguments =
+let run_main_with_input ?(env=Unix.environment ()) input arguments =
   let exe = main_exe () in
   let server_out, server_in, server_err =
-    Unix.open_process_args_full exe (Array.of_list (exe :: arguments))
-      (Unix.environment ())
+    Unix.open_process_args_full exe (Array.of_list (exe :: arguments)) env
   in
   output_string server_in input;
   close_out server_in;
-  let output = read_all server_out in
-  let errors = read_all server_err in
+  let output = read_all_exact server_out in
+  let errors = read_all_exact server_err in
   let status = Unix.close_process_full (server_out, server_in, server_err) in
   status, output, errors
 
@@ -2484,6 +2970,32 @@ let test_rpc_prompt_rejects_version_one_before_start () =
           assert (not (contains output "agent_settled"));
           assert (not (Sys.file_exists counter))))
 
+let test_terminal_creates_missing_session () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let session_dir = Filename.concat directory "nested/sessions" in
+      Unix.putenv "OCAML_AGENT_BIN" (main_exe ());
+      let status, output, errors =
+        run_main_with_input "/state\n/quit\n"
+          ["--session-dir"; session_dir; "terminal"; "--id"; "demo";
+           "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+           "--models-path"; config]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (contains output "session: demo");
+      assert
+        (contains output ("file: " ^ Store.session_path session_dir "demo"));
+      assert (contains output "model: ninfer-jupiter/nemochonk-nano");
+      assert (contains output "prompt active: false");
+      assert (contains output "token streaming: enabled");
+      assert (contains output "prompt tokens: 0");
+      assert (contains output "cache hit rate: n/a");
+      assert (not (contains output "\"sessionId\""));
+      assert (Sys.is_directory session_dir);
+      assert (Sys.file_exists (Store.session_path session_dir "demo"));
+      assert (Sys.is_directory (Store.workspace_path session_dir "demo")))
+
 let test_terminal_repl_commands_and_delta_display () =
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
@@ -2527,8 +3039,10 @@ let test_terminal_repl_commands_and_delta_display () =
                "--models-path"; config]
           in
           assert_clean_exit status;
-          assert (contains output "\"state\":true");
-          assert (contains output "\"messages\":[]");
+          assert (contains output "state: true");
+          assert (contains output "No messages.");
+          assert (not (contains output "\"state\":true"));
+          assert (not (contains output "\"messages\":[]"));
           assert (contains output "rollback-id");
           assert (occurrences output "edit-id" = 2);
           assert (contains output "/context-edit");
@@ -2541,6 +3055,235 @@ let test_terminal_repl_commands_and_delta_display () =
           assert (not (contains requests "terminal-2"));
           assert (occurrences requests "\"type\":\"context_edit\"" = 2);
           assert (occurrences requests "\"type\":\"get_state\"" = 1)))
+
+let test_terminal_readable_state_and_messages () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let server =
+        write_fake_server directory
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"demo\",\"sessionFile\":\"/tmp/demo.jsonl\",\"model\":{\"provider\":\"local\",\"modelId\":\"model\",\"profile\":\"routine\",\"thinking\":\"medium\"},\"profile\":\"routine\",\"thinking\":\"medium\",\"lastModel\":{\"provider\":\"local\",\"modelId\":\"model\",\"profile\":\"routine\",\"thinking\":\"high\"},\"isStreaming\":false,\"tokenStreaming\":true,\"promptTokens\":10,\"completionTokens\":4,\"totalTokens\":14,\"cachedPromptTokens\":2,\"cacheCreationTokens\":1,\"cacheHitRate\":0.2,\"modelCalls\":3,\"contextMessages\":2,\"sessionEntries\":5,\"usageRecords\":1,\"count\":2,\"extra\":{\"nested\":true}}}'\n      ;;\n    *get_messages*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_messages\",\"success\":true,\"data\":{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"},{\"type\":\"toolCall\",\"id\":\"call-1\",\"name\":\"shell\",\"arguments\":{\"command\":\"true\"}},{\"type\":\"toolResult\",\"toolCallId\":\"call-1\",\"content\":\"done\"},{\"type\":\"unknown\",\"value\":1}]}]}}'\n      ;;\n  esac\ndone\n"
+      in
+      with_fake_server server (fun () ->
+          let status, output, errors =
+            run_main_with_input "/state\n/messages\n/quit\n"
+              ["--session-dir"; directory; "terminal"; "--id"; "terminal";
+               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--models-path"; config]
+          in
+          assert_clean_exit status;
+          assert (errors = "");
+          assert (contains output "session: demo");
+          assert (contains output "file: /tmp/demo.jsonl");
+          assert (contains output "model: local/model profile=routine thinking=medium");
+          assert (contains output "profile: routine");
+          assert (contains output "thinking: medium");
+          assert (contains output "last model: local/model profile=routine thinking=high");
+          assert (contains output "prompt active: false");
+          assert (contains output "token streaming: enabled");
+          assert (contains output "prompt tokens: 10");
+          assert (contains output "completion tokens: 4");
+          assert (contains output "total tokens: 14");
+          assert (contains output "cached prompt tokens: 2");
+          assert (contains output "cache creation tokens: 1");
+          assert (contains output "cache hit rate: 20.0%");
+          assert (contains output "model calls: 3");
+          assert (contains output "context messages: 2");
+          assert (contains output "session entries: 5");
+          assert (contains output "usage records: 1");
+          assert (contains output "count: 2");
+          assert (contains output "extra: {\"nested\":true}");
+          assert (contains output "[1] user\nhello\n");
+          assert (contains output "[2] assistant\nHi\n");
+          assert (contains output "\"type\":\"toolCall\"");
+          assert (contains output "\"type\":\"toolResult\"");
+          assert (contains output "\"type\":\"unknown\"");
+          assert (not (contains output "\"sessionId\""))))
+
+let test_terminal_malformed_data_pretty_fallback () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let server =
+        write_fake_server directory
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":[\"bad\"]}' ;;\n    *get_messages*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_messages\",\"success\":true,\"data\":{\"messages\":\"bad\"}}' ;;\n  esac\ndone\n"
+      in
+      with_fake_server server (fun () ->
+          let status, output, errors =
+            run_main_with_input "/state\n/messages\n/quit\n"
+              ["--session-dir"; directory; "terminal"; "--id"; "terminal";
+               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--models-path"; config]
+          in
+          assert_clean_exit status;
+          assert (errors = "");
+          assert (contains output "[ \"bad\" ]");
+          assert (contains output "{ \"messages\": \"bad\" }");
+          assert (not (contains output "[\"bad\"]"));
+          assert (not (contains output "\"messages\":\"bad\""))))
+
+let test_terminal_streamed_prompt_spacing () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let server =
+        write_fake_server directory
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hel\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"lo\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+      in
+      with_fake_server server (fun () ->
+          let status, output, errors =
+            run_main_with_input "hello\n/quit\n"
+              ["--session-dir"; directory; "terminal"; "--id"; "terminal";
+               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--models-path"; config]
+          in
+          assert_clean_exit status;
+          assert (errors = "");
+          assert (output = "Hello\n\n");
+          assert (occurrences output "Hello" = 1)))
+
+let test_terminal_tool_result_spacing () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let server =
+        write_fake_server directory
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\"}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+      in
+      with_fake_server server (fun () ->
+          let status, output, errors =
+            run_main_with_input "hello\n/quit\n"
+              ["--session-dir"; directory; "terminal"; "--id"; "terminal";
+               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--models-path"; config]
+          in
+          assert_clean_exit status;
+          assert (errors = "");
+          assert (output = "working\ntool_result: shell\ndone\n\n")))
+
+let test_terminal_tool_result_notices () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let server =
+        write_fake_server directory
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\",\"summary\":\"shell command=\\\"printf hello\\\" (ok)\"}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"web_search\",\"summary\":\"web_search query=\\\"bad\\nline\\\" (ok)\"}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"legacy\"}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+      in
+      with_fake_server server (fun () ->
+          let status, output, errors =
+            run_main_with_input "hello\n/quit\n"
+              ["--session-dir"; directory; "terminal"; "--id"; "terminal";
+               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--models-path"; config]
+          in
+          assert_clean_exit status;
+          assert (errors = "");
+          assert
+            (output
+             = "working\ntool_result: shell command=\"printf hello\" (ok)\ntool_result: web_search query=\"bad\\nline\" (ok)\ntool_result: legacy\ndone\n\n")))
+
+let run_terminal_color_script color input script =
+  (* Pass fixture variables only to the child process; the test environment is
+     never mutated, so colour settings cannot leak into another test. *)
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let server = write_fake_server directory script in
+      let env =
+        environment_with
+          [ ("OCAML_AGENT_COLOR", Some color);
+            ("OCAML_AGENT_BIN", Some server);
+            ("TERM", Some "xterm-256color");
+            ("NO_COLOR", None) ]
+      in
+      run_main_with_input ~env input
+        ["--session-dir"; directory; "terminal"; "--id"; "terminal";
+         "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+         "--models-path"; config])
+
+let run_terminal_color_fixture color =
+  run_terminal_color_script color "hello\n/quit\n"
+    "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\",\"summary\":\"shell command=\\\"printf hello\\\" (ok)\"}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+
+let test_terminal_color_always () =
+  let status, output, errors = run_terminal_color_fixture "always" in
+  assert_clean_exit status;
+  assert (errors = "");
+  assert
+    (output
+     = "\027[1;36magent> \027[0mworking\n"
+       ^ "\027[36mtool_result:\027[0m shell command=\"printf hello\" \027[32m(ok)\027[0m\n"
+       ^ "\027[1;36magent> \027[0mdone\n\n");
+  assert (occurrences output "working" = 1);
+  assert (occurrences output "done" = 1);
+  assert (not (contains output "you> "))
+
+let test_terminal_color_tool_exit () =
+  let status, output, errors =
+    run_terminal_color_script "always" "hello\n/quit\n"
+      "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\",\"summary\":\"shell command=\\\"false\\\" (exit 7)\"}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+  in
+  assert_clean_exit status;
+  assert (errors = "");
+  assert
+    (output
+     = "\027[36mtool_result:\027[0m shell command=\"false\" \027[31m(exit 7)\027[0m\n"
+       ^ "\027[1;36magent> \027[0mdone\n\n")
+
+let test_terminal_color_state_and_messages () =
+  let status, output, errors =
+    run_terminal_color_script "always" "/state\n/messages\n/quit\n"
+      "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"demo\",\"cacheHitRate\":0.176,\"tokenStreaming\":true,\"isStreaming\":false}}'\n      ;;\n    *get_messages*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_messages\",\"success\":true,\"data\":{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"Hi\"}]}}'\n      ;;\n  esac\ndone\n"
+  in
+  assert_clean_exit status;
+  assert (errors = "");
+  assert
+    (output
+     = "\027[2msession\027[0m: demo\n"
+       ^ "\027[2mcache hit rate\027[0m: 17.6%\n"
+       ^ "\027[2mtoken streaming\027[0m: enabled\n"
+       ^ "\027[2mprompt active\027[0m: false\n"
+       ^ "\027[1;36m[1] user\027[0m\nhello\n"
+       ^ "\027[1;36m[2] assistant\027[0m\nHi\n")
+
+let test_terminal_color_state_null () =
+  let status, output, errors =
+    run_terminal_color_script "always" "/state\n/quit\n"
+      "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"cacheHitRate\":null}}'\n      ;;\n  esac\ndone\n"
+  in
+  assert_clean_exit status;
+  assert (errors = "");
+  assert (output = "\027[2mcache hit rate\027[0m: n/a\n")
+
+let test_terminal_color_error () =
+  let status, output, errors =
+    run_terminal_color_script "always" "/state\n/quit\n"
+      "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":false,\"error\":\"boom\"}'\n      ;;\n  esac\ndone\n"
+  in
+  assert_clean_exit status;
+  assert (output = "");
+  assert (errors = "\027[31mboom\027[0m\n")
+
+let test_terminal_color_never () =
+  let status, output, errors = run_terminal_color_fixture "never" in
+  assert_clean_exit status;
+  assert (errors = "");
+  assert (not (contains output "\027"));
+  assert (not (contains output "agent> "));
+  assert (output
+          = "working\ntool_result: shell command=\"printf hello\" (ok)\ndone\n\n")
+
+let test_terminal_empty_prompt_has_no_extra_spacing () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let server =
+        write_fake_server directory
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+      in
+      with_fake_server server (fun () ->
+          let status, output, errors =
+            run_main_with_input "hello\n/quit\n"
+              ["--session-dir"; directory; "terminal"; "--id"; "terminal";
+               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--models-path"; config]
+          in
+          assert_clean_exit status;
+          assert (errors = "");
+          assert (output = "")))
 
 let test_terminal_early_error_and_eof () =
   with_temp_dir (fun directory ->
@@ -2557,7 +3300,7 @@ let test_terminal_early_error_and_eof () =
                "--models-path"; config]
           in
           assert_clean_exit status;
-          assert (contains output "\"ok\":true");
+          assert (contains output "ok: true");
           assert (contains errors "early boom"));
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
@@ -2574,17 +3317,121 @@ let test_terminal_early_error_and_eof () =
           assert (match status with Unix.WEXITED code -> code <> 0 | _ -> true);
           assert (contains errors "RPC server closed the connection"))))
 
+let test_rpc_profile_state_metadata () =
+  with_temp_dir (fun directory ->
+      let config = Filename.concat directory "profile-models.json" in
+      write config
+        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"nemochonk-nano\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"high\"}}]}}}";
+      let prompt = Filename.concat directory "rpc-profile-system.md" in
+      write prompt "rpc profile system marker";
+      let root = Filename.concat directory "rpc-profile-skills" in
+      Unix.mkdir root 0o755;
+      let demo = Filename.concat root "demo" in
+      Unix.mkdir demo 0o755;
+      write (Filename.concat demo "SKILL.md")
+        "---\nname: demo\ndescription: Demo skill\n---\nDemo instructions.\n";
+      let request_log = Filename.concat directory "rpc-profile-request.json" in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ncp \"$request\" \"$CURL_REQUEST_LOG\"\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"profile reply\"}}]}' > \"$out\"\n";
+      Unix.putenv "CURL_REQUEST_LOG" request_log;
+      Unix.chmod curl 0o755;
+      let _ = ok (Store.create ~session_dir:directory ~id:"profile-state" ~cwd:"/tmp/work") in
+      let profiles =
+        "{\"routine\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"medium\"}}"
+      in
+      let env =
+        environment_with
+          [ "OCAML_AGENT_CONFIG", Some "";
+            "OCAML_AGENT_MODEL", None; "OCAML_AGENT_PROFILE", None;
+            "OCAML_AGENT_PROFILES", Some profiles; "CURL", Some curl;
+            "OCAML_AGENT_SYSTEM_PROMPT_FILE", Some prompt;
+            "OCAML_AGENT_SKILLS", Some root ]
+      in
+      let output, errors, status =
+        run_rpc_commands_with_profile_env ~env ~profile:"routine" ~id:"profile-state"
+          ~directory ~config
+          ~commands:
+            [ "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"hello\"}";
+              "{\"id\":\"2\",\"type\":\"get_state\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (contains output "profile reply");
+      assert (contains output "\"profile\":\"routine\"");
+      assert (contains output "\"thinking\":\"medium\"");
+      assert (contains output "\"lastModel\":");
+      assert (contains output "\"modelId\":\"nemochonk-nano\"");
+      assert (contains output "\"provider\":\"ninfer-jupiter\"");
+      let request = read_file request_log in
+      assert (contains request "rpc profile system marker");
+      assert (contains request "- demo: Demo skill");
+      assert (occurrences request "\"role\":\"system\"" = 1);
+      let session = read_file (Store.session_path directory "profile-state") in
+      assert (contains session "\"type\":\"usage\"");
+      assert (contains session "\"profile\":\"routine\"");
+      assert (contains session "\"thinking\":\"medium\""))
+
+let test_main_cli_profile_prompt_skill_and_usage () =
+  with_temp_dir (fun directory ->
+      let config = Filename.concat directory "cli-profile-models.json" in
+      write config
+        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"nemochonk-nano\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"high\"}}]}}}";
+      let prompt = Filename.concat directory "cli-system.md" in
+      write prompt "cli system marker";
+      let root = Filename.concat directory "cli-skills" in
+      Unix.mkdir root 0o755;
+      let demo = Filename.concat root "demo" in
+      Unix.mkdir demo 0o755;
+      write (Filename.concat demo "SKILL.md")
+        "---\nname: demo\ndescription: Demo skill\n---\nDemo instructions.\n";
+      let request_log = Filename.concat directory "cli-request.json" in
+      let curl = Filename.concat directory "cli-fake-curl" in
+      write curl
+        "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ncp \"$request\" \"$CURL_REQUEST_LOG\"\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"cli reply\"}}]}' > \"$out\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_REQUEST_LOG" request_log;
+      Unix.putenv "OCAML_AGENT_CONFIG" "";
+      Unix.putenv "OCAML_AGENT_MODEL" "";
+      Unix.putenv "OCAML_AGENT_PROFILE" "";
+      Unix.putenv "OCAML_AGENT_PROFILES"
+        "{\"routine\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"medium\"}}";
+      Unix.putenv "OCAML_AGENT_SYSTEM_PROMPT_FILE" prompt;
+      Unix.putenv "OCAML_AGENT_SKILLS" root;
+      let _ = ok (Store.create ~session_dir:directory ~id:"cli-demo" ~cwd:"/tmp/work") in
+      let status, output, errors =
+        run_main
+          [ "--session-dir"; directory; "run"; "--profile"; "routine";
+            "--models-path"; config; "cli-demo"; "hello" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (contains output "cli reply");
+      let request = read_file request_log in
+      assert (contains request "cli system marker");
+      assert (contains request "- demo: Demo skill");
+      assert (occurrences request "\"role\":\"system\"" = 1);
+      let session = read_file (Store.session_path directory "cli-demo") in
+      assert (contains session "\"type\":\"usage\"");
+      assert (contains session "\"profile\":\"routine\"");
+      assert (contains session "\"thinking\":\"medium\""))
+
 let () =
   Test_support.run_tests
     [ test_read_all_bounds_output;
       test_tool_result_event;
       test_rpc_process;
+      test_rpc_system_prompt_reaches_request_only;
+      test_rpc_prompt_snapshot_survives_file_changes;
+      test_rpc_serve_with_system_prompt_injection;
+      test_rpc_prompt_load_failure_is_returned;
       test_rpc_prompt_success_resets_streaming;
       test_rpc_prompt_streams_message_updates;
       test_rpc_prompt_model_load_failure_resets_streaming;
       test_rpc_prompt_model_parse_failure_resets_streaming;
       test_rpc_command_errors_continue;
-      test_rpc_missing_session_prompt_continues;
+      test_rpc_missing_session_prompt_creates;
       test_rpc_corrupt_session_recovers;
       test_rpc_client_check_response;
       test_rpc_client_delivers_lines_before_server_exit;
@@ -2594,7 +3441,10 @@ let () =
       test_rpc_prompt_run_lock_failure_resets_streaming;
       test_rpc_invalid_session_id;
       test_rpc_get_state_metadata;
-      test_rpc_prompt_multiple_tool_failures_keep_first_error;
+      test_rpc_get_state_empty_metrics;
+      test_rpc_get_state_usage_metrics;
+      test_rpc_get_state_derives_total_tokens;
+      test_rpc_prompt_multiple_tool_failures_allow_recovery;
       test_rpc_prompt_tool_failure_then_recovery;
       test_rpc_get_messages_details_serialization;
       test_rpc_prompt_empty_message_and_id_handling;
@@ -2604,9 +3454,9 @@ let () =
       test_rpc_prompt_first_turn_append_failure;
       test_rpc_prompt_later_append_failure;
       test_run_tools_detailed_result_ordering;
-      test_run_tools_detailed_unknown_tool_reports_error;
+      test_run_tools_detailed_unknown_tool_allows_recovery;
       test_run_tools_injected_capabilities;
-      test_run_tools_injected_tool_error_stops_loop;
+      test_run_tools_injected_tool_error_allows_retry;
       test_rpc_prompt_model_exit_failure_resets_streaming;
       test_rpc_prompt_context_failure_resets_streaming;
       test_rpc_durable_live_event_boundary;
@@ -2617,7 +3467,12 @@ let () =
       test_rpc_prompt_tool_loop_exhaustion_resets_streaming;
       test_default_turn_limit_ignores_ambient_setting;
       test_main_cli_argument_parsing;
+      test_main_cli_required_model_errors;
+      test_main_prompt_file_errors_reach_all_run_commands;
+      test_main_cli_profile_prompt_skill_and_usage;
       test_main_cli_session_commands;
+      test_main_cli_list_creates_missing_session_dir;
+      test_main_cli_session_directory_scope;
       test_run_tools_stream_prints_deltas_without_duplicate_reply;
       test_main_cli_skills_memory_defaults;
       test_main_cli_skills_memory_import;
@@ -2633,6 +3488,20 @@ let () =
       test_rpc_persistent_connection_api;
       test_rpc_rollback_and_context_edit_commands;
       test_rpc_prompt_rejects_version_one_before_start;
+      test_terminal_creates_missing_session;
       test_terminal_repl_commands_and_delta_display;
-      test_terminal_early_error_and_eof ];
+      test_terminal_readable_state_and_messages;
+      test_terminal_malformed_data_pretty_fallback;
+      test_terminal_streamed_prompt_spacing;
+      test_terminal_tool_result_spacing;
+      test_terminal_tool_result_notices;
+      test_terminal_color_always;
+      test_terminal_color_never;
+      test_terminal_color_tool_exit;
+      test_terminal_color_state_and_messages;
+      test_terminal_color_state_null;
+      test_terminal_color_error;
+      test_terminal_empty_prompt_has_no_extra_spacing;
+      test_terminal_early_error_and_eof;
+      test_rpc_profile_state_metadata ];
   print_endline "test_rpc: ok"

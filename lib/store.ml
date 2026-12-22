@@ -18,6 +18,16 @@ type capability = {
     id:string -> prompt:string -> reply:string -> (string * string, string) result;
   append_turn_unlocked :
     id:string -> prompt:string -> reply:string -> (string * string, string) result;
+  append_usage :
+    id:string -> model_calls:int -> usage:Model.usage -> (string, string) result;
+  append_usage_unlocked :
+    id:string -> model_calls:int -> usage:Model.usage -> (string, string) result;
+  append_usage_with_metadata :
+    id:string -> model_calls:int -> usage:Model.usage ->
+    metadata:Model_profile.metadata -> (string, string) result;
+  append_usage_with_metadata_unlocked :
+    id:string -> model_calls:int -> usage:Model.usage ->
+    metadata:Model_profile.metadata -> (string, string) result;
   compact :
     id:string -> first_kept_entry_id:string -> summary:string -> (string, string) result;
   compact_auto : id:string -> keep_user_turns:int -> (string, string) result;
@@ -68,7 +78,12 @@ let migrate_first_error =
 let ensure_mutable session =
   if Session.header_version session = 1 then Error migrate_first_error else Ok ()
 
-let ensure_dir directory =
+let rec ensure_dir directory =
+  let parent = Filename.dirname directory in
+  let* () =
+    if directory = "" || directory = "." || parent = directory then Ok ()
+    else ensure_dir parent
+  in
   try
     Unix.mkdir directory 0o755;
     Ok ()
@@ -82,6 +97,8 @@ let ensure_dir directory =
   | Unix.Unix_error (error, operation, argument) ->
     errorf "%s: %s %s: %s" directory operation argument (Unix.error_message error)
   | Sys_error message -> Error message
+
+let ensure_session_dir ~session_dir = ensure_dir session_dir
 
 let rec write_all fd bytes offset =
   if offset < Bytes.length bytes then
@@ -285,11 +302,44 @@ let append_message_jsonl ~session_dir ~id ~role ~text =
 let append_message_unlocked_jsonl ~session_dir ~id ~role ~text =
   append_message_impl ~locked:true ~session_dir ~id ~role ~text
 
+let append_usage_impl ~locked ~session_dir ~id ~model_calls ~usage =
+  append_with ~locked ~session_dir ~id
+    ~validate:(fun _ _ ->
+      if model_calls < 0 then Error "model_calls must be non-negative" else Ok ())
+    (fun _ _ new_id parent_id timestamp ->
+      Ok
+        (Session.usage_json ~id:new_id ~parent_id ~timestamp ~model_calls
+           ~usage:(Model.usage_to_json usage)))
+
+let append_usage_with_metadata_impl ~locked ~session_dir ~id ~model_calls ~usage ~metadata =
+  append_with ~locked ~session_dir ~id
+    ~validate:(fun _ _ ->
+      if model_calls < 0 then Error "model_calls must be non-negative" else Ok ())
+    (fun _ _ new_id parent_id timestamp ->
+      Ok
+        (Session.usage_json_with_metadata ~metadata ~id:new_id ~parent_id ~timestamp
+           ~model_calls ~usage:(Model.usage_to_json usage)))
+
+let append_usage_with_metadata_jsonl ~session_dir ~id ~model_calls ~usage ~metadata =
+  append_usage_with_metadata_impl ~locked:false ~session_dir ~id ~model_calls ~usage
+    ~metadata
+
+let append_usage_with_metadata_unlocked_jsonl ~session_dir ~id ~model_calls ~usage
+    ~metadata =
+  append_usage_with_metadata_impl ~locked:true ~session_dir ~id ~model_calls ~usage
+    ~metadata
+
 let append_turn_jsonl ~session_dir ~id ~prompt ~reply =
   append_turn_impl ~locked:false ~session_dir ~id ~prompt ~reply
 
 let append_turn_unlocked_jsonl ~session_dir ~id ~prompt ~reply =
   append_turn_impl ~locked:true ~session_dir ~id ~prompt ~reply
+
+let append_usage_jsonl ~session_dir ~id ~model_calls ~usage =
+  append_usage_impl ~locked:false ~session_dir ~id ~model_calls ~usage
+
+let append_usage_unlocked_jsonl ~session_dir ~id ~model_calls ~usage =
+  append_usage_impl ~locked:true ~session_dir ~id ~model_calls ~usage
 
 let compact_jsonl ~session_dir ~id ~first_kept_entry_id ~summary =
   append_with ~session_dir ~id
@@ -583,6 +633,11 @@ let jsonl ~session_dir =
     append_message_unlocked = append_message_unlocked_jsonl ~session_dir;
     append_turn = append_turn_jsonl ~session_dir;
     append_turn_unlocked = append_turn_unlocked_jsonl ~session_dir;
+    append_usage = append_usage_jsonl ~session_dir;
+    append_usage_unlocked = append_usage_unlocked_jsonl ~session_dir;
+    append_usage_with_metadata = append_usage_with_metadata_jsonl ~session_dir;
+    append_usage_with_metadata_unlocked =
+      append_usage_with_metadata_unlocked_jsonl ~session_dir;
     compact = compact_jsonl ~session_dir;
     compact_auto = compact_auto_jsonl ~session_dir;
     rollback = rollback_jsonl ~session_dir;
@@ -621,6 +676,19 @@ let append_turn ~session_dir ~id ~prompt ~reply =
 
 let append_turn_unlocked ~session_dir ~id ~prompt ~reply =
   (jsonl ~session_dir).append_turn_unlocked ~id ~prompt ~reply
+
+let append_usage ~session_dir ~id ~model_calls ~usage =
+  (jsonl ~session_dir).append_usage ~id ~model_calls ~usage
+
+let append_usage_unlocked ~session_dir ~id ~model_calls ~usage =
+  (jsonl ~session_dir).append_usage_unlocked ~id ~model_calls ~usage
+
+let append_usage_with_metadata ~session_dir ~id ~model_calls ~usage ~metadata =
+  (jsonl ~session_dir).append_usage_with_metadata ~id ~model_calls ~usage ~metadata
+
+let append_usage_with_metadata_unlocked ~session_dir ~id ~model_calls ~usage ~metadata =
+  (jsonl ~session_dir).append_usage_with_metadata_unlocked ~id ~model_calls ~usage
+    ~metadata
 
 let compact ~session_dir ~id ~first_kept_entry_id ~summary =
   (jsonl ~session_dir).compact ~id ~first_kept_entry_id ~summary

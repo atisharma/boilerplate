@@ -2,6 +2,8 @@ module Store = Ocaml_agent.Store
 module View = Ocaml_agent.View
 module Session = Ocaml_agent.Session
 module Context = Ocaml_agent.Context
+module Model = Ocaml_agent.Model
+module Model_profile = Ocaml_agent.Model_profile
 
 let ok = function
   | Ok value -> value
@@ -310,6 +312,12 @@ let test_version_one_mutation_guard () =
       check (fun () ->
           Store.append_tool_result_with_details_unlocked ~session_dir:directory ~id:"v1"
             ~tool_call_id:"" ~tool_name:"" ~text:"out" ~is_error:false ~details:None);
+      check (fun () ->
+          Store.append_usage ~session_dir:directory ~id:"v1" ~model_calls:1
+            ~usage:Model.empty_usage);
+      check (fun () ->
+          Store.append_usage_unlocked ~session_dir:directory ~id:"v1" ~model_calls:1
+            ~usage:Model.empty_usage);
       check (fun () ->
           Store.compact ~session_dir:directory ~id:"v1" ~first_kept_entry_id:""
             ~summary:"");
@@ -670,6 +678,58 @@ let test_tool_result_details () =
         | None -> failwith "tool result details were not parsed")
       | None -> failwith "tool result message was not found")
 
+let test_usage_append_and_capability_parity () =
+  with_temp_dir (fun directory ->
+      let legacy_dir, _, capability = make_capability_pair directory in
+      let usage =
+        { Model.prompt_tokens = Some 10; completion_tokens = Some 2;
+          total_tokens = Some 12; cached_prompt_tokens = Some 3;
+          cache_creation_tokens = Some 1 }
+      in
+      let _ =
+        ok
+          (Store.append_message ~session_dir:legacy_dir ~id:"demo" ~role:"user"
+             ~text:"question")
+      in
+      let _ =
+        ok (capability.append_message ~id:"demo" ~role:"user" ~text:"question")
+      in
+      let _ =
+        ok
+          (Store.append_usage ~session_dir:legacy_dir ~id:"demo" ~model_calls:2
+             ~usage)
+      in
+      let _ = ok (capability.append_usage ~id:"demo" ~model_calls:2 ~usage) in
+      let _ =
+        ok
+          (Store.append_usage_unlocked ~session_dir:legacy_dir ~id:"demo"
+             ~model_calls:2 ~usage)
+      in
+      let _ =
+        ok (capability.append_usage_unlocked ~id:"demo" ~model_calls:2 ~usage)
+      in
+      let legacy = ok (Store.read ~session_dir:legacy_dir ~id:"demo") in
+      let via_capability = ok (capability.read ~id:"demo") in
+      assert (List.length legacy.Session.entries = 3);
+      assert (List.length via_capability.Session.entries = 3);
+      assert (List.length (ok (Session.active_path legacy)) = 1);
+      assert (ok (Context.messages legacy) = ok (Context.messages via_capability));
+      let usage_entries session =
+        List.filter (fun entry -> entry.Session.kind = "usage") session.Session.entries
+      in
+      assert (List.length (usage_entries legacy) = 2);
+      assert (List.length (usage_entries via_capability) = 2);
+      List.iter
+        (fun entry ->
+          match Session.json entry with
+          | `Assoc fields ->
+            assert (List.assoc_opt "modelCalls" fields = Some (`Int 2));
+            assert
+              (List.assoc_opt "usage" fields = Some (Model.usage_to_json usage))
+          | _ -> failwith "usage entry is not an object")
+        (usage_entries legacy);
+      assert_projection_parity legacy_dir "demo" capability)
+
 let test_header_id_mismatch_is_rejected () =
   (* A session file whose header id differs from the requested id must be
      rejected by read and by appends, not silently accepted. *)
@@ -691,6 +751,18 @@ let test_header_id_mismatch_is_rejected () =
         (Store.append_message ~session_dir:directory ~id:"mine" ~role:"user" ~text:"hi");
       expect_mismatch
         (Store.append_turn ~session_dir:directory ~id:"mine" ~prompt:"p" ~reply:"r"))
+
+let test_ensure_session_dir () =
+  with_temp_dir (fun directory ->
+      let session_dir = Filename.concat directory "nested/sessions" in
+      assert (ok (Store.ensure_session_dir ~session_dir) = ());
+      assert (Sys.is_directory session_dir);
+      assert (ok (Store.ensure_session_dir ~session_dir) = ());
+      let file = Filename.concat directory "session-file" in
+      write_bytes file "keep";
+      expect_store_error "Not a directory"
+        (Store.ensure_session_dir ~session_dir:file);
+      assert (read_bytes file = "keep"))
 
 let test_jsonl_constructor_is_pure () =
   with_temp_dir (fun directory ->
@@ -1362,7 +1434,36 @@ let test_capability_context_append_parity () =
         (Store.append_branch_summary ~session_dir:legacy_dir ~id:"demo" ~summary:"")
         (capability.append_branch_summary ~id:"demo" ~summary:""))
 
+let test_usage_metadata () =
+  with_temp_dir (fun directory ->
+      let _ = ok (Store.create ~session_dir:directory ~id:"demo" ~cwd:"/tmp/work") in
+      let metadata : Model_profile.metadata =
+        { provider = "local"; model_id = "model"; profile = Some "routine";
+          thinking = "high" }
+      in
+      let _ =
+        ok
+          (Store.append_usage_with_metadata ~session_dir:directory ~id:"demo"
+             ~model_calls:1 ~usage:Model.empty_usage ~metadata)
+      in
+      let session = ok (Store.read ~session_dir:directory ~id:"demo") in
+      let usage =
+        List.find (fun entry -> entry.Session.kind = "usage") session.Session.entries
+      in
+      let json = Ocaml_agent.Util.field "model" (Session.json usage) in
+      match json with
+      | Some json -> (
+        match Model_profile.metadata_of_json json with
+        | Some effective ->
+          assert (effective.provider = "local");
+          assert (effective.model_id = "model");
+          assert (effective.profile = Some "routine");
+          assert (effective.thinking = "high")
+        | None -> failwith "usage metadata did not round-trip")
+      | None -> failwith "usage entry has no effective model metadata")
+
 let () =
+  test_usage_metadata ();
   test_create_append_and_view ();
   test_fork_preserves_source ();
   test_import_pi_preserves_input ();
@@ -1384,7 +1485,9 @@ let () =
   test_compact_auto_rejects_short_session ();
   test_compact_auto_keep_all_is_noop ();
   test_tool_result_details ();
+  test_usage_append_and_capability_parity ();
   test_header_id_mismatch_is_rejected ();
+  test_ensure_session_dir ();
   test_jsonl_constructor_is_pure ();
   test_capability_projection_parity ();
   test_capability_run_lock_and_unlocked_operations ();

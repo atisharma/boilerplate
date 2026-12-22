@@ -1,0 +1,591 @@
+module Config = Ocaml_agent.Config
+module Model_profile = Ocaml_agent.Model_profile
+module Terminal_style = Ocaml_agent.Terminal_style
+
+let ok = function
+  | Ok value -> value
+  | Error error -> failwith error
+
+let contains text fragment =
+  let length = String.length fragment in
+  let rec loop index =
+    index + length <= String.length text
+    && (String.sub text index length = fragment || loop (index + 1))
+  in
+  loop 0
+
+let config_env_names =
+  [ "OCAML_AGENT_CONFIG"; "OCAML_AGENT_SESSION_DIR"; "OCAML_AGENT_MAX_TURNS";
+    "OCAML_AGENT_SYSTEM_PROMPT_FILE"; "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE";
+    "OCAML_AGENT_CONTEXT_DIR";
+    "OCAML_AGENT_MODELS"; "OCAML_AGENT_MODEL"; "OCAML_AGENT_PROFILE";
+    "OCAML_AGENT_PROFILES";
+    "OCAML_AGENT_MODEL_CONNECT_TIMEOUT"; "OCAML_AGENT_MODEL_TIMEOUT";
+    "OCAML_AGENT_SANDBOX"; "OCAML_AGENT_TOOL_TIMEOUT";
+    "OCAML_AGENT_SEARCH_URL"; "OCAML_AGENT_SEARCH_CACHE"; "SEARCH_STATS_PATH";
+    "OCAML_AGENT_DDG_PYTHON"; "OCAML_AGENT_DDG_SCRIPT";
+    "OCAML_AGENT_DDG_TIMEOUT"; "KAGI_API_KEY"; "MOJEEK_API_KEY";
+    "OCAML_AGENT_PYTHON"; "OCAML_AGENT_RERANK"; "OCAML_AGENT_RERANKER_MODEL";
+    "OCAML_AGENT_RERANK_TIMEOUT"; "OCAML_AGENT_RERANK_THREADS"; "CURL";
+    "PAGER"; "OCAML_AGENT_SKILLS"; "OCAML_AGENT_MEMORY";
+    "OCAML_AGENT_SUBAGENT_TIMEOUT"; "OCAML_AGENT_BIN"; "OCAML_AGENT_COLOR" ]
+
+let environment_without names =
+  let prefixes = List.map (fun name -> name ^ "=") names in
+  Array.to_list (Unix.environment ())
+  |> List.filter (fun entry ->
+         not (List.exists (fun prefix -> String.starts_with ~prefix entry) prefixes))
+  |> Array.of_list
+
+let rec remove_tree path =
+  if (Unix.lstat path).Unix.st_kind = Unix.S_DIR then (
+    Array.iter (fun name -> remove_tree (Filename.concat path name)) (Sys.readdir path);
+    Unix.rmdir path)
+  else Sys.remove path
+
+let with_temp_dir f =
+  let path = Filename.temp_file "ocaml-agent-config-test" "" in
+  Sys.remove path;
+  Unix.mkdir path 0o755;
+  Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
+
+let write path text =
+  let channel = open_out_bin path in
+  output_string channel text;
+  close_out channel
+
+let test_parse_valid () =
+  let document =
+    ok
+      (Config.parse
+         {|
+# comment
+[agent]
+session_dir = "./sessions" # trailing comment
+max_turns = 7
+
+[search]
+url = "http://127.0.0.1:9/search"
+names = ['a', "b\n", 2, true, false]
+dotted.key = "literal#hash"
+|})
+  in
+  assert
+    (List.assoc_opt "agent.session_dir" document = Some (Config.String "./sessions"));
+  assert (List.assoc_opt "agent.max_turns" document = Some (Config.Integer 7));
+  assert
+    (List.assoc_opt "search.url" document
+    = Some (Config.String "http://127.0.0.1:9/search"));
+  assert
+    (List.assoc_opt "search.names" document
+    = Some
+        (Config.Array
+           [ Config.String "a"; Config.String "b\n"; Config.Integer 2;
+             Config.Boolean true; Config.Boolean false ]));
+  assert
+    (List.assoc_opt "search.dotted.key" document
+    = Some (Config.String "literal#hash"))
+
+let expect_parse_error fragment text =
+  match Config.parse text with
+  | Error error -> assert (contains error fragment)
+  | Ok _ -> failwith ("expected parse error: " ^ fragment)
+
+let test_parse_errors () =
+  expect_parse_error "duplicate key" "[agent]\nsession_dir = 'a'\nsession_dir = 'b'\n";
+  expect_parse_error "expected key = value" "[agent]\nnot-an-assignment\n";
+  expect_parse_error "invalid value" "[agent]\nmax_turns = nope\n";
+  expect_parse_error "unterminated string" "[agent]\nsession_dir = 'oops\n";
+  expect_parse_error "expected ',' or ']'" "[search]\nnames = ['a' 'b']\n";
+  expect_parse_error "trailing data" "[agent]\nmax_turns = 1 extra\n";
+  expect_parse_error "malformed table" "[agent\n";
+  expect_parse_error "duplicate table" "[agent]\n[agent]\n";
+  expect_parse_error "invalid key" "[agent]\n\"quoted.key\" = 1\n"
+
+let test_mappings () =
+  let document =
+    ok
+      (Config.parse
+         {|
+[agent]
+session_dir = "./sessions"
+max_turns = 5
+system_prompt_file = "./prompts/system.md"
+append_system_prompt_file = "./prompts/append.md"
+context_dir = "./prompts/context"
+[models]
+registry = "./models.json"
+default = "provider/model"
+profile = "routine"
+connect_timeout_seconds = 2
+timeout_seconds = 20
+[sandbox]
+wrapper = "./sandbox.sh"
+tool_timeout_seconds = 10
+[search]
+url = "http://127.0.0.1:9/search"
+cache_dir = "./cache"
+stats_path = "./stats.jsonl"
+ddg_python = "./python"
+ddg_script = "./ddg.py"
+ddg_timeout_seconds = 4
+kagi_api_key = "kagi"
+mojeek_api_key = "mojeek"
+[rerank]
+python = "./python"
+script = "./rerank.py"
+model_dir = "./model"
+timeout_seconds = 6
+threads = 3
+[runtime]
+curl = "./curl"
+pager = "./pager"
+[inputs]
+skills = "./skills"
+memory = "./memory"
+[subagent]
+timeout_seconds = 8
+[rpc]
+binary = "./ocaml-agent"
+[terminal]
+color = "always"
+[profiles.routine]
+provider = "ninfer-jupiter"
+model = "nemochonk-nano"
+thinking = "medium"
+|})
+  in
+  let mappings = ok (Config.mappings document) in
+  let check name expected =
+    assert (List.assoc_opt name mappings = Some expected)
+  in
+  check "OCAML_AGENT_SESSION_DIR" "./sessions";
+  check "OCAML_AGENT_MAX_TURNS" "5";
+  check "OCAML_AGENT_SYSTEM_PROMPT_FILE" "./prompts/system.md";
+  check "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE" "./prompts/append.md";
+  check "OCAML_AGENT_CONTEXT_DIR" "./prompts/context";
+  check "OCAML_AGENT_MODELS" "./models.json";
+  check "OCAML_AGENT_MODEL" "provider/model";
+  check "OCAML_AGENT_PROFILE" "routine";
+  let profiles_json = List.assoc "OCAML_AGENT_PROFILES" mappings in
+  let profiles =
+    ok (Model_profile.parse_json (Yojson.Basic.from_string profiles_json))
+  in
+  assert (List.length profiles = 1);
+  let profile = List.hd profiles in
+  assert (profile.Model_profile.name = "routine");
+  assert (profile.Model_profile.provider = "ninfer-jupiter");
+  assert (profile.Model_profile.model = "nemochonk-nano");
+  assert (profile.Model_profile.thinking = "medium");
+  check "OCAML_AGENT_MODEL_CONNECT_TIMEOUT" "2";
+  check "OCAML_AGENT_MODEL_TIMEOUT" "20";
+  check "OCAML_AGENT_SANDBOX" "./sandbox.sh";
+  check "OCAML_AGENT_TOOL_TIMEOUT" "10";
+  check "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search";
+  check "OCAML_AGENT_SEARCH_CACHE" "./cache";
+  check "SEARCH_STATS_PATH" "./stats.jsonl";
+  check "OCAML_AGENT_DDG_PYTHON" "./python";
+  check "OCAML_AGENT_DDG_SCRIPT" "./ddg.py";
+  check "OCAML_AGENT_DDG_TIMEOUT" "4";
+  check "KAGI_API_KEY" "kagi";
+  check "MOJEEK_API_KEY" "mojeek";
+  check "OCAML_AGENT_PYTHON" "./python";
+  check "OCAML_AGENT_RERANK" "./rerank.py";
+  check "OCAML_AGENT_RERANKER_MODEL" "./model";
+  check "OCAML_AGENT_RERANK_TIMEOUT" "6";
+  check "OCAML_AGENT_RERANK_THREADS" "3";
+  check "CURL" "./curl";
+  check "PAGER" "./pager";
+  check "OCAML_AGENT_SKILLS" "./skills";
+  check "OCAML_AGENT_MEMORY" "./memory";
+  check "OCAML_AGENT_SUBAGENT_TIMEOUT" "8";
+  check "OCAML_AGENT_BIN" "./ocaml-agent";
+  check "OCAML_AGENT_COLOR" "always";
+  assert
+    (match Config.mappings [ ("unknown.key", Config.String "x") ] with
+    | Error error -> contains error "unknown configuration key unknown.key"
+    | Ok _ -> false);
+  assert
+    (match Config.mappings [ ("agent.max_turns", Config.String "7") ] with
+    | Error error -> contains error "must be an integer"
+    | Ok _ -> false);
+  assert
+    (match Config.mappings [ ("agent.max_turns", Config.Integer 0) ] with
+    | Error error -> contains error "must be a positive integer"
+    | Ok _ -> false);
+  assert
+    (match Config.mappings [ ("terminal.color", Config.String "off") ] with
+    | Ok mappings -> List.assoc_opt "OCAML_AGENT_COLOR" mappings = Some "never"
+    | Error _ -> false);
+  assert
+    (match Config.mappings [ ("terminal.color", Config.String "sometimes") ] with
+    | Error error -> contains error "must be auto, always, or never"
+    | Ok _ -> false);
+  let secret = "credential-value" in
+  match Config.mappings [ ("search.kagi_api_key", Config.Array [Config.String secret]) ] with
+  | Error error ->
+    assert (contains error "search.kagi_api_key must be a string");
+    assert (not (contains error secret))
+  | Ok _ -> failwith "credential value with wrong type was accepted"
+
+let test_profile_validation () =
+  let expect_error fragment text =
+    match Config.parse text with
+    | Error error -> failwith ("unexpected parse error: " ^ error)
+    | Ok document -> (
+      match Config.mappings document with
+      | Error error -> assert (contains error fragment)
+      | Ok _ -> failwith ("expected configuration error: " ^ fragment))
+  in
+  expect_error "invalid profile name" "[profiles.Bad]\nprovider='p'\nmodel='m'\nthinking='off'\n";
+  expect_error "unknown configuration key profiles.routine.extra"
+    "[profiles.routine]\nprovider='p'\nmodel='m'\nthinking='off'\nextra=true\n";
+  expect_error "profiles.routine.provider must be a string"
+    "[profiles.routine]\nprovider=1\nmodel='m'\nthinking='off'\n";
+  expect_error "missing field thinking" "[profiles.routine]\nprovider='p'\nmodel='m'\n";
+  expect_error "unsupported thinking level"
+    "[profiles.routine]\nprovider='p'\nmodel='m'\nthinking='HIGH'\n";
+  (match Config.parse "[profiles.routine]\n" with
+   | Error error -> assert (contains error "empty profile table")
+   | Ok _ -> failwith "empty profile table was accepted");
+  (match Config.parse "[profiles]\nprovider='p'\n" with
+   | Error error -> assert (contains error "requires a name")
+   | Ok _ -> failwith "unnamed profiles table was accepted");
+  ()
+
+let test_profile_name_config_boundaries () =
+  let profile_document name =
+    Printf.sprintf "[profiles.%s]\nprovider='p'\nmodel='m'\nthinking='off'\n" name
+  in
+  let expect_error fragment name =
+    match Config.parse (profile_document name) with
+    | Error error -> assert (contains error fragment)
+    | Ok document -> (
+      match Config.mappings document with
+      | Error error -> assert (contains error fragment)
+      | Ok _ -> failwith ("expected configuration error: " ^ fragment))
+  in
+  expect_error "invalid profile name" "under_score";
+  expect_error "profile table must be" "dot.name";
+  expect_error "invalid table name" "has space";
+  expect_error "invalid profile name" (String.make 65 'a');
+  let name = String.make 64 'a' in
+  let document = ok (Config.parse (profile_document name)) in
+  let mappings = ok (Config.mappings document) in
+  let profiles_json = List.assoc "OCAML_AGENT_PROFILES" mappings in
+  let profiles =
+    ok (Model_profile.parse_json (Yojson.Basic.from_string profiles_json))
+  in
+  assert (List.length profiles = 1);
+  assert ((List.hd profiles).Model_profile.name = name)
+
+let run_executable executable arguments env =
+  let argv = Array.of_list (executable :: arguments) in
+  let stdout, stdin, stderr =
+    Unix.open_process_args_full executable argv env
+  in
+  close_out stdin;
+  let read_all channel =
+    let buffer = Buffer.create 256 in
+    (try
+       while true do
+         Buffer.add_string buffer (input_line channel);
+         Buffer.add_char buffer '\n'
+       done
+     with End_of_file -> ());
+    Buffer.contents buffer
+  in
+  let out = read_all stdout in
+  let err = read_all stderr in
+  let status = Unix.close_process_full (stdout, stdin, stderr) in
+  status, out, err
+
+let main_executable () =
+  Unix.realpath
+    (Filename.concat (Filename.dirname Sys.executable_name) "../bin/main.exe")
+
+let run_command arguments env =
+  run_executable (main_executable ()) arguments env
+
+let dump_config_env () =
+  List.iter
+    (fun name ->
+      match Sys.getenv_opt name with
+      | Some value -> Printf.printf "%s=%s\n" name value
+      | None -> Printf.printf "%s=<unset>\n" name)
+    config_env_names
+
+let config_child path =
+  match Config.apply ~path () with
+  | Error error ->
+    prerr_endline error;
+    exit 1
+  | Ok _ -> dump_config_env ()
+
+let env_child () =
+  match Config.apply () with
+  | Error error ->
+    prerr_endline error;
+    exit 1
+  | Ok _ -> dump_config_env ()
+
+let run_test_child arguments env =
+  run_executable (Unix.realpath Sys.executable_name) arguments env
+
+let run_config_child path =
+  run_test_child ["--config-child"; path] (environment_without config_env_names)
+
+let run_env_child env = run_test_child ["--env-child"] env
+
+let test_profile_apply () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "profiles.toml" in
+      write path
+        "[models]\nprofile='routine'\nregistry='models.json'\n[profiles.routine]\nprovider='p'\nmodel='m'\nthinking='low'\n";
+      let status, out, err = run_config_child path in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "OCAML_AGENT_PROFILE=routine");
+      assert (contains out "OCAML_AGENT_PROFILES=");
+      assert (contains out "\"routine\""))
+
+let test_apply_and_cli () =
+  (* The caller isolates this test because this OCaml runtime has no
+     Unix.unsetenv. Restore present values; the child owns all other changes. *)
+  with_temp_dir (fun directory ->
+      let config_path = Filename.concat directory "agent.toml" in
+      let sessions = Filename.concat directory "configured-sessions" in
+      let skills = Filename.concat directory "skills" in
+      Unix.mkdir skills 0o755;
+      let skill = Filename.concat skills "demo" in
+      Unix.mkdir skill 0o755;
+      write (Filename.concat skill "SKILL.md") "skill text";
+      write config_path
+        (Printf.sprintf
+           "[agent]\nsession_dir = %S\nmax_turns = 7\n[inputs]\nskills = %S\n"
+           sessions (Filename.concat directory "skills"));
+      let saved =
+        List.map (fun name -> name, Sys.getenv_opt name) config_env_names
+      in
+      Fun.protect
+        ~finally:(fun () ->
+          List.iter
+            (fun (name, value) ->
+              match value with
+              | Some value -> Unix.putenv name value
+              | None -> ())
+            saved)
+        (fun () ->
+          List.iter (fun name -> Unix.putenv name "") config_env_names;
+          Unix.putenv "OCAML_AGENT_MAX_TURNS" "99";
+          ignore (ok (Config.apply ~path:config_path ()));
+          assert (Sys.getenv_opt "OCAML_AGENT_CONFIG" = Some config_path);
+          assert (Sys.getenv_opt "OCAML_AGENT_SESSION_DIR" = Some sessions);
+          assert (Sys.getenv_opt "OCAML_AGENT_MAX_TURNS" = Some "99");
+          let clean_env = environment_without config_env_names in
+          let status, out, err =
+            run_command [ "--config"; config_path; "skills-list" ] clean_env
+          in
+          assert (status = Unix.WEXITED 0);
+          assert (err = "");
+          assert (contains out "demo");
+          let status, _out, err =
+            run_command [ "--config"; config_path; "new"; "config-demo" ] clean_env
+          in
+          assert (status = Unix.WEXITED 0);
+          assert (err = "");
+          assert
+            (Sys.file_exists (Filename.concat sessions "config-demo.jsonl"))));
+  with_temp_dir (fun directory ->
+      let missing = Filename.concat directory "missing.toml" in
+      assert
+        (match Config.apply ~path:missing () with
+        | Error error -> contains error "missing.toml"
+        | Ok _ -> false))
+
+let test_empty_mapped_values () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "empty.toml" in
+      write path "[sandbox]\nwrapper = \"\"\n[rpc]\nbinary = \"\"\n";
+      let status, out, err = run_config_child path in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "OCAML_AGENT_SANDBOX=<unset>");
+      assert (contains out "OCAML_AGENT_BIN=<unset>"))
+
+let test_prompt_settings_apply () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "prompts.toml" in
+      write path
+        (Printf.sprintf
+           "[agent]\nsystem_prompt_file = %S\nappend_system_prompt_file = %S\ncontext_dir = %S\n"
+           (Filename.concat directory "system.md")
+           (Filename.concat directory "append.md")
+           (Filename.concat directory "context"));
+      let status, out, err = run_config_child path in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert
+        (contains out
+           ("OCAML_AGENT_SYSTEM_PROMPT_FILE="
+           ^ Filename.concat directory "system.md"));
+      assert
+        (contains out
+           ("OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE="
+           ^ Filename.concat directory "append.md"));
+      assert
+        (contains out
+           ("OCAML_AGENT_CONTEXT_DIR=" ^ Filename.concat directory "context")))
+
+let test_prompt_env_overrides_toml () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "prompts.toml" in
+      write path
+        "[agent]\nsystem_prompt_file = \"toml-system.md\"\nappend_system_prompt_file = \"toml-append.md\"\ncontext_dir = \"toml-context\"\n";
+      let env =
+        Array.append (environment_without config_env_names)
+          (Array.of_list
+             [ "OCAML_AGENT_SYSTEM_PROMPT_FILE=env-system.md";
+               "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE=env-append.md";
+               "OCAML_AGENT_CONTEXT_DIR=env-context" ])
+      in
+      let status, out, err = run_test_child ["--config-child"; path] env in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "OCAML_AGENT_SYSTEM_PROMPT_FILE=env-system.md");
+      assert (contains out "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE=env-append.md");
+      assert (contains out "OCAML_AGENT_CONTEXT_DIR=env-context");
+      assert (not (contains out "toml-system.md"));
+      assert (not (contains out "toml-append.md"));
+      assert (not (contains out "toml-context")))
+
+let test_config_path_selection () =
+  with_temp_dir (fun directory ->
+      let xdg = Filename.concat directory "xdg" in
+      let home = Filename.concat directory "home" in
+      Unix.mkdir xdg 0o755;
+      Unix.mkdir home 0o755;
+      let config_dir = Filename.concat xdg "ocaml-agent" in
+      Unix.mkdir config_dir 0o755;
+      write (Filename.concat config_dir "config.toml") "[agent\n";
+      let base =
+        environment_without (config_env_names @ ["XDG_CONFIG_HOME"; "HOME"])
+      in
+      let env entries = Array.append base (Array.of_list entries) in
+      let status, _out, err =
+        run_env_child
+          (env
+             [ "OCAML_AGENT_CONFIG=";
+               "XDG_CONFIG_HOME=" ^ xdg; "HOME=" ^ home ])
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      let status, _out, err =
+        run_env_child
+          (env
+             [ "OCAML_AGENT_CONFIG=   ";
+               "XDG_CONFIG_HOME=" ^ xdg; "HOME=" ^ home ])
+      in
+      assert (status <> Unix.WEXITED 0);
+      assert (contains err "configuration path must not be empty"))
+
+let test_load_error_path () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "bad.toml" in
+      let secret = "credential-value" in
+      write path
+        (Printf.sprintf "[search]\nkagi_api_key = [\"%s\"]\n" secret);
+      let status, _out, err = run_config_child path in
+      assert (status <> Unix.WEXITED 0);
+      assert (contains err path);
+      assert (contains err "search.kagi_api_key must be a string");
+      assert (not (contains err secret)))
+
+let test_default_path_precedence () =
+  with_temp_dir (fun directory ->
+      let xdg = Filename.concat directory "xdg" in
+      let home = Filename.concat directory "home" in
+      Unix.putenv "XDG_CONFIG_HOME" xdg;
+      Unix.putenv "HOME" home;
+      assert
+        (Config.default_path ()
+        = Some (Filename.concat (Filename.concat xdg "ocaml-agent") "config.toml"));
+      Unix.putenv "XDG_CONFIG_HOME" "";
+      assert
+        (Config.default_path ()
+        = Some (Filename.concat (Filename.concat home ".config/ocaml-agent") "config.toml")))
+
+let test_example_terminal_color () =
+  let path = Test_support.project_file "ocaml-agent.example.toml" in
+  let document = ok (Config.parse_file path) in
+  let mappings = ok (Config.mappings document) in
+  assert (List.assoc_opt "OCAML_AGENT_COLOR" mappings = Some "auto")
+
+let test_example_prompt_settings_are_commented () =
+  let path = Test_support.project_file "ocaml-agent.example.toml" in
+  let channel = open_in_bin path in
+  let text =
+    Fun.protect
+      ~finally:(fun () -> close_in channel)
+      (fun () -> really_input_string channel (in_channel_length channel))
+  in
+  assert (contains text "# system_prompt_file =");
+  assert (contains text "# append_system_prompt_file =");
+  assert (contains text "# context_dir =");
+  assert (contains text "# stats_path =")
+
+let test_terminal_style_color_decision () =
+  let enabled = Terminal_style.color_enabled in
+  assert
+    (enabled ~mode:Terminal_style.Always ~stdout_isatty:false
+       ~term:(Some "dumb") ~no_color:(Some "1"));
+  assert
+    (not
+       (enabled ~mode:Terminal_style.Never ~stdout_isatty:true
+          ~term:(Some "xterm") ~no_color:None));
+  assert
+    (enabled ~mode:Terminal_style.Auto ~stdout_isatty:true
+       ~term:(Some "xterm-256color") ~no_color:None);
+  assert
+    (not
+       (enabled ~mode:Terminal_style.Auto ~stdout_isatty:false
+          ~term:(Some "xterm-256color") ~no_color:None));
+  assert
+    (not
+       (enabled ~mode:Terminal_style.Auto ~stdout_isatty:true
+          ~term:(Some "dumb") ~no_color:None));
+  assert
+    (not
+       (enabled ~mode:Terminal_style.Auto ~stdout_isatty:true
+          ~term:(Some "xterm-256color") ~no_color:(Some "1")));
+  assert
+    (enabled ~mode:Terminal_style.Auto ~stdout_isatty:true
+       ~term:(Some "xterm-256color") ~no_color:(Some ""));
+  assert
+    (enabled ~mode:Terminal_style.Auto ~stdout_isatty:true ~term:None
+       ~no_color:None)
+
+let () =
+  if Array.length Sys.argv = 3 && Sys.argv.(1) = "--config-child" then
+    config_child Sys.argv.(2)
+  else if Array.length Sys.argv = 2 && Sys.argv.(1) = "--env-child" then
+    env_child ()
+  else begin
+    test_parse_valid ();
+    test_parse_errors ();
+    test_mappings ();
+    test_profile_validation ();
+    test_profile_name_config_boundaries ();
+    Test_support.run_isolated test_profile_apply;
+    Test_support.run_isolated test_apply_and_cli;
+    test_empty_mapped_values ();
+    Test_support.run_isolated test_prompt_settings_apply;
+    Test_support.run_isolated test_prompt_env_overrides_toml;
+    test_config_path_selection ();
+    test_load_error_path ();
+    test_example_terminal_color ();
+    test_example_prompt_settings_are_commented ();
+    test_terminal_style_color_decision ();
+    Test_support.run_isolated test_default_path_precedence;
+    print_endline "test_config: ok"
+  end

@@ -36,6 +36,18 @@ let write_schema =
     (`Assoc ["path", string_property; "content", string_property])
     [`String "path"; `String "content"]
 
+let edit_schema =
+  function_schema "edit_file"
+    "Replace exact text in a workspace file; optionally run a lint command after editing"
+    (`Assoc
+       ["path", string_property;
+        "oldText", string_property;
+        "newText", string_property;
+        "replaceAll",
+        `Assoc ["type", `String "boolean"; "default", `Bool false];
+        "lint", string_property])
+    [`String "path"; `String "oldText"; `String "newText"]
+
 let search_schema =
   function_schema "search_files" "Search files in the session workspace"
     (`Assoc ["pattern", string_property; "path", string_property])
@@ -80,6 +92,81 @@ let fetch_content_schema =
 
 let int_property = `Assoc ["type", `String "integer"]
 
+let enum_property values =
+  `Assoc ["type", `String "string"; "enum", `List (List.map (fun value -> `String value) values)]
+
+let bounded_int_property ~default ~minimum ~maximum =
+  let fields =
+    ["type", `String "integer"; "minimum", `Int minimum; "maximum", `Int maximum]
+  in
+  let fields =
+    match default with
+    | None -> fields
+    | Some value -> fields @ ["default", `Int value]
+  in
+  `Assoc fields
+
+let memory_read_schema =
+  function_schema "memory_read"
+    "Read confined memory, notes, daily UTC logs, arbitrary root files, or list the memory tree"
+    (`Assoc
+       ["target",
+        enum_property ["long_term"; "scratchpad"; "daily"; "note"; "file"; "list"];
+        "date", string_property; "path", string_property])
+    [`String "target"]
+
+let memory_write_schema =
+  function_schema "memory_write"
+    "Append or atomically overwrite confined long-term, daily UTC, or notes/ memory content"
+    (`Assoc
+       ["target", enum_property ["long_term"; "daily"; "note"];
+        "content", string_property;
+        "mode",
+        `Assoc
+          ["type", `String "string";
+           "enum", `List [`String "append"; `String "overwrite"];
+           "default", `String "append"];
+        "date", string_property; "path", string_property])
+    [`String "target"; `String "content"]
+
+let scratchpad_schema =
+  function_schema "scratchpad"
+    "Maintain the markdown checkbox action queue in SCRATCHPAD.md"
+    (`Assoc
+       ["action", enum_property ["add"; "done"; "undo"; "clear_done"; "list"];
+        "text", string_property])
+    [`String "action"]
+
+let memory_search_schema =
+  function_schema "memory_search"
+    "Search bounded Markdown memory files using case-insensitive whole words with simple s/es stemming"
+    (`Assoc
+       ["query", string_property;
+        "limit", bounded_int_property ~default:(Some 5) ~minimum:1 ~maximum:20])
+    [`String "query"]
+
+let session_list_schema =
+  function_schema "session_list"
+    "List session JSONL files newest first, including subagent sessions"
+    (`Assoc []) []
+
+let session_search_schema =
+  function_schema "session_search"
+    "Search session JSONL and text workspace artifacts read-only with case-insensitive substrings"
+    (`Assoc
+       ["query", string_property;
+        "limit", bounded_int_property ~default:(Some 5) ~minimum:1 ~maximum:20])
+    [`String "query"]
+
+let session_read_schema =
+  function_schema "session_read"
+    "Read a bounded page of active-context messages by zero-based message offset"
+    (`Assoc
+       ["id", string_property;
+        "offset", `Assoc ["type", `String "integer"; "minimum", `Int 0];
+        "limit", bounded_int_property ~default:(Some 20) ~minimum:1 ~maximum:50])
+    [`String "id"]
+
 let get_search_results_schema =
   function_schema "get_search_results" "Retrieve a prior web search result set"
     (`Assoc ["searchId", string_property]) [`String "searchId"]
@@ -93,13 +180,70 @@ let get_search_content_schema =
 
 let subagent_schema =
   function_schema "subagent" "Run independent tasks in parallel subagents"
-    (`Assoc ["tasks", `Assoc ["type", `String "array"; "items", string_property]])
+    (`Assoc
+       ["tasks", `Assoc ["type", `String "array"; "items", string_property];
+        "tools",
+        `Assoc
+          ["type", `String "array"; "items", string_property;
+           "description",
+           `String "Optional allowlist for this invocation; omitted or empty means no tools"];
+        "profile", string_property;
+        "thinking",
+        `Assoc
+          ["type", `String "string";
+           "enum", `List (List.map (fun level -> `String level) Model_profile.levels)]])
     [`String "tasks"]
 
+let skill_list_schema =
+  function_schema "skill_list" "List validated read-only skills and diagnostics"
+    (`Assoc []) []
+
+let skill_read_schema =
+  function_schema "skill_read" "Read a skill or one of its confined resources"
+    (`Assoc ["name", string_property; "path", string_property])
+    [`String "name"]
+
 let schemas =
-  [shell_schema; read_schema; write_schema; search_schema; web_search_schema;
-   fetch_content_schema; get_search_results_schema; get_search_content_schema;
-   subagent_schema]
+  [shell_schema; read_schema; write_schema; edit_schema; search_schema;
+   web_search_schema; fetch_content_schema; get_search_results_schema;
+   get_search_content_schema; subagent_schema; skill_list_schema; skill_read_schema;
+   memory_read_schema; memory_write_schema; scratchpad_schema; memory_search_schema;
+   session_list_schema; session_search_schema; session_read_schema]
+
+let schema_name schema =
+  match Util.field "function" schema with
+  | Some function_json -> Util.string_field "name" function_json
+  | None -> None
+
+let subagent_tool_names =
+  schemas
+  |> List.filter_map schema_name
+  |> List.filter (fun name -> name <> "subagent")
+
+let parse_subagent_tools arguments =
+  match Util.field "tools" arguments with
+  | None -> Ok []
+  | Some (`List values) ->
+    let rec parse = function
+      | [] -> Ok []
+      | `String name :: rest -> (
+        match parse rest with
+        | Error error -> Error error
+        | Ok names -> Ok (name :: names))
+      | _ -> Error "subagent tools must be an array of strings"
+    in
+    parse values
+  | Some _ -> Error "subagent tools must be an array of strings"
+
+let validate_subagent_tools tools =
+  let rec validate = function
+    | [] -> Ok ()
+    | "subagent" :: _ -> Error "nested subagent delegation is not allowed"
+    | name :: rest ->
+      if List.mem name subagent_tool_names then validate rest
+      else Error ("unknown subagent tool: " ^ name)
+  in
+  validate tools
 
 let required_string name arguments =
   match Util.field name arguments with
@@ -144,6 +288,254 @@ let optional_string name arguments =
   | None -> Ok None
   | Some (`String value) -> Ok (Some value)
   | _ -> Error (name ^ " must be a string")
+
+let edit_max_bytes = 16 * 1024 * 1024
+
+let field_with_alias name alias arguments =
+  match Util.field name arguments with
+  | Some value -> Some value
+  | None -> Util.field alias arguments
+
+let required_aliased_string name alias arguments =
+  match field_with_alias name alias arguments with
+  | Some (`String value) -> Ok value
+  | _ -> Error (name ^ " must be a string")
+
+let optional_replace_all arguments =
+  match field_with_alias "replaceAll" "replace_all" arguments with
+  | None -> Ok false
+  | Some (`Bool value) -> Ok value
+  | Some _ -> Error "replaceAll must be a boolean"
+
+let canonical_directory path =
+  try
+    let resolved = Unix.realpath path in
+    if (Unix.lstat resolved).Unix.st_kind = Unix.S_DIR then Ok resolved
+    else Error (path ^ " is not a directory")
+  with
+  | Unix.Unix_error (error, operation, argument) ->
+    Error
+      (Printf.sprintf "%s: %s %s: %s" path operation argument
+         (Unix.error_message error))
+  | Sys_error message -> Error message
+
+let canonical_workspace session_dir id =
+  let* session_dir = canonical_directory session_dir in
+  let path = Filename.concat session_dir (id ^ ".workspace") in
+  let* workspace = canonical_directory path in
+  if Filename.dirname workspace <> session_dir
+     || Filename.basename workspace <> id ^ ".workspace" then
+    Error "workspace escapes the session directory"
+  else Ok (session_dir, workspace)
+
+let path_within root path =
+  let prefix = root ^ "/" in
+  let length = String.length prefix in
+  path = root
+  || (String.length path >= length && String.sub path 0 length = prefix)
+
+let unix_error operation argument error =
+  Printf.sprintf "%s %s: %s" operation argument (Unix.error_message error)
+
+let resolve_edit_path ~workspace path =
+  let candidate = Filename.concat workspace path in
+  let parent = Filename.dirname candidate in
+  let* resolved_parent =
+    try Ok (Unix.realpath parent) with
+    | Unix.Unix_error (error, operation, argument) ->
+      Error
+        (Printf.sprintf "%s: %s" parent (unix_error operation argument error))
+    | Sys_error message -> Error message
+  in
+  if not (path_within workspace resolved_parent) then
+    Error "tool path escapes the workspace"
+  else
+    let resolved = Filename.concat resolved_parent (Filename.basename candidate) in
+    try
+      let stats = Unix.lstat resolved in
+      if stats.Unix.st_kind <> Unix.S_REG then
+        Error (path ^ " is not a regular file")
+      else if stats.Unix.st_size > edit_max_bytes then
+        Error
+          (Printf.sprintf "%s exceeds %d bytes" path edit_max_bytes)
+      else Ok (resolved, stats.Unix.st_perm)
+    with
+    | Unix.Unix_error (error, operation, argument) ->
+      Error
+        (Printf.sprintf "%s: %s" path (unix_error operation argument error))
+    | Sys_error message -> Error message
+
+let find_substring text pattern start =
+  assert (String.length pattern > 0);
+  let text_length = String.length text in
+  let pattern_length = String.length pattern in
+  let last = text_length - pattern_length in
+  let rec loop index =
+    if index > last then None
+    else if text.[index] = pattern.[0]
+            && (pattern_length = 1
+                || String.sub text index pattern_length = pattern) then
+      Some index
+    else loop (index + 1)
+  in
+  loop start
+
+let count_occurrences text pattern =
+  let pattern_length = String.length pattern in
+  let rec loop offset count first =
+    match find_substring text pattern offset with
+    | None -> count, first
+    | Some index ->
+      let first = match first with Some _ -> first | None -> Some index in
+      loop (index + pattern_length) (count + 1) first
+  in
+  loop 0 0 None
+
+let replace_occurrences text pattern replacement =
+  let pattern_length = String.length pattern in
+  let buffer = Buffer.create (String.length text) in
+  let rec loop offset =
+    match find_substring text pattern offset with
+    | None -> Buffer.add_substring buffer text offset (String.length text - offset)
+    | Some index ->
+      Buffer.add_substring buffer text offset (index - offset);
+      Buffer.add_string buffer replacement;
+      loop (index + pattern_length)
+  in
+  loop 0;
+  Buffer.contents buffer
+
+let first_line_number text index =
+  let rec loop position line =
+    if position >= index then line
+    else
+      loop (position + 1)
+        (if text.[position] = '\n' then line + 1 else line)
+  in
+  loop 0 1
+
+let remove_temp path =
+  try Unix.unlink path with Unix.Unix_error _ | Sys_error _ -> ()
+
+let write_all fd text =
+  let bytes = Bytes.of_string text in
+  let length = Bytes.length bytes in
+  let rec loop offset =
+    if offset = length then Ok ()
+    else
+      let written = Unix.write fd bytes offset (length - offset) in
+      if written <= 0 then Error "could not write temporary file"
+      else loop (offset + written)
+  in
+  loop 0
+
+let write_atomic path directory mode contents =
+  let* temp =
+    try Ok (Filename.temp_file ~temp_dir:directory ".edit-file" ".tmp") with
+    | Sys_error message -> Error message
+  in
+  let result =
+    try
+      let fd = Unix.openfile temp [Unix.O_WRONLY; Unix.O_TRUNC] 0o600 in
+      let write_result =
+        try write_all fd contents with
+        | Unix.Unix_error (error, operation, argument) ->
+          Error (unix_error operation argument error)
+      in
+      let close_result =
+        try
+          Unix.close fd;
+          Ok ()
+        with Unix.Unix_error (error, operation, argument) ->
+          Error (unix_error operation argument error)
+      in
+      match write_result, close_result with
+      | Error error, _ -> Error error
+      | Ok (), Error error -> Error error
+      | Ok (), Ok () -> (
+        try
+          Unix.chmod temp mode;
+          Unix.rename temp path;
+          Ok ()
+        with Unix.Unix_error (error, operation, argument) ->
+          Error (unix_error operation argument error))
+    with
+    | Unix.Unix_error (error, operation, argument) ->
+      Error (unix_error operation argument error)
+    | Sys_error message -> Error message
+  in
+  (match result with Error _ -> remove_temp temp | Ok () -> ());
+  result
+
+let edit_confirmation text path count first =
+  let line =
+    match first with
+    | Some index -> first_line_number text index
+    | None -> assert false
+  in
+  Printf.sprintf "edited %s: replaced %d occurrence(s); first at line %d\n"
+    path count line
+
+let finish_edit ~session_dir ~id ~lint confirmation =
+  match lint with
+  | None | Some "" ->
+    Ok { Tool.stdout = confirmation; stderr = ""; exit_code = 0; truncated = false }
+  | Some command -> (
+    match Tool.execute ~session_dir ~id ~argv:["/bin/sh"; "-c"; command] with
+    | Error error ->
+      Ok
+        { Tool.stdout = confirmation;
+          stderr = "lint: " ^ error;
+          exit_code = 125;
+          truncated = false }
+    | Ok output ->
+      let stdout =
+        confirmation
+        ^ if output.Tool.stdout = "" then ""
+          else "lint: " ^ output.Tool.stdout
+      in
+      let stderr =
+        if output.Tool.stderr <> "" then "lint: " ^ output.Tool.stderr
+        else if output.Tool.exit_code <> 0 then
+          Printf.sprintf "lint: exited with code %d\n" output.Tool.exit_code
+        else ""
+      in
+      Ok
+        { Tool.stdout = stdout;
+          stderr;
+          exit_code = output.Tool.exit_code;
+          truncated = output.Tool.truncated })
+
+let execute_edit_file ~session_dir ~id arguments =
+  let* path = required_string "path" arguments in
+  let* old_text = required_aliased_string "oldText" "old_string" arguments in
+  let* new_text = required_aliased_string "newText" "new_string" arguments in
+  let* replace_all = optional_replace_all arguments in
+  let* lint = optional_string "lint" arguments in
+  let* () = valid_relative_path path in
+  let* () =
+    if old_text = "" then Error "oldText must be a non-empty string" else Ok ()
+  in
+  let* session_dir, workspace = canonical_workspace session_dir id in
+  let* resolved_path, mode = resolve_edit_path ~workspace path in
+  let* original =
+    Util.read_text ~max_bytes:edit_max_bytes
+      ~max_message:(Printf.sprintf "%s exceeds %d bytes" path edit_max_bytes)
+      resolved_path
+  in
+  let count, first = count_occurrences original old_text in
+  if count = 0 then Error (Printf.sprintf "oldText was not found in %s" path)
+  else if count > 1 && not replace_all then
+    Error
+      (Printf.sprintf
+         "oldText occurs %d times in %s; provide more context or set replaceAll=true"
+         count path)
+  else
+    let updated = replace_occurrences original old_text new_text in
+    let* () =
+      write_atomic resolved_path (Filename.dirname resolved_path) mode updated
+    in
+    finish_edit ~session_dir ~id ~lint (edit_confirmation original path count first)
 
 let bound_tool_output text =
   if String.length text > Web.max_output_bytes then
@@ -412,9 +804,20 @@ let combined_search_details ~query items fetch_items =
   in
   combined_search_details_by_query ~query items fetch_items
 
-let execute_with_models_and_details ~details_out ~details_items ~details_fetch_items
+let rec execute_with_models_and_details ~details_out ~details_items ~details_fetch_items
     ~provider_model ~models_path ~session_dir ~id ~call =
   match call.Model.name with
+  | "memory_read" ->
+    Memory_runtime.execute_read ~root:(Memory_runtime.root ()) call.Model.arguments
+  | "memory_write" ->
+    Memory_runtime.execute_write ~root:(Memory_runtime.root ()) call.Model.arguments
+  | "scratchpad" ->
+    Memory_runtime.execute_scratchpad ~root:(Memory_runtime.root ()) call.Model.arguments
+  | "memory_search" ->
+    Memory_runtime.execute_search ~root:(Memory_runtime.root ()) call.Model.arguments
+  | "session_list" -> Recall.execute_session_list ~session_dir call.Model.arguments
+  | "session_search" -> Recall.execute_session_search ~session_dir call.Model.arguments
+  | "session_read" -> Recall.execute_session_read ~session_dir call.Model.arguments
   | "shell" -> (
     match required_string "command" call.Model.arguments with
     | Error error -> Error error
@@ -429,6 +832,7 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
     let* () = valid_relative_path path in
     Tool.execute ~session_dir ~id
       ~argv:["/bin/sh"; "-c"; "printf %s \"$1\" > \"$2\""; "sh"; content; path])
+  | "edit_file" -> execute_edit_file ~session_dir ~id call.Model.arguments
   | "search_files" -> (
     let* pattern = required_string "pattern" call.Model.arguments in
     let path =
@@ -712,7 +1116,27 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
     let* id = required_string "searchId" call.Model.arguments in
     let* text = Search_store.load_search ~id in
     Ok { Tool.stdout = text; stderr = ""; exit_code = 0; truncated = false })
+  | "skill_list" -> (
+    match Skills.list () with
+    | Error error -> Error error
+    | Ok catalogue ->
+      Ok
+        { Tool.stdout = Skills.format_catalogue catalogue;
+          stderr = ""; exit_code = 0; truncated = false })
+  | "skill_read" -> (
+    let* name = required_string "name" call.Model.arguments in
+    let* path = optional_string "path" call.Model.arguments in
+    let* text = Skills.read ~name ?path () in
+    Ok { Tool.stdout = text; stderr = ""; exit_code = 0; truncated = false })
   | "subagent" -> (
+    let* profile = optional_string "profile" call.Model.arguments in
+    let* thinking = optional_string "thinking" call.Model.arguments in
+    let* () =
+      match thinking with
+      | Some level when not (Model_profile.valid_thinking level) ->
+        Error "subagent thinking must be off|minimal|low|medium|high|xhigh|max"
+      | _ -> Ok ()
+    in
     let rec parse_tasks = function
       | [] -> Ok []
       | `String prompt :: rest -> (
@@ -721,12 +1145,31 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
         | Ok prompts -> Ok (prompt :: prompts))
       | _ -> Error "subagent tasks must be strings"
     in
-    match Util.field "tasks" call.Model.arguments with
-    | Some (`List tasks) -> (
-      match parse_tasks tasks with
-      | Error error -> Error error
-      | Ok tasks -> Subagent.execute ~session_dir ~parent_id:id ~provider_model ~models_path ~tasks)
-    | _ -> Error "subagent requires a tasks array")
+    let* tasks =
+      match Util.field "tasks" call.Model.arguments with
+      | Some (`List tasks) -> parse_tasks tasks
+      | _ -> Error "subagent requires a tasks array"
+    in
+    let* tools = parse_subagent_tools call.Model.arguments in
+    let* capability = subagent_capability ~tools in
+    let configured_default =
+      match Sys.getenv_opt "OCAML_AGENT_PROFILE" with
+      | Some name when name <> "" -> true
+      | _ -> false
+    in
+    if models_path = ""
+       || (provider_model = "" && profile = None && thinking = None
+           && not configured_default)
+    then
+      Error
+        "subagent requires a configured model default and registry (set [models] default/profile and [models] registry or OCAML_AGENT_MODEL/OCAML_AGENT_PROFILE and OCAML_AGENT_MODELS)"
+    else
+      let* output, details =
+        Subagent.execute_detailed_with_options ~tools ~tool_capability:capability
+          ~profile ~thinking ~session_dir ~parent_id:id ~provider_model ~models_path tasks
+      in
+      details_out := Some details;
+      Ok output)
   | "get_search_content" -> (
     let* id = required_string "responseId" call.Model.arguments in
     let* offset = optional_int "offset" call.Model.arguments in
@@ -747,11 +1190,7 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
     Ok { Tool.stdout = output; stderr = ""; exit_code = 0; truncated = false })
   | name -> Error ("unsupported tool: " ^ name)
 
-let execute_with_models ~provider_model ~models_path ~session_dir ~id ~call =
-  execute_with_models_and_details ~details_out:(ref None) ~details_items:(ref [])
-    ~details_fetch_items:(ref []) ~provider_model ~models_path ~session_dir ~id ~call
-
-let execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~call =
+and execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~call =
   let details_out = ref None in
   let details_items = ref [] in
   let details_fetch_items = ref [] in
@@ -777,20 +1216,28 @@ let execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~
   in
   Ok (output, details_out)
 
-let execute ~session_dir ~id ~call =
-  let provider_model =
-    match Sys.getenv_opt "OCAML_AGENT_MODEL" with
-    | Some model -> model
-    | None -> "ninfer-jupiter/nemochonk-nano"
+and subagent_capability ~tools =
+  let* () = validate_subagent_tools tools in
+  let filtered_schemas =
+    List.filter
+      (fun schema ->
+        match schema_name schema with
+        | Some name -> List.mem name tools
+        | None -> false)
+      schemas
   in
-  let models_path =
-    match Sys.getenv_opt "OCAML_AGENT_MODELS" with
-    | Some path -> path
-    | None -> "/pi/shared/models.json"
+  let execute_detailed ~provider_model ~models_path ~session_dir ~id ~call =
+    if call.Model.name = "subagent" then
+      Error "nested subagent delegation is not allowed"
+    else if List.mem call.Model.name tools then
+      execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~call
+    else Error ("subagent tool is not allowed: " ^ call.Model.name)
   in
-  execute_with_models ~provider_model ~models_path ~session_dir ~id ~call
+  Ok
+    ({ Agent_loop.schemas = filtered_schemas; execute_detailed; output_text }
+       : Agent_loop.tool_capability)
 
-let output_text output =
+and output_text output =
   let parts =
     [output.Tool.stdout; output.Tool.stderr]
     |> List.filter (fun part -> part <> "")
@@ -799,6 +1246,30 @@ let output_text output =
   if output.Tool.exit_code = 0 then text
   else if text = "" then Printf.sprintf "[exit %d]" output.Tool.exit_code
   else text ^ Printf.sprintf "\n[exit %d]" output.Tool.exit_code
+
+let execute_with_models ~provider_model ~models_path ~session_dir ~id ~call =
+  execute_with_models_and_details ~details_out:(ref None) ~details_items:(ref [])
+    ~details_fetch_items:(ref []) ~provider_model ~models_path ~session_dir ~id ~call
+
+let execute ~session_dir ~id ~call =
+  let default_profile =
+    match Sys.getenv_opt "OCAML_AGENT_PROFILE" with
+    | Some profile when profile <> "" -> true
+    | _ -> false
+  in
+  let provider_model =
+    if default_profile then ""
+    else
+      match Sys.getenv_opt "OCAML_AGENT_MODEL" with
+      | Some model when model <> "" -> model
+      | _ -> ""
+  in
+  let models_path =
+    match Sys.getenv_opt "OCAML_AGENT_MODELS" with
+    | Some path when path <> "" -> path
+    | _ -> ""
+  in
+  execute_with_models ~provider_model ~models_path ~session_dir ~id ~call
 
 let default_capability : capability =
   { schemas;

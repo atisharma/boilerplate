@@ -20,8 +20,10 @@ if HOST_SECRET=must-not-leak run_sandbox /bin/sh -c 'printenv HOST_SECRET' >/dev
     exit 1
 fi
 
-if run_sandbox /bin/sh -c 'cat /pi/shared/models.json' >/dev/null 2>&1; then
-    echo 'sandbox exposed /pi/shared/models.json' >&2
+host_secret="$workspace_root/host-secret"
+printf 'must-not-leak' > "$host_secret"
+if run_sandbox /bin/sh -c "cat '$host_secret'" >/dev/null 2>&1; then
+    echo 'sandbox exposed a host file outside the workspace' >&2
     exit 1
 fi
 

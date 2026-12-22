@@ -70,19 +70,21 @@ let search_id_of text =
 
 let test_web_search () =
   with_temp_dir (fun directory ->
+      let python = Test_support.configure_python directory in
+      let ddg_script = Test_support.project_file "scripts/ddg_search.py" in
       Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
       Unix.putenv "KAGI_API_KEY" "test-key";
-      Unix.putenv "OCAML_AGENT_DDG_SCRIPT" "/src/llms/ocaml-agent/scripts/ddg_search.py";
-      Unix.putenv "OCAML_AGENT_DDG_PYTHON" "/pi/venvs/feeds/bin/python";
+      Unix.putenv "OCAML_AGENT_DDG_SCRIPT" ddg_script;
+      Unix.putenv "OCAML_AGENT_DDG_PYTHON" python;
       Unix.putenv "OCAML_AGENT_DDG_TIMEOUT" "5";
       Unix.putenv "MOJEEK_API_KEY" "test-key";
       let reranker = Filename.concat directory "fake_reranker.py" in
       write reranker
-        "#!/pi/venvs/omnivoice/bin/python\nimport json, sys\nrequest = json.load(sys.stdin)\njson.dump({'scores': [{'position': result['position'], 'score': 0.0} for result in request['results']]}, sys.stdout)\n";
+        "#!/usr/bin/env python3\nimport json, sys\nrequest = json.load(sys.stdin)\njson.dump({'scores': [{'position': result['position'], 'score': 0.0} for result in request['results']]}, sys.stdout)\n";
       Unix.chmod reranker 0o755;
       Unix.putenv "OCAML_AGENT_RERANK" reranker;
-      Unix.putenv "OCAML_AGENT_PYTHON" "/pi/venvs/omnivoice/bin/python";
+      Unix.putenv "OCAML_AGENT_PYTHON" python;
       let model_dir = Filename.concat directory "model" in
       Unix.mkdir model_dir 0o755;
       write (Filename.concat model_dir "model.safetensors") "";
@@ -661,8 +663,8 @@ let test_web_search () =
       Unix.putenv "OCAML_AGENT_DDG_SCRIPT" "";
       let unconfigured = ok (Web.execute ~query:"test query") in
       assert (contains unconfigured.Tool.stdout "ddg: not configured");
-      Unix.putenv "OCAML_AGENT_DDG_PYTHON" "/pi/venvs/feeds/bin/python";
-      Unix.putenv "OCAML_AGENT_DDG_SCRIPT" "/src/llms/ocaml-agent/scripts/ddg_search.py";
+      Unix.putenv "OCAML_AGENT_DDG_PYTHON" python;
+      Unix.putenv "OCAML_AGENT_DDG_SCRIPT" ddg_script;
       let args = read args_log in
       assert (contains args "q=test query");
       assert (contains args "format=json");
@@ -845,6 +847,7 @@ let test_web_search () =
 
 let test_long_output () =
   with_temp_dir (fun directory ->
+      let python = Test_support.configure_python directory in
       let response = Filename.concat directory "response.json" in
       let curl = Filename.concat directory "fake-curl" in
       write curl
@@ -854,10 +857,10 @@ let test_long_output () =
       Unix.putenv "CURL_RESPONSE_FILE" response;
       let reranker = Filename.concat directory "fake_reranker.py" in
       write reranker
-        "#!/pi/venvs/omnivoice/bin/python\nimport json, sys\nrequest = json.load(sys.stdin)\njson.dump({'scores': [{'position': result['position'], 'score': 0.0} for result in request['results']]}, sys.stdout)\n";
+        "#!/usr/bin/env python3\nimport json, sys\nrequest = json.load(sys.stdin)\njson.dump({'scores': [{'position': result['position'], 'score': 0.0} for result in request['results']]}, sys.stdout)\n";
       Unix.chmod reranker 0o755;
       Unix.putenv "OCAML_AGENT_RERANK" reranker;
-      Unix.putenv "OCAML_AGENT_PYTHON" "/pi/venvs/omnivoice/bin/python";
+      Unix.putenv "OCAML_AGENT_PYTHON" python;
       let model_dir = Filename.concat directory "model" in
       Unix.mkdir model_dir 0o755;
       write (Filename.concat model_dir "model.safetensors") "";

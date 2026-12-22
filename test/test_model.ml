@@ -1,4 +1,5 @@
 module Model = Ocaml_agent.Model
+module Model_profile = Ocaml_agent.Model_profile
 module Context = Ocaml_agent.Context
 module Store = Ocaml_agent.Store
 module Session = Ocaml_agent.Session
@@ -44,6 +45,67 @@ let config_path directory =
   write path
     "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"secret\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}";
   path
+
+let test_usage_parsing_and_aggregation () =
+  let usage =
+    Model.usage_of_json
+      (`Assoc
+        ["prompt_tokens", `Int 12; "completion_tokens", `Int 3;
+         "total_tokens", `Int 15; "prompt_tokens_details", `Assoc ["cached_tokens", `Int 4];
+         "cache_creation_input_tokens", `Int 2])
+  in
+  assert (usage.Model.prompt_tokens = Some 12);
+  assert (usage.Model.completion_tokens = Some 3);
+  assert (usage.Model.total_tokens = Some 15);
+  assert (usage.Model.cached_prompt_tokens = Some 4);
+  assert (usage.Model.cache_creation_tokens = Some 2);
+  assert (Model.has_usage usage);
+  assert (not (Model.has_usage Model.empty_usage));
+  let sum = Model.add_usage usage usage in
+  assert (sum.Model.prompt_tokens = Some 24);
+  assert (sum.Model.completion_tokens = Some 6);
+  assert (sum.Model.total_tokens = Some 30);
+  assert (sum.Model.cached_prompt_tokens = Some 8);
+  assert (sum.Model.cache_creation_tokens = Some 4);
+  assert
+    (Yojson.Basic.to_string (Model.usage_to_json usage)
+     = "{\"promptTokens\":12,\"completionTokens\":3,\"totalTokens\":15,\"cachedPromptTokens\":4,\"cacheCreationTokens\":2}")
+
+let test_usage_cache_aliases_and_malformed_fields () =
+  let usage =
+    Model.usage_of_json
+      (`Assoc
+        ["input_tokens", `Int 20; "output_tokens", `Int 5;
+         "input_tokens_details", `Assoc ["cached_tokens", `Int 6];
+         "cache_read_input_tokens", `Int 7;
+         "cache_creation_input_tokens", `Int 8;
+         "total_tokens", `Float 25.0; "prompt_tokens", `Int (-1)])
+  in
+  assert (usage.Model.prompt_tokens = Some 20);
+  assert (usage.Model.completion_tokens = Some 5);
+  assert (usage.Model.total_tokens = None);
+  assert (usage.Model.cached_prompt_tokens = Some 6);
+  assert (usage.Model.cache_creation_tokens = Some 8);
+  let derived =
+    Model.usage_of_json
+      (`Assoc ["prompt_cache_hit_tokens", `Int 9;
+               "prompt_cache_miss_tokens", `Int 4])
+  in
+  assert (derived.Model.prompt_tokens = Some 13);
+  assert (derived.Model.cached_prompt_tokens = Some 9);
+  let derived_cached =
+    Model.usage_of_json
+      (`Assoc ["prompt_tokens", `Int 10; "prompt_cache_miss_tokens", `Int 4])
+  in
+  assert (derived_cached.Model.cached_prompt_tokens = Some 6);
+  let derived_prompt =
+    Model.usage_of_json
+      (`Assoc ["prompt_tokens_details", `Assoc ["cached_tokens", `Int 4];
+               "prompt_cache_miss_tokens", `Int 6])
+  in
+  assert (derived_prompt.Model.prompt_tokens = Some 10);
+  let malformed = Model.usage_of_json (`Assoc ["prompt_tokens", `String "bad"]) in
+  assert (malformed = Model.empty_usage)
 
 let test_load_requires_configured_model () =
   with_temp_dir (fun directory ->
@@ -154,7 +216,7 @@ let test_model_and_runner_use_local_curl_without_exposing_key () =
       in
       assert (reply = "fake reply");
       let session = ok (Store.read ~session_dir ~id:"demo") in
-      assert (List.length session.Session.entries = 2);
+      assert (List.length session.Session.entries = 3);
       let sequence_dir = Filename.concat directory "sequence" in
       Unix.mkdir sequence_dir 0o755;
       write (Filename.concat sequence_dir "response-1.json")
@@ -177,7 +239,7 @@ let test_model_and_runner_use_local_curl_without_exposing_key () =
       in
       assert (tool_reply = "done");
       let tool_session = ok (Store.read ~session_dir:tools_dir ~id:"demo") in
-      assert (List.length tool_session.Session.entries = 4);
+      assert (List.length tool_session.Session.entries = 5);
       let tool_output =
         Filename.concat (Store.workspace_path tools_dir "demo") "tool-result.txt"
       in
@@ -214,18 +276,27 @@ let test_model_and_runner_use_local_curl_without_exposing_key () =
       Unix.mkdir hard_sequence 0o755;
       write (Filename.concat hard_sequence "response-1.json")
         "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"bad-call\",\"type\":\"function\",\"function\":{\"name\":\"unknown\",\"arguments\":\"{}\"}}]}}]}";
+      write (Filename.concat hard_sequence "response-2.json")
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"done\"}}]}";
       Unix.putenv "CURL_SEQUENCE_DIR" hard_sequence;
-      (match
-         Runner.run_tools ~session_dir:hard_dir ~id:"demo"
-           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config_path
-           ~prompt:"trigger tool failure"
-       with
-       | Error _ ->
-         let session = ok (Store.read ~session_dir:hard_dir ~id:"demo") in
-         assert (List.length session.Session.entries = 3);
-         let last = List.hd (List.rev session.Session.entries) in
-         assert (contains (Yojson.Basic.to_string (Session.json last)) "\"isError\":true")
-       | Ok _ -> failwith "hard tool failure was not reported");
+      let reply =
+        ok
+          (Runner.run_tools ~session_dir:hard_dir ~id:"demo"
+             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config_path
+             ~prompt:"trigger tool failure")
+      in
+      assert (reply = "done");
+      let session = ok (Store.read ~session_dir:hard_dir ~id:"demo") in
+      assert (List.length session.Session.entries = 5);
+      assert
+        (List.exists
+           (fun entry ->
+             contains (Yojson.Basic.to_string (Session.json entry)) "\"isError\":true")
+           session.Session.entries);
+      assert
+        (List.exists
+           (fun entry -> entry.Session.kind = "usage")
+           session.Session.entries);
       Unix.putenv "CURL_SEQUENCE_DIR" "")
 
 let test_base_url_validation () =
@@ -503,6 +574,9 @@ let test_complete_detailed_serializes_requests () =
         | Ok _, request -> check request
         | Error error, _ -> failwith ("complete_detailed rejected messages: " ^ error)
       in
+      expect_request []
+        (fun request ->
+          assert (contains request "\"stream_options\":{\"include_usage\":true}"));
       let expect_error messages fragment =
         match complete messages with
         | Error error, _ -> assert (contains error fragment)
@@ -655,7 +729,16 @@ let test_complete_detailed_parses_responses () =
         "duplicate tool call id c1";
       expect_ok "{\"choices\":[{\"message\":{\"content\":null}}]}" (fun response ->
           assert (response.Model.text = "");
-          assert (response.Model.tool_calls = []));
+          assert (response.Model.tool_calls = []);
+          assert (response.Model.usage = Model.empty_usage));
+      expect_ok
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2,\"total_tokens\":13,\"prompt_tokens_details\":{\"cached_tokens\":4},\"cache_creation_input_tokens\":1}}"
+        (fun response ->
+          assert (response.Model.usage.Model.prompt_tokens = Some 11);
+          assert (response.Model.usage.Model.completion_tokens = Some 2);
+          assert (response.Model.usage.Model.total_tokens = Some 13);
+          assert (response.Model.usage.Model.cached_prompt_tokens = Some 4);
+          assert (response.Model.usage.Model.cache_creation_tokens = Some 1));
       expect_ok
         "{\"choices\":[{\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"tool_calls\":null}}]}"
         (fun response ->
@@ -846,6 +929,7 @@ let test_complete_detailed_parses_streaming_responses () =
         ^ "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n"
         ^ "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"true\\\"}\"}}]}}]}\n\n"
         ^ "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+        ^ "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5,\"total_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":7},\"cache_creation_input_tokens\":3}}\n\n"
         ^ "data: [DONE]\n"
       in
       let deltas = ref [] in
@@ -855,6 +939,11 @@ let test_complete_detailed_parses_streaming_responses () =
       assert (response.Model.tool_calls = [
         { Model.id = "call-1"; name = "shell";
           arguments = `Assoc ["command", `String "true"] } ]);
+      assert (response.Model.usage.Model.prompt_tokens = Some 20);
+      assert (response.Model.usage.Model.completion_tokens = Some 5);
+      assert (response.Model.usage.Model.total_tokens = Some 25);
+      assert (response.Model.usage.Model.cached_prompt_tokens = Some 7);
+      assert (response.Model.usage.Model.cache_creation_tokens = Some 3);
       let expect_error body fragment =
         match complete body (ref []) with
         | Error error -> assert (contains error fragment)
@@ -862,6 +951,17 @@ let test_complete_detailed_parses_streaming_responses () =
       in
       expect_error "data: not json\n" "Invalid token";
       expect_error "data: {\"choices\":[]}\n" "streaming chunk has no choices";
+      let malformed_usage =
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":\"bad\"}}\n\n"
+        ^ "data: [DONE]\n"
+      in
+      let response = ok (complete malformed_usage (ref [])) in
+      assert (response.Model.usage = Model.empty_usage);
+      let usage_without_choices =
+        "data: {\"usage\":{\"input_tokens\":2}}\n\n" ^ "data: [DONE]\n"
+      in
+      let response = ok (complete usage_without_choices (ref [])) in
+      assert (response.Model.usage.Model.prompt_tokens = Some 2);
       expect_error
         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"shell\"}}]}}]}\n"
         "streaming tool call fragment has no index";
@@ -1068,6 +1168,44 @@ let test_runner_uses_injected_capability () =
       let session = ok (Store.read ~session_dir ~id:"demo") in
       assert (List.length session.Session.entries = 2))
 
+let test_runner_system_prompt_variant_reaches_model () =
+  with_temp_dir (fun directory ->
+      let config =
+        ok
+          (Model.load ~path:(config_path directory)
+             ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let seen_messages = ref [] in
+      let capability =
+        { Model.config = config;
+          complete =
+            (fun ~messages ->
+              seen_messages := messages;
+              Ok "injected reply");
+          complete_detailed =
+            (fun ~on_text_delta ~messages ~tools ->
+              ignore (on_text_delta, messages, tools);
+              Error "unexpected detailed completion") }
+      in
+      let session_dir = Filename.concat directory "runner-system" in
+      let _ = ok (Store.create ~session_dir ~id:"demo" ~cwd:"/tmp/work") in
+      let reply =
+        ok
+          (Runner.run_with_capability_with_system_prompt
+             ~system_prompt:"runner system marker" ~capability ~session_dir ~id:"demo"
+             ~prompt:"hello injected")
+      in
+      assert (reply = "injected reply");
+      assert (List.length !seen_messages = 2);
+      let request_messages = !seen_messages in
+      assert (List.map (fun message -> message.Context.role) request_messages
+              = ["system"; "user"]);
+      assert ((List.hd request_messages).Context.content
+              = `String "runner system marker");
+      let session = ok (Store.read ~session_dir ~id:"demo") in
+      let durable = ok (Context.messages session) in
+      assert (List.for_all (fun message -> message.Context.role <> "system") durable))
+
 let test_runner_capability_error_does_not_persist_prompt () =
   with_temp_dir (fun directory ->
       let config =
@@ -1110,7 +1248,7 @@ let test_runner_tool_capability_settles_success () =
               ignore messages;
               seen_tools := Some tools;
               on_text_delta "injected delta";
-              Ok { Model.text = "injected reply"; tool_calls = [] }) }
+              Ok { Model.text = "injected reply"; tool_calls = []; usage = Model.empty_usage }) }
       in
       let session_dir = Filename.concat directory "runner-tools" in
       let _ = ok (Store.create ~session_dir ~id:"demo" ~cwd:"/tmp/work") in
@@ -1132,7 +1270,7 @@ let test_runner_tool_capability_settles_success () =
       assert (!tool_results = []);
       assert (match !seen_tools with Some (_ :: _) -> true | _ -> false);
       let session = ok (Store.read ~session_dir ~id:"demo") in
-      assert (List.length session.Session.entries = 2))
+      assert (List.length session.Session.entries = 3))
 
 let test_runner_tool_capability_error_settles_without_persisting () =
   with_temp_dir (fun directory ->
@@ -1166,9 +1304,365 @@ let test_runner_tool_capability_error_settles_without_persisting () =
          assert (read path = before)
        | Error error -> failwith ("injected detailed failure escaped settlement: " ^ error)))
 
+let profile_registry directory =
+  let path = Filename.concat directory "profile-models.json" in
+  write path
+    "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"nemochonk-nano\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"minimal\":\"low\",\"low\":\"low\",\"medium\":\"high\",\"high\":\"high\",\"xhigh\":\"max\",\"max\":\"max\"}},{\"id\":\"plain\",\"reasoning\":false},{\"id\":\"limited\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":null,\"low\":\"low\",\"medium\":null}}]}}}";
+  path
+
+let profile_env =
+  "{\"routine\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"medium\"}}"
+
+let test_profile_selection_and_request_mapping () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let path = profile_registry directory in
+          Unix.putenv "OCAML_AGENT_PROFILES" profile_env;
+          Unix.putenv "OCAML_AGENT_PROFILE" "";
+          let loaded =
+            ok
+              (Model.load_selected ~profile:"routine" ~path
+                 ~provider_model:"" ())
+          in
+          let metadata = loaded.Model.effective.metadata in
+          assert (metadata.Model_profile.provider = "ninfer-jupiter");
+          assert (metadata.model_id = "nemochonk-nano");
+          assert (metadata.profile = Some "routine");
+          assert (metadata.thinking = "medium");
+          let request_log = Filename.concat directory "request.log" in
+          let curl = Filename.concat directory "fake-curl" in
+          write curl
+            "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ncp \"$request\" \"$CURL_REQUEST_LOG\"\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}' > \"$out\"\n";
+          Unix.chmod curl 0o755;
+          Unix.putenv "CURL" curl;
+          Unix.putenv "CURL_REQUEST_LOG" request_log;
+          let _ =
+            ok (loaded.Model.capability.Model.complete ~messages:[])
+          in
+          assert (contains (read request_log) "\"reasoning_effort\":\"high\"");
+          let off =
+            ok
+              (Model.load_selected ~profile:"routine"
+                 ~thinking:"off" ~path ~provider_model:"" ())
+          in
+          let _ = ok (off.Model.capability.Model.complete ~messages:[]) in
+          assert (contains (read request_log) "\"reasoning_effort\":\"low\"");
+          Unix.putenv "OCAML_AGENT_PROFILE" "routine";
+          let default =
+            ok (Model.load_selected ~path ~provider_model:"" ())
+          in
+          assert (default.Model.effective.metadata.Model_profile.profile = Some "routine");
+          let explicit =
+            ok
+              (Model.load_selected ~profile:"routine" ~path
+                 ~provider_model:"ninfer-jupiter/nemochonk-nano" ())
+          in
+          assert (explicit.Model.effective.metadata.Model_profile.profile = None)))
+
+let test_profile_rejections () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let path = profile_registry directory in
+          Unix.putenv "OCAML_AGENT_PROFILES" profile_env;
+          Unix.putenv "OCAML_AGENT_PROFILE" "";
+          let expect_error fragment result =
+            match result with
+            | Error error -> assert (contains error fragment)
+            | Ok _ -> failwith ("expected profile error: " ^ fragment)
+          in
+          expect_error "unknown model profile"
+            (Model.load_selected ~profile:"missing" ~path ~provider_model:"" ());
+          expect_error "unsupported thinking level"
+            (Model.load_selected ~thinking:"HIGH" ~path
+               ~provider_model:"ninfer-jupiter/nemochonk-nano" ());
+          expect_error "thinking level medium is unsupported"
+            (Model.load_selected ~thinking:"medium" ~path
+               ~provider_model:"ninfer-jupiter/limited" ());
+          expect_error "does not support reasoning"
+            (Model.load_selected ~thinking:"high" ~path
+               ~provider_model:"ninfer-jupiter/plain" ());
+          Unix.putenv "OCAML_AGENT_PROFILES" "not json";
+          expect_error "invalid OCAML_AGENT_PROFILES"
+            (Model.load_selected ~path ~provider_model:"ninfer-jupiter/nemochonk-nano" ())))
+
+let test_chat_template_and_fallback_requests () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let path = Filename.concat directory "thinking-models.json" in
+          write path
+            "{\"providers\":{\"vllm-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"compat\":{\"thinkingFormat\":\"chat-template\",\"chatTemplateKwargs\":{\"enable_thinking\":{\"$var\":\"thinking.enabled\"},\"preserve_thinking\":true,\"reasoning_effort\":{\"$var\":\"thinking.effort\"}}},\"models\":[{\"id\":\"qwen\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"medium\"}}]},\"generic\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"reasoning\",\"reasoning\":true}]}}}";
+          let request_log = Filename.concat directory "request.log" in
+          let curl = Filename.concat directory "fake-curl" in
+          write curl
+            "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ncp \"$request\" \"$CURL_REQUEST_LOG\"\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}' > \"$out\"\n";
+          Unix.chmod curl 0o755;
+          Unix.putenv "CURL" curl;
+          Unix.putenv "CURL_REQUEST_LOG" request_log;
+          Unix.putenv "OCAML_AGENT_PROFILES" "";
+          let chat =
+            ok
+              (Model.load_selected ~thinking:"medium" ~path
+                 ~provider_model:"vllm-jupiter/qwen" ())
+          in
+          let _ = ok (chat.Model.capability.Model.complete ~messages:[]) in
+          assert
+            (contains (read request_log)
+               "\"chat_template_kwargs\":{\"enable_thinking\":true,\"preserve_thinking\":true,\"reasoning_effort\":\"medium\"}");
+          let generic =
+            ok
+              (Model.load_selected ~thinking:"high" ~path
+                 ~provider_model:"generic/reasoning" ())
+          in
+          let _ = ok (generic.Model.capability.Model.complete ~messages:[]) in
+          assert (contains (read request_log) "\"reasoning_effort\":\"high\"");
+          let no_effort = Filename.concat directory "no-effort.json" in
+          write no_effort
+            "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"compat\":{\"thinkingFormat\":\"chat-template\",\"chatTemplateKwargs\":{\"enable_thinking\":{\"$var\":\"thinking.enabled\"}}},\"models\":[{\"id\":\"model\",\"reasoning\":true}]}}}";
+          (match
+             Model.load_selected ~thinking:"high" ~path:no_effort
+               ~provider_model:"local/model" ()
+           with
+           | Error error -> assert (contains error "cannot represent")
+           | Ok _ -> failwith "unrepresentable thinking level was accepted")))
+
+let test_run_selected_usage_metadata () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let path = profile_registry directory in
+          Unix.putenv "OCAML_AGENT_PROFILES" profile_env;
+          Unix.putenv "OCAML_AGENT_PROFILE" "";
+          let curl = Filename.concat directory "fake-curl" in
+          write curl
+            "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}' > \"$out\"\n";
+          Unix.chmod curl 0o755;
+          Unix.putenv "CURL" curl;
+          let _ = ok (Store.create ~session_dir:directory ~id:"plain" ~cwd:"/tmp/work") in
+          let reply =
+            ok
+              (Runner.run_selected ~profile:(Some "routine") ~thinking:None
+                 ~session_dir:directory ~id:"plain" ~provider_model:"" ~models_path:path
+                 ~prompt:"hello")
+          in
+          assert (reply = "ok");
+          let session = ok (Store.read ~session_dir:directory ~id:"plain") in
+          let usage =
+            List.find (fun entry -> entry.Session.kind = "usage") session.Session.entries
+          in
+          match Ocaml_agent.Util.field "model" (Session.json usage) with
+          | None -> failwith "plain run usage entry has no model metadata"
+          | Some json -> (
+            match Model_profile.metadata_of_json json with
+            | None -> failwith "plain run model metadata is malformed"
+            | Some metadata ->
+              assert (metadata.Model_profile.provider = "ninfer-jupiter");
+              assert (metadata.model_id = "nemochonk-nano");
+              assert (metadata.profile = Some "routine");
+              assert (metadata.thinking = "medium"))))
+
+let test_chat_template_off_and_compat_validation () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          Unix.putenv "OCAML_AGENT_PROFILES" "";
+          Unix.putenv "OCAML_AGENT_PROFILE" "";
+          let request_log = Filename.concat directory "request.log" in
+          let curl = Filename.concat directory "fake-curl" in
+          write curl
+            "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ncp \"$request\" \"$CURL_REQUEST_LOG\"\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}' > \"$out\"\n";
+          Unix.chmod curl 0o755;
+          Unix.putenv "CURL" curl;
+          Unix.putenv "CURL_REQUEST_LOG" request_log;
+          let write_registry path kwargs map =
+            write path
+              ("{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"compat\":{\"thinkingFormat\":\"chat-template\",\"chatTemplateKwargs\":"
+               ^ kwargs
+               ^ "},\"models\":[{\"id\":\"model\",\"reasoning\":true,\"thinkingLevelMap\":"
+               ^ map
+               ^ "}]}}}")
+          in
+          let request_for path thinking =
+            let loaded =
+              ok
+                (Model.load_selected ~thinking:thinking ~path
+                   ~provider_model:"local/model" ())
+            in
+            let _ = ok (loaded.Model.capability.Model.complete ~messages:[]) in
+            read request_log
+          in
+          let standard_kwargs =
+            "{\"enable_thinking\":{\"$var\":\"thinking.enabled\"},\"preserve_thinking\":true,\"reasoning_effort\":{\"$var\":\"thinking.effort\"}}"
+          in
+          let mapped = Filename.concat directory "mapped.json" in
+          write_registry mapped standard_kwargs "{\"off\":\"low\",\"medium\":\"medium\"}";
+          let request = request_for mapped "off" in
+          assert (contains request "\"enable_thinking\":false");
+          assert (contains request "\"reasoning_effort\":\"low\"");
+          let null_off = Filename.concat directory "null-off.json" in
+          write_registry null_off standard_kwargs "{\"off\":null,\"medium\":\"medium\"}";
+          let request = request_for null_off "off" in
+          assert (contains request "\"enable_thinking\":false");
+          assert (not (contains request "\"reasoning_effort\""));
+          let omit = Filename.concat directory "omit.json" in
+          write_registry omit
+            "{\"enable_thinking\":{\"$var\":\"thinking.enabled\"},\"reasoning_effort\":{\"$var\":\"thinking.effort\",\"omitWhenOff\":true}}"
+            "{\"off\":\"low\",\"medium\":\"medium\"}";
+          let request = request_for omit "off" in
+          assert (contains request "\"enable_thinking\":false");
+          assert (not (contains request "\"reasoning_effort\""));
+          let budget = Filename.concat directory "budget.json" in
+          write_registry budget
+            "{\"enable_thinking\":{\"$var\":\"thinking.enabled\"},\"reasoning_effort\":{\"$var\":\"thinking.effort\"},\"thinking_budget\":{\"$var\":\"thinking.budget\"}}"
+            "{\"off\":\"low\",\"medium\":\"medium\"}";
+          (match
+             Model.load_selected ~thinking:"medium" ~path:budget
+               ~provider_model:"local/model" ()
+           with
+           | Error error -> assert (contains error "thinking budget")
+           | Ok _ -> failwith "thinking.budget was accepted");
+          let unknown = Filename.concat directory "unknown.json" in
+          write_registry unknown
+            "{\"enable_thinking\":{\"$var\":\"thinking.enabled\"},\"reasoning_effort\":{\"$var\":\"thinking.effort\"},\"mystery\":{\"$var\":\"thinking.unknown\"}}"
+            "{\"off\":\"low\",\"medium\":\"medium\"}";
+          (match
+             Model.load_selected ~thinking:"medium" ~path:unknown
+               ~provider_model:"local/model" ()
+           with
+           | Error error -> assert (contains error "unsupported chat template variable")
+           | Ok _ -> failwith "unknown chat template variable was accepted");
+          let merged = Filename.concat directory "merged.json" in
+          write merged
+            "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"compat\":{\"thinkingFormat\":\"chat-template\",\"chatTemplateKwargs\":{\"enable_thinking\":{\"$var\":\"thinking.enabled\"},\"preserve_thinking\":true,\"reasoning_effort\":{\"$var\":\"thinking.effort\"}}},\"models\":[{\"id\":\"model\",\"reasoning\":true,\"compat\":{\"chatTemplateKwargs\":{\"preserve_thinking\":false}},\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"medium\"}}]}}}";
+          let request = request_for merged "medium" in
+          assert (contains request "\"enable_thinking\":true");
+          assert (contains request "\"preserve_thinking\":false");
+          assert (contains request "\"reasoning_effort\":\"medium\"")))
+
+let test_runner_system_prompt_variants_use_selected_metadata () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let path = profile_registry directory in
+          Unix.putenv "OCAML_AGENT_PROFILES" profile_env;
+          Unix.putenv "OCAML_AGENT_PROFILE" "routine";
+          let request_log = Filename.concat directory "runner-system-request.json" in
+          let curl = Filename.concat directory "runner-system-curl" in
+          write curl
+            "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ncp \"$request\" \"$CURL_REQUEST_LOG\"\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}' > \"$out\"\n";
+          Unix.chmod curl 0o755;
+          Unix.putenv "CURL" curl;
+          Unix.putenv "CURL_REQUEST_LOG" request_log;
+          let chat_dir = Filename.concat directory "chat" in
+          let _ = ok (Store.create ~session_dir:chat_dir ~id:"demo" ~cwd:"/tmp/work") in
+          let reply =
+            ok
+              (Runner.run_with_system_prompt ~system_prompt:"legacy chat system"
+                 ~session_dir:chat_dir ~id:"demo" ~provider_model:"" ~models_path:path
+                 ~prompt:"hello")
+          in
+          assert (reply = "ok");
+          assert (contains (read request_log) "legacy chat system");
+          let tools_dir = Filename.concat directory "tools" in
+          let _ = ok (Store.create ~session_dir:tools_dir ~id:"demo" ~cwd:"/tmp/work") in
+          let run =
+            ok
+              (Runner.run_tools_with_callback_with_system_prompt
+                 ~system_prompt:"legacy tools system" ~on_text_delta:(fun _ -> ())
+                 ~on_tool_result:(fun _ -> ()) ~session_dir:tools_dir ~id:"demo"
+                 ~provider_model:"" ~models_path:path ~prompt:"go")
+          in
+          assert (run.Runner.reply = Some "ok");
+          assert (contains (read request_log) "legacy tools system");
+          let assert_usage session_dir =
+            let session = ok (Store.read ~session_dir ~id:"demo") in
+            let usage =
+              List.find (fun entry -> entry.Session.kind = "usage")
+                session.Session.entries
+            in
+            match Ocaml_agent.Util.field "model" (Session.json usage) with
+            | None -> failwith "system-prompt runner usage has no model metadata"
+            | Some json -> (
+              match Model_profile.metadata_of_json json with
+              | None -> failwith "system-prompt runner metadata is malformed"
+              | Some metadata ->
+                assert (metadata.Model_profile.profile = Some "routine");
+                assert (metadata.thinking = "medium"))
+          in
+          assert_usage chat_dir;
+          assert_usage tools_dir))
+
+let test_profile_name_validation () =
+  assert (Model_profile.valid_name "routine");
+  assert (Model_profile.valid_name "a-b");
+  assert (Model_profile.valid_name (String.make 64 'a'));
+  assert (not (Model_profile.valid_name ""));
+  assert (not (Model_profile.valid_name "-routine"));
+  assert (not (Model_profile.valid_name "routine-"));
+  assert (not (Model_profile.valid_name "routine--deep"));
+  assert (not (Model_profile.valid_name (String.make 65 'a')));
+  assert (not (Model_profile.valid_name "Routine"));
+  assert (not (Model_profile.valid_name "under_score"));
+  assert (not (Model_profile.valid_name "dot.name"));
+  assert (not (Model_profile.valid_name "has space"))
+
+let test_capability_system_prompt_variants_keep_usage_contract () =
+  with_temp_dir (fun directory ->
+      let path = config_path directory in
+      let config =
+        ok (Model.load ~path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+      in
+      let received = ref [] in
+      let capability : Model.capability =
+        { Model.config = config;
+          complete =
+            (fun ~messages ->
+              received := messages;
+              Ok "capability chat reply");
+          complete_detailed =
+            (fun ~on_text_delta ~messages ~tools ->
+              ignore tools;
+              received := messages;
+              on_text_delta "capability delta";
+              Ok
+                { Model.text = "capability tools reply"; tool_calls = [];
+                  usage = Model.empty_usage }) }
+      in
+      let chat_dir = Filename.concat directory "capability-chat" in
+      let _ = ok (Store.create ~session_dir:chat_dir ~id:"demo" ~cwd:"/tmp/work") in
+      let _ =
+        ok
+          (Runner.run_with_capability_with_system_prompt
+             ~system_prompt:"capability chat system" ~capability ~session_dir:chat_dir
+             ~id:"demo" ~prompt:"hello")
+      in
+      assert ((List.hd !received).Context.content = `String "capability chat system");
+      let chat_session = ok (Store.read ~session_dir:chat_dir ~id:"demo") in
+      assert
+        (not
+           (List.exists
+              (fun entry -> entry.Session.kind = "usage") chat_session.Session.entries));
+      let tools_dir = Filename.concat directory "capability-tools" in
+      let _ = ok (Store.create ~session_dir:tools_dir ~id:"demo" ~cwd:"/tmp/work") in
+      let run =
+        ok
+          (Runner.run_tools_with_capabilities_and_callback_with_system_prompt
+             ~system_prompt:"capability tools system" ~model_capability:capability
+             ~tools:Ocaml_agent.Tools.default_capability ~on_text_delta:(fun _ -> ())
+             ~on_tool_result:(fun _ -> ()) ~session_dir:tools_dir ~id:"demo"
+             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:path
+             ~prompt:"go")
+      in
+      assert (run.Runner.reply = Some "capability tools reply");
+      assert ((List.hd !received).Context.content = `String "capability tools system");
+      let tools_session = ok (Store.read ~session_dir:tools_dir ~id:"demo") in
+      let usage =
+        List.find (fun entry -> entry.Session.kind = "usage")
+          tools_session.Session.entries
+      in
+      assert (Ocaml_agent.Util.field "model" (Session.json usage) = None))
+
 let () =
   Test_support.run_tests
-    [ test_load_requires_configured_model;
+    [ test_usage_parsing_and_aggregation;
+      test_usage_cache_aliases_and_malformed_fields;
+      test_load_requires_configured_model;
       test_model_base_url_override;
       test_model_and_runner_use_local_curl_without_exposing_key;
       test_base_url_validation;
@@ -1193,7 +1687,16 @@ let () =
       test_capability_matches_direct_completion;
       test_openai_compatible_constructor_is_pure;
       test_runner_uses_injected_capability;
+      test_runner_system_prompt_variant_reaches_model;
+      test_capability_system_prompt_variants_keep_usage_contract;
       test_runner_capability_error_does_not_persist_prompt;
       test_runner_tool_capability_settles_success;
-      test_runner_tool_capability_error_settles_without_persisting ];
+      test_runner_tool_capability_error_settles_without_persisting;
+      test_profile_selection_and_request_mapping;
+      test_profile_rejections;
+      test_chat_template_and_fallback_requests;
+      test_run_selected_usage_metadata;
+      test_runner_system_prompt_variants_use_selected_metadata;
+      test_profile_name_validation;
+      test_chat_template_off_and_compat_validation ];
   print_endline "test_model: ok"

@@ -224,10 +224,13 @@ let rollback_target entry =
     | _ -> Ok None
 
 let active_path session =
-  if session.header.version = 1 then Ok session.entries
+  let is_usage (entry : entry) = entry.kind = "usage" in
+  if session.header.version = 1 then
+    Ok (List.filter (fun entry -> not (is_usage entry)) session.entries)
   else
     let rec choose_leaf state = function
       | [] -> Ok (fst state)
+      | entry :: rest when is_usage entry -> choose_leaf state rest
       | entry :: rest -> (
         match rollback_target entry with
         | Error error -> Error error
@@ -251,7 +254,9 @@ let active_path session =
     let* leaf = choose_leaf (None, false) session.entries in
     match leaf with
     | None -> Ok []
-    | Some entry -> walk session.entries [] entry []
+    | Some entry ->
+      let* path = walk session.entries [] entry [] in
+      Ok (List.filter (fun entry -> not (is_usage entry)) path)
 
 let message_role entry =
   if entry.kind <> "message" then None
@@ -486,6 +491,19 @@ let custom_message_json ~id ~parent_id ~timestamp ~content =
     ["type", `String "custom_message"; "id", `String id;
      "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
      "timestamp", `String timestamp; "content", content]
+
+let usage_json ~id ~parent_id ~timestamp ~model_calls ~usage =
+  `Assoc
+    ["type", `String "usage"; "id", `String id;
+     "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
+     "timestamp", `String timestamp; "modelCalls", `Int model_calls;
+     "usage", usage]
+
+let usage_json_with_metadata ~metadata ~id ~parent_id ~timestamp ~model_calls ~usage =
+  match usage_json ~id ~parent_id ~timestamp ~model_calls ~usage with
+  | `Assoc fields ->
+    `Assoc (fields @ ["model", Model_profile.metadata_to_json metadata])
+  | json -> json
 
 let tool_call_message_json ~id ~parent_id ~timestamp ~text ~calls ~message_timestamp =
   let text_blocks =

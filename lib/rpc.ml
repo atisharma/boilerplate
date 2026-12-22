@@ -26,13 +26,18 @@ let response id command success data =
 
 let event record = write_record record
 
-let tool_result_event call_id tool_name details =
+let tool_result_event ?summary call_id tool_name details =
   let fields =
     ["type", `String "tool_result"; "toolCallId", `String call_id;
      "toolName", `String tool_name]
   in
-  match details with
-  | Some details -> `Assoc (fields @ ["details", details])
+  let fields =
+    match details with
+    | Some details -> fields @ ["details", details]
+    | None -> fields
+  in
+  match summary with
+  | Some summary -> `Assoc (fields @ ["summary", `String summary])
   | None -> `Assoc fields
 
 let message_json (message : Context.message) =
@@ -43,26 +48,153 @@ let message_json (message : Context.message) =
   | Some details -> `Assoc (fields @ ["details", details])
   | None -> `Assoc fields
 
-let handle_get_state ~session_dir ~id ~provider_model ~prompt_active command =
-  let* _ = Store.read ~session_dir ~id in
+let usage_parser_json json =
+  match json with
+  | `Assoc fields ->
+    let aliases =
+      List.filter_map
+        (fun (durable_name, provider_name) ->
+          match List.assoc_opt durable_name fields with
+          | Some value -> Some (provider_name, value)
+          | None -> None)
+        ["promptTokens", "prompt_tokens";
+         "completionTokens", "completion_tokens";
+         "totalTokens", "total_tokens";
+         "cachedPromptTokens", "prompt_cache_hit_tokens";
+         "cacheCreationTokens", "cache_creation_input_tokens"]
+    in
+    `Assoc (fields @ aliases)
+  | _ -> json
+
+let optional_int_json value =
+  `Int (match value with Some number -> number | None -> 0)
+
+let usage_metrics entries =
+  let model_calls, usage, usage_records =
+    List.fold_left
+      (fun (model_calls, usage, usage_records) entry ->
+        if entry.Session.kind <> "usage" then
+          model_calls, usage, usage_records
+        else
+          let json = Session.json entry in
+          let calls =
+            match Util.field "modelCalls" json with
+            | Some (`Int calls) -> calls
+            | _ -> 0
+          in
+          let entry_usage =
+            match Util.field "usage" json with
+            | Some usage -> Model.usage_of_json (usage_parser_json usage)
+            | None -> Model.empty_usage
+          in
+          model_calls + calls, Model.add_usage usage entry_usage,
+          usage_records + 1)
+      (0, Model.empty_usage, 0) entries
+  in
+  let prompt_tokens = usage.Model.prompt_tokens in
+  let completion_tokens = usage.Model.completion_tokens in
+  let total_tokens =
+    match usage.Model.total_tokens, prompt_tokens, completion_tokens with
+    | Some total, _, _ -> total
+    | None, Some prompt, Some completion -> prompt + completion
+    | None, _, _ -> 0
+  in
+  let cache_hit_rate =
+    match usage.Model.cached_prompt_tokens, prompt_tokens with
+    | Some cached, Some prompt when prompt > 0 ->
+      `Float (float cached /. float prompt)
+    | _ -> `Null
+  in
+  model_calls, usage, usage_records, total_tokens, cache_hit_rate
+
+let legacy_metadata provider_model profile thinking =
+  match String.index_opt provider_model '/' with
+  | Some index ->
+    let provider = String.sub provider_model 0 index in
+    let model_id =
+      String.sub provider_model (index + 1)
+        (String.length provider_model - index - 1)
+    in
+    if provider = "" || model_id = "" then None
+    else
+      Some
+        { Model_profile.provider; model_id; profile; thinking =
+            (match thinking with Some level -> level | None -> "off") }
+  | None -> None
+
+let last_usage_metadata entries =
+  List.fold_left
+    (fun last entry ->
+      if entry.Session.kind <> "usage" then last
+      else
+        match Util.field "model" (Session.json entry) with
+        | Some json -> (
+          match Model_profile.metadata_of_json json with
+          | Some metadata -> Some metadata
+          | None -> last)
+        | None -> last)
+    None entries
+
+let handle_get_state ~session_dir ~id ~provider_model ~profile ~thinking ~current_metadata
+    ~prompt_active command =
+  let* session = Store.read ~session_dir ~id in
   let session_file = Store.session_path session_dir id in
+  let current_metadata =
+    match current_metadata with
+    | Some metadata -> Some metadata
+    | None -> legacy_metadata provider_model profile thinking
+  in
   let provider, model_id =
-    match String.index_opt provider_model '/' with
-    | Some index ->
-      let provider = String.sub provider_model 0 index in
-      let model_id =
-        String.sub provider_model (index + 1)
-          (String.length provider_model - index - 1)
-      in
-      if provider = "" || model_id = "" then ("unknown", "unknown")
-      else (provider, model_id)
-    | None -> ("unknown", "unknown")
+    match current_metadata with
+    | Some metadata -> metadata.Model_profile.provider, metadata.model_id
+    | None -> "unknown", "unknown"
+  in
+  let current_profile =
+    match current_metadata with
+    | Some metadata -> metadata.Model_profile.profile
+    | None -> profile
+  in
+  let current_thinking =
+    match current_metadata with
+    | Some metadata -> metadata.Model_profile.thinking
+    | None -> (match thinking with Some level -> level | None -> "off")
+  in
+  let model_calls, usage, usage_records, total_tokens, cache_hit_rate =
+    usage_metrics session.Session.entries
+  in
+  let last_model = last_usage_metadata session.Session.entries in
+  let context_messages =
+    match Context.messages session with
+    | Ok messages -> List.length messages
+    | Error _ -> 0
   in
   let data =
     `Assoc
       ["sessionId", `String id; "sessionFile", `String session_file;
-       "model", `Assoc ["provider", `String provider; "modelId", `String model_id];
-       "isStreaming", `Bool !prompt_active]
+       "model",
+       `Assoc
+         ["provider", `String provider; "modelId", `String model_id;
+          "profile",
+          (match current_profile with Some name -> `String name | None -> `Null);
+          "thinking", `String current_thinking];
+       "profile",
+       (match current_profile with Some name -> `String name | None -> `Null);
+       "thinking", `String current_thinking;
+       "lastModel",
+       (match last_model with
+        | Some metadata -> Model_profile.metadata_to_json metadata
+        | None -> `Null);
+       "isStreaming", `Bool !prompt_active; "tokenStreaming", `Bool true;
+       "modelCalls", `Int model_calls;
+       "promptTokens", optional_int_json usage.Model.prompt_tokens;
+       "completionTokens", optional_int_json usage.Model.completion_tokens;
+       "totalTokens", `Int total_tokens;
+       "cachedPromptTokens", optional_int_json usage.Model.cached_prompt_tokens;
+       "cacheCreationTokens", optional_int_json usage.Model.cache_creation_tokens;
+       "cacheHitRate", cache_hit_rate;
+       "contextMessages", `Int context_messages;
+       "sessionEntries", `Int (List.length session.Session.entries);
+       "usageRecords", `Int usage_records]
   in
   response (Util.string_field "id" command) "get_state" true (`Data data)
 
@@ -78,7 +210,8 @@ let migrate_first_error =
 let ensure_mutable session =
   if Session.header_version session = 1 then Error migrate_first_error else Ok ()
 
-let handle_prompt ~session_dir ~id ~provider_model ~models_path ~prompt_active command =
+let handle_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path ~profile
+    ~thinking ~prompt_active command =
   let* session = Store.read ~session_dir ~id in
   let* () = ensure_mutable session in
   let* message =
@@ -117,7 +250,7 @@ let handle_prompt ~session_dir ~id ~provider_model ~models_path ~prompt_active c
     (fun () ->
       try
         let result =
-          Runner.run_tools_with_callback
+          Runner.run_tools_with_options_and_system_prompt ~system_prompt ~profile ~thinking
             ~on_text_delta:(fun delta ->
               ignore
                 (event
@@ -128,8 +261,8 @@ let handle_prompt ~session_dir ~id ~provider_model ~models_path ~prompt_active c
                         ["role", `String "assistant";
                          "content",
                          `List [`Assoc ["type", `String "text"; "text", `String delta]]]])))
-            ~on_tool_result:(fun (call_id, tool_name, details) ->
-              ignore (event (tool_result_event call_id tool_name details)))
+            ~on_tool_result:(fun (call_id, tool_name, details, summary) ->
+              ignore (event (tool_result_event ?summary call_id tool_name details)))
             ~session_dir ~id ~provider_model ~models_path ~prompt:message
         in
         match result with
@@ -188,20 +321,25 @@ let handle_context_edit ~session_dir ~id command =
   response (Util.string_field "id" command) "context_edit" true
     (`Data (`Assoc ["entryId", `String entry_id]))
 
-let handle_command ~session_dir ~id ~provider_model ~models_path ~prompt_active command =
+let handle_command ~system_prompt ~session_dir ~id ~provider_model ~models_path ~profile
+    ~thinking ~current_metadata ~prompt_active command =
   match Util.string_field "type" command with
   | Some "get_state" ->
-    handle_get_state ~session_dir ~id ~provider_model ~prompt_active command
+    handle_get_state ~session_dir ~id ~provider_model ~profile ~thinking ~current_metadata
+      ~prompt_active command
   | Some "get_messages" -> handle_get_messages ~session_dir ~id command
   | Some "prompt" ->
-    handle_prompt ~session_dir ~id ~provider_model ~models_path ~prompt_active command
+    handle_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path ~profile
+      ~thinking ~prompt_active command
   | Some "rollback" -> handle_rollback ~session_dir ~id command
   | Some "context_edit" -> handle_context_edit ~session_dir ~id command
   | _ -> response (Util.string_field "id" command) "unknown" false (`Error "unknown command")
 
-let handle_command_safely ~session_dir ~id ~provider_model ~models_path ~prompt_active command =
+let handle_command_safely ~system_prompt ~session_dir ~id ~provider_model ~models_path
+    ~profile ~thinking ~current_metadata ~prompt_active command =
   try
-    match handle_command ~session_dir ~id ~provider_model ~models_path ~prompt_active command with
+    match handle_command ~system_prompt ~session_dir ~id ~provider_model ~models_path
+            ~profile ~thinking ~current_metadata ~prompt_active command with
     | Ok () -> Ok ()
     | Error error ->
       let command_name =
@@ -291,16 +429,28 @@ type connection = {
   mutable input_closed : bool;
 }
 
-let open_connection ~session_dir ~id ~provider_model ~models_path =
+let open_connection_with_options ~session_dir ~id ~provider_model ~models_path ~profile
+    ~thinking =
   try
     let executable =
       match Sys.getenv_opt "OCAML_AGENT_BIN" with
       | Some path -> path
       | None -> Sys.executable_name
     in
+    let provider_arguments =
+      if provider_model = "" then [] else ["--provider-model"; provider_model]
+    in
+    let profile_arguments =
+      match profile with Some name -> ["--profile"; name] | None -> []
+    in
+    let thinking_arguments =
+      match thinking with Some level -> ["--thinking"; level] | None -> []
+    in
     let arguments =
-      [| executable; "rpc"; "--session-dir"; session_dir; "--id"; id;
-         "--provider-model"; provider_model; "--models-path"; models_path |]
+      Array.of_list
+        ([executable; "rpc"; "--session-dir"; session_dir; "--id"; id]
+         @ provider_arguments @ profile_arguments @ thinking_arguments
+         @ ["--models-path"; models_path])
     in
     let server_out, server_in, server_err =
       Unix.open_process_args_full executable arguments (Unix.environment ())
@@ -309,6 +459,10 @@ let open_connection ~session_dir ~id ~provider_model ~models_path =
     Ok
       { server_out; server_in; server_err; pid; closed = false; input_closed = false }
   with exn -> Error (Printexc.to_string exn)
+
+let open_connection ~session_dir ~id ~provider_model ~models_path =
+  open_connection_with_options ~session_dir ~id ~provider_model ~models_path ~profile:None
+    ~thinking:None
 
 let send_request connection request =
   if connection.closed then Error "RPC connection is closed"
@@ -386,8 +540,10 @@ let close_connection connection =
       | Some error -> Error error
       | None -> Error "RPC server exited with a non-zero status")
 
-let client_with_callback ~on_line ~session_dir ~id ~provider_model ~models_path ~prompt =
-  match open_connection ~session_dir ~id ~provider_model ~models_path with
+let client_with_callback_and_options ~on_line ~session_dir ~id ~provider_model ~models_path
+    ~profile ~thinking ~prompt =
+  match open_connection_with_options ~session_dir ~id ~provider_model ~models_path ~profile
+          ~thinking with
   | Error error -> Error error
   | Ok connection ->
     let command =
@@ -418,11 +574,39 @@ let client_with_callback ~on_line ~session_dir ~id ~provider_model ~models_path 
            ignore (close_connection connection);
            Error (Printexc.to_string exn))))
 
+let client_with_callback ~on_line ~session_dir ~id ~provider_model ~models_path ~prompt =
+  client_with_callback_and_options ~on_line ~session_dir ~id ~provider_model ~models_path
+    ~profile:None ~thinking:None ~prompt
+
 let client ~session_dir ~id ~provider_model ~models_path ~prompt =
   client_with_callback ~on_line:(fun _ -> ()) ~session_dir ~id ~provider_model
     ~models_path ~prompt
 
-let serve ~session_dir ~id ~provider_model ~models_path =
+let serve_with_options_and_system_prompt ~system_prompt ~session_dir ~id ~provider_model
+    ~models_path ~profile ~thinking =
+  let configured_default =
+    match Sys.getenv_opt "OCAML_AGENT_PROFILE" with
+    | Some name when name <> "" -> true
+    | _ -> false
+  in
+  let* current_metadata =
+    if provider_model = "" || profile <> None || thinking <> None || configured_default then
+      let* loaded =
+        Model.load_selected ?profile ?thinking ~path:models_path ~provider_model ()
+      in
+      Ok (Some loaded.Model.effective.metadata)
+    else Ok (legacy_metadata provider_model None None)
+  in
+  (* Invalid ids keep their per-command errors; only valid absent sessions are
+     created at startup. *)
+  let* () =
+    if not (Store.valid_id id)
+       || Sys.file_exists (Store.session_path session_dir id)
+    then Ok ()
+    else
+      let* _ = Store.create ~session_dir ~id ~cwd:(Sys.getcwd ()) in
+      Ok ()
+  in
   let prompt_active = ref false in
   let rec loop () =
     try
@@ -433,11 +617,24 @@ let serve ~session_dir ~id ~provider_model ~models_path =
         loop ()
       | command ->
         ignore
-          (handle_command_safely ~session_dir ~id ~provider_model ~models_path
-             ~prompt_active command);
+          (handle_command_safely ~system_prompt ~session_dir ~id ~provider_model ~models_path
+             ~profile ~thinking ~current_metadata ~prompt_active command);
         loop ()
     with
     | End_of_file -> Ok ()
     | exn -> Error (Printexc.to_string exn)
   in
   loop ()
+
+let serve_with_options ~session_dir ~id ~provider_model ~models_path ~profile ~thinking =
+  let* system_prompt = Prompt_runtime.load () in
+  serve_with_options_and_system_prompt ~system_prompt ~session_dir ~id ~provider_model
+    ~models_path ~profile ~thinking
+
+let serve_with_system_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path =
+  serve_with_options_and_system_prompt ~system_prompt ~session_dir ~id ~provider_model
+    ~models_path ~profile:None ~thinking:None
+
+let serve ~session_dir ~id ~provider_model ~models_path =
+  serve_with_options ~session_dir ~id ~provider_model ~models_path ~profile:None
+    ~thinking:None

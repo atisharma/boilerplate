@@ -1,4 +1,4 @@
-#!/pi/venvs/feeds/bin/python
+#!/usr/bin/env python3
 """Normalize DuckDuckGo Lite HTML search results as JSON."""
 
 import json

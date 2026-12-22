@@ -1,5 +1,8 @@
 module Subagent = Ocaml_agent.Subagent
 module Tool = Ocaml_agent.Tool
+module Tools = Ocaml_agent.Tools
+module Store = Ocaml_agent.Store
+module Model = Ocaml_agent.Model
 
 let ok = function
   | Ok value -> value
@@ -21,6 +24,18 @@ let write path text =
   let channel = open_out_bin path in
   output_string channel text;
   close_out channel
+
+let read path =
+  let channel = open_in_bin path in
+  Fun.protect
+    ~finally:(fun () -> close_in channel)
+    (fun () -> really_input_string channel (in_channel_length channel))
+
+let read_file = read
+
+let json_field name = function
+  | `Assoc fields -> List.assoc_opt name fields
+  | _ -> None
 
 let contains text fragment =
   let length = String.length fragment in
@@ -46,7 +61,7 @@ let test_parallel_subagents () =
         ok
           (Subagent.execute ~session_dir:directory ~parent_id:"parent"
              ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
-             ~tasks:["one"; "two"; "three"; "four"; "five"])
+             ["one"; "two"; "three"; "four"; "five"])
       in
       for index = 1 to 5 do
         assert (contains output.Tool.stdout (Printf.sprintf "[Task %d]" index))
@@ -65,18 +80,18 @@ let test_parallel_subagents () =
       (match
          Subagent.execute ~session_dir:directory ~parent_id:"parent"
            ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
-           ~tasks:["fail"]
+           ["fail"]
        with
        | Error error -> assert (contains error "simulated failure")
        | Ok _ -> failwith "failing subagent was accepted");
       Unix.putenv "CURL" curl;
       (match Subagent.execute ~session_dir:directory ~parent_id:"parent"
-               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config ~tasks:[] with
+               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config [] with
        | Error _ -> ()
        | Ok _ -> failwith "empty subagent tasks were accepted");
       Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "0";
       match Subagent.execute ~session_dir:directory ~parent_id:"parent"
-              ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config ~tasks:["x"]
+              ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config ["x"]
       with
       | Error _ -> ()
       | Ok _ -> failwith "invalid subagent timeout was accepted")
@@ -94,6 +109,48 @@ let write_curl directory name script =
   Unix.putenv "CURL" curl;
   curl
 
+let model_response text calls =
+  let call_json (id, name, arguments) =
+    `Assoc
+      ["id", `String id; "type", `String "function";
+       "function",
+       `Assoc
+         ["name", `String name;
+          "arguments", `String (Yojson.Basic.to_string arguments)]]
+  in
+  `Assoc
+    ["choices",
+     `List
+       [`Assoc
+          ["message",
+           `Assoc
+             ["role", `String "assistant"; "content", `String text;
+              "tool_calls", `List (List.map call_json calls)]]]]
+
+let write_sequence_curl directory responses =
+  assert (responses <> []);
+  let sequence_dir = Filename.concat directory "sequence" in
+  Unix.mkdir sequence_dir 0o755;
+  List.iteri
+    (fun index response ->
+      write (Filename.concat sequence_dir (Printf.sprintf "response-%d.json" (index + 1)))
+        (Yojson.Basic.to_string response))
+    responses;
+  let curl = Filename.concat directory "sequence-curl" in
+  write curl
+    "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ncount=0\nif [ -f \"$CURL_SEQUENCE_DIR/count\" ]; then count=$(cat \"$CURL_SEQUENCE_DIR/count\"); fi\ncount=$((count + 1))\nprintf '%s' \"$count\" > \"$CURL_SEQUENCE_DIR/count\"\ncp \"$request\" \"$CURL_SEQUENCE_DIR/request-$count.json\"\nif [ -f \"$CURL_SEQUENCE_DIR/response-$count.json\" ]; then\n  cp \"$CURL_SEQUENCE_DIR/response-$count.json\" \"$out\"\nelse\n  cp \"$CURL_SEQUENCE_DIR/response-$(ls \"$CURL_SEQUENCE_DIR\"/response-*.json | wc -l)\" \"$out\"\nfi\n";
+  Unix.chmod curl 0o755;
+  Unix.putenv "CURL" curl;
+  Unix.putenv "CURL_SEQUENCE_DIR" sequence_dir;
+  sequence_dir
+
+let use_fake_sandbox directory =
+  let sandbox = Filename.concat directory "fake-sandbox" in
+  write sandbox
+    "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\ncd \"$workspace\"\nexec \"$@\"\n";
+  Unix.chmod sandbox 0o755;
+  Unix.putenv "OCAML_AGENT_SANDBOX" sandbox
+
 let expect_error fragment result =
   match result with
   | Error error -> assert (contains error fragment)
@@ -109,7 +166,7 @@ let test_subagent_timeout_kills_child () =
       expect_error "subagent timed out"
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
            ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
-           ~tasks:[ "slow" ]))
+           [ "slow" ]))
 
 let test_subagent_signal_kill () =
   (* The script kills its parent: complete_detailed execs curl directly
@@ -125,7 +182,7 @@ let test_subagent_signal_kill () =
       expect_error "subagent killed by signal"
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
            ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
-           ~tasks:[ "doomed" ]))
+           [ "doomed" ]))
 
 let test_subagent_invalid_timeout_values () =
   with_temp_dir (fun directory ->
@@ -140,7 +197,7 @@ let test_subagent_invalid_timeout_values () =
           expect_error "OCAML_AGENT_SUBAGENT_TIMEOUT must be a positive integer"
             (Subagent.execute ~session_dir:directory ~parent_id:"parent"
                ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
-               ~tasks:[ "x" ]))
+               [ "x" ]))
         [ "abc"; "-1"; "" ])
 
 let test_subagent_first_error_aborts_later_batches () =
@@ -154,7 +211,7 @@ let test_subagent_first_error_aborts_later_batches () =
       expect_error "failure for one"
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
            ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
-           ~tasks:[ "one"; "two"; "three"; "four"; "five" ]);
+           [ "one"; "two"; "three"; "four"; "five" ]);
       let sessions =
         Sys.readdir directory
         |> Array.to_list
@@ -175,7 +232,7 @@ let test_subagent_child_create_failure () =
       expect_error (Unix.error_message Unix.ENOTDIR)
         (Subagent.execute ~session_dir:blocked ~parent_id:"parent"
            ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
-           ~tasks:[ "x" ]))
+           [ "x" ]))
 
 let test_subagent_endpoint_load_failure_stays_in_child () =
   with_temp_dir (fun directory ->
@@ -190,7 +247,7 @@ let test_subagent_endpoint_load_failure_stays_in_child () =
         "subagent exited with status 1: model baseUrl must use http or https"
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
            ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
-           ~tasks:[ "x" ]);
+           [ "x" ]);
       assert (not (Sys.file_exists invoked)))
 
 let test_subagent_child_model_load_failure () =
@@ -209,22 +266,503 @@ let test_subagent_child_model_load_failure () =
         "subagent exited with status 1: model provider is not present in models.json"
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
            ~provider_model:"mistral/mistral-large" ~models_path:config
-           ~tasks:[ "x" ]);
+           [ "x" ]);
       expect_error ("subagent exited with status 1: " ^ Filename.concat directory "missing.json")
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
            ~provider_model:"ninfer-jupiter/nemochonk-nano"
            ~models_path:(Filename.concat directory "missing.json")
-           ~tasks:[ "x" ]);
+           [ "x" ]);
       assert (not (Sys.file_exists invoked)))
+
+let test_subagent_default_has_no_tool_schemas () =
+  with_temp_dir (fun directory ->
+      let config = write_config directory in
+      let sequence_dir =
+        write_sequence_curl directory [model_response "tool-less reply" []]
+      in
+      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      let output =
+        ok
+          (Subagent.execute ~session_dir:directory ~parent_id:"parent"
+             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+             ["work"])
+      in
+      assert (output.Tool.stdout = "[Task 1]\ntool-less reply");
+      let request =
+        Yojson.Basic.from_string
+          (read (Filename.concat sequence_dir "request-1.json"))
+      in
+      assert (json_field "tools" request = None))
+
+let test_subagent_allowed_tools_metadata_and_isolation () =
+  with_temp_dir (fun directory ->
+      let config = write_config directory in
+      let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+      let parent_workspace = Store.workspace_path directory "parent" in
+      write (Filename.concat parent_workspace "parent.txt") "parent";
+      let allowed = ["shell"; "read_file"; "write_file"; "edit_file"] in
+      let responses =
+        [ model_response ""
+            [ "shell-call", "shell",
+              `Assoc ["command", `String "printf shell > shell.txt"];
+              "write-call", "write_file",
+              `Assoc ["path", `String "note.txt"; "content", `String "old"];
+              "read-call", "read_file", `Assoc ["path", `String "shell.txt"];
+              "edit-call", "edit_file",
+              `Assoc
+                ["path", `String "note.txt"; "oldText", `String "old";
+                 "newText", `String "new"]];
+          model_response "child done" [] ]
+      in
+      let sequence_dir = write_sequence_curl directory responses in
+      use_fake_sandbox directory;
+      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "5";
+      let call =
+        { Model.id = "parent-call"; name = "subagent";
+          arguments =
+            `Assoc
+              ["tasks", `List [`String "work"];
+               "tools", `List (List.map (fun name -> `String name) allowed)] }
+      in
+      let output, details =
+        ok
+          (Tools.execute_with_models_detailed
+             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+             ~session_dir:directory ~id:"parent" ~call)
+      in
+      assert (output.Tool.stdout = "[Task 1]\nchild done");
+      let details =
+        match details with
+        | Some details -> details
+        | None -> failwith "subagent result details are missing"
+      in
+      let children =
+        match json_field "children" details with
+        | Some (`List children) -> children
+        | _ -> failwith "subagent child metadata is missing"
+      in
+      assert (List.length children = 1);
+      let child = List.hd children in
+      let id =
+        match json_field "id" child with
+        | Some (`String id) -> id
+        | _ -> failwith "subagent child id is missing"
+      in
+      let capabilities =
+        match json_field "capabilities" child with
+        | Some (`List capabilities) -> capabilities
+        | _ -> failwith "subagent capabilities are missing"
+      in
+      assert (capabilities = List.map (fun name -> `String name) allowed);
+      let workspace = Store.workspace_path directory id in
+      assert (read (Filename.concat workspace "shell.txt") = "shell");
+      assert (read (Filename.concat workspace "note.txt") = "new");
+      assert (read (Filename.concat parent_workspace "parent.txt") = "parent");
+      assert (not (Sys.file_exists (Filename.concat parent_workspace "shell.txt")));
+      let _ = ok (Store.read ~session_dir:directory ~id) in
+      let session = read (Store.session_path directory id) in
+      let read_result =
+        session
+        |> String.split_on_char '\n'
+        |> List.find_opt (fun line -> contains line "\"toolName\":\"read_file\"")
+      in
+      (match read_result with
+       | Some line -> assert (contains line "\"text\":\"shell\"")
+       | None -> failwith "read_file result is missing from the child session");
+      let request =
+        Yojson.Basic.from_string
+          (read (Filename.concat sequence_dir "request-1.json"))
+      in
+      let request_tools =
+        match json_field "tools" request with
+        | Some (`List tools) -> tools
+        | _ -> failwith "child model request has no filtered tools"
+      in
+      let request_names =
+        List.filter_map
+          (fun schema ->
+            match json_field "function" schema with
+            | Some function_json -> (
+              match json_field "name" function_json with
+              | Some (`String name) -> Some name
+              | _ -> None)
+            | None -> None)
+          request_tools
+      in
+      assert (request_names = allowed);
+      assert (not (List.mem "web_search" request_names));
+      assert (not (List.mem "subagent" request_names)))
+
+let test_subagent_disallowed_call_is_returned_to_child () =
+  with_temp_dir (fun directory ->
+      let config = write_config directory in
+      let responses =
+        [ model_response ""
+            [ "bad-write", "write_file",
+              `Assoc ["path", `String "forbidden.txt"; "content", `String "bad"] ];
+          model_response "recovered" [] ]
+      in
+      let _ = write_sequence_curl directory responses in
+      use_fake_sandbox directory;
+      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "5";
+      let call =
+        { Model.id = "parent-call"; name = "subagent";
+          arguments =
+            `Assoc
+              ["tasks", `List [`String "work"];
+               "tools", `List [`String "shell"]] }
+      in
+      let output, details =
+        ok
+          (Tools.execute_with_models_detailed
+             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+             ~session_dir:directory ~id:"parent" ~call)
+      in
+      assert (output.Tool.stdout = "[Task 1]\nrecovered");
+      let details =
+        match details with
+        | Some details -> details
+        | None -> failwith "subagent result details are missing"
+      in
+      let child =
+        match json_field "children" details with
+        | Some (`List [child]) -> child
+        | _ -> failwith "expected one subagent child"
+      in
+      let id =
+        match json_field "id" child with
+        | Some (`String id) -> id
+        | _ -> failwith "subagent child id is missing"
+      in
+      let workspace = Store.workspace_path directory id in
+      assert (not (Sys.file_exists (Filename.concat workspace "forbidden.txt")));
+      let session = read (Store.session_path directory id) in
+      assert (contains session "subagent tool is not allowed: write_file");
+      assert (contains session "\"isError\":true"))
+
+let test_subagent_tool_turn_limit_and_validation () =
+  with_temp_dir (fun directory ->
+      let config = write_config directory in
+      let _ =
+        write_sequence_curl directory
+          [model_response ""
+             ["call", "shell", `Assoc ["command", `String "true"]]]
+      in
+      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "1";
+      let call =
+        { Model.id = "parent-call"; name = "subagent";
+          arguments =
+            `Assoc
+              ["tasks", `List [`String "work"];
+               "tools", `List [`String "shell"]] }
+      in
+      expect_error "tool loop exceeded 1 model turns"
+        (Tools.execute_with_models_detailed
+           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+           ~session_dir:directory ~id:"parent" ~call);
+      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "0";
+      expect_error "OCAML_AGENT_SUBAGENT_MAX_TURNS must be a positive integer"
+        (Tools.execute_with_models_detailed
+           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+           ~session_dir:directory ~id:"parent" ~call);
+      expect_error "nested subagent delegation is not allowed"
+        (Subagent.execute ~tools:["subagent"] ~session_dir:directory
+           ~parent_id:"parent"
+           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+           ["x"]))
+
+let test_subagent_child_uses_system_prompt () =
+  with_temp_dir (fun directory ->
+      let config = write_config directory in
+      let prompt = Filename.concat directory "system.md" in
+      write prompt "subagent system marker";
+      let request_log = Filename.concat directory "request.json" in
+      let _ =
+        write_curl directory "prompt-curl"
+          "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"${request#@}\" \"$CURL_REQUEST_LOG\"\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"subagent reply\"}}]}' > \"$out\"\n"
+      in
+      Unix.putenv "CURL_REQUEST_LOG" request_log;
+      Unix.putenv "OCAML_AGENT_SYSTEM_PROMPT_FILE" prompt;
+      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      let output =
+        ok
+          (Subagent.execute ~session_dir:directory ~parent_id:"parent"
+             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+             ["one"])
+      in
+      assert (contains output.Tool.stdout "subagent reply");
+      let request = read_file request_log in
+      assert (contains request "subagent system marker");
+      assert (contains request "\"role\":\"system\""))
+
+let test_subagent_child_prompt_load_failure () =
+  with_temp_dir (fun directory ->
+      let config = write_config directory in
+      let invoked = Filename.concat directory "curl-invoked" in
+      let _ = write_curl directory "ok-curl" "#!/bin/sh\n: > \"$CURL_INVOKED\"\n" in
+      let missing = Filename.concat directory "missing-subagent-prompt.md" in
+      Unix.putenv "CURL_INVOKED" invoked;
+      Unix.putenv "OCAML_AGENT_SYSTEM_PROMPT_FILE" missing;
+      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      expect_error
+        ("subagent exited with status 1: " ^ missing)
+        (Subagent.execute ~session_dir:directory ~parent_id:"parent"
+           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config ["x"]);
+      assert (not (Sys.file_exists invoked)))
+
+let test_subagent_profile_selection () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let config = Filename.concat directory "models.json" in
+          write config
+            "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"nemochonk-nano\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"high\"}}]}}}";
+          Unix.putenv "OCAML_AGENT_PROFILES"
+            "{\"routine\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"medium\"}}";
+          Unix.putenv "OCAML_AGENT_PROFILE" "";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          let request_log = Filename.concat directory "request.log" in
+          let curl = Filename.concat directory "fake-curl" in
+          write curl
+            "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ncp \"$request\" \"$CURL_REQUEST_LOG\"\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"profile child\"}}]}' > \"$out\"\n";
+          Unix.chmod curl 0o755;
+          Unix.putenv "CURL" curl;
+          Unix.putenv "CURL_REQUEST_LOG" request_log;
+          let output =
+            ok
+              (Subagent.execute_with_options ~profile:(Some "routine") ~thinking:None
+                 ~session_dir:directory ~parent_id:"parent" ~provider_model:""
+                 ~models_path:config ~tasks:["profile task"])
+          in
+          assert (contains output.Tool.stdout "profile child");
+          assert
+            (contains (ok (Ocaml_agent.Util.read_text request_log))
+               "\"reasoning_effort\":\"high\"");
+          (match
+             Subagent.execute_with_options ~profile:(Some "missing") ~thinking:None
+               ~session_dir:directory ~parent_id:"parent" ~provider_model:""
+               ~models_path:config ~tasks:["unknown"]
+           with
+           | Error error -> assert (contains error "unknown model profile")
+           | Ok _ -> failwith "unknown subagent profile was accepted");
+          (match
+             Subagent.execute_with_options ~profile:None ~thinking:(Some "HIGH")
+               ~session_dir:directory ~parent_id:"parent"
+               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~tasks:["bad thinking"]
+           with
+           | Error error -> assert (contains error "unsupported thinking level")
+           | Ok _ -> failwith "unsupported subagent thinking was accepted");
+          (match
+             Subagent.execute_with_options ~profile:(Some "BAD!!") ~thinking:None
+               ~session_dir:directory ~parent_id:"parent"
+               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~tasks:["invalid profile"]
+           with
+           | Error error -> assert (contains error "invalid profile name")
+           | Ok _ -> failwith "invalid subagent profile was accepted");
+          (match
+             Subagent.execute_with_options ~profile:(Some "missing") ~thinking:None
+               ~session_dir:directory ~parent_id:"parent"
+               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~tasks:["unknown profile"]
+           with
+           | Error error -> assert (contains error "unknown model profile")
+           | Ok _ -> failwith "unknown subagent profile was accepted");
+          let valid =
+            ok
+              (Subagent.execute_with_options ~profile:(Some "routine") ~thinking:None
+                 ~session_dir:directory ~parent_id:"parent"
+                 ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                 ~tasks:["valid profile"])
+          in
+          assert (contains valid.Tool.stdout "profile child");
+          let child_usage_metadata =
+            Sys.readdir directory
+            |> Array.to_list
+            |> List.exists (fun name ->
+                 if not (Filename.check_suffix name ".jsonl") then false
+                 else
+                   let text =
+                     ok
+                       (Ocaml_agent.Util.read_text
+                          (Filename.concat directory name))
+                   in
+                   contains text "\"type\":\"usage\""
+                   && contains text "\"profile\":\"routine\""
+                   && contains text "\"thinking\":\"medium\"")
+          in
+          assert child_usage_metadata))
+
+let test_subagent_allowlist_profile_prompt_and_skills () =
+  with_temp_dir (fun directory ->
+      let config = Filename.concat directory "combined-models.json" in
+      write config
+        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"nemochonk-nano\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"high\"}}]}}}";
+      let prompt = Filename.concat directory "combined-system.md" in
+      write prompt "combined subagent system marker";
+      let root = Filename.concat directory "combined-skills" in
+      Unix.mkdir root 0o755;
+      let demo = Filename.concat root "demo" in
+      Unix.mkdir demo 0o755;
+      write (Filename.concat demo "SKILL.md")
+        "---\nname: demo\ndescription: Demo skill\n---\nDemo instructions.\n";
+      Unix.putenv "OCAML_AGENT_PROFILES"
+        "{\"routine\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"medium\"}}";
+      Unix.putenv "OCAML_AGENT_PROFILE" "";
+      Unix.putenv "OCAML_AGENT_SYSTEM_PROMPT_FILE" prompt;
+      Unix.putenv "OCAML_AGENT_SKILLS" root;
+      let memory_root = Filename.concat directory "combined-memory" in
+      Unix.mkdir memory_root 0o755;
+      write (Filename.concat memory_root "MEMORY.md") "combined memory marker";
+      Unix.putenv "OCAML_AGENT_MEMORY" memory_root;
+      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "5";
+      let sequence_dir =
+        write_sequence_curl directory
+          [ model_response ""
+              [ "skill-call", "skill_list", `Assoc [] ];
+            model_response ""
+              [ "memory-call", "memory_read",
+                `Assoc ["target", `String "long_term"] ];
+            model_response "combined child" [] ]
+      in
+      let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+      let call =
+        { Model.id = "parent-call"; name = "subagent";
+          arguments =
+            `Assoc
+              ["tasks", `List [`String "work"];
+               "tools",
+               `List [`String "skill_list"; `String "memory_read";
+                      `String "session_list"];
+               "profile", `String "routine"; "thinking", `String "medium"] }
+      in
+      let output, details =
+        ok
+          (Tools.execute_with_models_detailed ~provider_model:"" ~models_path:config
+             ~session_dir:directory ~id:"parent" ~call)
+      in
+      assert (contains output.Tool.stdout "combined child");
+      let details =
+        match details with
+        | Some details -> details
+        | None -> failwith "combined subagent details are missing"
+      in
+      let children =
+        match json_field "children" details with
+        | Some (`List children) -> children
+        | _ -> failwith "combined subagent children are missing"
+      in
+      let child = List.hd children in
+      assert (json_field "profile" child = Some (`String "routine"));
+      assert (json_field "thinking" child = Some (`String "medium"));
+      let capabilities =
+        match json_field "capabilities" child with
+        | Some (`List capabilities) -> capabilities
+        | _ -> failwith "combined subagent capabilities are missing"
+      in
+      assert
+        (capabilities =
+           [`String "skill_list"; `String "memory_read"; `String "session_list"]);
+      let first_request =
+        Yojson.Basic.from_string (read (Filename.concat sequence_dir "request-1.json"))
+      in
+      let first_text = Yojson.Basic.to_string first_request in
+      assert (contains first_text "combined subagent system marker");
+      assert (contains first_text "- demo: Demo skill");
+      assert (contains first_text "\"skill_list\"");
+      assert (contains first_text "\"memory_read\"");
+      assert (contains first_text "\"session_list\"");
+      assert (not (contains first_text "\"subagent\""));
+      let second_request =
+        Yojson.Basic.from_string (read (Filename.concat sequence_dir "request-2.json"))
+      in
+      let second_text = Yojson.Basic.to_string second_request in
+      assert (contains second_text "combined subagent system marker");
+      assert (contains second_text "- demo: Demo skill");
+      let third_request =
+        Yojson.Basic.from_string (read (Filename.concat sequence_dir "request-3.json"))
+      in
+      let third_text = Yojson.Basic.to_string third_request in
+      assert (contains third_text "combined subagent system marker");
+      assert (contains third_text "- demo: Demo skill");
+      assert (contains third_text "combined memory marker");
+      let child_id =
+        match json_field "id" child with
+        | Some (`String id) -> id
+        | _ -> failwith "combined subagent child id is missing"
+      in
+      let child_session = read (Store.session_path directory child_id) in
+      assert (contains child_session "\"type\":\"usage\"");
+      assert (contains child_session "\"profile\":\"routine\"");
+      assert (contains child_session "\"thinking\":\"medium\"");
+      let _ =
+        write_curl directory "default-curl"
+          "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then out=$2; shift 2; else shift; fi\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"default child\"}}]}' > \"$out\"\n"
+      in
+      Unix.putenv "OCAML_AGENT_PROFILE" "routine";
+      let _, default_details =
+        ok
+          (Subagent.execute_detailed ~session_dir:directory ~parent_id:"parent"
+             ~provider_model:"" ~models_path:config ["default profile"])
+      in
+      let default_children =
+        match json_field "children" default_details with
+        | Some (`List children) -> children
+        | _ -> failwith "default-profile child metadata is missing"
+      in
+      let default_child = List.hd default_children in
+      let default_profile = json_field "profile" default_child in
+      let default_thinking = json_field "thinking" default_child in
+      assert (default_profile = Some (`String "routine"));
+      assert (default_thinking = Some (`String "medium")))
+
+let test_subagent_direct_provider_details_use_effective_off () =
+  with_temp_dir (fun directory ->
+      let config = write_config directory in
+      let _ =
+        write_curl directory "direct-off-curl"
+          "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then out=$2; shift 2; else shift; fi\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"direct child\"}}]}' > \"$out\"\n"
+      in
+      Unix.putenv "OCAML_AGENT_PROFILE" "";
+      Unix.putenv "OCAML_AGENT_PROFILES" "";
+      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+      let _, details =
+        ok
+          (Subagent.execute_detailed ~session_dir:directory ~parent_id:"parent"
+             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+             ["work"])
+      in
+      let children =
+        match json_field "children" details with
+        | Some (`List children) -> children
+        | _ -> failwith "direct-provider child metadata is missing"
+      in
+      let child = List.hd children in
+      assert (json_field "profile" child = Some `Null);
+      assert (json_field "thinking" child = Some (`String "off")))
 
 let () =
   Test_support.run_tests
     [ test_subagent_child_model_load_failure;
+      test_subagent_child_uses_system_prompt;
+      test_subagent_child_prompt_load_failure;
       test_subagent_endpoint_load_failure_stays_in_child;
       test_parallel_subagents;
       test_subagent_timeout_kills_child;
       test_subagent_signal_kill;
       test_subagent_invalid_timeout_values;
       test_subagent_first_error_aborts_later_batches;
-      test_subagent_child_create_failure ];
+      test_subagent_child_create_failure;
+      test_subagent_profile_selection;
+      test_subagent_allowlist_profile_prompt_and_skills;
+      test_subagent_direct_provider_details_use_effective_off;
+      test_subagent_default_has_no_tool_schemas;
+      test_subagent_allowed_tools_metadata_and_isolation;
+      test_subagent_disallowed_call_is_returned_to_child;
+      test_subagent_tool_turn_limit_and_validation ];
   print_endline "test_subagent: ok"

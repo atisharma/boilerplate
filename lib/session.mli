@@ -46,6 +46,12 @@ val branch_summary_json :
 val custom_message_json :
   id:string -> parent_id:string option -> timestamp:string -> content:Yojson.Basic.t ->
   Yojson.Basic.t
+val usage_json :
+  id:string -> parent_id:string option -> timestamp:string -> model_calls:int ->
+  usage:Yojson.Basic.t -> Yojson.Basic.t
+val usage_json_with_metadata :
+  metadata:Model_profile.metadata -> id:string -> parent_id:string option ->
+  timestamp:string -> model_calls:int -> usage:Yojson.Basic.t -> Yojson.Basic.t
 val tool_call_message_json :
   id:string -> parent_id:string option -> timestamp:string -> text:string ->
   calls:(string * string * Yojson.Basic.t) list -> message_timestamp:int -> Yojson.Basic.t

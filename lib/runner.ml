@@ -4,15 +4,38 @@ type detailed_run = Agent_loop.detailed_run = {
   reply : string option;
   tool_results : (string * string * Yojson.Basic.t option) list;
   error : string option;
+  usage : Model.usage;
+  model_calls : int;
 }
 
-let run_with_capability ~capability ~session_dir ~id ~prompt =
+let run_with_capability_with_system_prompt ~system_prompt ~capability ~session_dir ~id ~prompt =
   let store = Store.jsonl ~session_dir in
-  Agent_loop.run_chat ~model:capability ~store ~id ~prompt
+  Agent_loop.run_chat_with_system_prompt ~system_prompt ~model:capability ~store ~id ~prompt
+
+let run_with_capability ~capability ~session_dir ~id ~prompt =
+  run_with_capability_with_system_prompt ~system_prompt:"" ~capability ~session_dir ~id ~prompt
+
+let run_selected_with_system_prompt ~system_prompt ~profile ~thinking ~session_dir ~id
+    ~provider_model ~models_path ~prompt =
+  let* loaded =
+    Model.load_selected ?profile ?thinking ~path:models_path ~provider_model ()
+  in
+  let store = Store.jsonl ~session_dir in
+  Agent_loop.run_chat_with_system_prompt_and_metadata ~system_prompt
+    ~metadata:loaded.Model.effective.metadata ~model:loaded.Model.capability ~store ~id ~prompt
+
+let run_with_system_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path ~prompt =
+  run_selected_with_system_prompt ~system_prompt ~profile:None ~thinking:None
+    ~session_dir ~id ~provider_model ~models_path ~prompt
+
+let run_selected ~profile ~thinking ~session_dir ~id ~provider_model ~models_path ~prompt =
+  let* system_prompt = Prompt_runtime.load () in
+  run_selected_with_system_prompt ~system_prompt ~profile ~thinking ~session_dir ~id
+    ~provider_model ~models_path ~prompt
 
 let run ~session_dir ~id ~provider_model ~models_path ~prompt =
-  let* capability = Model.load_capability ~path:models_path ~provider_model in
-  run_with_capability ~capability ~session_dir ~id ~prompt
+  run_selected_with_system_prompt ~system_prompt:"" ~profile:None ~thinking:None
+    ~session_dir ~id ~provider_model ~models_path ~prompt
 
 let max_turns () =
   match Sys.getenv_opt "OCAML_AGENT_MAX_TURNS" with
@@ -22,7 +45,14 @@ let max_turns () =
     | Some turns when turns > 0 -> Ok turns
     | _ -> Error "OCAML_AGENT_MAX_TURNS must be a positive integer")
 
-let run_tools_with_capabilities_and_callback
+let rec run_tools_with_capabilities_and_metadata ~metadata
+    ~(model_capability : Model.capability) ~(tools : Tools.capability)
+    ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
+  run_tools_with_capabilities_and_system_prompt_and_metadata ~system_prompt:"" ~metadata
+    ~model_capability ~tools ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model
+    ~models_path ~prompt
+
+and run_tools_with_capabilities_and_system_prompt_and_metadata ~system_prompt ~metadata
     ~(model_capability : Model.capability) ~(tools : Tools.capability)
     ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
   try
@@ -33,26 +63,96 @@ let run_tools_with_capabilities_and_callback
         execute_detailed = tools.Tools.execute_detailed;
         output_text = tools.Tools.output_text }
     in
-    Agent_loop.run_tools ~model:model_capability ~store ~tools ~provider_model
-      ~models_path ~on_text_delta ~on_tool_result ~id ~prompt ~max_turns
+    Agent_loop.run_tools_with_system_prompt_and_metadata ~system_prompt ~metadata
+      ~model:model_capability ~store ~tools ~provider_model ~models_path ~on_text_delta
+      ~on_tool_result ~id ~prompt ~max_turns
   with exn -> Error (Printexc.to_string exn)
 
-let run_tools_with_capability_and_callback ~capability ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
+let run_tools_with_capabilities_and_callback
+    ~(model_capability : Model.capability) ~(tools : Tools.capability)
+    ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
+  run_tools_with_capabilities_and_metadata ~metadata:None ~model_capability ~tools
+    ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt
+
+let run_tools_with_capabilities_and_callback_with_system_prompt ~system_prompt
+    ~(model_capability : Model.capability) ~(tools : Tools.capability)
+    ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
+  run_tools_with_capabilities_and_system_prompt_and_metadata ~system_prompt ~metadata:None
+    ~model_capability ~tools ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model
+    ~models_path ~prompt
+
+let run_tools_with_capability_and_callback ~capability ~on_text_delta ~on_tool_result
+    ~session_dir ~id ~provider_model ~models_path ~prompt =
   run_tools_with_capabilities_and_callback ~model_capability:capability
     ~tools:Tools.default_capability ~on_text_delta ~on_tool_result ~session_dir ~id
     ~provider_model ~models_path ~prompt
 
-let run_tools_with_callback ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
+let run_tools_with_capability_and_callback_with_system_prompt ~system_prompt ~capability
+    ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
+  run_tools_with_capabilities_and_callback_with_system_prompt ~system_prompt
+    ~model_capability:capability ~tools:Tools.default_capability ~on_text_delta
+    ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt
+
+let run_tools_with_options_and_system_prompt ~system_prompt ~profile ~thinking
+    ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
   try
-    let* capability = Model.load_capability ~path:models_path ~provider_model in
-    run_tools_with_capability_and_callback ~capability ~on_text_delta ~on_tool_result
-      ~session_dir ~id ~provider_model ~models_path ~prompt
+    let* loaded =
+      Model.load_selected ?profile ?thinking ~path:models_path ~provider_model ()
+    in
+    run_tools_with_capabilities_and_system_prompt_and_metadata ~system_prompt
+      ~metadata:(Some loaded.Model.effective.metadata)
+      ~model_capability:loaded.Model.capability ~tools:Tools.default_capability
+      ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt
   with exn -> Error (Printexc.to_string exn)
 
+let run_tools_with_options ~profile ~thinking ~on_text_delta ~on_tool_result ~session_dir
+    ~id ~provider_model ~models_path ~prompt =
+  let* system_prompt = Prompt_runtime.load () in
+  run_tools_with_options_and_system_prompt ~system_prompt ~profile ~thinking ~on_text_delta
+    ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt
+
+let run_tools_with_callback ~on_text_delta ~on_tool_result ~session_dir ~id
+    ~provider_model ~models_path ~prompt =
+  run_tools_with_options_and_system_prompt ~system_prompt:"" ~profile:None ~thinking:None
+    ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt
+
+let run_tools_with_callback_with_system_prompt ~system_prompt ~on_text_delta ~on_tool_result
+    ~session_dir ~id ~provider_model ~models_path ~prompt =
+  run_tools_with_options_and_system_prompt ~system_prompt ~profile:None ~thinking:None
+    ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt
+
+let run_tools_detailed_with_options_and_system_prompt ~system_prompt ~profile ~thinking
+    ~session_dir ~id ~provider_model ~models_path ~prompt =
+  run_tools_with_options_and_system_prompt ~system_prompt ~profile ~thinking
+    ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ()) ~session_dir ~id
+    ~provider_model ~models_path ~prompt
+
+let run_tools_detailed_with_options ~profile ~thinking ~session_dir ~id ~provider_model
+    ~models_path ~prompt =
+  run_tools_with_options ~profile ~thinking ~on_text_delta:(fun _ -> ())
+    ~on_tool_result:(fun _ -> ()) ~session_dir ~id ~provider_model ~models_path ~prompt
+
+let run_tools_detailed_with_system_prompt ~system_prompt ~session_dir ~id ~provider_model
+    ~models_path ~prompt =
+  run_tools_with_callback_with_system_prompt ~system_prompt ~on_text_delta:(fun _ -> ())
+    ~on_tool_result:(fun _ -> ()) ~session_dir ~id ~provider_model ~models_path ~prompt
+
 let run_tools_detailed ~session_dir ~id ~provider_model ~models_path ~prompt =
-  run_tools_with_callback ~on_text_delta:(fun _ -> ())
-    ~on_tool_result:(fun _ -> ()) ~session_dir ~id ~provider_model
-    ~models_path ~prompt
+  run_tools_detailed_with_options_and_system_prompt ~system_prompt:"" ~profile:None
+    ~thinking:None ~session_dir ~id ~provider_model ~models_path ~prompt
+
+let run_tools_with_system_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path
+    ~prompt =
+  match run_tools_detailed_with_system_prompt ~system_prompt ~session_dir ~id
+    ~provider_model ~models_path ~prompt with
+  | Error error -> Error error
+  | Ok run -> (
+    match run.error with
+    | Some error -> Error error
+    | None -> (
+      match run.reply with
+      | Some reply -> Ok reply
+      | None -> Error "tool run ended without a reply"))
 
 let run_tools ~session_dir ~id ~provider_model ~models_path ~prompt =
   match run_tools_detailed ~session_dir ~id ~provider_model ~models_path ~prompt with

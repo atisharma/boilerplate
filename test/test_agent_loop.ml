@@ -4,6 +4,7 @@ module Context = Ocaml_agent.Context
 module Model = Ocaml_agent.Model
 module Tool = Ocaml_agent.Tool
 module Tools = Ocaml_agent.Tools
+module Session = Ocaml_agent.Session
 
 let ok = function
   | Ok value -> value
@@ -28,6 +29,11 @@ let contains text fragment =
     && (String.sub text index length = fragment || loop (index + 1))
   in
   loop 0
+
+let read_file path =
+  let channel = open_in_bin path in
+  Fun.protect ~finally:(fun () -> close_in channel) (fun () ->
+      really_input_string channel (in_channel_length channel))
 
 let injected_model_config : Model.config =
   { Model.provider = "injected";
@@ -100,6 +106,103 @@ let test_run_chat_success () =
       let final = List.nth messages 2 in
       assert (contains (Yojson.Basic.to_string final.Context.content) "chat reply"))
 
+let test_run_chat_system_prompt_is_first_and_not_durable () =
+  with_temp_dir (fun directory ->
+      let id = "chat-system" in
+      let store = Store.jsonl ~session_dir:directory in
+      let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+      let _ = ok (store.append_message ~id ~role:"user" ~text:"before") in
+      let received = ref [] in
+      let model : Model.capability =
+        { Model.config = injected_model_config;
+          complete =
+            (fun ~messages ->
+              received := messages;
+              Ok "chat reply");
+          complete_detailed =
+            (fun ~on_text_delta:_ ~messages:_ ~tools:_ ->
+              Error "unexpected complete_detailed") }
+      in
+      let reply =
+        ok
+          (Agent_loop.run_chat_with_system_prompt ~system_prompt:"ephemeral chat system"
+             ~model ~store ~id ~prompt:"hello")
+      in
+      assert (reply = "chat reply");
+      assert (roles !received = ["system"; "user"; "user"]);
+      let first = List.hd !received in
+      assert (first.Context.content = `String "ephemeral chat system");
+      let session = ok (store.read ~id) in
+      let messages = ok (Context.messages session) in
+      assert (roles messages = ["user"; "user"; "assistant"]);
+      assert (not (List.exists (fun message -> message.Context.role = "system") messages));
+      assert
+        (not
+           (contains (read_file (Store.session_path directory id))
+              "ephemeral chat system")))
+
+let test_run_tools_system_prompt_is_first_on_every_turn () =
+  with_temp_dir (fun directory ->
+      let id = "tools-system" in
+      let store = Store.jsonl ~session_dir:directory in
+      let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+      let call =
+        { Model.id = "call-system"; name = "injected"; arguments = `Assoc [] }
+      in
+      let responses =
+        ref
+          [ { Model.text = ""; tool_calls = [call]; usage = Model.empty_usage };
+            { Model.text = "done"; tool_calls = []; usage = Model.empty_usage } ]
+      in
+      let completions = ref 0 in
+      let received_schemas = ref [] in
+      let received_messages = ref [] in
+      let model =
+        injected_model_capability ~responses ~completions ~received_schemas
+          ~received_messages
+      in
+      let tools =
+        injected_tools_capability
+          ~execute_detailed:
+            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+              Ok
+                ({ Tool.stdout = "output"; stderr = ""; exit_code = 0;
+                   truncated = false },
+                 None))
+      in
+      let run =
+        ok
+          (Agent_loop.run_tools_with_system_prompt ~system_prompt:"ephemeral tools system"
+             ~model ~store ~tools ~provider_model:"injected/provider"
+             ~models_path:"models.json" ~on_text_delta:(fun _ -> ())
+             ~on_tool_result:(fun _ -> ()) ~id ~prompt:"go" ~max_turns:5)
+      in
+      assert (run.Agent_loop.reply = Some "done");
+      assert (!completions = 2);
+      let turns = List.rev !received_messages in
+      assert (List.length turns = 2);
+      List.iter
+        (fun messages ->
+          assert (roles messages |> List.hd = "system");
+          assert
+            (List.fold_left
+               (fun count message ->
+                 if message.Context.role = "system" then count + 1 else count)
+               0 messages = 1))
+        turns;
+      assert (roles (List.nth turns 0) = ["system"; "user"]);
+      assert
+        (roles (List.nth turns 1)
+        = ["system"; "user"; "assistant"; "toolResult"]);
+      let session = ok (store.read ~id) in
+      let messages = ok (Context.messages session) in
+      assert
+        (roles messages = ["user"; "assistant"; "toolResult"; "assistant"]);
+      assert
+        (not
+           (contains (read_file (Store.session_path directory id))
+              "ephemeral tools system")))
+
 let test_run_tools_injected_capabilities_success () =
   with_temp_dir (fun directory ->
       let id = "tools-success" in
@@ -115,8 +218,16 @@ let test_run_tools_injected_capabilities_success () =
       in
       let responses =
         ref
-          [ { Model.text = "working"; tool_calls = [call_1; call_2] };
-            { Model.text = "final reply"; tool_calls = [] } ]
+          [ { Model.text = "working"; tool_calls = [call_1; call_2];
+              usage =
+                { Model.prompt_tokens = Some 10; completion_tokens = Some 2;
+                  total_tokens = Some 12; cached_prompt_tokens = Some 1;
+                  cache_creation_tokens = Some 0 } };
+            { Model.text = "final reply"; tool_calls = [];
+              usage =
+                { Model.prompt_tokens = Some 5; completion_tokens = Some 3;
+                  total_tokens = Some 8; cached_prompt_tokens = Some 2;
+                  cache_creation_tokens = Some 1 } } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -165,16 +276,33 @@ let test_run_tools_injected_capabilities_success () =
             ("injected/provider", "injected-models.json", directory, id, call_2)]);
       assert
         (List.rev !callbacks
-         = [("call-1", "injected", Some details_1);
-            ("call-2", "injected", Some details_2)]);
+         = [("call-1", "injected", Some details_1, None);
+            ("call-2", "injected", Some details_2, None)]);
       assert (List.rev !deltas = ["working"; "final reply"]);
       assert (run.Agent_loop.reply = Some "final reply");
       assert (run.Agent_loop.error = None);
+      assert (run.Agent_loop.model_calls = 2);
+      assert (run.Agent_loop.usage.Model.prompt_tokens = Some 15);
+      assert (run.Agent_loop.usage.Model.completion_tokens = Some 5);
+      assert (run.Agent_loop.usage.Model.total_tokens = Some 20);
+      assert (run.Agent_loop.usage.Model.cached_prompt_tokens = Some 3);
+      assert (run.Agent_loop.usage.Model.cache_creation_tokens = Some 1);
       assert
         (run.Agent_loop.tool_results
          = [("call-1", "injected", Some details_1);
             ("call-2", "injected", Some details_2)]);
       let session = ok (store.read ~id) in
+      let usage_entries =
+        List.filter (fun entry -> entry.Session.kind = "usage") session.Session.entries
+      in
+      assert (List.length usage_entries = 1);
+      (match Session.json (List.hd usage_entries) with
+       | `Assoc fields ->
+         assert (List.assoc_opt "modelCalls" fields = Some (`Int 2));
+         assert
+           (List.assoc_opt "usage" fields
+            = Some (Model.usage_to_json run.Agent_loop.usage))
+       | _ -> failwith "usage entry is not an object");
       let messages = ok (Context.messages session) in
       assert
         (roles messages
@@ -193,15 +321,28 @@ let test_run_tools_injected_capabilities_success () =
       assert (contains first_text "injected:tool output call-1");
       assert (contains second_text "injected:tool output call-2"))
 
-let test_run_tools_tool_error_stops_loop () =
+let test_run_tools_tool_error_allows_retry () =
   with_temp_dir (fun directory ->
       let id = "tools-error" in
       let store = Store.jsonl ~session_dir:directory in
       let _ = ok (store.create ~id ~cwd:"/tmp/work") in
       let tool_call =
-        { Model.id = "call-1"; name = "injected"; arguments = `Assoc [] }
+        { Model.id = "call-1"; name = "shell";
+          arguments = `Assoc ["command", `String "false"] }
       in
-      let responses = ref [{ Model.text = ""; tool_calls = [tool_call] }] in
+      let responses =
+        ref
+          [ { Model.text = ""; tool_calls = [tool_call];
+              usage =
+                { Model.prompt_tokens = Some 4; completion_tokens = Some 1;
+                  total_tokens = Some 5; cached_prompt_tokens = None;
+                  cache_creation_tokens = None } };
+            { Model.text = "recovered"; tool_calls = [];
+              usage =
+                { Model.prompt_tokens = Some 6; completion_tokens = Some 2;
+                  total_tokens = Some 8; cached_prompt_tokens = None;
+                  cache_creation_tokens = None } } ]
+      in
       let completions = ref 0 in
       let received_schemas = ref [] in
       let received_messages = ref [] in
@@ -226,21 +367,70 @@ let test_run_tools_tool_error_stops_loop () =
              ~on_tool_result:(fun result -> callbacks := result :: !callbacks)
              ~id ~prompt:"go" ~max_turns:5)
       in
-      assert (!completions = 1);
+      assert (!completions = 2);
       assert (!executions = 1);
-      assert (List.rev !received_schemas = [[injected_tool_schema]]);
-      assert (run.Agent_loop.reply = None);
-      assert (run.Agent_loop.error = Some "injected tool failure");
-      assert (run.Agent_loop.tool_results = [("call-1", "injected", None)]);
-      assert (List.rev !callbacks = [("call-1", "injected", None)]);
+      assert
+        (List.rev !received_schemas = [[injected_tool_schema]; [injected_tool_schema]]);
+      assert (run.Agent_loop.reply = Some "recovered");
+      assert (run.Agent_loop.error = None);
+      assert (run.Agent_loop.model_calls = 2);
+      assert (run.Agent_loop.usage.Model.prompt_tokens = Some 10);
+      assert (run.Agent_loop.usage.Model.completion_tokens = Some 3);
+      assert (run.Agent_loop.usage.Model.total_tokens = Some 13);
+      assert (run.Agent_loop.tool_results = [("call-1", "shell", None)]);
+      assert
+        (List.rev !callbacks
+         = [("call-1", "shell", None,
+             Some "shell command=\"false\" (exit 125)")]);
       let session = ok (store.read ~id) in
       let messages = ok (Context.messages session) in
-      assert (roles messages = ["user"; "assistant"; "toolResult"]);
+      assert (roles messages = ["user"; "assistant"; "toolResult"; "assistant"]);
       let results = tool_messages messages in
       assert (List.length results = 1);
       let text = Yojson.Basic.to_string (List.hd results).Context.content in
       assert (contains text "injected tool failure");
       assert (contains text "[exit 125]"))
+
+let test_run_tools_reports_usage_append_failure () =
+  with_temp_dir (fun directory ->
+      let id = "tools-usage-append-error" in
+      let base = Store.jsonl ~session_dir:directory in
+      let _ = ok (base.create ~id ~cwd:"/tmp/work") in
+      let store =
+        { base with
+          Store.append_usage_unlocked =
+            (fun ~id:_ ~model_calls:_ ~usage:_ ->
+              Error "injected usage append failure") }
+      in
+      let responses =
+        ref
+          [ { Model.text = "done"; tool_calls = []; usage = Model.empty_usage } ]
+      in
+      let completions = ref 0 in
+      let received_schemas = ref [] in
+      let received_messages = ref [] in
+      let model =
+        injected_model_capability ~responses ~completions ~received_schemas
+          ~received_messages
+      in
+      let tools =
+        injected_tools_capability
+          ~execute_detailed:
+            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+              Error "unexpected tool execution")
+      in
+      let run =
+        ok
+          (Agent_loop.run_tools ~model ~store ~tools
+             ~provider_model:"injected/provider" ~models_path:"injected-models.json"
+             ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+             ~id ~prompt:"go" ~max_turns:5)
+      in
+      assert (run.Agent_loop.model_calls = 1);
+      assert (run.Agent_loop.reply = None);
+      assert
+        (run.Agent_loop.error
+         = Some "failed to append usage record: injected usage append failure"))
 
 let test_run_tools_max_turns_guard () =
   with_temp_dir (fun directory ->
@@ -249,6 +439,10 @@ let test_run_tools_max_turns_guard () =
       let _ = ok (store.create ~id ~cwd:"/tmp/work") in
       let response id =
         { Model.text = "";
+          usage =
+            { Model.prompt_tokens = Some 1; completion_tokens = None;
+              total_tokens = None; cached_prompt_tokens = None;
+              cache_creation_tokens = None };
           tool_calls =
             [{ Model.id = id; name = "injected"; arguments = `Assoc [] }] }
       in
@@ -285,12 +479,17 @@ let test_run_tools_max_turns_guard () =
       assert (List.length !received_messages = 3);
       assert (run.Agent_loop.reply = None);
       assert (run.Agent_loop.error = Some "tool loop exceeded 3 model turns");
+      assert (run.Agent_loop.model_calls = 3);
+      assert (run.Agent_loop.usage.Model.prompt_tokens = Some 3);
+      let session = ok (store.read ~id) in
+      assert
+        (List.exists (fun entry -> entry.Session.kind = "usage") session.Session.entries);
       assert
         (List.map (fun (id, _, _) -> id) run.Agent_loop.tool_results
          = ["call-1"; "call-2"]);
       assert (List.length run.Agent_loop.tool_results = 2);
       assert
-        (List.map (fun (id, _, _) -> id) (List.rev !callbacks)
+        (List.map (fun (id, _, _, _) -> id) (List.rev !callbacks)
          = ["call-1"; "call-2"]);
       let session = ok (store.read ~id) in
       let messages = ok (Context.messages session) in
@@ -298,9 +497,387 @@ let test_run_tools_max_turns_guard () =
         (roles messages
          = ["user"; "assistant"; "toolResult"; "assistant"; "toolResult"]))
 
+let test_tool_result_summary_arguments () =
+  let output ?(stdout = "") ?(exit_code = 0) ?(truncated = false) () =
+    { Tool.stdout = stdout; stderr = ""; exit_code; truncated }
+  in
+  let call name fields =
+    { Model.id = "call"; name; arguments = `Assoc fields }
+  in
+  let check name fields output expected =
+    assert (Agent_loop.tool_result_summary (call name fields) output = Some expected)
+  in
+  check "shell" ["command", `String "printf hello"] (output ())
+    "shell command=\"printf hello\" (ok)";
+  check "read_file" ["path", `String "note.txt"] (output ~stdout:"hello" ())
+    "read_file path=\"note.txt\" bytes=5 (ok)";
+  check "read_file" ["path", `String "note.txt"]
+    (output ~stdout:"hello\n[output truncated]" ~truncated:true ())
+    "read_file path=\"note.txt\" bytes=24 truncated=true (ok)";
+  check "write_file"
+    ["path", `String "note.txt"; "content", `String "hello world"] (output ())
+    "write_file path=\"note.txt\" bytes=11 (ok)";
+  check "search_files"
+    ["pattern", `String "hello"; "path", `String "."] (output ())
+    "search_files pattern=\"hello\" path=\".\" (ok)";
+  check "web_search" ["query", `String "OCaml JSONL"] (output ())
+    "web_search query=\"OCaml JSONL\" (ok)";
+  check "fetch_content" ["url", `String "https://example.com"] (output ())
+    "fetch_content url=\"https://example.com\" (ok)";
+  check "get_search_results" ["searchId", `String "search-1"] (output ())
+    "get_search_results searchId=\"search-1\" (ok)";
+  check "get_search_content" ["responseId", `String "response-1"] (output ())
+    "get_search_content responseId=\"response-1\" (ok)";
+  check "subagent"
+    ["tasks", `List [`String "one"; `String "two"]] (output ())
+    "subagent tasks=2 (ok)";
+  check "subagent" ["tasks", `List []] (output ()) "subagent tasks=0 (ok)";
+  check "subagent"
+    ["tasks", `List [`String "one"];
+     "tools", `List [`String "skill_list"; `String "read_file"];
+     "profile", `String "routine"; "thinking", `String "high"]
+    (output ())
+    "subagent tasks=1 tools=skill_list,read_file profile=routine thinking=high (ok)";
+  check "subagent"
+    ["tasks", `List [`String "one"]; "profile", `String "BAD!!";
+     "thinking", `String "HIGH"]
+    (output ())
+    "subagent tasks=1 profile=invalid thinking=invalid (ok)";
+  check "skill_list" []
+    (output ~stdout:"## Skills\n- one: First\n- two: Second\nDiagnostics:\nbad: invalid\n" ())
+    "skill_list count=2 (ok)";
+  check "skill_read" ["name", `String "demo"] (output ())
+    "skill_read name=\"demo\" path=\"SKILL.md\" (ok)";
+  check "skill_read"
+    ["name", `String "demo"; "path", `String "references/ref.txt"] (output ())
+    "skill_read name=\"demo\" path=\"references/ref.txt\" (ok)";
+  assert
+    (Agent_loop.tool_result_summary
+       (call "skill_read" ["name", `String "demo"; "path", `Int 1]) (output ())
+     = None);
+  check "memory_read" ["target", `String "daily"; "date", `String "2026-12-22"] (output ())
+    "memory_read target=\"daily\" date=\"2026-12-22\" (ok)";
+  check "memory_write"
+    ["target", `String "note"; "path", `String "x"; "content", `String "hello"] (output ())
+    "memory_write target=\"note\" path=\"x\" mode=\"append\" bytes=5 (ok)";
+  check "memory_search" ["query", `String "match"] (output ~stdout:"MEMORY.md:1: match\n" ())
+    "memory_search query=\"match\" limit=5 results=1 (ok)";
+  check "scratchpad" ["action", `String "add"] (output ()) "scratchpad action=\"add\" (ok)";
+  check "session_list" [] (output ~stdout:"id=a path=a.jsonl entries=1\n" ())
+    "session_list sessions=1 (ok)";
+  check "session_search" ["query", `String "needle"]
+    (output ~stdout:"session:a:2: needle\n" ())
+    "session_search query=\"needle\" limit=5 results=1 (ok)";
+  check "session_read" ["id", `String "a"; "offset", `Int 1; "limit", `Int 20] (output ())
+    "session_read id=\"a\" offset=1 limit=20 bytes=0 (ok)";
+  assert
+    (Agent_loop.tool_result_summary
+       (call "subagent" ["tasks", `List [`Int 1]]) (output ())
+     = None);
+  check "web_search"
+    ["queries", `List [`String "first"; `String "second"]] (output ())
+    "web_search query=\"first\" queries=2 (ok)";
+  check "fetch_content"
+    ["urls", `List [`String "https://one.example"; `String "https://two.example"]]
+    (output ())
+    "fetch_content url=\"https://one.example\" urls=2 (ok)";
+  check "web_search" ["queries", `List []] (output ())
+    "web_search queries=0 (ok)";
+  check "edit_file"
+    ["path", `String "note.txt"; "oldText", `String "old";
+     "newText", `String "new"]
+    (output ~stdout:"edited note.txt: replaced 2 occurrence(s); first at line 1\n" ())
+    "edit_file path=\"note.txt\" replaced=2 (ok)";
+  check "edit_file"
+    ["path", `String "note.txt"; "oldText", `String "old";
+     "newText", `String "new"; "replaceAll", `Bool true]
+    (output ~stdout:"edited note.txt: replaced 3 occurrence(s); first at line 1\n" ())
+    "edit_file path=\"note.txt\" replaceAll=true replaced=3 (ok)";
+  check "edit_file"
+    ["path", `String "note.txt"; "oldText", `String "old";
+     "newText", `String "new"; "lint", `String "false"]
+    (output ~stdout:"edited note.txt: replaced 1 occurrence(s); first at line 1\n"
+       ~exit_code:4 ())
+    "edit_file path=\"note.txt\" lint=\"false\" replaced=1 (exit 4)";
+  assert
+    (Agent_loop.tool_result_summary
+       (call "edit_file" ["oldText", `String "old"]) (output ())
+     = None);
+  assert
+    (Agent_loop.tool_result_summary
+       (call "edit_file" ["path", `Int 1]) (output ())
+     = None)
+
+let test_tool_result_summary_status_and_safety () =
+  let output ?(stdout = "") ?(exit_code = 0) () =
+    { Tool.stdout = stdout; stderr = ""; exit_code; truncated = false }
+  in
+  let call name fields =
+    { Model.id = "call"; name; arguments = `Assoc fields }
+  in
+  assert
+    (Agent_loop.tool_result_summary
+       (call "shell" ["command", `String "printf hello"])
+       (output ~exit_code:125 ())
+     = Some "shell command=\"printf hello\" (exit 125)");
+  let long = String.make 80 'x' in
+  assert
+    (Agent_loop.tool_result_summary
+       (call "shell" ["command", `String long]) (output ())
+     = Some
+         ("shell command=\"" ^ String.make 60 'x' ^ "...\" (ok)"));
+  assert
+    (Agent_loop.tool_result_summary
+       (call "shell"
+          ["command", `String "printf hello\nworld\t\001"])
+       (output ())
+     = Some "shell command=\"printf hello\\nworld\\t\\x01\" (ok)");
+  assert
+    (Agent_loop.tool_result_summary
+       (call "shell" ["command", `Int 1]) (output ())
+     = None);
+  assert
+    (Agent_loop.tool_result_summary
+       (call "unknown" []) (output ())
+     = None);
+  assert
+    (Agent_loop.tool_result_summary
+       (call "web_search" ["queries", `String "not json"]) (output ())
+     = None);
+  assert
+    (Agent_loop.tool_result_summary
+       (call "fetch_content" ["urls", `Int 1]) (output ())
+     = None);
+  assert
+    (Agent_loop.tool_result_summary
+       (call "write_file" ["path", `String "note.txt"]) (output ())
+     = None)
+
+let test_run_chat_system_prompt_replaces_persisted_system () =
+  with_temp_dir (fun directory ->
+      let id = "chat-persisted-system" in
+      let store = Store.jsonl ~session_dir:directory in
+      let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+      let _ = ok (store.append_message ~id ~role:"system" ~text:"persisted system") in
+      let _ = ok (store.append_message ~id ~role:"user" ~text:"before") in
+      let received = ref [] in
+      let model : Model.capability =
+        { Model.config = injected_model_config;
+          complete =
+            (fun ~messages ->
+              received := messages;
+              Ok "chat reply");
+          complete_detailed =
+            (fun ~on_text_delta:_ ~messages:_ ~tools:_ ->
+              Error "unexpected complete_detailed") }
+      in
+      let _ =
+        ok
+          (Agent_loop.run_chat_with_system_prompt ~system_prompt:"ephemeral chat system"
+             ~model ~store ~id ~prompt:"hello")
+      in
+      let system_messages =
+        List.filter (fun message -> message.Context.role = "system") !received
+      in
+      assert (List.length system_messages = 1);
+      assert ((List.hd system_messages).Context.content
+              = `String "ephemeral chat system");
+      let session = ok (store.read ~id) in
+      let durable = ok (Context.messages session) in
+      assert (List.exists (fun message -> message.Context.role = "system") durable);
+      assert
+        (not
+           (contains (read_file (Store.session_path directory id))
+              "ephemeral chat system")))
+
+let test_run_tools_system_prompt_metadata_replaces_persisted_system () =
+  with_temp_dir (fun directory ->
+      let id = "tools-persisted-system" in
+      let store = Store.jsonl ~session_dir:directory in
+      let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+      let _ = ok (store.append_message ~id ~role:"system" ~text:"persisted system") in
+      let call =
+        { Model.id = "call-system"; name = "injected"; arguments = `Assoc [] }
+      in
+      let responses =
+        ref
+          [ { Model.text = ""; tool_calls = [call]; usage = Model.empty_usage };
+            { Model.text = "done"; tool_calls = []; usage = Model.empty_usage } ]
+      in
+      let completions = ref 0 in
+      let received_schemas = ref [] in
+      let received_messages = ref [] in
+      let model =
+        injected_model_capability ~responses ~completions ~received_schemas
+          ~received_messages
+      in
+      let tools =
+        injected_tools_capability
+          ~execute_detailed:
+            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+              Ok
+                ({ Tool.stdout = "output"; stderr = ""; exit_code = 0;
+                   truncated = false },
+                 None))
+      in
+      let metadata : Ocaml_agent.Model_profile.metadata =
+        { provider = "injected"; model_id = "model";
+          profile = Some "routine"; thinking = "high" }
+      in
+      let run =
+        ok
+          (Agent_loop.run_tools_with_system_prompt_and_metadata
+             ~system_prompt:"ephemeral tools system" ~metadata:(Some metadata)
+             ~model ~store ~tools ~provider_model:"injected/provider"
+             ~models_path:"models.json" ~on_text_delta:(fun _ -> ())
+             ~on_tool_result:(fun _ -> ()) ~id ~prompt:"go" ~max_turns:5)
+      in
+      assert (run.Agent_loop.reply = Some "done");
+      let turns = List.rev !received_messages in
+      assert (List.length turns = 2);
+      List.iter
+        (fun messages ->
+          let system_messages =
+            List.filter (fun message -> message.Context.role = "system") messages
+          in
+          assert (List.length system_messages = 1);
+          assert ((List.hd system_messages).Context.content
+                  = `String "ephemeral tools system"))
+        turns;
+      let session = ok (store.read ~id) in
+      let usage =
+        List.find (fun entry -> entry.Session.kind = "usage") session.Session.entries
+      in
+      let json = Ocaml_agent.Util.field "model" (Session.json usage) in
+      match json with
+      | None -> failwith "combined tool usage has no model metadata"
+      | Some json -> (
+        match Ocaml_agent.Model_profile.metadata_of_json json with
+        | None -> failwith "combined tool usage metadata is malformed"
+        | Some actual ->
+          assert (actual.provider = metadata.provider);
+          assert (actual.model_id = metadata.model_id);
+          assert (actual.profile = metadata.profile);
+          assert (actual.thinking = metadata.thinking)))
+
+let test_run_chat_empty_prompt_filters_persisted_system () =
+  with_temp_dir (fun directory ->
+      let id = "chat-empty-persisted-system" in
+      let store = Store.jsonl ~session_dir:directory in
+      let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+      let _ = ok (store.append_message ~id ~role:"system" ~text:"persisted system") in
+      let received = ref [] in
+      let model : Model.capability =
+        { Model.config = injected_model_config;
+          complete =
+            (fun ~messages ->
+              received := messages;
+              Ok "chat reply");
+          complete_detailed =
+            (fun ~on_text_delta:_ ~messages:_ ~tools:_ ->
+              Error "unexpected complete_detailed") }
+      in
+      let _ =
+        ok
+          (Agent_loop.run_chat_with_system_prompt ~system_prompt:""
+             ~model ~store ~id ~prompt:"hello")
+      in
+      assert (List.for_all (fun message -> message.Context.role <> "system") !received);
+      let session = ok (store.read ~id) in
+      let durable = ok (Context.messages session) in
+      assert (List.exists (fun message -> message.Context.role = "system") durable))
+
+let test_run_tools_empty_prompt_filters_persisted_system () =
+  with_temp_dir (fun directory ->
+      let run_case id metadata =
+        let store = Store.jsonl ~session_dir:directory in
+        let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+        let _ = ok (store.append_message ~id ~role:"system" ~text:"persisted system") in
+        let call =
+          { Model.id = "call-empty"; name = "injected"; arguments = `Assoc [] }
+        in
+        let responses =
+          ref
+            [ { Model.text = ""; tool_calls = [call]; usage = Model.empty_usage };
+              { Model.text = "done"; tool_calls = []; usage = Model.empty_usage } ]
+        in
+        let completions = ref 0 in
+        let received_schemas = ref [] in
+        let received_messages = ref [] in
+        let model =
+          injected_model_capability ~responses ~completions ~received_schemas
+            ~received_messages
+        in
+        let tools =
+          injected_tools_capability
+            ~execute_detailed:
+              (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                Ok
+                  ({ Tool.stdout = "output"; stderr = ""; exit_code = 0;
+                     truncated = false },
+                   None))
+        in
+        let run =
+          match metadata with
+          | None ->
+            ok
+              (Agent_loop.run_tools_with_system_prompt ~system_prompt:""
+                 ~model ~store ~tools ~provider_model:"injected/provider"
+                 ~models_path:"models.json" ~on_text_delta:(fun _ -> ())
+                 ~on_tool_result:(fun _ -> ()) ~id ~prompt:"go" ~max_turns:5)
+          | Some _ ->
+            ok
+              (Agent_loop.run_tools_with_system_prompt_and_metadata ~system_prompt:""
+                 ~metadata ~model ~store ~tools ~provider_model:"injected/provider"
+                 ~models_path:"models.json" ~on_text_delta:(fun _ -> ())
+                 ~on_tool_result:(fun _ -> ()) ~id ~prompt:"go" ~max_turns:5)
+        in
+        assert (run.Agent_loop.reply = Some "done");
+        let turns = List.rev !received_messages in
+        assert (List.length turns = 2);
+        List.iter
+          (fun messages ->
+            assert (List.for_all (fun message -> message.Context.role <> "system") messages))
+          turns;
+        let session = ok (store.read ~id) in
+        let durable = ok (Context.messages session) in
+        assert (List.exists (fun message -> message.Context.role = "system") durable);
+        let usage =
+          List.find (fun entry -> entry.Session.kind = "usage") session.Session.entries
+        in
+        let model_json = Ocaml_agent.Util.field "model" (Session.json usage) in
+        match metadata, model_json with
+        | None, None -> ()
+        | None, Some _ -> failwith "capability tools usage unexpectedly has model metadata"
+        | Some _, None -> failwith "metadata tools usage has no model metadata"
+        | Some expected, Some json -> (
+          match Ocaml_agent.Model_profile.metadata_of_json json with
+          | None -> failwith "metadata tools usage metadata is malformed"
+          | Some actual ->
+            assert (actual.provider = expected.provider);
+            assert (actual.model_id = expected.model_id);
+            assert (actual.profile = expected.profile);
+            assert (actual.thinking = expected.thinking))
+      in
+      let metadata : Ocaml_agent.Model_profile.metadata =
+        { provider = "injected"; model_id = "model";
+          profile = Some "routine"; thinking = "high" }
+      in
+      run_case "empty-tools" None;
+      run_case "empty-tools-metadata" (Some metadata))
+
 let () =
   test_run_chat_success ();
+  test_run_chat_system_prompt_is_first_and_not_durable ();
+  test_run_chat_system_prompt_replaces_persisted_system ();
+  test_run_chat_empty_prompt_filters_persisted_system ();
+  test_run_tools_system_prompt_is_first_on_every_turn ();
+  test_run_tools_empty_prompt_filters_persisted_system ();
+  test_run_tools_system_prompt_metadata_replaces_persisted_system ();
   test_run_tools_injected_capabilities_success ();
-  test_run_tools_tool_error_stops_loop ();
+  test_run_tools_tool_error_allows_retry ();
+  test_run_tools_reports_usage_append_failure ();
   test_run_tools_max_turns_guard ();
+  test_tool_result_summary_arguments ();
+  test_tool_result_summary_status_and_safety ();
   print_endline "test_agent_loop: ok"

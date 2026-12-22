@@ -8,15 +8,144 @@ type config = {
   api_key : string option;
 }
 
+type effective = {
+  metadata : Model_profile.metadata;
+  request_fields : (string * Yojson.Basic.t) list;
+}
+
 type tool_call = {
   id : string;
   name : string;
   arguments : Yojson.Basic.t;
 }
 
+type usage = {
+  prompt_tokens : int option;
+  completion_tokens : int option;
+  total_tokens : int option;
+  cached_prompt_tokens : int option;
+  cache_creation_tokens : int option;
+}
+
+let empty_usage =
+  { prompt_tokens = None; completion_tokens = None; total_tokens = None;
+    cached_prompt_tokens = None; cache_creation_tokens = None }
+
+let add_optional_int a b =
+  match a, b with
+  | Some a, Some b -> Some (a + b)
+  | Some _, None -> a
+  | None, Some _ -> b
+  | None, None -> None
+
+let add_usage a b =
+  { prompt_tokens = add_optional_int a.prompt_tokens b.prompt_tokens;
+    completion_tokens = add_optional_int a.completion_tokens b.completion_tokens;
+    total_tokens = add_optional_int a.total_tokens b.total_tokens;
+    cached_prompt_tokens =
+      add_optional_int a.cached_prompt_tokens b.cached_prompt_tokens;
+    cache_creation_tokens =
+      add_optional_int a.cache_creation_tokens b.cache_creation_tokens }
+
+let merge_usage current next =
+  let choose current next =
+    match next with Some _ -> next | None -> current
+  in
+  { prompt_tokens = choose current.prompt_tokens next.prompt_tokens;
+    completion_tokens = choose current.completion_tokens next.completion_tokens;
+    total_tokens = choose current.total_tokens next.total_tokens;
+    cached_prompt_tokens =
+      choose current.cached_prompt_tokens next.cached_prompt_tokens;
+    cache_creation_tokens =
+      choose current.cache_creation_tokens next.cache_creation_tokens }
+
+let has_usage usage =
+  List.exists (fun value -> value <> None)
+    [usage.prompt_tokens; usage.completion_tokens; usage.total_tokens;
+     usage.cached_prompt_tokens; usage.cache_creation_tokens]
+
+let non_negative_int_field name json =
+  match Util.field name json with
+  | Some (`Int value) when value >= 0 -> Some value
+  | _ -> None
+
+let rec first_valid_int names json =
+  match names with
+  | [] -> None
+  | name :: rest -> (
+    match non_negative_int_field name json with
+    | Some _ as value -> value
+    | None -> first_valid_int rest json)
+
+let rec first_some = function
+  | [] -> None
+  | Some value :: _ -> Some value
+  | None :: rest -> first_some rest
+
+let cached_tokens_field container json =
+  match Util.field container json with
+  | Some details -> non_negative_int_field "cached_tokens" details
+  | None -> None
+
+let usage_of_json json =
+  let prompt_cache_hit_tokens =
+    non_negative_int_field "prompt_cache_hit_tokens" json
+  in
+  let prompt_cache_miss_tokens =
+    non_negative_int_field "prompt_cache_miss_tokens" json
+  in
+  let direct_prompt_tokens = first_valid_int ["prompt_tokens"; "input_tokens"] json in
+  let cached_prompt_tokens =
+    first_some
+      [cached_tokens_field "prompt_tokens_details" json;
+       cached_tokens_field "input_tokens_details" json;
+       prompt_cache_hit_tokens;
+       non_negative_int_field "cache_read_input_tokens" json]
+  in
+  let prompt_tokens =
+    match direct_prompt_tokens with
+    | Some _ as value -> value
+    | None -> (
+      match prompt_cache_miss_tokens with
+      | None -> None
+      | Some miss -> (
+        match prompt_cache_hit_tokens with
+        | Some hit -> Some (hit + miss)
+        | None -> (
+          match cached_prompt_tokens with
+          | Some cached -> Some (cached + miss)
+          | None -> None)))
+  in
+  let cached_prompt_tokens =
+    match cached_prompt_tokens, direct_prompt_tokens, prompt_cache_miss_tokens with
+    | None, Some prompt, Some miss when prompt >= miss -> Some (prompt - miss)
+    | cached, _, _ -> cached
+  in
+  { prompt_tokens;
+    completion_tokens = first_valid_int ["completion_tokens"; "output_tokens"] json;
+    total_tokens = non_negative_int_field "total_tokens" json;
+    cached_prompt_tokens;
+    cache_creation_tokens = non_negative_int_field "cache_creation_input_tokens" json }
+
+let usage_to_json usage =
+  let fields =
+    ["promptTokens", usage.prompt_tokens;
+     "completionTokens", usage.completion_tokens;
+     "totalTokens", usage.total_tokens;
+     "cachedPromptTokens", usage.cached_prompt_tokens;
+     "cacheCreationTokens", usage.cache_creation_tokens]
+  in
+  let rec encode = function
+    | [] -> []
+    | (_, None) :: rest -> encode rest
+    | (name, Some value) :: rest -> (name, `Int value) :: encode rest
+  in
+  `Assoc (encode fields)
+
 type response = {
   text : string;
   tool_calls : tool_call list;
+  usage : usage;
 }
 
 type capability = {
@@ -26,6 +155,17 @@ type capability = {
     on_text_delta:(string -> unit) ->
     messages:Context.message list -> tools:Yojson.Basic.t list ->
     (response, string) result;
+}
+
+type loaded = {
+  capability : capability;
+  effective : effective;
+}
+
+type registry_info = {
+  reasoning : bool;
+  thinking_level_map : Yojson.Basic.t option;
+  compat : Yojson.Basic.t option;
 }
 
 let ( let* ) = Result.bind
@@ -122,7 +262,35 @@ let required_string name json =
   | Some value -> Ok value
   | None -> Error (Printf.sprintf "missing string field %s" name)
 
-let load ~path ~provider_model =
+let merge_compat provider_compat model_compat =
+  let rec merge base override =
+    match base, override with
+    | `Assoc base_fields, `Assoc override_fields ->
+      let fields =
+        List.fold_left
+          (fun fields (name, value) ->
+            let previous = List.assoc_opt name base_fields in
+            let value =
+              match previous, value with
+              | Some base, (`Assoc _ as override) when
+                  List.mem name ["chatTemplateKwargs"] ->
+                merge base override
+              | _ -> value
+            in
+            (name, value) :: List.remove_assoc name fields)
+          base_fields override_fields
+      in
+      `Assoc fields
+    | _, override -> override
+  in
+  let present = function Some `Null -> None | value -> value in
+  match present provider_compat, present model_compat with
+  | Some base, Some override -> Some (merge base override)
+  | Some base, None -> Some base
+  | None, Some override -> Some override
+  | None, None -> None
+
+let load_registry ~path ~provider_model =
   let* provider, model_id = split_provider_model provider_model in
   let* text = Util.read_text path in
   let* document = parse_document text in
@@ -151,7 +319,186 @@ let load ~path ~provider_model =
   in
   let* host, port, addresses = resolve_base_url base_url in
   let api_key = Util.string_field "apiKey" provider_config in
-  Ok { provider; model_id; base_url; host; port; addresses; api_key }
+  let* reasoning =
+    match Util.field "reasoning" model with
+    | None | Some `Null -> Ok false
+    | Some (`Bool reasoning) -> Ok reasoning
+    | Some _ -> Error "model reasoning must be a boolean"
+  in
+  let* () =
+    let valid_compat = function
+      | None | Some `Null | Some (`Assoc _) -> Ok ()
+      | Some _ -> Error "model compat must be an object"
+    in
+    let* () = valid_compat (Util.field "compat" provider_config) in
+    valid_compat (Util.field "compat" model)
+  in
+  let compat = merge_compat (Util.field "compat" provider_config) (Util.field "compat" model) in
+  let info =
+    { reasoning; thinking_level_map = Util.field "thinkingLevelMap" model; compat }
+  in
+  Ok
+    ( { provider; model_id; base_url; host; port; addresses; api_key },
+      info )
+
+let load ~path ~provider_model =
+  let* config, _info = load_registry ~path ~provider_model in
+  Ok config
+
+let parse_thinking_map info =
+  match info.thinking_level_map with
+  | None | Some `Null -> Ok None
+  | Some (`Assoc entries) ->
+    let rec loop acc = function
+      | [] -> Ok (Some (List.rev acc))
+      | (level, value) :: rest ->
+        if not (Model_profile.valid_thinking level) then
+          Error (Printf.sprintf "model thinkingLevelMap has unknown level %s" level)
+        else
+          match value with
+          | `String mapped -> loop ((level, Some mapped) :: acc) rest
+          | `Null -> loop ((level, None) :: acc) rest
+          | _ -> Error (Printf.sprintf "model thinkingLevelMap.%s must be a string or null" level)
+    in
+    loop [] entries
+  | Some _ -> Error "model thinkingLevelMap must be an object"
+
+let mapped_thinking_level config info requested =
+  let* map = parse_thinking_map info in
+  match map with
+  | None -> if requested = "off" then Ok None else Ok (Some requested)
+  | Some entries -> (
+    match List.assoc_opt requested entries with
+    | Some (Some mapped) -> Ok (Some mapped)
+    | Some None ->
+      if requested = "off" then Ok None
+      else
+        Error
+          (Printf.sprintf "thinking level %s is unsupported by model %s/%s"
+             requested config.provider config.model_id)
+    | None ->
+      if requested = "off" then Ok None
+      else
+        Error
+          (Printf.sprintf "thinking level %s is unsupported by model %s/%s"
+             requested config.provider config.model_id))
+
+let compat_fields info =
+  match info.compat with
+  | None | Some `Null -> Ok []
+  | Some (`Assoc fields) -> Ok fields
+  | Some _ -> Error "model compat must be an object"
+
+let compat_bool fields name =
+  match List.assoc_opt name fields with
+  | None | Some `Null -> Ok false
+  | Some (`Bool value) -> Ok value
+  | Some _ -> Error (Printf.sprintf "model compat.%s must be a boolean" name)
+
+let compat_string fields name =
+  match List.assoc_opt name fields with
+  | None | Some `Null -> Ok None
+  | Some (`String value) -> Ok (Some value)
+  | Some _ -> Error (Printf.sprintf "model compat.%s must be a string" name)
+
+let chat_template_kwargs info =
+  match info.compat with
+  | None | Some `Null -> Ok None
+  | Some (`Assoc fields) -> (
+    match List.assoc_opt "chatTemplateKwargs" fields with
+    | None | Some `Null -> Ok None
+    | Some (`Assoc kwargs) -> Ok (Some kwargs)
+    | Some _ -> Error "model compat.chatTemplateKwargs must be an object")
+  | Some _ -> Error "model compat must be an object"
+
+let has_effort_variable kwargs =
+  List.exists
+    (fun (_, value) ->
+      match value with
+      | `Assoc _ -> Util.string_field "$var" value = Some "thinking.effort"
+      | _ -> false)
+    kwargs
+
+let resolve_chat_template_kwarg requested mapped name value =
+  match value with
+  | `Assoc properties ->
+    let omit_when_off =
+      match List.assoc_opt "omitWhenOff" properties with
+      | Some (`Bool value) -> value
+      | None | Some `Null -> false
+      | Some _ -> raise (Invalid_argument "chat template omitWhenOff must be a boolean")
+    in
+    if requested = "off" && omit_when_off then None
+    else
+      (match Util.string_field "$var" value with
+       | Some "thinking.enabled" -> Some (name, `Bool (requested <> "off"))
+       | Some "thinking.effort" -> (
+         match mapped with
+         | Some effort -> Some (name, `String effort)
+         | None -> None)
+       | Some "thinking.budget" ->
+         raise (Invalid_argument "thinking budget chat template variables are unsupported")
+       | Some _ ->
+         raise (Invalid_argument "unsupported chat template variable")
+       | None -> raise (Invalid_argument "chat template variable object has no $var"))
+  | _ -> Some (name, value)
+
+let chat_template_fields info requested mapped =
+  let* kwargs = chat_template_kwargs info in
+  match kwargs with
+  | None -> Ok []
+  | Some kwargs ->
+    if requested <> "off" && not (has_effort_variable kwargs) then
+      Error "model chat template cannot represent the requested thinking level"
+    else
+      let rec loop acc = function
+        | [] -> Ok (if acc = [] then [] else ["chat_template_kwargs", `Assoc (List.rev acc)])
+        | (name, value) :: rest -> (
+          try
+            match resolve_chat_template_kwarg requested mapped name value with
+            | None -> loop acc rest
+            | Some field -> loop (field :: acc) rest
+          with Invalid_argument message -> Error message)
+      in
+      loop [] kwargs
+
+let thinking_request_fields info requested mapped =
+  let* fields = compat_fields info in
+  let* supports_reasoning_effort = compat_bool fields "supportsReasoningEffort" in
+  let* thinking_format = compat_string fields "thinkingFormat" in
+  if not info.reasoning then Ok []
+  else
+    match thinking_format with
+    | Some "chat-template" -> chat_template_fields info requested mapped
+    | Some _ when requested <> "off" ->
+      Error "model thinking format does not support the requested thinking level"
+    | Some _ -> Ok []
+    | None when requested <> "off" && not supports_reasoning_effort ->
+      Error "model does not support the requested thinking level"
+    | None ->
+      if supports_reasoning_effort then (
+        match mapped with
+        | Some effort -> Ok ["reasoning_effort", `String effort]
+        | None -> Ok [])
+      else Ok []
+
+let make_effective config info ~profile ~thinking =
+  if not (Model_profile.valid_thinking thinking) then
+    Error
+      (Printf.sprintf "unsupported thinking level %s; expected off|minimal|low|medium|high|xhigh|max"
+         thinking)
+  else if not info.reasoning && thinking <> "off" then
+    Error
+      (Printf.sprintf "model %s/%s does not support reasoning; thinking must be off"
+         config.provider config.model_id)
+  else
+    let* mapped = mapped_thinking_level config info thinking in
+    let* request_fields = thinking_request_fields info thinking mapped in
+    Ok
+      { metadata =
+          { Model_profile.provider = config.provider; model_id = config.model_id;
+            profile; thinking };
+        request_fields }
 
 let rec map_result f = function
   | [] -> Ok []
@@ -236,10 +583,12 @@ let api_message (message : Context.message) =
   | None ->
     Ok (`Assoc ["role", `String message.Context.role; "content", message.Context.content])
 
-let request_json config messages tools =
+let request_json ?(request_fields = []) config messages tools =
   let* messages = map_result api_message messages in
   let fields =
-    ["model", `String config.model_id; "messages", `List messages; "stream", `Bool true]
+    ["model", `String config.model_id; "messages", `List messages; "stream", `Bool true;
+     "stream_options", `Assoc ["include_usage", `Bool true]]
+    @ request_fields
   in
   let fields = if tools = [] then fields else fields @ ["tools", `List tools] in
   Ok (`Assoc fields)
@@ -274,6 +623,11 @@ let validate_tool_calls calls =
 
 let parse_response response =
   let* document = parse_document response in
+  let usage =
+    match Util.field "usage" document with
+    | Some usage -> usage_of_json usage
+    | None -> empty_usage
+  in
   match Util.field "choices" document with
   | Some (`List (choice :: _)) -> (
     match Util.field "message" choice with
@@ -290,7 +644,7 @@ let parse_response response =
         | _ -> Error "model response tool_calls must be an array"
       in
       let* () = validate_tool_calls tool_calls in
-      Ok { text; tool_calls })
+      Ok { text; tool_calls; usage })
     | None -> Error "model response choice has no message")
   | _ -> Error "model response has no choices"
 
@@ -334,6 +688,7 @@ type stream_parser = {
 let make_stream_parser ~on_text_delta =
   let text = Buffer.create 256 in
   let fragments_ref = ref [] in
+  let usage_ref = ref empty_usage in
   let done_seen = ref false in
   let data_lines = ref [] in
   let pending_line = Buffer.create 256 in
@@ -346,6 +701,16 @@ let make_stream_parser ~on_text_delta =
       if String.trim payload = "[DONE]" then (done_seen := true; Ok ())
       else
         let* document = parse_document payload in
+        let event_usage_json = Util.field "usage" document in
+        let event_usage =
+          match event_usage_json with
+          | Some usage -> usage_of_json usage
+          | None -> empty_usage
+        in
+        let event_usage_present =
+          match event_usage_json with Some _ -> true | None -> false
+        in
+        if has_usage event_usage then usage_ref := merge_usage !usage_ref event_usage;
         match Util.field "choices" document with
         | Some (`List (choice :: _)) -> (
           match Util.field "delta" choice with
@@ -399,6 +764,8 @@ let make_stream_parser ~on_text_delta =
             in
             Ok ())
           | None -> Error "streaming chunk choice has no delta")
+        | Some (`List []) when event_usage_present -> Ok ()
+        | None when event_usage_present -> Ok ()
         | _ -> Error "streaming chunk has no choices"
   in
   let process_line line =
@@ -473,7 +840,7 @@ let make_stream_parser ~on_text_delta =
       |> Result.map List.rev
     in
     let* () = validate_tool_calls calls in
-    Ok { text = Buffer.contents text; tool_calls = calls }
+    Ok { text = Buffer.contents text; tool_calls = calls; usage = !usage_ref }
   in
   { feed_chunk; finish }
 
@@ -530,7 +897,7 @@ let resolve_api_key = function
 
 
 
-let complete_detailed_with_config ~on_text_delta config ~messages ~tools =
+let complete_detailed_with_config ?(request_fields = []) ~on_text_delta config ~messages ~tools =
   let request_path = Filename.temp_file "ocaml-agent-request" ".json" in
   let headers_path = Filename.temp_file "ocaml-agent-headers" ".txt" in
   let error_path = Filename.temp_file "ocaml-agent-error" ".txt" in
@@ -560,7 +927,7 @@ let complete_detailed_with_config ~on_text_delta config ~messages ~tools =
             stream_parser := Some parser;
             feed_parser parser body)
       in
-      let* request = request_json config messages tools in
+      let* request = request_json ~request_fields config messages tools in
       let* () = Util.write_text ~chmod:0o600 request_path (Yojson.Basic.to_string request) in
       let* api_key = resolve_api_key config.api_key in
       let escape value =
@@ -636,14 +1003,18 @@ let complete_detailed_with_config ~on_text_delta config ~messages ~tools =
               parse_stream_response ~on_text_delta body
             else parse_response body))
 
-let complete_with_config config ~messages =
+let complete_with_config ?(request_fields = []) config ~messages =
   let* response =
-    complete_detailed_with_config ~on_text_delta:(fun _ -> ()) config ~messages ~tools:[]
+    complete_detailed_with_config ~request_fields ~on_text_delta:(fun _ -> ()) config
+      ~messages ~tools:[]
   in
   Ok response.text
 
+let complete_detailed_with_options ?(request_fields = []) ~on_text_delta config ~messages ~tools =
+  complete_detailed_with_config ~request_fields ~on_text_delta config ~messages ~tools
+
 let complete_detailed ~on_text_delta config ~messages ~tools =
-  complete_detailed_with_config ~on_text_delta config ~messages ~tools
+  complete_detailed_with_options ~on_text_delta config ~messages ~tools
 
 let make_openai_compatible config =
   { config;
@@ -652,8 +1023,66 @@ let make_openai_compatible config =
       (fun ~on_text_delta ~messages ~tools ->
         complete_detailed_with_config ~on_text_delta config ~messages ~tools) }
 
+let make_loaded_capability config effective =
+  let request_fields = effective.request_fields in
+  { config;
+    complete = complete_with_config ~request_fields config;
+    complete_detailed =
+      (fun ~on_text_delta ~messages ~tools ->
+        complete_detailed_with_config ~request_fields ~on_text_delta config
+          ~messages ~tools) }
+
 let complete config ~messages = complete_with_config config ~messages
 
 let load_capability ~path ~provider_model =
   let* config = load ~path ~provider_model in
   Ok (make_openai_compatible config)
+
+let find_profile name profiles =
+  if not (Model_profile.valid_name name) then
+    Error (Printf.sprintf "invalid profile name %s" name)
+  else
+    match List.find_opt (fun profile -> profile.Model_profile.name = name) profiles with
+    | Some profile -> Ok profile
+    | None -> Error (Printf.sprintf "unknown model profile %s" name)
+
+let load_selected ?profile ?thinking ~path ~provider_model () =
+  let* profiles = Model_profile.env () in
+  let* selected_profile =
+    match profile with
+    | Some "" -> Error "--profile must not be empty"
+    | Some name ->
+      let* selected = find_profile name profiles in
+      Ok (Some selected)
+    | None -> (
+      match Sys.getenv_opt "OCAML_AGENT_PROFILE" with
+      | Some name when name <> "" ->
+        let* selected = find_profile name profiles in
+        Ok (Some selected)
+      | _ -> Ok None)
+  in
+  let* provider_model, profile_name, profile_thinking =
+    if provider_model <> "" then Ok (provider_model, None, None)
+    else
+      match selected_profile with
+      | None ->
+        Error
+          "no default model configured: use --provider-model, --profile, or set [models] default/profile"
+      | Some selected ->
+        Ok
+          ( Model_profile.provider_model selected,
+            Some selected.Model_profile.name,
+            Some selected.Model_profile.thinking )
+  in
+  let* thinking =
+    match thinking with
+    | Some level -> Ok level
+    | None -> (
+      match profile_thinking with Some level -> Ok level | None -> Ok "off")
+  in
+  let* config, info = load_registry ~path ~provider_model in
+  let* effective = make_effective config info ~profile:profile_name ~thinking in
+  Ok { capability = make_loaded_capability config effective; effective }
+
+let load_selected_capability ?profile ?thinking ~path ~provider_model () =
+  load_selected ?profile ?thinking ~path ~provider_model ()

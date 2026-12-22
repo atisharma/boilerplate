@@ -144,6 +144,30 @@ let test_path_to_follows_parent_links () =
   | Error error -> failwith error
   | Ok path -> assert (ids path = ["a"; "b"; "c"])
 
+let test_usage_entries_are_not_active_or_model_context () =
+  let usage =
+    value
+      (`Assoc
+        ["type", `String "usage"; "id", `String "u"; "parentId", `String "a";
+         "timestamp", `String "2026-01-01T00:00:00Z"; "modelCalls", `Int 1;
+         "usage", `Assoc ["promptTokens", `Int 3]])
+  in
+  let session =
+    parse
+      [header "s"; message_entry "a" None "user" "question";
+       usage; message_entry "b" (Some "u") "assistant" "answer"]
+  in
+  assert (ids (ok (Session.active_path session)) = ["a"; "b"]);
+  let messages = ok (Context.messages session) in
+  assert (List.length messages = 2);
+  assert (List.map (fun message -> message.Context.role) messages = ["user"; "assistant"])
+
+let test_usage_entry_as_latest_leaf_does_not_change_active_path () =
+  let usage = entry "u" (Some "a") "usage" in
+  let session = parse [header "s"; message_entry "a" None "user" "question"; usage] in
+  assert (ids (ok (Session.active_path session)) = ["a"]);
+  assert (List.length (ok (Context.messages session)) = 1)
+
 let test_unknown_entry_type_is_preserved () =
   let session = parse [header "s"; entry "x" None "future_entry"] in
   match session.Session.entries with
@@ -614,7 +638,22 @@ let test_session_constructors () =
     (json
        (Session.custom_message_json ~id:"c" ~parent_id:(Some "b") ~timestamp:"T"
           ~content:(`List [`String "custom"; `Int 1]))
-     = "{\"type\":\"custom_message\",\"id\":\"c\",\"parentId\":\"b\",\"timestamp\":\"T\",\"content\":[\"custom\",1]}")
+     = "{\"type\":\"custom_message\",\"id\":\"c\",\"parentId\":\"b\",\"timestamp\":\"T\",\"content\":[\"custom\",1]}");
+  assert
+    (json
+       (Session.usage_json ~id:"u" ~parent_id:(Some "a") ~timestamp:"T"
+          ~model_calls:2 ~usage:(`Assoc ["promptTokens", `Int 3]))
+     = "{\"type\":\"usage\",\"id\":\"u\",\"parentId\":\"a\",\"timestamp\":\"T\",\"modelCalls\":2,\"usage\":{\"promptTokens\":3}}");
+  let metadata : Ocaml_agent.Model_profile.metadata =
+    { provider = "local"; model_id = "model"; profile = Some "routine";
+      thinking = "high" }
+  in
+  let usage = `Assoc ["promptTokens", `Int 3] in
+  assert
+    (json
+       (Session.usage_json_with_metadata ~metadata ~id:"u" ~parent_id:(Some "a")
+          ~timestamp:"T" ~model_calls:2 ~usage)
+     = "{\"type\":\"usage\",\"id\":\"u\",\"parentId\":\"a\",\"timestamp\":\"T\",\"modelCalls\":2,\"usage\":{\"promptTokens\":3},\"model\":{\"provider\":\"local\",\"modelId\":\"model\",\"profile\":\"routine\",\"thinking\":\"high\"}}")
 
 let test_tool_message_constructors () =
   let json = Yojson.Basic.to_string in
@@ -867,6 +906,8 @@ let () =
   test_header_only_session_has_empty_active_path ();
   test_active_path_uses_last_entry_as_leaf ();
   test_path_to_follows_parent_links ();
+  test_usage_entries_are_not_active_or_model_context ();
+  test_usage_entry_as_latest_leaf_does_not_change_active_path ();
   test_unknown_entry_type_is_preserved ();
   test_duplicate_entry_ids_are_rejected ();
   test_context_entries_apply_compaction ();

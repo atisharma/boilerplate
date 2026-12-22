@@ -14,6 +14,16 @@ type capability = {
     id:string -> prompt:string -> reply:string -> (string * string, string) result;
   append_turn_unlocked :
     id:string -> prompt:string -> reply:string -> (string * string, string) result;
+  append_usage :
+    id:string -> model_calls:int -> usage:Model.usage -> (string, string) result;
+  append_usage_unlocked :
+    id:string -> model_calls:int -> usage:Model.usage -> (string, string) result;
+  append_usage_with_metadata :
+    id:string -> model_calls:int -> usage:Model.usage ->
+    metadata:Model_profile.metadata -> (string, string) result;
+  append_usage_with_metadata_unlocked :
+    id:string -> model_calls:int -> usage:Model.usage ->
+    metadata:Model_profile.metadata -> (string, string) result;
   compact :
     id:string -> first_kept_entry_id:string -> summary:string -> (string, string) result;
   compact_auto : id:string -> keep_user_turns:int -> (string, string) result;
@@ -55,6 +65,9 @@ val with_capability_run_lock :
 val session_path : string -> string -> string
 val workspace_path : string -> string -> string
 
+val ensure_session_dir : session_dir:string -> (unit, string) result
+val valid_id : string -> bool
+
 val create :
   session_dir:string -> id:string -> cwd:string -> (string, string) result
 
@@ -76,6 +89,22 @@ val append_turn :
 val append_turn_unlocked :
   session_dir:string -> id:string -> prompt:string -> reply:string ->
   (string * string, string) result
+
+val append_usage :
+  session_dir:string -> id:string -> model_calls:int -> usage:Model.usage ->
+  (string, string) result
+
+val append_usage_unlocked :
+  session_dir:string -> id:string -> model_calls:int -> usage:Model.usage ->
+  (string, string) result
+
+val append_usage_with_metadata :
+  session_dir:string -> id:string -> model_calls:int -> usage:Model.usage ->
+  metadata:Model_profile.metadata -> (string, string) result
+
+val append_usage_with_metadata_unlocked :
+  session_dir:string -> id:string -> model_calls:int -> usage:Model.usage ->
+  metadata:Model_profile.metadata -> (string, string) result
 
 val compact :
   session_dir:string -> id:string -> first_kept_entry_id:string -> summary:string ->

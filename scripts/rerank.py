@@ -1,8 +1,8 @@
-#!/pi/venvs/omnivoice/bin/python
+#!/usr/bin/env python3
 """Rank search results with the local MiniLM cross-encoder.
 
-Run with the omnivoice virtual environment. The OCaml adapter invokes this
-script with that interpreter explicitly; system Python is not supported.
+Requires Python with torch and transformers. The OCaml adapter invokes this
+script with the configured interpreter.
 """
 
 import json

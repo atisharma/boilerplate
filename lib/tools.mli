@@ -4,6 +4,15 @@ val fetch_content_schema : Yojson.Basic.t
 val get_search_results_schema : Yojson.Basic.t
 val get_search_content_schema : Yojson.Basic.t
 val subagent_schema : Yojson.Basic.t
+val skill_list_schema : Yojson.Basic.t
+val skill_read_schema : Yojson.Basic.t
+val memory_read_schema : Yojson.Basic.t
+val memory_write_schema : Yojson.Basic.t
+val scratchpad_schema : Yojson.Basic.t
+val memory_search_schema : Yojson.Basic.t
+val session_list_schema : Yojson.Basic.t
+val session_search_schema : Yojson.Basic.t
+val session_read_schema : Yojson.Basic.t
 val schemas : Yojson.Basic.t list
 
 type capability = {
@@ -19,6 +28,9 @@ type capability = {
 }
 
 val default_capability : capability
+
+val subagent_capability :
+  tools:string list -> (Agent_loop.tool_capability, string) result
 
 val execute_with_models :
   provider_model:string -> models_path:string -> session_dir:string -> id:string ->

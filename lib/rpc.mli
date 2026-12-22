@@ -5,14 +5,28 @@ type connection
 val open_connection :
   session_dir:string -> id:string -> provider_model:string -> models_path:string ->
   (connection, string) result
+val open_connection_with_options :
+  session_dir:string -> id:string -> provider_model:string -> models_path:string ->
+  profile:string option -> thinking:string option -> (connection, string) result
 
 val send_request : connection -> Yojson.Basic.t -> (unit, string) result
 val read_line : connection -> (string option, string) result
 val close_connection : connection -> (unit, string) result
 
 val tool_result_event :
-  string -> string -> Yojson.Basic.t option -> Yojson.Basic.t
+  ?summary:string -> string -> string -> Yojson.Basic.t option -> Yojson.Basic.t
 val serve :
+  session_dir:string -> id:string -> provider_model:string -> models_path:string ->
+  (unit, string) result
+val serve_with_options :
+  session_dir:string -> id:string -> provider_model:string -> models_path:string ->
+  profile:string option -> thinking:string option -> (unit, string) result
+val serve_with_options_and_system_prompt :
+  system_prompt:string -> session_dir:string -> id:string -> provider_model:string ->
+  models_path:string -> profile:string option -> thinking:string option ->
+  (unit, string) result
+val serve_with_system_prompt :
+  system_prompt:string ->
   session_dir:string -> id:string -> provider_model:string -> models_path:string ->
   (unit, string) result
 val client :
@@ -22,4 +36,8 @@ val client :
 val client_with_callback :
   on_line:(string -> unit) ->
   session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
+  (string, string) result
+val client_with_callback_and_options :
+  on_line:(string -> unit) -> session_dir:string -> id:string -> provider_model:string ->
+  models_path:string -> profile:string option -> thinking:string option -> prompt:string ->
   (string, string) result
