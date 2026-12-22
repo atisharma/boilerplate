@@ -10,6 +10,8 @@ type capability = {
     id:string -> role:string -> text:string -> (string, string) result;
   append_message_unlocked :
     id:string -> role:string -> text:string -> (string, string) result;
+  append_message_content_unlocked :
+    id:string -> role:string -> content:Yojson.Basic.t -> (string, string) result;
   append_message_with_thinking_unlocked :
     id:string -> role:string -> text:string -> thinking:string option ->
     (string, string) result;
@@ -19,6 +21,11 @@ type capability = {
     id:string -> prompt:string -> reply:string -> (string * string, string) result;
   append_turn_with_thinking_unlocked :
     id:string -> prompt:string -> reply:string -> thinking:string option ->
+    (string * string, string) result;
+  append_turn_content_unlocked :
+    id:string -> prompt:Yojson.Basic.t -> reply:string -> (string * string, string) result;
+  append_turn_content_with_thinking_unlocked :
+    id:string -> prompt:Yojson.Basic.t -> reply:string -> thinking:string option ->
     (string * string, string) result;
   append_usage :
     id:string -> model_calls:int -> usage:Model.usage -> (string, string) result;
@@ -95,6 +102,10 @@ val append_message :
 val append_message_unlocked :
   session_dir:string -> id:string -> role:string -> text:string -> (string, string) result
 
+val append_message_content_unlocked :
+  session_dir:string -> id:string -> role:string -> content:Yojson.Basic.t ->
+  (string, string) result
+
 val append_message_with_thinking_unlocked :
   session_dir:string -> id:string -> role:string -> text:string -> thinking:string option ->
   (string, string) result
@@ -106,6 +117,14 @@ val append_turn :
 val append_turn_unlocked :
   session_dir:string -> id:string -> prompt:string -> reply:string ->
   (string * string, string) result
+
+val append_turn_content_unlocked :
+  session_dir:string -> id:string -> prompt:Yojson.Basic.t -> reply:string ->
+  (string * string, string) result
+
+val append_turn_content_with_thinking_unlocked :
+  session_dir:string -> id:string -> prompt:Yojson.Basic.t -> reply:string ->
+  thinking:string option -> (string * string, string) result
 
 val append_turn_with_thinking_unlocked :
   session_dir:string -> id:string -> prompt:string -> reply:string ->

@@ -1,14 +1,61 @@
 let ( let* ) = Result.bind
 
+let output_mutex = Mutex.create ()
 
+type queued_message = Steering.message = {
+  message : string;
+  content : Yojson.Basic.t;
+}
+
+type queue_kind = Steering.kind = Steering | Follow_up
+
+type server_state = {
+  mutex : Mutex.t;
+  mutable prompt_active : bool;
+  queues : Steering.t;
+  mutable worker : Thread.t option;
+  active_signal : bool Atomic.t;
+}
+
+type server = {
+  system_prompt : string;
+  system_prompt_sources : Prompt_runtime.source list;
+  session_dir : string;
+  id : string;
+  provider_model : string;
+  models_path : string;
+  profile : string option;
+  thinking : string option;
+  current_metadata : Model_profile.metadata option;
+  state : server_state;
+}
+
+let with_state state f =
+  Mutex.lock state.mutex;
+  Fun.protect ~finally:(fun () -> Mutex.unlock state.mutex) f
+
+let state_snapshot state =
+  with_state state (fun () ->
+      let steering, follow_up = Steering.snapshot state.queues in
+      state.prompt_active, steering, follow_up)
+
+let set_prompt_active state active =
+  with_state state (fun () ->
+      state.prompt_active <- active;
+      Steering.set_accepting state.queues active;
+      Atomic.set state.active_signal active)
 
 let write_record record =
-  try
-    print_string (Yojson.Basic.to_string record);
-    print_newline ();
-    flush stdout;
-    Ok ()
-  with exn -> Error (Printexc.to_string exn)
+  Mutex.lock output_mutex;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock output_mutex)
+    (fun () ->
+      try
+        print_string (Yojson.Basic.to_string record);
+        print_newline ();
+        flush stdout;
+        Ok ()
+      with exn -> Error (Printexc.to_string exn))
 
 let with_id id fields =
   match id with
@@ -23,6 +70,13 @@ let response id command success data =
        | `Error error -> ["error", `String error])
   in
   write_record (`Assoc (with_id id fields))
+
+exception Response_write_failed of string
+
+let command_response id command success data =
+  match response id command success data with
+  | Ok () -> Ok ()
+  | Error error -> raise (Response_write_failed error)
 
 let event record = write_record record
 
@@ -51,7 +105,8 @@ let context_compacted_event ~entry_id ~keep_user_turns ~before_messages ~after_m
 
 let message_json (message : Context.message) =
   let fields =
-    ["role", `String message.Context.role; "content", message.Context.content]
+    ["role", `String message.Context.role;
+     "content", Content.display_content message.Context.content]
   in
   let fields =
     match message.Context.thinking with
@@ -160,8 +215,17 @@ let source_details_json sources =
          | None -> `Assoc fields)
        sources)
 
-let handle_get_state ~session_dir ~id ~provider_model ~profile ~thinking ~current_metadata
-    ~system_prompt_sources ~prompt_active command =
+let handle_get_state ~server command =
+  let session_dir = server.session_dir in
+  let id = server.id in
+  let provider_model = server.provider_model in
+  let profile = server.profile in
+  let thinking = server.thinking in
+  let current_metadata = server.current_metadata in
+  let system_prompt_sources = server.system_prompt_sources in
+  let prompt_active, pending_steer, pending_follow_up =
+    state_snapshot server.state
+  in
   let* session = Store.read ~session_dir ~id in
   let session_file = Store.session_path session_dir id in
   let current_metadata =
@@ -209,7 +273,9 @@ let handle_get_state ~session_dir ~id ~provider_model ~profile ~thinking ~curren
        (match last_model with
         | Some metadata -> Model_profile.metadata_to_json metadata
         | None -> `Null);
-       "isStreaming", `Bool !prompt_active; "tokenStreaming", `Bool true;
+       "isStreaming", `Bool prompt_active; "tokenStreaming", `Bool true;
+       "pendingQueue",
+       `Assoc ["steer", `Int pending_steer; "followUp", `Int pending_follow_up];
        "modelCalls", `Int model_calls;
        "promptTokens", optional_int_json usage.Model.prompt_tokens;
        "completionTokens", optional_int_json usage.Model.completion_tokens;
@@ -221,13 +287,13 @@ let handle_get_state ~session_dir ~id ~provider_model ~profile ~thinking ~curren
        "sessionEntries", `Int (List.length session.Session.entries);
        "usageRecords", `Int usage_records]
   in
-  response (Util.string_field "id" command) "get_state" true (`Data data)
+  command_response (Util.string_field "id" command) "get_state" true (`Data data)
 
-let handle_get_messages ~session_dir ~id command =
-  let* session = Store.read ~session_dir ~id in
+let handle_get_messages ~server command =
+  let* session = Store.read ~session_dir:server.session_dir ~id:server.id in
   let* messages = Context.messages session in
   let data = `Assoc ["messages", `List (List.map message_json messages)] in
-  response (Util.string_field "id" command) "get_messages" true (`Data data)
+  command_response (Util.string_field "id" command) "get_messages" true (`Data data)
 
 let migrate_first_error =
   "version 1 sessions must be migrated with import-pi before mutation"
@@ -235,15 +301,126 @@ let migrate_first_error =
 let ensure_mutable session =
   if Session.header_version session = 1 then Error migrate_first_error else Ok ()
 
-let handle_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path ~profile
-    ~thinking ~prompt_active command =
-  let* session = Store.read ~session_dir ~id in
-  let* () = ensure_mutable session in
+let parse_images ~label request =
+  match Util.field "images" request with
+  | None -> Ok []
+  | Some (`List values) ->
+    let rec loop acc = function
+      | [] -> Ok (List.rev acc)
+      | value :: rest -> (
+        match Image.of_json value with
+        | Error error -> Error error
+        | Ok image ->
+          let acc = image :: acc in
+          if List.length acc > Image.max_images_per_message then
+            Error
+              (Printf.sprintf "a message exceeds %d images"
+                 Image.max_images_per_message)
+          else loop acc rest)
+    in
+    loop [] values
+  | Some _ -> Error (label ^ " images must be an array")
+
+let parse_prompt_request ~label request =
   let* message =
-    match Util.string_field "message" command with
+    match Util.string_field "message" request with
     | Some message -> Ok message
-    | None -> Error "prompt command requires a message string"
+    | None -> Error (label ^ " command requires a message string")
   in
+  let* images = parse_images ~label request in
+  Ok (message, images, Image.make_user_content ~text:message images)
+
+let parse_streaming_behavior request =
+  match Util.field "streamingBehavior" request with
+  | None -> Ok None
+  | Some (`String "steer") -> Ok (Some Steering)
+  | Some (`String "followUp") -> Ok (Some Follow_up)
+  | Some _ -> Error "streamingBehavior must be \"steer\" or \"followUp\""
+
+let validate_prompt_images ~server ~session ~pending content images =
+  if images = [] then Ok ()
+  else
+    let* loaded =
+      Model.load_selected ?profile:server.profile ?thinking:server.thinking
+        ~path:server.models_path ~provider_model:server.provider_model ()
+    in
+    let* previous = Context.messages session in
+    let contents =
+      List.map
+        (fun message -> message.Context.role, message.Context.content)
+        previous
+      @ List.map (fun content -> "user", content) pending
+      @ ["user", content]
+    in
+    Image.validate_request
+      ~supports_images:loaded.Model.capability.Model.config.Model.supports_images
+      contents
+
+let enqueue_parsed ~server ~kind ~response_command ~request ~message ~images ~content =
+  with_state server.state (fun () ->
+      if not server.state.prompt_active then Error "no active prompt"
+      else if not (Steering.accepting server.state.queues) then
+        Error "prompt is ending; steering queue is closed"
+      else if Cancel.cancel_requested () then Error Cancel.cancellation_message
+      else
+        let* session = Store.read ~session_dir:server.session_dir ~id:server.id in
+        let* () = ensure_mutable session in
+        let pending = Steering.pending_contents server.state.queues in
+        let* () =
+          validate_prompt_images ~server ~session ~pending content images
+        in
+        let* () =
+          if Cancel.cancel_requested () then Error Cancel.cancellation_message
+          else Ok ()
+        in
+        let queued = { message; content } in
+        Steering.enqueue server.state.queues kind queued (fun () ->
+            command_response (Util.string_field "id" request) response_command true
+              (`Data (`Assoc ["disposition", `String "queued"]))))
+
+let handle_enqueue_command ~server ~kind ~label request =
+  let response_command =
+    match kind with Steering -> "steer" | Follow_up -> "follow_up"
+  in
+  let active, _, _ = state_snapshot server.state in
+  if not active then
+    command_response (Util.string_field "id" request) response_command false
+      (`Error "no active prompt")
+  else
+    let* message, images, content = parse_prompt_request ~label request in
+    enqueue_parsed ~server ~kind ~response_command ~request ~message ~images ~content
+
+let handle_clear_queue ~server command =
+  let steering, follow_up =
+    with_state server.state (fun () -> Steering.clear server.state.queues)
+  in
+  command_response (Util.string_field "id" command) "clear_queue" true
+    (`Data
+       (`Assoc
+          ["steering", `List (List.map (fun text -> `String text) steering);
+           "followUp", `List (List.map (fun text -> `String text) follow_up)]))
+
+let drain_queues ~server ~include_follow_up ~final_turn ~append () =
+  with_state server.state (fun () ->
+      if not server.state.prompt_active then Error "no active prompt"
+      else if Cancel.cancel_requested () then Error Cancel.cancellation_message
+      else
+        Steering.drain server.state.queues ~include_follow_up ~final_turn
+          ~append:(fun content ->
+              if Cancel.cancel_requested () then Error Cancel.cancellation_message
+              else append content)
+          ())
+
+let join_worker state =
+  let worker =
+    with_state state (fun () ->
+        let worker = state.worker in
+        state.worker <- None;
+        worker)
+  in
+  match worker with Some thread -> Thread.join thread | None -> ()
+
+let run_prompt_worker ~server ~command ~prompt_content =
   let settled = ref false in
   let started = ref false in
   let settle aborted error =
@@ -260,15 +437,17 @@ let handle_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path ~
   in
   Fun.protect
     ~finally:(fun () ->
-      prompt_active := false;
-      if !started then (
+      with_state server.state (fun () ->
+          Steering.set_accepting server.state.queues false;
+          server.state.prompt_active <- false;
+          ignore (Steering.clear server.state.queues);
+          Atomic.set server.state.active_signal false);
+      if !started && not !settled then (
         if Cancel.cancel_requested () then
           ignore (settle true (Some Cancel.cancellation_message))
         else ignore (settle true (Some "prompt ended without settlement")));
       Cancel.reset_cancel ())
     (fun () ->
-      Cancel.reset_cancel ();
-      prompt_active := true;
       (* Activation owns one settlement attempt even if a start write fails. *)
       started := true;
       let* () =
@@ -279,13 +458,16 @@ let handle_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path ~
         event
           (`Assoc
             ["type", `String "message_start";
-             "message", `Assoc ["role", `String "user"; "content", `String message]])
+             "message",
+             `Assoc ["role", `String "user";
+                     "content", Content.display_content prompt_content]])
       in
       try
         let result =
-          Runner.run_tools_with_thinking_and_compaction_callbacks_and_system_prompt
-            ~system_prompt
-            ~profile ~thinking
+          Runner.run_tools_with_thinking_and_compaction_callbacks_and_system_prompt_content_and_queue_drain
+            ~drain_queues:(drain_queues ~server)
+            ~system_prompt:server.system_prompt
+            ~profile:server.profile ~thinking:server.thinking
             ~on_context_compacted:(fun compaction ->
               ignore
                 (event
@@ -308,7 +490,9 @@ let handle_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path ~
                          `List [`Assoc ["type", `String "text"; "text", `String delta]]]])))
             ~on_tool_result:(fun (call_id, tool_name, details, summary) ->
               ignore (event (tool_result_event ?summary call_id tool_name details)))
-            ~session_dir ~id ~provider_model ~models_path ~prompt:message
+            ~session_dir:server.session_dir ~id:server.id
+            ~provider_model:server.provider_model ~models_path:server.models_path
+            ~prompt_content
         in
         if Cancel.cancel_requested () then
           settle true (Some Cancel.cancellation_message)
@@ -339,7 +523,48 @@ let handle_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path ~
           settle true (Some Cancel.cancellation_message)
         else settle true (Some (Printexc.to_string exn)))
 
-let handle_rollback ~session_dir ~id command =
+let start_prompt ~server ~command ~prompt_content =
+  try
+    join_worker server.state;
+    Cancel.reset_cancel ();
+    set_prompt_active server.state true;
+    with_state server.state (fun () ->
+        ignore (Steering.clear server.state.queues));
+    let thread =
+      Thread.create
+        (fun () -> ignore (run_prompt_worker ~server ~command ~prompt_content))
+        ()
+    in
+    with_state server.state (fun () -> server.state.worker <- Some thread);
+    Ok ()
+  with exn ->
+    set_prompt_active server.state false;
+    Cancel.reset_cancel ();
+    command_response (Util.string_field "id" command) "prompt" false
+      (`Error (Printexc.to_string exn))
+
+let handle_prompt_request ~server command =
+  let* behavior = parse_streaming_behavior command in
+  let active, _, _ = state_snapshot server.state in
+  if active then
+    match behavior with
+    | None ->
+      command_response (Util.string_field "id" command) "prompt" false
+        (`Error "prompt command requires streamingBehavior while a prompt is active")
+    | Some kind ->
+      let* message, images, content = parse_prompt_request ~label:"prompt" command in
+      enqueue_parsed ~server ~kind ~response_command:"prompt" ~request:command
+        ~message ~images ~content
+  else
+    let* _, images, prompt_content = parse_prompt_request ~label:"prompt" command in
+    let* session = Store.read ~session_dir:server.session_dir ~id:server.id in
+    let* () = ensure_mutable session in
+    let* () = validate_prompt_images ~server ~session ~pending:[] prompt_content images in
+    start_prompt ~server ~command ~prompt_content
+
+let handle_rollback ~server command =
+  let session_dir = server.session_dir in
+  let id = server.id in
   let* session = Store.read ~session_dir ~id in
   let* () = ensure_mutable session in
   let* target_id =
@@ -348,10 +573,12 @@ let handle_rollback ~session_dir ~id command =
     | _ -> Error "rollback command requires a non-empty targetId string"
   in
   let* entry_id = Store.rollback ~session_dir ~id ~target_id in
-  response (Util.string_field "id" command) "rollback" true
+  command_response (Util.string_field "id" command) "rollback" true
     (`Data (`Assoc ["entryId", `String entry_id]))
 
-let handle_context_edit ~session_dir ~id command =
+let handle_context_edit ~server command =
+  let session_dir = server.session_dir in
+  let id = server.id in
   let* session = Store.read ~session_dir ~id in
   let* () = ensure_mutable session in
   let* target_id =
@@ -371,10 +598,12 @@ let handle_context_edit ~session_dir ~id command =
   let* entry_id =
     Store.append_context_edit ~session_dir ~id ~target_id ~replacement
   in
-  response (Util.string_field "id" command) "context_edit" true
+  command_response (Util.string_field "id" command) "context_edit" true
     (`Data (`Assoc ["entryId", `String entry_id]))
 
-let handle_compact ~session_dir ~id command =
+let handle_compact ~server command =
+  let session_dir = server.session_dir in
+  let id = server.id in
   let* session = Store.read ~session_dir ~id in
   let* () = ensure_mutable session in
   let* keep_user_turns =
@@ -384,30 +613,34 @@ let handle_compact ~session_dir ~id command =
     | Some _ -> Error "compact command requires a non-negative integer keepUserTurns"
   in
   let* entry_id = Store.compact_auto ~session_dir ~id ~keep_user_turns in
-  response (Util.string_field "id" command) "compact" true
+  command_response (Util.string_field "id" command) "compact" true
     (`Data (`Assoc ["entryId", `String entry_id]))
 
-let handle_command ~system_prompt ~system_prompt_sources ~session_dir ~id ~provider_model
-    ~models_path ~profile ~thinking ~current_metadata ~prompt_active command =
+let handle_command ~server command =
   match Util.string_field "type" command with
-  | Some "get_state" ->
-    handle_get_state ~session_dir ~id ~provider_model ~profile ~thinking ~current_metadata
-      ~system_prompt_sources ~prompt_active command
-  | Some "get_messages" -> handle_get_messages ~session_dir ~id command
-  | Some "prompt" ->
-    handle_prompt ~system_prompt ~session_dir ~id ~provider_model ~models_path ~profile
-      ~thinking ~prompt_active command
-  | Some "rollback" -> handle_rollback ~session_dir ~id command
-  | Some "context_edit" -> handle_context_edit ~session_dir ~id command
-  | Some "compact" -> handle_compact ~session_dir ~id command
-  | _ -> response (Util.string_field "id" command) "unknown" false (`Error "unknown command")
+  | Some "get_state" -> handle_get_state ~server command
+  | Some "get_messages" -> handle_get_messages ~server command
+  | Some "prompt" -> handle_prompt_request ~server command
+  | Some "steer" -> handle_enqueue_command ~server ~kind:Steering ~label:"steer" command
+  | Some "follow_up" ->
+    handle_enqueue_command ~server ~kind:Follow_up ~label:"follow_up" command
+  | Some "clear_queue" -> handle_clear_queue ~server command
+  | Some (("rollback" | "context_edit" | "compact") as name) ->
+    let active, _, _ = state_snapshot server.state in
+    if active then
+      command_response (Util.string_field "id" command) name false
+        (`Error ("cannot " ^ name ^ " while a prompt is active"))
+    else
+      (match name with
+       | "rollback" -> handle_rollback ~server command
+       | "context_edit" -> handle_context_edit ~server command
+       | "compact" -> handle_compact ~server command
+       | _ -> assert false)
+  | _ -> command_response (Util.string_field "id" command) "unknown" false (`Error "unknown command")
 
-let handle_command_safely ~system_prompt ~system_prompt_sources ~session_dir ~id
-    ~provider_model ~models_path ~profile ~thinking ~current_metadata ~prompt_active command =
+let handle_command_safely ~server command =
   try
-    match handle_command ~system_prompt ~system_prompt_sources ~session_dir ~id
-            ~provider_model ~models_path ~profile ~thinking ~current_metadata
-            ~prompt_active command with
+    match handle_command ~server command with
     | Ok () -> Ok ()
     | Error error ->
       let command_name =
@@ -416,7 +649,9 @@ let handle_command_safely ~system_prompt ~system_prompt_sources ~session_dir ~id
         | None -> "unknown"
       in
       response (Util.string_field "id" command) command_name false (`Error error)
-  with exn ->
+  with
+  | Response_write_failed _ -> Ok ()
+  | exn ->
     let command_name =
       match Util.string_field "type" command with
       | Some name -> name
@@ -488,6 +723,9 @@ let read_all_with_callback on_line channel =
 
 let read_all channel = read_all_with_callback (fun _ -> ()) channel
 
+type nonblocking_read = [ `Line of string | `Eof | `Would_block ]
+type error_read = [ `Data of string | `Eof | `Would_block ]
+
 type connection = {
   server_out : in_channel;
   server_in : out_channel;
@@ -495,6 +733,9 @@ type connection = {
   pid : int;
   mutable closed : bool;
   mutable input_closed : bool;
+  mutable read_pending : string;
+  mutable read_eof : bool;
+  read_chunk : Bytes.t;
 }
 
 let open_connection_with_options ~session_dir ~id ~provider_model ~models_path ~profile
@@ -525,7 +766,8 @@ let open_connection_with_options ~session_dir ~id ~provider_model ~models_path ~
     in
     let pid = Unix.process_full_pid (server_out, server_in, server_err) in
     Ok
-      { server_out; server_in; server_err; pid; closed = false; input_closed = false }
+      { server_out; server_in; server_err; pid; closed = false; input_closed = false;
+        read_pending = ""; read_eof = false; read_chunk = Bytes.create 4096 }
   with exn -> Error (Printexc.to_string exn)
 
 let open_connection ~session_dir ~id ~provider_model ~models_path =
@@ -550,6 +792,77 @@ let rec read_line connection =
     | End_of_file -> Ok None
     | Unix.Unix_error (Unix.EINTR, _, _) -> read_line connection
     | exn -> Error (Printexc.to_string exn)
+
+let output_fd connection = Unix.descr_of_in_channel connection.server_out
+let error_fd connection = Unix.descr_of_in_channel connection.server_err
+
+let read_nonblocking fd bytes =
+  Unix.set_nonblock fd;
+  Fun.protect
+    ~finally:(fun () -> Unix.clear_nonblock fd)
+    (fun () -> Unix.read fd bytes 0 (Bytes.length bytes))
+
+let take_buffered_line connection =
+  let pending = connection.read_pending in
+  let rec newline index =
+    if index >= String.length pending then None
+    else if pending.[index] = '\n' then Some index
+    else newline (index + 1)
+  in
+  match newline 0 with
+  | Some index ->
+    let line = String.sub pending 0 index in
+    connection.read_pending <-
+      String.sub pending (index + 1) (String.length pending - index - 1);
+    `Line line
+  | None when connection.read_eof && pending = "" -> `Eof
+  | None when connection.read_eof ->
+    connection.read_pending <- "";
+    `Line pending
+  | None -> `Would_block
+
+let read_line_nonblocking connection =
+  if connection.closed then Error "RPC connection is closed"
+  else
+    match take_buffered_line connection with
+    | `Line _ | `Eof as result -> Ok result
+    | `Would_block -> (
+      if connection.read_eof then Ok `Eof
+      else
+        try
+          let count = read_nonblocking (output_fd connection) connection.read_chunk in
+          if count = 0 then (
+            connection.read_eof <- true;
+            Ok (take_buffered_line connection))
+          else (
+            connection.read_pending <-
+              connection.read_pending
+              ^ Bytes.sub_string connection.read_chunk 0 count;
+            Ok (take_buffered_line connection))
+        with
+        | Unix.Unix_error (Unix.EAGAIN, _, _) | Unix.Unix_error (Unix.EWOULDBLOCK, _, _) ->
+          Ok `Would_block
+        | Unix.Unix_error (Unix.EINTR, _, _) -> Ok `Would_block
+        | exn -> Error (Printexc.to_string exn))
+
+let read_error_nonblocking connection =
+  if connection.closed then Error "RPC connection is closed"
+  else
+    try
+      let count = read_nonblocking (error_fd connection) connection.read_chunk in
+      if count = 0 then Ok `Eof
+      else Ok (`Data (Bytes.sub_string connection.read_chunk 0 count))
+    with
+    | Unix.Unix_error (Unix.EAGAIN, _, _) | Unix.Unix_error (Unix.EWOULDBLOCK, _, _) ->
+      Ok `Would_block
+    | Unix.Unix_error (Unix.EINTR, _, _) -> Ok `Would_block
+    | exn -> Error (Printexc.to_string exn)
+
+let interrupt_connection connection =
+  if connection.closed then Error "RPC connection is closed"
+  else
+    try Unix.kill connection.pid Sys.sigint; Ok ()
+    with exn -> Error (Printexc.to_string exn)
 
 let close_input connection =
   if connection.input_closed then Ok ()
@@ -677,11 +990,19 @@ let serve_with_options_and_system_prompt_and_sources ~system_prompt
       let* _ = Store.create ~session_dir ~id ~cwd:(Sys.getcwd ()) in
       Ok ()
   in
-  let prompt_active = ref false in
+  let state =
+    { mutex = Mutex.create (); prompt_active = false;
+      queues = Steering.create ~accepting:false; worker = None;
+      active_signal = Atomic.make false }
+  in
+  let server =
+    { system_prompt; system_prompt_sources; session_dir; id; provider_model;
+      models_path; profile; thinking; current_metadata; state }
+  in
   let previous_sigint =
     Sys.signal Sys.sigint
       (Sys.Signal_handle (fun _ ->
-         if !prompt_active then Cancel.request_cancel ()))
+         if Atomic.get state.active_signal then Cancel.request_cancel ()))
   in
   let rec read_input () =
     try input_line stdin
@@ -695,10 +1016,7 @@ let serve_with_options_and_system_prompt_and_sources ~system_prompt
         ignore (response None "parse" false (`Error message));
         loop ()
       | command ->
-        ignore
-          (handle_command_safely ~system_prompt ~system_prompt_sources ~session_dir ~id
-             ~provider_model ~models_path ~profile ~thinking ~current_metadata
-             ~prompt_active command);
+        ignore (handle_command_safely ~server command);
         loop ()
     with
     | End_of_file -> Ok ()
@@ -706,6 +1024,7 @@ let serve_with_options_and_system_prompt_and_sources ~system_prompt
   in
   Fun.protect
     ~finally:(fun () ->
+      (try join_worker state with _ -> ());
       Cancel.reset_cancel ();
       Sys.set_signal Sys.sigint previous_sigint)
     (fun () -> loop ())

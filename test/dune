@@ -103,6 +103,11 @@
  (libraries ocaml_agent yojson unix))
 
 (test
+ (name test_steering_state)
+ (modules test_steering_state)
+ (libraries ocaml_agent yojson unix threads))
+
+(test
  (name test_rpc)
  (modules test_rpc)
  (libraries ocaml_agent yojson unix test_support))
@@ -116,6 +121,16 @@
  (name test_content)
  (modules test_content)
  (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_image)
+ (modules test_image)
+ (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_vision)
+ (modules test_vision)
+ (libraries ocaml_agent yojson unix test_support))
 
 (test
  (name test_view)
@@ -146,3 +161,8 @@
  (name test_profile)
  (modules test_profile)
  (libraries ocaml_agent yojson unix))
+
+(test
+ (name test_tui)
+ (modules test_tui)
+ (libraries ocaml_agent yojson unix test_support notty.unix zed))

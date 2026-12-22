@@ -14,6 +14,10 @@ let block_text block =
     match Util.field "thinking" block with
     | Some (`String text) -> Ok ("> Thinking\n> " ^ text)
     | _ -> Error "thinking content block has no thinking text")
+  | Some (`String "image") -> (
+    match Image.of_json block with
+    | Error error -> Error error
+    | Ok image -> Ok (Image.placeholder image))
   | Some (`String "toolCall") ->
     let name =
       match Util.field "name" block with
@@ -98,3 +102,6 @@ let answer_text message =
   match Util.field "content" message with
   | Some content -> content_text (answer_content content)
   | None -> Error "message has no content"
+
+let display_content content = Image.safe_content content
+let estimation_content content = Image.safe_content content

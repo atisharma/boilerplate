@@ -10,7 +10,9 @@ before commits and merges.
 **Working:** The integration branch implements directed configuration changes,
 TOML startup configuration without `/pi` or LLM endpoint defaults, optional
 curl-based HTTP reranking with Python fallback, SSE event framing and incremental
-delivery, signal status handling, reranker provisioning policy, capability seams,
+delivery, signal status handling, a separate notty/zed full-screen TUI with safe
+Markdown, asynchronous RPC, steering/image request shapes, cancellation, and
+`/new`/`/resume` session switching, reranker provisioning policy, capability seams,
 profile patches, bounded tool output, multi-item search metadata, pi
 migration/context-edit semantics, persistent RPC, terminal client, durable usage
 metrics, terminal colour/state labels, recoverable tool errors, explicit
@@ -32,15 +34,24 @@ registry compatibility requires it. The web surface is consolidated into
 `web_search` and `fetch_content` with retained `responseId` retrieval. Automatic
 and model-triggered compaction support registry context windows, `compact_context`,
 RPC `compact`, `context_compacted`, and terminal `/compact`, with answer-only
-estimates and summaries.
+estimates and summaries. Bounded multimodal content supports registry image
+capabilities, RPC and terminal prompt images, safe projections, and the confined
+`view_image` tool.
+
+The persistent RPC server now supports bounded steering and follow-up queues,
+active-run request handling, durable queued text/image delivery, queue clearing,
+and cancellation cleanup. The line terminal remains a simple prompt interface.
 
 **Known broken:** None.
 
-**Deferred:** Memory retention/audit policies and optional session tool
-consolidation remain product decisions. Web client awaits an individual
-specification requirement. Terminal Markdown rendering is future/deferred and is
-not implemented; the terminal currently renders text, readable state/messages,
-and defensive JSON. Pure module wiring and configuration hot reload remain gated.
+**Deferred:** Memory retention/audit policies remain pending the TTL design.
+Skill resource restoration remains deferred; current skill reads are read-only
+and report missing companions. Session tools remain separate. The web client
+awaits an individual specification requirement. `@file` expansion and prompt
+templates are skipped. Line-terminal Markdown rendering is future/deferred and
+is not implemented; the line terminal currently renders text, readable
+state/messages, and defensive JSON. The separate TUI renders Markdown. Pure
+module wiring and configuration hot reload remain gated.
 
 **Tests:** Use the commands in `README.md`; do not maintain test-count indexes.
 
@@ -59,7 +70,9 @@ no folder auto-scan parity with Pi core is claimed.
 
 ### Clients
 
-- [ ] Terminal Markdown rendering remains deferred.
+- [ ] Line-terminal Markdown rendering remains deferred; the separate TUI renders
+  Markdown.
+- [ ] Native Readline is not built in; external `rlwrap` remains optional.
 - [ ] Add a web client only after an individual requirement is recorded in
   `SPEC.md`.
 
@@ -70,12 +83,61 @@ no folder auto-scan parity with Pi core is claimed.
 
 ### Deferred and optional work
 
-- [ ] Define memory retention and audit policies, including automated pruning,
-  timestamps, confirmation, and dedicated audit records.
-- [ ] Decide whether optional session tool consolidation is required; it remains
-  a separate product decision and is not implemented.
+- [ ] Define memory retention and audit policies after the TTL design is settled,
+  including automated pruning, timestamps, confirmation, and dedicated audit
+  records.
+- [ ] Skill resource restoration remains deferred; current skill reads are
+  read-only and report missing companion resources.
+- [ ] Session tools remain separate; optional consolidation is not implemented.
+- [ ] `@file` expansion and prompt templates are skipped.
 
 ## Completed Goals
+
+### Agent steering and follow-up — COMPLETED
+
+- [x] Run RPC prompts on joined worker threads while preserving serialized
+  output, run locking, cancellation, and single settlement.
+- [x] Add bounded FIFO `steer`/`follow_up` queues, `clear_queue`, additive
+  `streamingBehavior` prompt handling, and nested `pendingQueue` state.
+- [x] Drain steering after tool and no-tool turns, defer follow-ups until pending
+  work ends, and persist delivered text/images as durable user messages.
+- [x] Reject active mutations and invalid images/models/queue overflow before
+  acceptance; clear pending queues on cancellation or unwind.
+- [x] Probe queued work atomically on the last allowed turn, returning an
+  explicit max-turn error before persisting a reply or delivering queued input.
+- [x] Make command-response write failures terminal and cover queue-state
+  transitions with deterministic unit and threaded stress tests.
+- **Verified:** Full build, forced OCaml tests including `test_steering_state`,
+  sandbox tests, Python tests, strict EARS lint, and diff checks pass; the
+  complete verification commands are listed in `README.md`.
+
+### Multimodal images — COMPLETED
+
+- [x] Parse registry `input` capabilities and reject image requests for text-only
+  models before network execution.
+- [x] Add bounded PNG/JPEG/WebP/GIF loading, canonical base64 validation,
+  content-array persistence, safe projections, and base64-free compaction
+  estimates and summaries.
+- [x] Add RPC `images`, terminal and TUI `/image` staging/list/clear/pending
+  behaviour, and the confined `view_image` tool with durable tool-result/image
+  ordering.
+- [x] Enforce tool allowlists for intercepted tools, validate context edits and
+  content-valued appends, reject non-user images, and validate requests before
+  automatic compaction as well as before model execution.
+- **Verified:** Focused image, agent-loop, RPC, terminal, and real TUI vision
+  tests pass; the complete verification commands are listed in `README.md`.
+
+### Full-screen TUI — COMPLETED
+
+- [x] Add the separate `tui` subcommand using notty 0.2.3 and zed 3.2.3 while
+  preserving the simple line `terminal` behavior and existing RPC APIs.
+- [x] Add safe Markdown/layout, a zed editor, asynchronous RPC reads, steering
+  and follow-up requests, cancellation, bounded image staging, and session
+  switching through `/new`, `/resume`, and `/compact`.
+- **Verified:** `dune build @all`, the full OCaml test suite including pure TUI,
+  fake-RPC, and real-server integration tests, sandbox tests, Python unit tests,
+  strict SPEC EARS lint, and `git diff --check` pass. The RPC server implements
+  the shared vision and steering operations.
 
 ### Generation cancellation — COMPLETED
 
@@ -143,8 +205,9 @@ no folder auto-scan parity with Pi core is claimed.
   sandbox binds, session-directory overlap rejection, project-aware `edit_file`
   confinement without a workspace requirement, and inherited RPC/subagent
   policy.
-- [x] Preserve the isolated per-session workspace default and keep terminal
-  Markdown, web client, pure module wiring, and hot reload planned.
+- [x] Preserve the isolated per-session workspace default and keep line-terminal
+  Markdown deferred, the web client deferred, and pure module wiring and hot
+  reload gated.
 - **Verified:** Focused configuration, CLI, project, session, store, migration,
   tool, RPC/subagent inheritance, and real bubblewrap tests pass with the full
   verification suite.

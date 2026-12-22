@@ -58,7 +58,8 @@ let injected_model_config : Model.config =
     port = 9;
     addresses = ["127.0.0.1"];
     api_key = None;
-    context_window = None }
+    context_window = None;
+    supports_images = true }
 
 let injected_model_capability ~responses ~completions ~received_schemas ~received_messages :
     Model.capability =
@@ -147,6 +148,31 @@ let compact_tools_capability ~execute_detailed : Agent_loop.tool_capability =
   { Agent_loop.schemas = Tools.schemas;
     execute_detailed;
     output_text = Tools.output_text }
+
+let make_test_queue_drain steering follow_up delivered =
+  fun ~include_follow_up ~final_turn ~append () ->
+    let from_steering = !steering <> [] in
+    let selected =
+      if from_steering then !steering
+      else if include_follow_up then !follow_up
+      else []
+    in
+    let rec deliver = function
+      | [] -> Ok ()
+      | content :: rest -> (
+        match append content with
+        | Error error -> Error error
+        | Ok () ->
+          if from_steering then steering := List.tl !steering
+          else follow_up := List.tl !follow_up;
+          delivered := !delivered @ [content];
+          deliver rest)
+    in
+    if final_turn then Ok (selected <> [])
+    else
+      match deliver selected with
+      | Error error -> Error error
+      | Ok () -> Ok (selected <> [])
 
 let roles messages =
   List.map (fun message -> message.Context.role) messages
@@ -1860,6 +1886,143 @@ let test_auto_compact_ignores_thinking_for_estimate_and_summary () =
             assert (contains summary "answer one")
           | _ -> failwith "compaction summary is missing"))
 
+let run_steering_case ~responses ~steering_texts ~follow_up_texts ~max_turns =
+  with_temp_dir (fun directory ->
+      let id = "steering" in
+      let store = Store.jsonl ~session_dir:directory in
+      let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+      let responses = ref responses in
+      let completions = ref 0 in
+      let received_schemas = ref [] in
+      let received_messages = ref [] in
+      let model =
+        injected_model_capability ~responses ~completions ~received_schemas
+          ~received_messages
+      in
+      let tools =
+        injected_tools_capability
+          ~execute_detailed:
+            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+              Ok
+                ({ Tool.stdout = "tool output"; stderr = ""; exit_code = 0;
+                   truncated = false },
+                 None))
+      in
+      let steering =
+        ref (List.map (fun text -> `String text) steering_texts)
+      in
+      let follow_up =
+        ref (List.map (fun text -> `String text) follow_up_texts)
+      in
+      let delivered = ref [] in
+      let run =
+        ok
+          (Agent_loop.run_tools_with_thinking_and_compaction_callbacks_content_and_queue_drain
+             ~drain_queues:(make_test_queue_drain steering follow_up delivered)
+             ~on_thinking_delta:(fun _ -> ()) ~on_context_compacted:(fun _ -> ())
+             ~system_prompt:"" ~metadata:None ~model ~store ~tools
+             ~provider_model:"injected/model" ~models_path:"models.json"
+             ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ()) ~id
+             ~prompt_content:(`String "go") ~max_turns)
+      in
+      let session = ok (store.read ~id) in
+      let durable_messages = ok (Context.messages session) in
+      run, List.rev !received_messages, durable_messages, !delivered, !completions)
+
+let test_steering_after_tool_results () =
+  let call =
+    { Model.id = "call-steer"; name = "injected"; arguments = `Assoc [] }
+  in
+  let responses =
+    [ { Model.text = ""; thinking = None; tool_calls = [call];
+        usage = Model.empty_usage };
+      { Model.text = "done"; thinking = None; tool_calls = [];
+        usage = Model.empty_usage } ]
+  in
+  let run, turns, durable, delivered, completions =
+    run_steering_case ~responses ~steering_texts:["one"; "two"]
+      ~follow_up_texts:[] ~max_turns:5
+  in
+  assert (run.Agent_loop.reply = Some "done");
+  assert (completions = 2);
+  assert (delivered = [`String "one"; `String "two"]);
+  assert (roles (List.nth turns 1)
+            = ["user"; "assistant"; "toolResult"; "user"; "user"]);
+  assert (roles durable
+            = ["user"; "assistant"; "toolResult"; "user"; "user"; "assistant"])
+
+let test_steering_after_no_tool_response () =
+  let responses =
+    [ { Model.text = "interim"; thinking = None; tool_calls = [];
+        usage = Model.empty_usage };
+      { Model.text = "final"; thinking = None; tool_calls = [];
+        usage = Model.empty_usage } ]
+  in
+  let run, turns, durable, delivered, completions =
+    run_steering_case ~responses ~steering_texts:["redirect"] ~follow_up_texts:[]
+      ~max_turns:5
+  in
+  assert (run.Agent_loop.reply = Some "final");
+  assert (completions = 2);
+  assert (delivered = [`String "redirect"]);
+  assert (roles (List.nth turns 1) = ["user"; "assistant"; "user"]);
+  assert (roles durable = ["user"; "assistant"; "user"; "assistant"])
+
+let test_follow_up_waits_for_tool_work () =
+  let call =
+    { Model.id = "call-follow"; name = "injected"; arguments = `Assoc [] }
+  in
+  let responses =
+    [ { Model.text = ""; thinking = None; tool_calls = [call];
+        usage = Model.empty_usage };
+      { Model.text = "interim"; thinking = None; tool_calls = [];
+        usage = Model.empty_usage };
+      { Model.text = "final"; thinking = None; tool_calls = [];
+        usage = Model.empty_usage } ]
+  in
+  let run, turns, durable, delivered, completions =
+    run_steering_case ~responses ~steering_texts:[] ~follow_up_texts:["later"]
+      ~max_turns:5
+  in
+  assert (run.Agent_loop.reply = Some "final");
+  assert (completions = 3);
+  assert (delivered = [`String "later"]);
+  assert (roles (List.nth turns 1) = ["user"; "assistant"; "toolResult"]);
+  assert (roles (List.nth turns 2)
+            = ["user"; "assistant"; "toolResult"; "assistant"; "user"]);
+  assert (roles durable
+            = ["user"; "assistant"; "toolResult"; "assistant"; "user"; "assistant"])
+
+let test_final_turn_with_steering_reports_max_turns () =
+  let responses =
+    [ { Model.text = "final"; thinking = None; tool_calls = [];
+        usage = Model.empty_usage } ]
+  in
+  let run, _, durable, delivered, completions =
+    run_steering_case ~responses ~steering_texts:["redirect"]
+      ~follow_up_texts:[] ~max_turns:1
+  in
+  assert (run.Agent_loop.reply = None);
+  assert (run.Agent_loop.error = Some "tool loop exceeded 1 model turns");
+  assert (completions = 1);
+  assert (delivered = []);
+  assert (durable = [])
+
+let test_final_turn_without_steering_succeeds () =
+  let responses =
+    [ { Model.text = "final"; thinking = None; tool_calls = [];
+        usage = Model.empty_usage } ]
+  in
+  let run, _, durable, delivered, completions =
+    run_steering_case ~responses ~steering_texts:[] ~follow_up_texts:[]
+      ~max_turns:1
+  in
+  assert (run.Agent_loop.reply = Some "final");
+  assert (run.Agent_loop.error = None);
+  assert (completions = 1);
+  assert (delivered = []);
+  assert (roles durable = ["user"; "assistant"])
+
 let () =
   test_run_chat_success ();
   test_run_chat_system_prompt_is_first_and_not_durable ();
@@ -1894,4 +2057,9 @@ let () =
   test_model_compact_context_rejects_invalid_keep_counts ();
   test_model_compact_context_failure_allows_retry ();
   test_model_compact_context_store_failure_is_fatal ();
+  test_steering_after_tool_results ();
+  test_steering_after_no_tool_response ();
+  test_follow_up_waits_for_tool_work ();
+  test_final_turn_with_steering_reports_max_turns ();
+  test_final_turn_without_steering_succeeds ();
   print_endline "test_agent_loop: ok"

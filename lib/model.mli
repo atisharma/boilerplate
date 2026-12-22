@@ -7,6 +7,7 @@ type config = {
   addresses : string list;
   api_key : string option;
   context_window : int option;
+  supports_images : bool;
 }
 
 val validate_base_url : string -> (unit, string) result
@@ -79,3 +80,7 @@ val complete_detailed :
   on_text_delta:(string -> unit) ->
   config -> messages:Context.message list -> tools:Yojson.Basic.t list ->
   (response, string) result
+val request_json :
+  ?request_fields:(string * Yojson.Basic.t) list ->
+  ?replay_thinking:bool -> config -> Context.message list -> Yojson.Basic.t list ->
+  (Yojson.Basic.t, string) result

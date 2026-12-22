@@ -1,5 +1,9 @@
 let ( let* ) = Result.bind
 
+(* RPC readers can run while a prompt worker appends. Serialize each individual
+   read and append so a reader never observes a partially written JSONL line. *)
+let session_io_mutex = Mutex.create ()
+
 let errorf format = Printf.ksprintf (fun message -> Error message) format
 
 type capability = {
@@ -14,6 +18,8 @@ type capability = {
     id:string -> role:string -> text:string -> (string, string) result;
   append_message_unlocked :
     id:string -> role:string -> text:string -> (string, string) result;
+  append_message_content_unlocked :
+    id:string -> role:string -> content:Yojson.Basic.t -> (string, string) result;
   append_message_with_thinking_unlocked :
     id:string -> role:string -> text:string -> thinking:string option ->
     (string, string) result;
@@ -23,6 +29,11 @@ type capability = {
     id:string -> prompt:string -> reply:string -> (string * string, string) result;
   append_turn_with_thinking_unlocked :
     id:string -> prompt:string -> reply:string -> thinking:string option ->
+    (string * string, string) result;
+  append_turn_content_unlocked :
+    id:string -> prompt:Yojson.Basic.t -> reply:string -> (string * string, string) result;
+  append_turn_content_with_thinking_unlocked :
+    id:string -> prompt:Yojson.Basic.t -> reply:string -> thinking:string option ->
     (string * string, string) result;
   append_usage :
     id:string -> model_calls:int -> usage:Model.usage -> (string, string) result;
@@ -155,12 +166,16 @@ let write_new_file_with_workspace ~session_dir ~id ~path ~contents =
 
 let append_file path text =
   try
-    let fd = Unix.openfile path [Unix.O_WRONLY; Unix.O_APPEND] 0 in
+    Mutex.lock session_io_mutex;
     Fun.protect
-      ~finally:(fun () -> Unix.close fd)
+      ~finally:(fun () -> Mutex.unlock session_io_mutex)
       (fun () ->
-        write_all fd (Bytes.of_string text) 0;
-        fsync fd);
+        let fd = Unix.openfile path [Unix.O_WRONLY; Unix.O_APPEND] 0 in
+        Fun.protect
+          ~finally:(fun () -> Unix.close fd)
+          (fun () ->
+            write_all fd (Bytes.of_string text) 0;
+            fsync fd));
     Ok ()
   with Unix.Unix_error (error, operation, argument) ->
     errorf "%s: %s %s: %s" path operation argument (Unix.error_message error)
@@ -245,12 +260,16 @@ let with_run_lock_jsonl ~session_dir ~id f =
 
 let read_checked ~session_dir ~id =
   if not (valid_id id) then errorf "invalid session id %s" id
-  else
-    let* session = Session.read_file (session_path session_dir id) in
-    if Session.header_id session <> id then
-      errorf "session header id %s does not match requested id %s"
-        (Session.header_id session) id
-    else Ok session
+  else (
+    Mutex.lock session_io_mutex;
+    Fun.protect
+      ~finally:(fun () -> Mutex.unlock session_io_mutex)
+      (fun () ->
+        let* session = Session.read_file (session_path session_dir id) in
+        if Session.header_id session <> id then
+          errorf "session header id %s does not match requested id %s"
+            (Session.header_id session) id
+        else Ok session))
 
 let read_jsonl ~session_dir ~id = read_checked ~session_dir ~id
 
@@ -278,7 +297,7 @@ let append_with ?(locked = false) ~session_dir ~id ~validate make_json =
     in
     if locked then body () else with_lock path body
 
-let append_message_impl ~thinking ~locked ~session_dir ~id ~role ~text =
+let append_message_content_impl ~thinking ~locked ~session_dir ~id ~role ~content =
   let thinking = match thinking with Some "" -> None | _ -> thinking in
   append_with ~locked ~session_dir ~id
     ~validate:(fun _ _ ->
@@ -286,16 +305,34 @@ let append_message_impl ~thinking ~locked ~session_dir ~id ~role ~text =
         errorf "unsupported message role %s" role
       else if role <> "assistant" && thinking <> None then
         Error "thinking is only supported on assistant messages"
-      else Ok ())
+      else
+        match content with
+        | `String _ | `List _ ->
+          Result.map ignore (Image.validate_message_content ~role content)
+        | _ -> Error "message content must be a string or an array")
     (fun _ _ new_id parent_id timestamp ->
       Ok
-        (Session.message_json_with_thinking ~thinking ~id:new_id ~parent_id ~timestamp
-           ~role ~text ~message_timestamp:(unix_milliseconds ())))
+        (Session.message_content_json_with_thinking ~thinking ~id:new_id ~parent_id
+           ~timestamp ~role ~content ~message_timestamp:(unix_milliseconds ())))
 
-let append_turn_impl ~thinking ~locked ~session_dir ~id ~prompt ~reply =
+let append_message_impl ~thinking ~locked ~session_dir ~id ~role ~text =
+  let content =
+    if role = "assistant" then
+      `List [`Assoc ["type", `String "text"; "text", `String text]]
+    else `String text
+  in
+  append_message_content_impl ~thinking ~locked ~session_dir ~id ~role ~content
+
+let append_turn_content_impl ~thinking ~locked ~session_dir ~id ~prompt ~reply =
   let thinking = match thinking with Some "" -> None | _ -> thinking in
   if not (valid_id id) then errorf "invalid session id %s" id
   else
+    let* () =
+      match prompt with
+      | `String _ | `List _ ->
+        Result.map ignore (Image.validate_message_content ~role:"user" prompt)
+      | _ -> Error "message content must be a string or an array"
+    in
     let path = session_path session_dir id in
     let body () =
       let* session = read_checked ~session_dir ~id in
@@ -313,8 +350,8 @@ let append_turn_impl ~thinking ~locked ~session_dir ~id ~prompt ~reply =
       in
       let assistant_id = fresh_assistant_id () in
       let user_json =
-        Session.message_json ~id:user_id ~parent_id ~timestamp:(timestamp ())
-          ~role:"user" ~text:prompt ~message_timestamp:(unix_milliseconds ())
+        Session.message_content_json ~id:user_id ~parent_id ~timestamp:(timestamp ())
+          ~role:"user" ~content:prompt ~message_timestamp:(unix_milliseconds ())
       in
       let assistant_json =
         Session.message_json_with_thinking ~thinking ~id:assistant_id
@@ -328,11 +365,18 @@ let append_turn_impl ~thinking ~locked ~session_dir ~id ~prompt ~reply =
     in
     if locked then body () else with_lock path body
 
+let append_turn_impl ~thinking ~locked ~session_dir ~id ~prompt ~reply =
+  append_turn_content_impl ~thinking ~locked ~session_dir ~id ~prompt:(`String prompt)
+    ~reply
+
 let append_message_jsonl ~session_dir ~id ~role ~text =
   append_message_impl ~thinking:None ~locked:false ~session_dir ~id ~role ~text
 
 let append_message_unlocked_jsonl ~session_dir ~id ~role ~text =
   append_message_impl ~thinking:None ~locked:true ~session_dir ~id ~role ~text
+
+let append_message_content_unlocked_jsonl ~session_dir ~id ~role ~content =
+  append_message_content_impl ~thinking:None ~locked:true ~session_dir ~id ~role ~content
 
 let append_message_with_thinking_unlocked_jsonl ~session_dir ~id ~role ~text ~thinking =
   append_message_impl ~thinking ~locked:true ~session_dir ~id ~role ~text
@@ -372,6 +416,13 @@ let append_turn_unlocked_jsonl ~session_dir ~id ~prompt ~reply =
 
 let append_turn_with_thinking_unlocked_jsonl ~session_dir ~id ~prompt ~reply ~thinking =
   append_turn_impl ~thinking ~locked:true ~session_dir ~id ~prompt ~reply
+
+let append_turn_content_unlocked_jsonl ~session_dir ~id ~prompt ~reply =
+  append_turn_content_impl ~thinking:None ~locked:true ~session_dir ~id ~prompt ~reply
+
+let append_turn_content_with_thinking_unlocked_jsonl ~session_dir ~id ~prompt ~reply
+    ~thinking =
+  append_turn_content_impl ~thinking ~locked:true ~session_dir ~id ~prompt ~reply
 
 let append_usage_jsonl ~session_dir ~id ~model_calls ~usage =
   append_usage_impl ~locked:false ~session_dir ~id ~model_calls ~usage
@@ -424,12 +475,21 @@ let rollback_jsonl ~session_dir ~id ~target_id =
     (fun _ _ new_id parent_id timestamp ->
       Ok (Session.rollback_json ~id:new_id ~parent_id ~timestamp ~target_id))
 
-let validate_context_edit_replacement replacement =
+let validate_context_edit_replacement ~role ~custom replacement =
   match replacement with
   | `Null -> Ok ()
-  | `Assoc fields ->
-    if List.exists (fun (name, _) -> name = "content") fields then Ok ()
-    else Error "context_edit replacement has no content"
+  | `Assoc fields -> (
+    match List.assoc_opt "content" fields with
+    | None -> Error "context_edit replacement has no content"
+    | Some content ->
+      let* () =
+        if custom then Ok ()
+        else
+          match content with
+          | `String _ | `List _ -> Ok ()
+          | _ -> Error "context_edit content must be a string or an array"
+      in
+      Result.map ignore (Image.validate_message_content ~role content))
   | _ -> Error "context_edit replacement must be an object or null"
 
 let validate_context_edit_target active target_id replacement =
@@ -444,7 +504,15 @@ let validate_context_edit_target active target_id replacement =
   | Some target ->
     if target.Session.kind <> "message" && target.Session.kind <> "custom_message" then
       Error "context_edit target kind is not supported"
-    else validate_context_edit_replacement replacement
+    else if target.Session.kind = "custom_message" then
+      validate_context_edit_replacement ~role:"user" ~custom:true replacement
+    else
+      match Util.field "message" (Session.json target) with
+      | Some message -> (
+        match Util.string_field "role" message with
+        | Some role -> validate_context_edit_replacement ~role ~custom:false replacement
+        | None -> Error "context_edit target message has no role")
+      | None -> Error "context_edit target message has no role"
 
 let append_context_edit_jsonl ~session_dir ~id ~target_id ~replacement =
   append_with ~session_dir ~id
@@ -462,7 +530,9 @@ let append_branch_summary_jsonl ~session_dir ~id ~summary =
       Ok (Session.branch_summary_json ~id:new_id ~parent_id ~timestamp ~summary))
 
 let append_custom_message_jsonl ~session_dir ~id ~content =
-  append_with ~session_dir ~id ~validate:(fun _ _ -> Ok ())
+  append_with ~session_dir ~id
+    ~validate:(fun _ _ ->
+      Result.map ignore (Image.validate_message_content ~role:"user" content))
     (fun _ _ new_id parent_id timestamp ->
       Ok (Session.custom_message_json ~id:new_id ~parent_id ~timestamp ~content))
 
@@ -689,12 +759,16 @@ let jsonl ~session_dir =
     read = read_jsonl ~session_dir;
     append_message = append_message_jsonl ~session_dir;
     append_message_unlocked = append_message_unlocked_jsonl ~session_dir;
+    append_message_content_unlocked = append_message_content_unlocked_jsonl ~session_dir;
     append_message_with_thinking_unlocked =
       append_message_with_thinking_unlocked_jsonl ~session_dir;
     append_turn = append_turn_jsonl ~session_dir;
     append_turn_unlocked = append_turn_unlocked_jsonl ~session_dir;
     append_turn_with_thinking_unlocked =
       append_turn_with_thinking_unlocked_jsonl ~session_dir;
+    append_turn_content_unlocked = append_turn_content_unlocked_jsonl ~session_dir;
+    append_turn_content_with_thinking_unlocked =
+      append_turn_content_with_thinking_unlocked_jsonl ~session_dir;
     append_usage = append_usage_jsonl ~session_dir;
     append_usage_unlocked = append_usage_unlocked_jsonl ~session_dir;
     append_usage_with_metadata = append_usage_with_metadata_jsonl ~session_dir;
@@ -737,6 +811,9 @@ let append_message ~session_dir ~id ~role ~text =
 let append_message_unlocked ~session_dir ~id ~role ~text =
   (jsonl ~session_dir).append_message_unlocked ~id ~role ~text
 
+let append_message_content_unlocked ~session_dir ~id ~role ~content =
+  (jsonl ~session_dir).append_message_content_unlocked ~id ~role ~content
+
 let append_message_with_thinking_unlocked ~session_dir ~id ~role ~text ~thinking =
   (jsonl ~session_dir).append_message_with_thinking_unlocked ~id ~role ~text ~thinking
 
@@ -745,6 +822,13 @@ let append_turn ~session_dir ~id ~prompt ~reply =
 
 let append_turn_unlocked ~session_dir ~id ~prompt ~reply =
   (jsonl ~session_dir).append_turn_unlocked ~id ~prompt ~reply
+
+let append_turn_content_unlocked ~session_dir ~id ~prompt ~reply =
+  (jsonl ~session_dir).append_turn_content_unlocked ~id ~prompt ~reply
+
+let append_turn_content_with_thinking_unlocked ~session_dir ~id ~prompt ~reply ~thinking =
+  (jsonl ~session_dir).append_turn_content_with_thinking_unlocked ~id ~prompt ~reply
+    ~thinking
 
 let append_turn_with_thinking_unlocked ~session_dir ~id ~prompt ~reply ~thinking =
   (jsonl ~session_dir).append_turn_with_thinking_unlocked ~id ~prompt ~reply ~thinking

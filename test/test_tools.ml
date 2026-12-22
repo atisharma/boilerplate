@@ -1558,7 +1558,7 @@ let test_skill_schemas () =
   in
   assert
     (names =
-       ["shell"; "read_file"; "write_file"; "edit_file"; "search_files";
+       ["shell"; "read_file"; "view_image"; "write_file"; "edit_file"; "search_files";
         "web_search"; "fetch_content"; "subagent"; "skill_list"; "skill_read";
         "memory_read"; "memory_write"; "memory_edit"; "memory_forget";
         "memory_delete"; "scratchpad"; "memory_search";

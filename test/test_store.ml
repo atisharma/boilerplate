@@ -4,6 +4,7 @@ module Session = Ocaml_agent.Session
 module Context = Ocaml_agent.Context
 module Model = Ocaml_agent.Model
 module Model_profile = Ocaml_agent.Model_profile
+module Image = Ocaml_agent.Image
 
 let ok = function
   | Ok value -> value
@@ -1510,6 +1511,102 @@ let test_context_edit_and_custom_append_validation () =
        | `Assoc fields -> assert (List.assoc_opt "content" fields = Some content)
        | _ -> failwith "custom message is not an object"))
 
+let test_context_edit_image_validation () =
+  with_temp_dir (fun directory ->
+      let path = ok (Store.create ~session_dir:directory ~id:"demo" ~cwd:"/tmp/work") in
+      let user_target =
+        ok (Store.append_message ~session_dir:directory ~id:"demo" ~role:"user"
+              ~text:"original")
+      in
+      let assistant_target =
+        ok (Store.append_message ~session_dir:directory ~id:"demo" ~role:"assistant"
+              ~text:"answer")
+      in
+      let raw = "\137PNG\013\010\026\010context" in
+      let image =
+        ok (Image.validate ~mime_type:"image/png" ~data:(Image.encode_base64 raw))
+      in
+      let valid_content = Image.make_user_content ~text:"look" [image] in
+      let expect_unchanged target replacement fragment =
+        let before = read_bytes path in
+        expect_store_error fragment
+          (Store.append_context_edit ~session_dir:directory ~id:"demo" ~target_id:target
+             ~replacement);
+        assert (read_bytes path = before)
+      in
+      expect_unchanged user_target
+        (`Assoc
+          ["content",
+           `List
+             [`Assoc ["type", `String "image"; "mimeType", `String "image/png";
+                      "data", `String "!!!!"]]])
+        "invalid character";
+      expect_unchanged assistant_target (`Assoc ["content", valid_content])
+        "user message";
+      expect_unchanged user_target (`Assoc ["content", `Int 1]) "string or an array";
+      let too_many = `List (List.init 5 (fun _ -> Image.to_json image)) in
+      expect_unchanged user_target (`Assoc ["content", too_many]) "exceeds 4 images";
+      let mismatched =
+        `List
+          [`Assoc ["type", `String "image"; "mimeType", `String "image/jpeg";
+                   "data", `String (Image.encode_base64 raw)]]
+      in
+      expect_unchanged user_target (`Assoc ["content", mismatched]) "does not match";
+      let _ =
+        ok
+          (Store.append_context_edit ~session_dir:directory ~id:"demo"
+             ~target_id:user_target ~replacement:(`Assoc ["content", valid_content]))
+      in
+      let session = ok (Store.read ~session_dir:directory ~id:"demo") in
+      let messages = ok (Context.messages session) in
+      assert (contains
+                (Yojson.Basic.to_string (List.hd messages).Context.content)
+                "\"type\":\"image\""))
+
+let test_content_valued_store_appends () =
+  with_temp_dir (fun directory ->
+      let path = ok (Store.create ~session_dir:directory ~id:"demo" ~cwd:"/tmp/work") in
+      let raw = "\137PNG\013\010\026\010append" in
+      let image =
+        ok (Image.validate ~mime_type:"image/png" ~data:(Image.encode_base64 raw))
+      in
+      let content = Image.make_user_content ~text:"look" [image] in
+      let _ =
+        ok
+          (Store.append_message_content_unlocked ~session_dir:directory ~id:"demo"
+             ~role:"user" ~content)
+      in
+      let _ =
+        ok
+          (Store.append_turn_content_unlocked ~session_dir:directory ~id:"demo"
+             ~prompt:content ~reply:"reply")
+      in
+      let session = ok (Store.read ~session_dir:directory ~id:"demo") in
+      let messages = ok (Context.messages session) in
+      assert (List.map (fun message -> message.Context.role) messages
+              = ["user"; "user"; "assistant"]);
+      assert (contains
+                (Yojson.Basic.to_string (List.hd messages).Context.content)
+                "\"type\":\"image\"");
+      let malformed =
+        `List
+          [`Assoc ["type", `String "image"; "mimeType", `String "image/png";
+                   "data", `String "!!!!"]]
+      in
+      let before = read_bytes path in
+      expect_store_error "invalid character"
+        (Store.append_message_content_unlocked ~session_dir:directory ~id:"demo"
+           ~role:"user" ~content:malformed);
+      assert (read_bytes path = before);
+      expect_store_error "invalid character"
+        (Store.append_custom_message ~session_dir:directory ~id:"demo"
+           ~content:malformed);
+      assert (read_bytes path = before);
+      expect_store_error "user messages"
+        (Store.append_message_content_unlocked ~session_dir:directory ~id:"demo"
+           ~role:"assistant" ~content);
+      assert (read_bytes path = before))
+
 let test_context_edit_compaction_boundaries () =
   with_temp_dir (fun directory ->
       let retained_path =
@@ -1721,6 +1818,8 @@ let () =
   test_context_edit_last_edit_wins ();
   test_context_edit_can_follow_deletion ();
   test_context_edit_and_custom_append_validation ();
+  test_context_edit_image_validation ();
+  test_content_valued_store_appends ();
   test_context_edit_compaction_boundaries ();
   test_context_edit_ignores_inactive_branch ();
   test_capability_context_append_parity ();

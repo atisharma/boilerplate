@@ -26,7 +26,8 @@ local skill corpus, set `OCAML_AGENT_SKILLS_CORPUS` to its root when running
 `test_skills`; no external corpus is required by the default test suite.
 
 The JSON dependency is `yojson` 3.0.0 (BSD-3-Clause), and URL parsing uses
-`uri` 4.4.0 (ISC), installed in the default opam switch.
+`uri` 4.4.0 (ISC), installed in the default opam switch. The full-screen TUI
+uses notty 0.2.3 and zed 3.2.3 from the same switch.
 
 ## Session layout
 
@@ -43,10 +44,11 @@ the model-visible context projection without rewriting earlier entries. An attac
 is recorded additively as `projectDir` and `projectReadOnly` in the session header; the
 header's `cwd` remains the process working directory.
 
-Session-using commands create a missing session directory. `rpc` and `terminal` create an
+Session-using commands create a missing session directory. `rpc`, `terminal`, and `tui` create an
 absent bound session file and workspace on the server; existing corrupt files are not
-overwritten and still report parse errors. The terminal client still performs no direct
+overwritten and still report parse errors. The line terminal client performs no direct
 session-file operations; the RPC server creates the absent session file and workspace.
+The TUI additionally uses local session metadata for `/new` and `/resume`.
 
 ## Configuration
 
@@ -132,9 +134,9 @@ is an error; invalid skills are skipped with diagnostics available through
 
 CLI `run`, `run-tools`, and `run-tools --stream` load this prompt after config.
 `Rpc.serve` loads it once at server startup and snapshots it for all prompts in
-that server session; `rpc-client` and `terminal` use the spawned server's
+that server session; `rpc-client`, `terminal`, and `tui` use the spawned server's
 snapshot. Prompt loading failures prevent direct CLI model commands and RPC
-server startup; `rpc-client` and `terminal` surface the spawned server's startup
+server startup; `rpc-client`, `terminal`, and `tui` surface the spawned server's startup
 or connection failure to their caller. Subagent children load the same settings
 in their own processes and return loading failures through the subagent error
 path. The prompt is prepended as one ephemeral `system` message on every model
@@ -223,7 +225,68 @@ to `false`. The terminal command also accepts `--show-thinking` and
 `--hide-thinking`; `/thinking on` and `/thinking off` toggle the current client,
 and `/help` lists the toggle. When enabled, streamed reasoning is printed with a
 distinct `thinking> ` prefix, dim/magenta when colour is enabled. Terminal display
-does not control RPC delivery.
+does not control RPC delivery. The `tui` command accepts the same
+`--show-thinking`/`--hide-thinking` overrides and uses this setting for its
+initial reasoning display.
+
+## Full-screen TUI
+
+Run `ocaml-agent tui` with the same global configuration, `--session-dir`,
+`--project`/`--project-read-only`, `--id`, `--provider-model`, `--models-path`,
+`--profile`, and `--thinking` options as the other RPC clients. It requires a
+TTY on stdin and stdout and an ANSI `TERM`; a non-TTY invocation exits with a
+clear error. The separate `terminal` command remains the simple line REPL and
+does not gain Markdown rendering or full-screen behavior.
+
+The TUI uses notty for full-screen display and zed for the undoable multiline
+editor. Its transcript includes user and assistant messages, tool-result
+summaries, optional thinking, errors, and notices. The footer shows the session,
+model, profile, thinking level, streaming state, token/context metrics, pending
+queue counts, and staged image count. Markdown headings, emphasis, strong text,
+inline code, fenced code, lists, blockquotes, and readable links are rendered
+with restrained styling. Control characters and malformed UTF-8 are escaped or
+clipped rather than emitted to the terminal.
+
+Keybindings:
+
+- Enter submits a prompt while idle and sends `steer` while generation is active.
+- Ctrl-F sends `follow_up` while generation is active and is ignored while idle.
+- Alt-Enter, Ctrl-Enter, or Shift-Enter inserts a newline.
+- Up/Down moves within the editor. Ctrl-Up/Ctrl-Down and PageUp/PageDown scroll
+  the transcript.
+- Ctrl-C or Esc cancels an active generation; while idle it clears the editor.
+  Cancellation sends `clear_queue` before signalling the RPC server with SIGINT.
+- Ctrl-Q quits. Ctrl-T toggles thinking, F1 shows help, Ctrl-L redraws, and
+  Ctrl-Z undoes an editor action.
+- Home/End and Ctrl-A/Ctrl-E move within a line; Ctrl-Home/Ctrl-End move to the
+  buffer boundaries. Ctrl-K/Ctrl-U kill to the line end/beginning, and
+  Ctrl-W deletes the previous word.
+
+Rejected prompt, steer, and follow-up requests restore their submitted text and
+staged images unless they were accepted or cancelled. Requests are correlated by
+id, including multiple pending requests. RPC output and stderr are drained through
+available bursts, and stderr EOF stops further stderr polling while stdout remains
+monitored.
+
+Slash commands are `/state`, `/messages`, `/compact [N]`, `/thinking on|off`,
+`/image`, `/image clear`, `/image PATH...`, `/new`, `/resume`, `/help`, and
+`/quit`. `/new` creates a fresh session and reconnects a new RPC server child.
+`/resume` opens a keyboard selector of existing session ids and readable
+metadata: Up/Down chooses, Enter reconnects, and Esc cancels. Switching during
+an active generation cancels and settles the old generation before closing its
+connection; the target connection is opened first so an open failure leaves the
+current session connected.
+
+The TUI staging buffer accepts regular PNG, JPEG, GIF, or WebP files of at most
+5 MiB, with eight pending files and 16 MiB total. `/image` lists staged files and
+`/image clear` clears them. The next prompt, steer, or follow-up request carries
+an additive `images` array whose entries have `type:"image"`, base64 `data`, and
+`mimeType`. The RPC server applies the stricter vision contract: 4 MiB raw bytes
+per image, four images per message, eight per outgoing request, and selected-model
+image capability. Invalid or incompatible requests are rejected and the TUI
+restores the submitted text and images. With an attached project, relative TUI
+paths resolve beneath that project and root escapes are rejected. The line
+terminal remains simple.
 
 ## Thinking observation and replay
 
@@ -278,9 +341,11 @@ unknown profiles still error. Explicit `--thinking` overrides the profile's
 thinking value. The remaining selection order is explicit `--profile`, configured
 default profile, then `[models] default`. The normalized profile map is exposed
 as `OCAML_AGENT_PROFILES`, and the default name as `OCAML_AGENT_PROFILE`.
-`models.example.json` shows the registry shape, including `reasoning`, a complete
+`models.example.json` shows the registry shape, including `reasoning`, `input`, a complete
 `thinkingLevelMap`, and `compat.supportsReasoningEffort`; those fields are
-supported registry metadata, not additional TOML profile keys.
+supported registry metadata, not additional TOML profile keys. The optional
+`input` array accepts `text` and `image`; missing input means text-only, and a
+model without `image` rejects image requests before network execution.
 
 Thinking accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
 Non-reasoning models accept only `off`. A registry `thinkingLevelMap` must map
@@ -299,6 +364,119 @@ Base URLs must resolve only to loopback or private networks. Leading `!command` 
 with shell metacharacters rejected. The registry and its credential commands are
 trusted configuration. Web search uses `[search] url` (or
 `OCAML_AGENT_SEARCH_URL` / `SEARXNG_URL`) and sends only the query to that endpoint.
+
+## Multimodal images
+
+A registry model entry MAY declare `input = ["text", "image"]`. Missing `input`
+means text-only. Wrong container types, non-string entries, and unknown
+capabilities are registry errors. `Model.config.supports_images` exposes the
+parsed capability.
+
+User content remains a string for old entries or becomes an array of text and
+image blocks. RPC `prompt` accepts optional `images` entries with exactly
+`type: "image"`, `data` (canonical base64), and `mimeType`. Supported MIME types
+are `image/png`, `image/jpeg`, `image/webp`, and `image/gif`, identified by magic
+bytes. Each image is limited to 4,194,304 raw bytes and 5,592,408 base64 bytes;
+a message may contain four images and an outgoing request eight. Invalid base64,
+MIME mismatches, excessive counts, and unsupported models are rejected before
+acceptance or network execution. There is no resizing, full decoder validation,
+or OCR.
+
+Durable JSONL entries store the base64 payload, so image-bearing session files
+are larger. Session views, RPC `get_messages`, recall, terminal message display,
+and compaction summaries use placeholders such as `[image: image/png, N bytes]`
+instead of raw data. Compaction estimates also exclude base64. Model requests
+convert user image blocks to OpenAI `image_url` data URIs alongside text.
+Image blocks are valid only in user content; non-user, nested, and malformed
+image objects are rejected by projections and request validation. `context_edit`
+message replacements require string or array content and apply the same image
+validation, while custom messages retain arbitrary non-image JSON. Intercepted
+`compact_context` and `view_image` calls obey the capability's tool allowlist.
+Image capability and count checks run before automatic compaction and again
+after it, preventing a rejected request from creating a compaction checkpoint.
+
+In the line terminal, `/image PATH...` stages files, `/image` lists pending
+attachments, and `/image clear` clears them. Relative paths use the attached
+project directory, or the terminal working directory without a project;
+absolute paths must remain inside that root. Files must be regular, confined,
+and within the bounds above. Pending images are included in the next prompt and
+cleared only after successful settlement; rejection keeps them pending.
+
+The model-facing `view_image` tool accepts required relative `path` and reads
+only the attached project or session workspace. The agent loop persists the tool
+result followed by a durable user image message, so the next request contains
+text and an `image_url` part. Failures return a failed tool result. Its success
+summary is `view_image path="pixel.png" (ok)` for that path.
+
+## Agent steering and follow-up
+
+The persistent RPC server runs a prompt on a worker thread and continues to read
+requests while that prompt is active. It accepts `steer`, `follow_up`,
+`clear_queue`, `prompt` with `streamingBehavior`, `get_state`, `get_messages`,
+and SIGINT cancellation. It rejects `rollback`, `context_edit`, and `compact`
+while the run is active. RPC output lines are serialized, and server EOF waits
+for the prompt worker to finish before exiting. The worker emits `started` and
+later prompt events asynchronously, so they may appear after responses to other
+in-flight requests. `started` is not an ordering barrier; clients correlate
+responses by request id and use `agent_settled` for prompt completion.
+
+Steering and follow-up requests use the existing response envelope:
+
+```json
+{"id":"s1","type":"steer","message":"check the image","images":[{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}]}
+{"id":"s1","type":"response","command":"steer","success":true,"data":{"disposition":"queued"}}
+{"id":"f1","type":"follow_up","message":"continue with that constraint"}
+{"id":"f1","type":"response","command":"follow_up","success":true,"data":{"disposition":"queued"}}
+```
+
+Both commands require an active prompt and a string `message`. Optional
+`images` use the same validation as `prompt`: canonical base64, supported MIME
+types and magic bytes, per-message and per-request bounds, and selected-model
+image capability are checked before the queued response is accepted. Invalid
+messages, images, and text-only model requests return explicit errors. Each
+queue is FIFO and holds at most 32 messages; a full queue rejects additional
+input with an overflow error. A transport failure while writing a command
+response is terminal for that command; the dispatcher does not emit a second
+response for the same request id.
+
+`clear_queue` returns the pending text in request order and clears both queues.
+Queued images are discarded and are not included in the response:
+
+```json
+{"id":"c1","type":"clear_queue"}
+{"id":"c1","type":"response","command":"clear_queue","success":true,"data":{"steering":["check the image"],"followUp":["continue with that constraint"]}}
+```
+
+`get_state` adds the nested pending counts:
+
+```json
+{"pendingQueue":{"steer":1,"followUp":1}}
+```
+
+A `prompt` request may also carry `streamingBehavior:"steer"` or
+`streamingBehavior:"followUp"`. While a prompt is active, omitting this field is
+an error; a valid field enqueues the message and returns the prompt response
+command with `data:{"disposition":"queued"}`. While idle, a valid field starts
+a normal prompt with the existing `data:{"disposition":"started"}` response.
+Other values are rejected explicitly.
+
+After tool results are durable, and after an assistant response without tool
+calls is durable, pending steering messages are appended as durable user
+messages in order before the next model call. Follow-ups are drained only after
+a no-tool response and only when steering is empty. Delivered images remain in
+the session JSONL and model context; queued images are memory-only until then.
+The final empty drain closes queue acceptance before settlement. On the last
+allowed model turn, the agent loop checks for queued work without delivering
+it. If work remains, it returns the explicit `tool loop exceeded N model turns`
+error before persisting that reply or delivering queued messages, matching the
+tool-call branch. If no work remains, it closes acceptance and preserves the
+successful final reply. RPC unwind clears pending queues; earlier durable turns
+and usage records remain intact. Max-turn limits, usage records, compaction,
+thinking, cancellation, and single settlement retain their existing behaviour.
+
+The line terminal intentionally has no active-run steering UI. Persistent RPC
+clients and a TUI can use the additive commands above without changing the line
+terminal's simple prompt flow.
 
 ## Automatic context compaction
 
@@ -669,6 +847,12 @@ Implemented:
 - Local model chat completion with compacted context messages, named
   model/thinking profiles, CLI/RPC/subagent selection, strict thinking validation,
   and effective usage/state metadata.
+- Bounded multimodal user content with registry image capabilities, RPC and
+  terminal prompt images, safe JSONL projections and compaction estimates, and
+  the confined `view_image` tool for PNG, JPEG, WebP, and GIF inputs.
+- Asynchronous RPC steering and follow-up queues with bounded FIFO delivery,
+  durable text/image user messages, queue inspection and clearing, active-run
+  mutation rejection, cancellation cleanup, and EOF worker joining.
 - Built-in and file-driven system prompts with replacement/append precedence,
   bounded deterministic early-context loading, and the stable skill catalogue
   injected as an ephemeral system section on every model request.
@@ -706,6 +890,10 @@ Implemented:
 - Graceful Ctrl-C generation cancellation for the persistent RPC server and
   terminal, including model/tool/subagent tree termination, exact aborted
   settlement, partial-session preservation, lock release, and continued serving.
+- A separate full-screen TUI using notty and zed, with safe Markdown, asynchronous
+  RPC events, steering/follow-up/clear-queue requests, bounded image staging,
+  cancellation, and `/new`/`/resume` session switching. The line terminal remains
+  simple and unchanged.
 - A terminal client using the persistent JSONL RPC surface, with configurable
   entry and assistant prompts, multiline input, optional reasoning display off
   by default, and `/thinking` plus CLI toggles. Tool-result notices
@@ -727,16 +915,19 @@ no folder auto-scan parity with Pi core is claimed.
 
 Planned, not yet implemented:
 
-- Terminal Markdown rendering (deferred).
-- Image input and vision are not supported, and there is no equivalent local image
-  inspect tool. Use an external OCR or vision-capable service for that work; a
-  vision-capable model is future roadmap work. Native Readline is also not built
-  in; external `rlwrap` is optional.
-- Web client beyond the CLI, terminal, and JSONL RPC client (requires an individual specification requirement).
+- Line-terminal Markdown rendering remains deferred; the separate full-screen
+  TUI renders Markdown.
+- Native Readline is not built in; external `rlwrap` is optional. Image resizing
+  and OCR remain outside the current scope.
+- Web client beyond the CLI, terminal, and JSONL RPC client remains deferred
+  until an individual specification requirement exists.
 - Integration/wiring of the pure component, service-context, and profile-patch modules into the runtime; configuration reconciliation and hot reload remain gated; untrusted plugins are not enabled. Named model/thinking profiles are implemented separately.
 - Memory retention and audit policies, including automated pruning and dedicated
-  audit records, remain unimplemented.
-- Optional consolidation of session tools remains a separate product decision.
+  audit records, remain deferred pending the TTL design.
+- Skill resource restoration remains deferred; current skill reads are read-only
+  and report missing companion resources.
+- Session tools remain separate; optional consolidation is not implemented.
+- `@file` expansion and prompt templates are skipped.
 
 The sandbox provides filesystem containment, not a hard security boundary. A fatal store,
 model, usage-record, or tool-loop failure can leave a partial turn for inspection and resume.

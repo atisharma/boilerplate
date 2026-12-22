@@ -1,4 +1,5 @@
 val shell_schema : Yojson.Basic.t
+val view_image_schema : Yojson.Basic.t
 val web_search_schema : Yojson.Basic.t
 val fetch_content_schema : Yojson.Basic.t
 val subagent_schema : Yojson.Basic.t

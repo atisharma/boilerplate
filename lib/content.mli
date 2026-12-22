@@ -10,3 +10,5 @@ val thinking_block_text : Yojson.Basic.t -> string option
 val thinking_of_message : Yojson.Basic.t -> string option
 val answer_content : Yojson.Basic.t -> Yojson.Basic.t
 val answer_text : Yojson.Basic.t -> (string, string) result
+val display_content : Yojson.Basic.t -> Yojson.Basic.t
+val estimation_content : Yojson.Basic.t -> Yojson.Basic.t

@@ -1,14 +1,16 @@
 let cancellation_message = "generation cancelled"
 
-let requested = ref false
-let next_registration = ref 0
-let active = ref []
+(* Signal handlers and prompt worker threads can access cancellation state
+   concurrently. Atomics keep the signal path free of mutex operations. *)
+let requested = Atomic.make false
+let next_registration = Atomic.make 0
+let active = Atomic.make []
 
-let cancel_requested () = !requested
+let cancel_requested () = Atomic.get requested
 
-let reset_cancel () = requested := false
+let reset_cancel () = Atomic.set requested false
 
-let clear_active () = active := []
+let clear_active () = Atomic.set active []
 
 let read_proc_line path =
   try
@@ -134,16 +136,29 @@ let terminate_process_tree ?(group_fallback = false) pid =
   terminate_processes [pid, group_fallback]
 
 let request_cancel () =
-  requested := true;
-  terminate_processes (List.map (fun (_, pid, fallback) -> pid, fallback) !active)
+  Atomic.set requested true;
+  terminate_processes
+    (List.map (fun (_, pid, fallback) -> pid, fallback) (Atomic.get active))
+
+let update_active f =
+  let rec loop () =
+    let current = Atomic.get active in
+    let updated = f current in
+    if Atomic.compare_and_set active current updated then ()
+    else loop ()
+  in
+  loop ()
 
 let track_pid ?(group_fallback = false) pid =
   if pid <= 0 then invalid_arg "Cancel.track_pid";
-  let registration = !next_registration in
-  incr next_registration;
-  active := (registration, pid, group_fallback) :: !active;
+  let registration = Atomic.fetch_and_add next_registration 1 in
+  update_active (fun current -> (registration, pid, group_fallback) :: current);
+  (* If cancellation won the race with registration, terminate this child too.
+     Otherwise the cancellation snapshot already contains it. *)
+  if cancel_requested () then terminate_process_tree pid;
   let released = ref false in
   fun () ->
     if not !released then (
       released := true;
-      active := List.filter (fun (id, _, _) -> id <> registration) !active)
+      update_active
+        (List.filter (fun (id, _, _) -> id <> registration)))

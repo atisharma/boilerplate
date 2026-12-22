@@ -37,6 +37,12 @@ val message_json :
 val message_json_with_thinking :
   thinking:string option -> id:string -> parent_id:string option -> timestamp:string ->
   role:string -> text:string -> message_timestamp:int -> Yojson.Basic.t
+val message_content_json :
+  id:string -> parent_id:string option -> timestamp:string -> role:string ->
+  content:Yojson.Basic.t -> message_timestamp:int -> Yojson.Basic.t
+val message_content_json_with_thinking :
+  thinking:string option -> id:string -> parent_id:string option -> timestamp:string ->
+  role:string -> content:Yojson.Basic.t -> message_timestamp:int -> Yojson.Basic.t
 val compaction_json :
   id:string -> parent_id:string option -> timestamp:string -> summary:string ->
   first_kept_entry_id:string -> Yojson.Basic.t

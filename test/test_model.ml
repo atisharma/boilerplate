@@ -1135,7 +1135,7 @@ let test_openai_compatible_constructor_is_pure () =
         { Model.provider = "local"; model_id = "model";
           base_url = "http://invalid.example/v1"; host = "invalid.example";
           port = 80; addresses = []; api_key = Some ("!touch " ^ marker);
-          context_window = None }
+          context_window = None; supports_images = false }
       in
       let pid = Unix.fork () in
       if pid = 0 then (

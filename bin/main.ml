@@ -13,6 +13,8 @@ module Config = Ocaml_agent.Config
 module Project = Ocaml_agent.Project
 module Model_profile = Ocaml_agent.Model_profile
 module Terminal_style = Ocaml_agent.Terminal_style
+module Image = Ocaml_agent.Image
+module Tui = Ocaml_agent.Tui
 
 exception Usage of string
 
@@ -23,7 +25,7 @@ type project_selection = {
 
 let usage () =
   prerr_endline
-    "usage: ocaml-agent [--config FILE] [--session-dir DIR] [--project DIR | --project-read-only DIR] <new|append|continue|run|run-tools|rpc|rpc-client|terminal|shell|web-search|fetch-content|get-search-results|get-search-content|skills-list|skill|memory|show|page|search|fork|rollback|context-edit|branch-summary|custom-message|compact|compact-auto|import-pi|list> ..."
+    "usage: ocaml-agent [--config FILE] [--session-dir DIR] [--project DIR | --project-read-only DIR] <new|append|continue|run|run-tools|rpc|rpc-client|terminal|tui|shell|web-search|fetch-content|get-search-results|get-search-content|skills-list|skill|memory|show|page|search|fork|rollback|context-edit|branch-summary|custom-message|compact|compact-auto|import-pi|list> ..."
 
 let select_project project directory read_only =
   match project with
@@ -408,11 +410,14 @@ type terminal_prompt_state = {
   mutable has_output : bool;
   mutable final_delta : bool;
   mutable agent_prefix_pending : bool;
+  mutable accepted : bool;
+  mutable rejected : string option;
 }
 
 let new_terminal_prompt_state () =
   { line_open = false; has_output = false; final_delta = false;
-    agent_prefix_pending = !terminal_styling && terminal_agent_prefix () <> "" }
+    agent_prefix_pending = !terminal_styling && terminal_agent_prefix () <> "";
+    accepted = false; rejected = None }
 
 let terminal_print_text state text =
   if text <> "" then (
@@ -525,7 +530,9 @@ and terminal_handle_prompt_record connection state record =
   | Some (`String "response") -> (
     match terminal_field "success" record with
     | Some (`Bool false) ->
-      terminal_print_error (terminal_error_text record);
+      let error = terminal_error_text record in
+      state.rejected <- Some error;
+      terminal_print_error error;
       terminal_settle_prompt state;
       Ok ()
     | _ -> terminal_read_prompt connection state)
@@ -545,8 +552,11 @@ and terminal_handle_prompt_record connection state record =
     terminal_print_final_text record state;
     terminal_read_prompt connection state
   | Some (`String "agent_settled") ->
-    if terminal_field "aborted" record = Some (`Bool true) then
-      terminal_print_error (terminal_error_text record);
+    if terminal_field "aborted" record = Some (`Bool true) then (
+      let error = terminal_error_text record in
+      state.rejected <- Some error;
+      terminal_print_error error)
+    else state.accepted <- true;
     terminal_settle_prompt state;
     Ok ()
   | _ -> terminal_read_prompt connection state
@@ -593,6 +603,7 @@ let terminal_help () =
   print_endline "/context-edit --delete TARGET - delete message content";
   print_endline "/thinking on|off - show or hide model reasoning";
   print_endline "/compact [N] - compact older context, keeping N user turns (default 1)";
+  print_endline "/image [PATH... | clear] - stage, list, or clear prompt images";
   print_endline "/help - show this help";
   print_endline "Ctrl-C - cancel the current generation and return to the prompt";
   print_endline "/quit - exit the terminal";
@@ -608,8 +619,68 @@ let terminal_continue_request connection ~entry_id request =
   | Ok () -> Terminal_continue
   | Error error -> Terminal_error error
 
-let terminal_handle_slash connection line =
+let terminal_image_root () =
+  match Project.of_env () with
+  | Error error -> Error error
+  | Ok (Some attachment) -> Ok attachment.Project.directory
+  | Ok None -> Ok (Sys.getcwd ())
+
+let terminal_list_images pending =
+  if !pending = [] then print_endline "No pending images."
+  else
+    List.iteri
+      (fun index (path, image) ->
+        Printf.printf "%d: %s %s\n" (index + 1) path (Image.placeholder image))
+      !pending;
+  flush stdout
+
+let terminal_image_command ~pending paths =
+  match paths with
+  | [] ->
+    terminal_list_images pending;
+    Terminal_continue
+  | ["clear"] ->
+    pending := [];
+    print_endline "Pending images cleared.";
+    flush stdout;
+    Terminal_continue
+  | paths ->
+    if List.length !pending + List.length paths > Image.max_images_per_message then (
+      terminal_print_error
+        (Printf.sprintf "a message exceeds %d images" Image.max_images_per_message);
+      Terminal_continue)
+    else
+      match terminal_image_root () with
+      | Error error ->
+        terminal_print_error error;
+        Terminal_continue
+      | Ok root -> (
+        let rec load acc = function
+          | [] -> Ok (List.rev acc)
+          | path :: rest -> (
+            match Image.load_path ~root ~relative_only:false path with
+            | Error error -> Error error
+            | Ok image -> load ((path, image) :: acc) rest)
+        in
+        match load [] paths with
+        | Error error ->
+          terminal_print_error error;
+          Terminal_continue
+        | Ok loaded ->
+          pending := !pending @ loaded;
+          Printf.printf "Staged %d image(s); %d pending.\n"
+            (List.length loaded) (List.length !pending);
+          flush stdout;
+          Terminal_continue)
+
+let terminal_handle_slash connection ~pending line =
   match terminal_words line with
+  | ["/image"] -> terminal_image_command ~pending []
+  | ["/image"; "clear"] -> terminal_image_command ~pending ["clear"]
+  | "/image" :: "clear" :: _ ->
+    terminal_print_error "invalid arguments for /image";
+    Terminal_continue
+  | "/image" :: paths -> terminal_image_command ~pending paths
   | ["/quit"] -> Terminal_quit
   | ["/help"] ->
     terminal_help ();
@@ -661,7 +732,7 @@ let terminal_handle_slash connection line =
   | command :: _
     when List.mem command
            ["/quit"; "/help"; "/state"; "/messages"; "/thinking"; "/rollback";
-            "/context-edit"; "/compact"] ->
+            "/context-edit"; "/compact"; "/image"] ->
     terminal_print_error ("invalid arguments for " ^ command);
     Terminal_continue
   | command :: _ ->
@@ -709,6 +780,7 @@ let run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinkin
   | Error error -> Error error
   | Ok connection ->
     let next_prompt = ref 0 in
+    let pending = ref [] in
     let stdin_is_tty = try Unix.isatty Unix.stdin with _ -> false in
     if stdin_is_tty then
       print_endline "Multi-line: end a line with \\ to continue.";
@@ -719,7 +791,7 @@ let run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinkin
       | Ok (Some line)
         when not (String.contains line '\n') && String.length line > 0
              && line.[0] = '/' -> (
-        match terminal_handle_slash connection line with
+        match terminal_handle_slash connection ~pending line with
         | Terminal_quit -> Rpc.close_connection connection
         | Terminal_continue -> loop ()
         | Terminal_error error -> Error error)
@@ -727,15 +799,24 @@ let run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinkin
         incr next_prompt;
         let request_id = Printf.sprintf "terminal-%d" !next_prompt in
         let state = new_terminal_prompt_state () in
+        let image_fields =
+          if !pending = [] then []
+          else
+            ["images",
+             `List (List.map (fun (_, image) -> Image.to_json image) !pending)]
+        in
         let request =
-          `Assoc ["id", `String request_id; "type", `String "prompt";
-                  "message", `String line]
+          `Assoc
+            (["id", `String request_id; "type", `String "prompt";
+              "message", `String line] @ image_fields)
         in
         (match Rpc.send_request connection request with
          | Error error -> Error error
          | Ok () -> (
            match terminal_read_prompt connection state with
-           | Ok () -> loop ()
+           | Ok () ->
+             if state.accepted && state.rejected = None then pending := [];
+             loop ()
            | Error error -> Error error))
     in
     Fun.protect
@@ -993,7 +1074,7 @@ let parse_model_command command_name arguments =
 
 let session_commands =
   [ "new"; "append"; "continue"; "run"; "run-tools"; "rpc"; "rpc-client";
-    "terminal"; "shell"; "show"; "page"; "search"; "fork"; "rollback";
+    "terminal"; "tui"; "shell"; "show"; "page"; "search"; "fork"; "rollback";
     "context-edit"; "branch-summary"; "custom-message"; "compact";
     "compact-auto"; "import-pi"; "list" ]
 
@@ -1074,6 +1155,26 @@ let execute session_dir = function
     | Ok (id, provider_model, models_path, profile, thinking) ->
       Rpc.serve_with_options ~session_dir ~id ~provider_model ~models_path ~profile
         ~thinking)
+
+  | "tui" :: arguments ->
+    let* () = Tui.require_tty () in
+    (match parse_terminal_thinking_options None arguments with
+    | Error error -> Error error
+    | Ok (selected_show_thinking, arguments) -> (
+      match configured_terminal_show_thinking () with
+      | Error error -> Error error
+      | Ok configured_show_thinking -> (
+        let show_thinking =
+          match selected_show_thinking with
+          | Some enabled -> enabled
+          | None -> configured_show_thinking
+        in
+        match parse_rpc_options arguments with
+        | Error error -> Error error
+        | Ok (id, provider_model, models_path, profile, thinking) ->
+          Tui.run
+            { Tui.session_dir; id; provider_model; models_path; profile; thinking;
+              show_thinking })))
 
   | "terminal" :: arguments -> (
     match parse_terminal_thinking_options None arguments with

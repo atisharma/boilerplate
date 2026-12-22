@@ -7,6 +7,7 @@ module Model = Ocaml_agent.Model
 module Tool = Ocaml_agent.Tool
 module Tools = Ocaml_agent.Tools
 module Search_store = Ocaml_agent.Search_store
+module Util = Ocaml_agent.Util
 
 let ok = function
   | Ok value -> value
@@ -38,6 +39,42 @@ let read_all channel =
      done
    with End_of_file -> ());
   Buffer.contents buffer
+
+let run_commands_sequentially server_out server_in commands =
+  let captured = Buffer.create 4096 in
+  let is_prompt command =
+    try
+      match Util.field "type" (Yojson.Basic.from_string command) with
+      | Some (`String "prompt") -> true
+      | _ -> false
+    with Yojson.Json_error _ -> false
+  in
+  let rec read_prompt_events () =
+    let line = input_line server_out in
+    Buffer.add_string captured line;
+    Buffer.add_char captured '\n';
+    let record = Yojson.Basic.from_string line in
+    let finished =
+      match Util.field "type" record with
+      | Some (`String "agent_settled") -> true
+      | Some (`String "response") -> (
+        match Util.field "command" record, Util.field "success" record with
+        | Some (`String "prompt"), Some (`Bool false) -> true
+        | _ -> false)
+      | _ -> false
+    in
+    if not finished then read_prompt_events ()
+  in
+  List.iter
+    (fun command ->
+      output_string server_in command;
+      output_char server_in '\n';
+      flush server_in;
+      if is_prompt command then read_prompt_events ())
+    commands;
+  close_out server_in;
+  Buffer.add_string captured (read_all server_out);
+  Buffer.contents captured
 
 let read_all_exact channel =
   let buffer = Buffer.create 4096 in
@@ -270,11 +307,11 @@ let test_rpc_tool_prompt () =
       let server_out, server_in, server_err =
         Unix.open_process_args_full main_exe arguments (Unix.environment ())
       in
-      output_string server_in "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"search\"}\n";
-      output_string server_in "{\"id\":\"2\",\"type\":\"get_messages\"}\n";
-      flush server_in;
-      close_out server_in;
-      let output = read_all server_out in
+      let output =
+        run_commands_sequentially server_out server_in
+          [ "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"search\"}";
+            "{\"id\":\"2\",\"type\":\"get_messages\"}" ]
+      in
       let errors = read_all server_err in
       ignore (Unix.close_process_full (server_out, server_in, server_err));
       assert (contains output "\"type\":\"tool_result\"");
@@ -299,11 +336,11 @@ let test_rpc_tool_prompt () =
       let server_out, server_in, server_err =
         Unix.open_process_args_full main_exe arguments (Unix.environment ())
       in
-      output_string server_in "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"search\"}\n";
-      output_string server_in "{\"id\":\"2\",\"type\":\"get_state\"}\n";
-      flush server_in;
-      close_out server_in;
-      let failure_output = read_all server_out in
+      let failure_output =
+        run_commands_sequentially server_out server_in
+          [ "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"search\"}";
+            "{\"id\":\"2\",\"type\":\"get_state\"}" ]
+      in
       ignore (Unix.close_process_full (server_out, server_in, server_err));
       assert (contains failure_output "\"type\":\"tool_result\"");
       assert (contains failure_output "\"aborted\":false");
@@ -499,12 +536,7 @@ let run_rpc_commands_with_provider_env ~env ~provider_model ~id ~directory ~conf
   let server_out, server_in, server_err =
     Unix.open_process_args_full exe arguments env
   in
-  List.iter
-    (fun command -> output_string server_in command; output_char server_in '\n')
-    commands;
-  flush server_in;
-  close_out server_in;
-  let output = read_all server_out in
+  let output = run_commands_sequentially server_out server_in commands in
   let errors = read_all server_err in
   let status = Unix.close_process_full (server_out, server_in, server_err) in
   output, errors, status
@@ -530,12 +562,7 @@ let run_rpc_commands_with_profile_env ~env ~profile ~id ~directory ~config ~comm
   let server_out, server_in, server_err =
     Unix.open_process_args_full exe arguments env
   in
-  List.iter
-    (fun command -> output_string server_in command; output_char server_in '\n')
-    commands;
-  flush server_in;
-  close_out server_in;
-  let output = read_all server_out in
+  let output = run_commands_sequentially server_out server_in commands in
   let errors = read_all server_err in
   let status = Unix.close_process_full (server_out, server_in, server_err) in
   output, errors, status
@@ -798,7 +825,9 @@ let test_rpc_prompt_success_resets_streaming () =
       assert (occurrences output "\"type\":\"agent_settled\"" = 1);
       assert (contains output "\"aborted\":false");
       assert (contains output "\"command\":\"get_state\",\"success\":true");
-      assert (contains output "\"isStreaming\":false"))
+      assert (contains output "\"isStreaming\":false");
+      assert (index_of output "\"type\":\"agent_settled\""
+              < index_of output "\"command\":\"get_state\""))
 
 let test_rpc_prompt_streams_message_updates () =
   with_temp_dir (fun directory ->
@@ -1808,7 +1837,8 @@ let injected_model_config : Model.config =
     port = 9;
     addresses = ["127.0.0.1"];
     api_key = None;
-    context_window = None }
+    context_window = None;
+    supports_images = true }
 
 let injected_model_capability ~responses ~completions ~received_schemas :
     Model.capability =

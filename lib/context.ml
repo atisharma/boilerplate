@@ -52,6 +52,12 @@ let message_entry entry =
         | Some details -> Some details
         | None -> None
       in
+      let* () =
+        match content with
+        | `String _ | `List _ ->
+          Result.map ignore (Image.validate_message_content ~role content)
+        | _ -> Error "message content must be a string or an array"
+      in
       let content = Content.answer_content content in
       let thinking =
         if role = "assistant" then Content.thinking_of_message message else None
@@ -75,6 +81,9 @@ let custom_message entry =
     match Util.field "content" (Session.json entry) with
     | Some content -> content
     | None -> `List []
+  in
+  let* () =
+    Result.map ignore (Image.validate_message_content ~role:"user" content)
   in
   Ok
     (Some

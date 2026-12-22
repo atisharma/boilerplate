@@ -7,6 +7,7 @@ type config = {
   addresses : string list;
   api_key : string option;
   context_window : int option;
+  supports_images : bool;
 }
 
 type effective = {
@@ -269,6 +270,21 @@ let required_string name json =
   | Some value -> Ok value
   | None -> Error (Printf.sprintf "missing string field %s" name)
 
+let parse_supports_images model =
+  match Util.field "input" model with
+  | None -> Ok false
+  | Some (`List entries) ->
+    let rec loop supports = function
+      | [] -> Ok supports
+      | `String "image" :: rest -> loop true rest
+      | `String "text" :: rest -> loop supports rest
+      | `String value :: _ ->
+        Error (Printf.sprintf "model input has unknown capability %s" value)
+      | _ :: _ -> Error "model input must be an array of strings"
+    in
+    loop false entries
+  | Some _ -> Error "model input must be an array of strings"
+
 let merge_compat provider_compat model_compat =
   let rec merge base override =
     match base, override with
@@ -332,6 +348,7 @@ let load_registry ~path ~provider_model =
     | Some (`Bool reasoning) -> Ok reasoning
     | Some _ -> Error "model reasoning must be a boolean"
   in
+  let* supports_images = parse_supports_images model in
   let* context_window =
     match Util.field "contextWindow" model with
     | None | Some `Null -> Ok None
@@ -352,7 +369,7 @@ let load_registry ~path ~provider_model =
   in
   Ok
     ( { provider; model_id; base_url; host; port; addresses; api_key;
-        context_window },
+        context_window; supports_images },
       info )
 
 let load ~path ~provider_model =
@@ -588,6 +605,28 @@ let validate_tool_call_blocks blocks =
   in
   loop [] blocks
 
+let validate_request_images config messages =
+  let rec loop total = function
+    | [] -> Ok total
+    | message :: rest -> (
+      match
+        Image.validate_message_content ~role:message.Context.role
+          message.Context.content
+      with
+      | Error error -> Error error
+      | Ok count ->
+        let total = total + count in
+        if total > Image.max_images_per_request then
+          Error (Printf.sprintf "a request exceeds %d images" Image.max_images_per_request)
+        else loop total rest)
+  in
+  let* total = loop 0 messages in
+  if total > 0 && not config.supports_images then
+    Error
+      (Printf.sprintf "model %s/%s does not support image input"
+         config.provider config.model_id)
+  else Ok ()
+
 let api_message ~replay_thinking (message : Context.message) =
   if message.Context.tool_call_id <> None && message.Context.tool_calls <> [] then
     Error "message has both a tool result id and tool calls"
@@ -618,14 +657,21 @@ let api_message ~replay_thinking (message : Context.message) =
           (["role", `String "assistant"; "content", content;
             "tool_calls", `List calls]
            @ reasoning_fields ~replay_thinking message))
-    | None ->
+    | None -> (
+      let content =
+        if message.Context.role = "user" then
+          Result.map fst (Image.api_user_content (api_content message))
+        else Ok (api_content message)
+      in
+      let* content = content in
       Ok
         (`Assoc
           (["role", `String message.Context.role;
-            "content", api_content message]
-           @ reasoning_fields ~replay_thinking message))
+            "content", content]
+           @ reasoning_fields ~replay_thinking message)))
 
 let request_json ?(request_fields = []) ?(replay_thinking = false) config messages tools =
+  let* () = validate_request_images config messages in
   let* messages = map_result (api_message ~replay_thinking) messages in
   let fields =
     ["model", `String config.model_id; "messages", `List messages; "stream", `Bool true;

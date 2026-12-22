@@ -9,7 +9,7 @@
 #
 # There is no built-in LLM provider, model, registry, or baseUrl default.
 # Configure those explicitly, or pass --models-path and --provider-model on
-# the rpc/terminal commands. Fixed public web-search provider endpoints for
+# the rpc/terminal/tui commands. Fixed public web-search provider endpoints for
 # mwmbl, Mojeek, and Kagi are exceptions; SearXNG uses its configured endpoint.
 # The optional command provider uses only the executable configured by the operator.
 # Reranker weights default to
@@ -46,6 +46,10 @@ max_turns = 20
 
 [models]
 # Models are supplied by a JSON registry with a top-level "providers" object.
+# Each model MAY declare "input": ["text", "image"]. Missing input is text-only;
+# image requests require the image capability. Image bounds are fixed at 4 MiB
+# raw bytes per image, 5,592,408 base64 bytes, 4 images per message, and 8 per
+# request. PNG, JPEG, WebP, and GIF are magic-byte sniffed; no resizing or OCR.
 # default = "provider/model"
 # profile = "routine"
 # registry = "./models.json"
@@ -150,8 +154,9 @@ color = "auto"
 # agent_prefix = "agent> "
 # OCAML_AGENT_INPUT_PROMPT and OCAML_AGENT_AGENT_PREFIX are the equivalents.
 # End a line with a backslash to continue with the ... prompt.
-# Show streamed reasoning with a distinct thinking> prefix. Default: false.
-# The terminal flags --show-thinking/--hide-thinking and /thinking on|off
-# override this setting for the current client. RPC thinking_update events are
-# delivered regardless of this display setting.
+# Show streamed reasoning with a distinct thinking> prefix in the line terminal,
+# or in the full-screen TUI transcript. Default: false. The terminal/tui flags
+# --show-thinking/--hide-thinking and /thinking on|off override this setting for
+# the current client. RPC thinking_update events are delivered regardless of
+# this display setting.
 show_thinking = false

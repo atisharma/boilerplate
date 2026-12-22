@@ -1,0 +1,529 @@
+type entry_kind = User | Assistant | Tool_result | Thinking | Error | Notice
+
+type entry = {
+  kind : entry_kind;
+  mutable text : string;
+  mutable streaming : bool;
+  mutable has_delta : bool;
+}
+
+type t = {
+  mutable entries_rev : entry list;
+  mutable session_id : string;
+  mutable active : bool;
+  mutable streaming : bool;
+  mutable show_thinking : bool;
+  mutable model : string;
+  mutable profile : string option;
+  mutable thinking : string;
+  mutable total_tokens : int option;
+  mutable prompt_tokens : int option;
+  mutable completion_tokens : int option;
+  mutable context_messages : int option;
+  mutable pending_steer : int;
+  mutable pending_follow_up : int;
+  mutable pending_steer_unacked : int;
+  mutable pending_follow_up_unacked : int;
+  mutable pending_steer_accepted : int;
+  mutable pending_follow_up_accepted : int;
+  mutable pending_clear : int;
+  mutable pending_total : int option;
+  mutable queued_text : string option;
+  mutable revision : int;
+}
+
+type command =
+  | State
+  | Messages
+  | Compact of int option
+  | Thinking of bool
+  | Image_list
+  | Image_clear
+  | Image_add of string list
+  | New
+  | Resume
+  | Help
+  | Quit
+  | Invalid of string
+
+let create ~session_id ~show_thinking =
+  { entries_rev = []; session_id; active = false; streaming = false;
+    show_thinking; model = "unknown"; profile = None; thinking = "off";
+    total_tokens = None; prompt_tokens = None; completion_tokens = None;
+    context_messages = None; pending_steer = 0; pending_follow_up = 0;
+    pending_steer_unacked = 0; pending_follow_up_unacked = 0;
+    pending_steer_accepted = 0; pending_follow_up_accepted = 0;
+    pending_clear = 0; pending_total = None; queued_text = None; revision = 0 }
+
+let entries state = List.rev state.entries_rev
+let visible_entries state =
+  List.filter
+    (fun entry -> entry.kind <> Thinking || state.show_thinking)
+    (entries state)
+
+let touch state = state.revision <- state.revision + 1
+
+let add_entry state kind text =
+  state.entries_rev <-
+    { kind; text; streaming = false; has_delta = false } :: state.entries_rev;
+  touch state
+
+let add_notice state text = add_entry state Notice text
+let add_error state text = add_entry state Error text
+
+let reset_for_session state ~session_id =
+  state.entries_rev <- [];
+  state.session_id <- session_id;
+  state.active <- false;
+  state.streaming <- false;
+  state.model <- "unknown";
+  state.profile <- None;
+  state.thinking <- "off";
+  state.total_tokens <- None;
+  state.prompt_tokens <- None;
+  state.completion_tokens <- None;
+  state.context_messages <- None;
+  state.pending_steer <- 0;
+  state.pending_follow_up <- 0;
+  state.pending_steer_unacked <- 0;
+  state.pending_follow_up_unacked <- 0;
+  state.pending_steer_accepted <- 0;
+  state.pending_follow_up_accepted <- 0;
+  state.pending_clear <- 0;
+  state.pending_total <- None;
+  state.queued_text <- None;
+  touch state
+
+let toggle_thinking state =
+  state.show_thinking <- not state.show_thinking;
+  touch state
+
+let note_steer_submission state =
+  state.pending_steer <- state.pending_steer + 1;
+  state.pending_steer_unacked <- state.pending_steer_unacked + 1
+
+let note_follow_up_submission state =
+  state.pending_follow_up <- state.pending_follow_up + 1;
+  state.pending_follow_up_unacked <- state.pending_follow_up_unacked + 1
+
+let field name json =
+  match json with `Assoc fields -> List.assoc_opt name fields | _ -> None
+
+let string_field name json =
+  match field name json with Some (`String value) -> Some value | _ -> None
+
+let int_field name json =
+  match field name json with Some (`Int value) -> Some value | _ -> None
+
+let bool_field name json =
+  match field name json with Some (`Bool value) -> Some value | _ -> None
+
+let content_texts content =
+  match content with
+  | `String text -> [ text ]
+  | `List blocks ->
+    List.filter_map
+      (fun block ->
+        match block with
+        | `Assoc fields -> (
+          match List.assoc_opt "type" fields, List.assoc_opt "text" fields with
+          | Some (`String "text"), Some (`String text) -> Some text
+          | _ -> None)
+        | _ -> None)
+      blocks
+  | _ -> []
+
+let message_parts record =
+  match field "message" record with
+  | Some message ->
+    string_field "role" message,
+    (match field "content" message with Some content -> content_texts content | None -> []),
+    string_field "reasoning_content" message
+  | None -> None, [], None
+
+let append_entry_text entry text =
+  if text <> "" then (
+    entry.text <- entry.text ^ text;
+    entry.has_delta <- true)
+
+let add_or_append state kind text =
+  match state.entries_rev with
+  | entry :: _ when entry.kind = kind && entry.streaming ->
+    append_entry_text entry text;
+    touch state
+  | _ ->
+    let entry = { kind; text; streaming = true; has_delta = text <> "" } in
+    state.entries_rev <- entry :: state.entries_rev;
+    touch state
+
+let handle_message_start state record =
+  let role, texts, _ = message_parts record in
+  (match role with
+   | Some "user" -> add_entry state User (String.concat "" texts)
+   | Some "assistant" ->
+     state.active <- true;
+     state.streaming <- true;
+     add_or_append state Assistant (String.concat "" texts)
+   | _ -> ());
+  touch state
+
+let handle_message_update state record =
+  let _, texts, _ = message_parts record in
+  let text = String.concat "" texts in
+  if text <> "" then (
+    state.active <- true;
+    state.streaming <- true;
+    add_or_append state Assistant text;
+    touch state)
+
+let handle_message_end state record =
+  let _, texts, _ = message_parts record in
+  let text = String.concat "" texts in
+  (match state.entries_rev with
+   | entry :: _ when entry.kind = Assistant && entry.has_delta ->
+     entry.streaming <- false
+   | entry :: _ when entry.kind = Assistant ->
+     if text <> "" then append_entry_text entry text;
+     entry.streaming <- false
+   | _ ->
+     if text <> "" then
+       state.entries_rev <-
+         { kind = Assistant; text; streaming = false; has_delta = false }
+         :: state.entries_rev);
+  state.streaming <- false;
+  touch state
+
+let handle_thinking state record =
+  match string_field "text" record with
+  | Some text when text <> "" -> add_or_append state Thinking text
+  | _ -> ()
+
+let handle_tool_result state record =
+  let summary =
+    match string_field "summary" record with
+    | Some summary when summary <> "" -> summary
+    | _ -> (
+      match string_field "toolName" record with
+      | Some name -> name
+      | None -> "unknown tool")
+  in
+  (match state.entries_rev with
+   | entry :: _ when entry.kind = Assistant -> entry.streaming <- false
+   | _ -> ());
+  add_entry state Tool_result summary;
+  state.streaming <- false
+
+let handle_compaction state record =
+  let entry_id = Option.value (string_field "entryId" record) ~default:"unknown" in
+  let number name = Option.value (int_field name record) ~default:0 in
+  add_notice state
+    (Printf.sprintf "context_compacted: %s keepUserTurns=%d messages=%d->%d"
+       entry_id (number "keepUserTurns") (number "beforeMessages")
+       (number "afterMessages"))
+
+let model_text model =
+  let provider = Option.value (string_field "provider" model) ~default:"unknown" in
+  let model_id = Option.value (string_field "modelId" model) ~default:"unknown" in
+  provider ^ "/" ^ model_id
+
+let set_pending name target state =
+  match int_field name state with
+  | Some value when value >= 0 -> target value
+  | _ -> ()
+
+let apply_pending_queue state data =
+  (match field "pendingQueue" data with
+   | Some (`Int total) when total >= 0 -> state.pending_total <- Some total
+   | Some (`Assoc fields) ->
+     state.pending_total <-
+       (match List.assoc_opt "total" fields with
+        | Some (`Int total) when total >= 0 -> Some total
+        | _ -> None);
+     (match List.assoc_opt "steer" fields with
+      | Some (`Int value) when value >= 0 ->
+        state.pending_steer_accepted <- 0;
+        state.pending_steer <- value + state.pending_steer_unacked
+      | _ -> ());
+     (match List.assoc_opt "followUp" fields with
+      | Some (`Int value) when value >= 0 ->
+        state.pending_follow_up_accepted <- 0;
+        state.pending_follow_up <- value + state.pending_follow_up_unacked
+      | _ -> ());
+     (match List.assoc_opt "clearQueue" fields with
+      | Some (`Int value) when value >= 0 -> state.pending_clear <- value
+      | _ -> ())
+   | _ -> ());
+  set_pending "pendingSteer" (fun value -> state.pending_steer <- value) data;
+  set_pending "pendingFollowUp" (fun value -> state.pending_follow_up <- value) data;
+  set_pending "pendingClearQueue" (fun value -> state.pending_clear <- value) data
+
+let apply_state state data =
+  (match string_field "sessionId" data with Some id -> state.session_id <- id | None -> ());
+  (match field "model" data with
+   | Some model ->
+     state.model <- model_text model;
+     state.profile <- string_field "profile" model;
+     state.thinking <- Option.value (string_field "thinking" model) ~default:"off"
+   | None -> ());
+  (match field "profile" data with
+   | Some (`String profile) -> state.profile <- Some profile
+   | Some `Null -> state.profile <- None
+   | _ -> ());
+  (match string_field "thinking" data with Some thinking -> state.thinking <- thinking | None -> ());
+  (match bool_field "isStreaming" data with
+   | Some active ->
+     state.active <- active;
+     if not active then state.streaming <- false
+   | None -> ());
+  (match bool_field "tokenStreaming" data with Some streaming -> state.streaming <- streaming | None -> ());
+  (match int_field "totalTokens" data with Some value -> state.total_tokens <- Some value | None -> ());
+  (match int_field "promptTokens" data with Some value -> state.prompt_tokens <- Some value | None -> ());
+  (match int_field "completionTokens" data with
+   | Some value -> state.completion_tokens <- Some value
+   | None -> ());
+  (match int_field "contextMessages" data with
+   | Some value -> state.context_messages <- Some value
+   | None -> ());
+  apply_pending_queue state data;
+  touch state
+
+let queued_text_from_json json =
+  let rec from_value = function
+    | `String text -> Some text
+    | `List values ->
+      let texts = List.filter_map from_value values in
+      if texts = [] then None else Some (String.concat "\n" texts)
+    | `Assoc fields -> (
+      match List.assoc_opt "steering" fields, List.assoc_opt "followUp" fields with
+      | Some steering, Some follow_up ->
+        let texts =
+          [from_value steering; from_value follow_up]
+          |> List.filter_map (fun text -> text)
+          |> List.filter (fun text -> text <> "")
+        in
+        if texts = [] then None else Some (String.concat "\n" texts)
+      | Some steering, None -> from_value steering
+      | None, Some follow_up -> from_value follow_up
+      | None, None -> (
+        match
+          List.find_map
+            (fun name ->
+              match List.assoc_opt name fields with
+              | Some (`String text) -> Some text
+              | Some (`List _ as value) -> from_value value
+              | _ -> None)
+            ["queuedText"; "queued"; "message"; "text"; "messages"]
+        with
+        | Some text -> Some text
+        | None -> None))
+    | _ -> None
+  in
+  from_value json
+
+let add_messages state data =
+  match field "messages" data with
+  | Some (`List messages) ->
+    if not state.active then state.entries_rev <- [];
+    List.iter
+      (fun message ->
+        let role = string_field "role" message in
+        let texts =
+          match field "content" message with Some content -> content_texts content | None -> []
+        in
+        let text = String.concat "" texts in
+        (match role with
+         | Some "user" -> add_entry state User text
+         | Some "assistant" -> add_entry state Assistant text
+         | _ -> add_entry state Notice (Yojson.Basic.to_string message));
+        (match string_field "reasoning_content" message with
+         | Some thinking when thinking <> "" -> add_entry state Thinking thinking
+         | _ -> ()))
+      messages;
+    if messages = [] then add_notice state "No messages.";
+    touch state
+  | _ -> add_error state "RPC get_messages response has no messages array"
+
+let decrement counter =
+  if counter > 0 then counter - 1 else 0
+
+let decrement_tracked state ~follow_up =
+  if follow_up then (
+    if state.pending_follow_up_unacked > 0 then
+      state.pending_follow_up_unacked <- state.pending_follow_up_unacked - 1;
+    state.pending_follow_up <- decrement state.pending_follow_up
+  ) else (
+    if state.pending_steer_unacked > 0 then
+      state.pending_steer_unacked <- state.pending_steer_unacked - 1;
+    state.pending_steer <- decrement state.pending_steer)
+
+let acknowledge_queued state ~follow_up =
+  if follow_up then (
+    if state.pending_follow_up_unacked > 0 then (
+      state.pending_follow_up_unacked <- state.pending_follow_up_unacked - 1;
+      state.pending_follow_up_accepted <- state.pending_follow_up_accepted + 1
+    ) else state.pending_follow_up <- decrement state.pending_follow_up
+  ) else (
+    if state.pending_steer_unacked > 0 then (
+      state.pending_steer_unacked <- state.pending_steer_unacked - 1;
+      state.pending_steer_accepted <- state.pending_steer_accepted + 1
+    ) else state.pending_steer <- decrement state.pending_steer)
+
+let handle_response state record =
+  let command = Option.value (string_field "command" record) ~default:"unknown" in
+  match bool_field "success" record with
+  | Some false ->
+    add_error state (Option.value (string_field "error" record) ~default:"RPC command failed");
+    (match command with
+     | "prompt" ->
+       state.active <- false;
+       state.streaming <- false
+     | "steer" -> decrement_tracked state ~follow_up:false
+     | "follow_up" -> decrement_tracked state ~follow_up:true
+     | "clear_queue" -> state.pending_clear <- 0
+     | _ -> ());
+    touch state
+  | Some true -> (
+    let data = match field "data" record with Some data -> data | None -> `Null in
+    match command with
+    | "get_state" -> apply_state state data
+    | "get_messages" -> add_messages state data
+    | "prompt" -> (
+      match string_field "disposition" data with
+      | Some "started" ->
+        state.active <- true;
+        state.streaming <- true;
+        touch state
+      | _ -> ())
+    | "steer" ->
+      (match string_field "disposition" data with
+       | Some "queued" -> acknowledge_queued state ~follow_up:false
+       | _ -> decrement_tracked state ~follow_up:false);
+      touch state
+    | "follow_up" ->
+      (match string_field "disposition" data with
+       | Some "queued" -> acknowledge_queued state ~follow_up:true
+       | _ -> decrement_tracked state ~follow_up:true);
+      touch state
+    | "clear_queue" ->
+      state.pending_clear <- 0;
+      state.pending_steer <- state.pending_steer_unacked;
+      state.pending_follow_up <- state.pending_follow_up_unacked;
+      state.pending_steer_accepted <- 0;
+      state.pending_follow_up_accepted <- 0;
+      state.pending_total <- None;
+      state.queued_text <- queued_text_from_json data;
+      touch state
+    | "compact" -> (
+      match string_field "entryId" data with
+      | Some entry_id -> add_notice state ("compacted: " ^ entry_id)
+      | None -> ())
+    | _ -> ())
+  | None -> ()
+
+let handle_record state record =
+  match string_field "type" record with
+  | Some "response" -> handle_response state record
+  | Some "message_start" -> handle_message_start state record
+  | Some "message_update" -> handle_message_update state record
+  | Some "message_end" -> handle_message_end state record
+  | Some "thinking_update" -> handle_thinking state record
+  | Some "tool_result" -> handle_tool_result state record
+  | Some "context_compacted" -> handle_compaction state record
+  | Some "agent_settled" ->
+    state.active <- false;
+    state.streaming <- false;
+    state.pending_steer <- 0;
+    state.pending_follow_up <- 0;
+    state.pending_steer_unacked <- 0;
+    state.pending_follow_up_unacked <- 0;
+    state.pending_steer_accepted <- 0;
+    state.pending_follow_up_accepted <- 0;
+    state.pending_clear <- 0;
+    state.pending_total <- None;
+    if bool_field "aborted" record = Some true then
+      add_error state
+        (Option.value (string_field "error" record) ~default:"generation cancelled")
+    else touch state
+  | _ -> ()
+
+let with_images fields images =
+  if Tui_images.is_empty images then fields
+  else fields @ ["images", Tui_images.to_json images]
+
+let prompt_request ~streaming_behavior ~id ~message ~images =
+  let fields =
+    ["id", `String id; "type", `String "prompt"; "message", `String message]
+    @ (match streaming_behavior with
+       | Some behavior -> ["streamingBehavior", `String behavior]
+       | None -> [])
+  in
+  `Assoc (with_images fields images)
+
+let steer_request ~id ~message ~images =
+  `Assoc (with_images ["id", `String id; "type", `String "steer"; "message", `String message] images)
+
+let follow_up_request ~id ~message ~images =
+  `Assoc
+    (with_images
+       ["id", `String id; "type", `String "follow_up"; "message", `String message]
+       images)
+
+let clear_queue_request ~id =
+  `Assoc ["id", `String id; "type", `String "clear_queue"]
+
+let get_state_request ~id = `Assoc ["id", `String id; "type", `String "get_state"]
+let get_messages_request ~id = `Assoc ["id", `String id; "type", `String "get_messages"]
+
+let compact_request ~id ~keep_user_turns =
+  `Assoc
+    (["id", `String id; "type", `String "compact"]
+     @ (match keep_user_turns with
+        | Some keep -> ["keepUserTurns", `Int keep]
+        | None -> []))
+
+let split_words line =
+  let length = String.length line in
+  let rec skip index =
+    if index < length && (line.[index] = ' ' || line.[index] = '\t' || line.[index] = '\r')
+    then skip (index + 1)
+    else index
+  in
+  let rec ending index =
+    if index < length && not (line.[index] = ' ' || line.[index] = '\t' || line.[index] = '\r')
+    then ending (index + 1)
+    else index
+  in
+  let rec collect index acc =
+    let index = skip index in
+    if index = length then List.rev acc
+    else
+      let finish = ending index in
+      collect finish (String.sub line index (finish - index) :: acc)
+  in
+  collect 0 []
+
+let parse_slash line =
+  match split_words line with
+  | ["/state"] -> State
+  | ["/messages"] -> Messages
+  | ["/compact"] -> Compact None
+  | ["/compact"; value] -> (
+    match int_of_string_opt value with
+    | Some keep when keep >= 0 -> Compact (Some keep)
+    | _ -> Invalid "keep count must be a non-negative integer")
+  | ["/thinking"; "on"] -> Thinking true
+  | ["/thinking"; "off"] -> Thinking false
+  | ["/image"] -> Image_list
+  | ["/image"; "clear"] -> Image_clear
+  | "/image" :: "clear" :: _ -> Invalid "invalid arguments for /image"
+  | "/image" :: paths when paths <> [] -> Image_add paths
+  | ["/new"] -> New
+  | ["/resume"] -> Resume
+  | ["/help"] -> Help
+  | ["/quit"] -> Quit
+  | command :: _ when List.mem command
+                        ["/state"; "/messages"; "/compact"; "/thinking"; "/image";
+                         "/new"; "/resume"; "/help"; "/quit"] ->
+    Invalid ("invalid arguments for " ^ command)
+  | command :: _ -> Invalid ("unknown tui command: " ^ command)
+  | [] -> Invalid "empty command"

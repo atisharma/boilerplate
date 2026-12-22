@@ -1,3 +1,3 @@
 (library
  (name ocaml_agent)
- (libraries yojson unix uri))
+ (libraries yojson unix uri threads zed notty.unix))

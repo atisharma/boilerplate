@@ -36,6 +36,11 @@ let read_schema =
   function_schema "read_file" "Read a file from the attached project or session workspace"
     (`Assoc ["path", string_property]) [`String "path"]
 
+let view_image_schema =
+  function_schema "view_image"
+    "Load a PNG, JPEG, WebP, or GIF image from the attached project or session workspace"
+    (`Assoc ["path", string_property]) [`String "path"]
+
 let write_schema =
   function_schema "write_file" "Write a file in the attached project or session workspace"
     (`Assoc ["path", string_property; "content", string_property])
@@ -270,7 +275,7 @@ let skill_read_schema =
     [`String "name"]
 
 let schemas =
-  [shell_schema; read_schema; write_schema; edit_schema; search_schema;
+  [shell_schema; read_schema; view_image_schema; write_schema; edit_schema; search_schema;
    web_search_schema; fetch_content_schema; subagent_schema; skill_list_schema; skill_read_schema;
    memory_read_schema; memory_write_schema; memory_edit_schema; memory_forget_schema;
    memory_delete_schema; scratchpad_schema; memory_search_schema;
@@ -958,6 +963,7 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
     let* path = required_string "path" call.Model.arguments in
     let* () = valid_relative_path path in
     Tool.execute ~session_dir ~id ~argv:["/bin/cat"; "--"; path])
+  | "view_image" -> Error "view_image requires agent-loop interception"
   | "write_file" -> (
     let* path = required_string "path" call.Model.arguments in
     let* content = required_string "content" call.Model.arguments in

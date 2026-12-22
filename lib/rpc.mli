@@ -2,6 +2,9 @@ val read_all : in_channel -> string
 
 type connection
 
+type nonblocking_read = [ `Line of string | `Eof | `Would_block ]
+type error_read = [ `Data of string | `Eof | `Would_block ]
+
 val open_connection :
   session_dir:string -> id:string -> provider_model:string -> models_path:string ->
   (connection, string) result
@@ -11,6 +14,18 @@ val open_connection_with_options :
 
 val send_request : connection -> Yojson.Basic.t -> (unit, string) result
 val read_line : connection -> (string option, string) result
+
+(** Descriptor and single-read operations for event loops. The nonblocking
+    functions temporarily set and then restore the descriptor's blocking mode,
+    perform at most one operating-system read, and return [Would_block] when no
+    data is ready. Do not mix them with [read_line] on the same connection. *)
+val output_fd : connection -> Unix.file_descr
+val error_fd : connection -> Unix.file_descr
+val read_line_nonblocking : connection -> (nonblocking_read, string) result
+val read_error_nonblocking : connection -> (error_read, string) result
+val interrupt_connection : connection -> (unit, string) result
+val close_input : connection -> (unit, string) result
+
 val close_connection : connection -> (unit, string) result
 
 val tool_result_event :

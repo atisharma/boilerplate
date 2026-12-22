@@ -24,6 +24,14 @@ type context_compacted = {
   after_messages : int;
 }
 
+type queue_drain =
+  include_follow_up:bool ->
+  final_turn:bool ->
+  append:(Yojson.Basic.t -> (unit, string) result) ->
+  unit -> (bool, string) result
+
+let no_queue_drain ~include_follow_up:_ ~final_turn:_ ~append:_ () = Ok false
+
 type auto_compact_settings = {
   enabled : bool;
   percent : int;
@@ -102,7 +110,8 @@ let message_estimate_chars (message : Context.message) =
   in
   let tool_calls = tool_call_identity_chars message.Context.tool_calls in
   min max_estimate_chars
-    (bounded_add (json_length message.Context.content)
+    (bounded_add
+       (json_length (Content.estimation_content message.Context.content))
        (bounded_add details
           (bounded_add tool_calls (tool_call_id + tool_name))))
 
@@ -534,6 +543,10 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
       with_status
         (if output.Tool.truncated then fields @ ["truncated=true"] else fields)
     | None -> None)
+  | "view_image" -> (
+    match string_field "path" with
+    | Some path -> with_status ["path=" ^ summary_argument path]
+    | None -> None)
   | "write_file" -> (
     match string_field "path", string_field "content" with
     | Some path, Some content ->
@@ -626,6 +639,9 @@ let append_message_with_thinking store ~id ~role ~text ~thinking =
 let append_turn_with_thinking store ~id ~prompt ~reply ~thinking =
   store.Store.append_turn_with_thinking_unlocked ~id ~prompt ~reply ~thinking
 
+let append_turn_content_with_thinking store ~id ~prompt ~reply ~thinking =
+  store.Store.append_turn_content_with_thinking_unlocked ~id ~prompt ~reply ~thinking
+
 let append_tool_call_with_thinking store ~id ~text ~calls ~thinking =
   store.Store.append_tool_call_with_thinking_unlocked ~id ~text ~calls ~thinking
 
@@ -697,6 +713,13 @@ let prepare_chat_messages ~system_prompt ~model ~store ~id ~prompt ~settings
   let estimate_messages =
     with_system_prompt system_prompt (durable_messages @ [user_message])
   in
+  let* () =
+    Image.validate_request
+      ~supports_images:model.Model.config.Model.supports_images
+      (List.map
+         (fun message -> message.Context.role, message.Context.content)
+         estimate_messages)
+  in
   let auto_compact_attempted = ref false in
   let last_prompt_tokens = ref (last_prompt_tokens_from_session session) in
   let* session, compacted =
@@ -707,7 +730,15 @@ let prepare_chat_messages ~system_prompt ~model ~store ~id ~prompt ~settings
   let* durable_messages =
     if compacted then Context.messages session else Ok durable_messages
   in
-  Ok (with_system_prompt system_prompt (durable_messages @ [user_message]))
+  let messages = with_system_prompt system_prompt (durable_messages @ [user_message]) in
+  let* () =
+    Image.validate_request
+      ~supports_images:model.Model.config.Model.supports_images
+      (List.map
+         (fun message -> message.Context.role, message.Context.content)
+         messages)
+  in
+  Ok messages
 
 let run_chat_with_system_prompt ~system_prompt ~model ~store ~id ~prompt =
   let* settings = auto_compact_settings () in
@@ -809,15 +840,74 @@ let compact_context_result ~store ~id ~call =
       in
       Ok (output, Some details, Some compaction))
 
+let view_image_root store id =
+  let* project = Project.of_env () in
+  match project with
+  | Some attachment ->
+    let* () =
+      Project.validate_session_dir attachment ~session_dir:store.Store.session_dir
+    in
+    Ok attachment.Project.directory
+  | None -> (
+    try
+      let session_dir = Unix.realpath store.Store.session_dir in
+      let workspace = Unix.realpath (Filename.concat session_dir (id ^ ".workspace")) in
+      if Filename.dirname workspace <> session_dir
+         || Filename.basename workspace <> id ^ ".workspace" then
+        Error "workspace escapes the session directory"
+      else Ok workspace
+    with
+    | Unix.Unix_error (error, operation, argument) ->
+      Error
+        (Printf.sprintf "%s %s: %s" operation argument (Unix.error_message error))
+    | Sys_error message -> Error message)
+
+let view_image_failure error =
+  { Tool.stdout = ""; stderr = error; exit_code = 1; truncated = false }, None
+
+let view_image_intercept ~store ~model ~id call =
+  match Util.string_field "path" call.Model.arguments with
+  | None -> view_image_failure "path must be a string"
+  | Some path ->
+    if not model.Model.config.Model.supports_images then
+      view_image_failure
+        (Printf.sprintf "model %s/%s does not support image input"
+           model.Model.config.Model.provider model.Model.config.Model.model_id)
+    else
+      match view_image_root store id with
+      | Error error -> view_image_failure error
+      | Ok root -> (
+        match Image.load_path ~root ~relative_only:true path with
+        | Error error -> view_image_failure error
+        | Ok image ->
+          let output =
+            { Tool.stdout =
+                Printf.sprintf "loaded %s" (Image.placeholder image);
+              stderr = ""; exit_code = 0; truncated = false }
+          in
+          let content =
+            Image.make_user_content
+              ~text:("Image loaded from " ^ path) [image]
+          in
+          output, Some content)
+
+let tool_allowed tools name =
+  List.exists
+    (fun schema ->
+      match Util.field "function" schema with
+      | Some function_json -> Util.string_field "name" function_json = Some name
+      | None -> Util.string_field "name" schema = Some name)
+    tools.schemas
+
 let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
     ~on_thinking_delta ~on_context_compacted ~system_prompt ~metadata ~model ~store
-    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id ~prompt
-    ~max_turns =
+    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id
+    ~prompt_content ~max_turns ~drain_queues =
   let* settings = auto_compact_settings () in
   Store.with_capability_run_lock store ~id (fun () ->
       let* () = cancellation_check () in
       let user_message =
-        { Context.role = "user"; content = `String prompt;
+        { Context.role = "user"; content = prompt_content;
           tool_call_id = None; tool_name = None; tool_calls = []; details = None;
           thinking = None }
       in
@@ -835,13 +925,25 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
         { reply; tool_results = List.rev !tool_results; error;
           usage = !usage; model_calls = !model_calls }
       in
+      let append_queued content =
+        Result.map ignore
+          (store.Store.append_message_content_unlocked ~id ~role:"user" ~content)
+      in
+      let drain_queues ~final_turn include_follow_up =
+        drain_queues ~include_follow_up ~final_turn ~append:append_queued ()
+      in
       let rec run_calls = function
         | [] -> Ok ()
         | call :: rest -> (
           let* () = cancellation_check () in
+          let viewed_image_content = ref None in
           let output_details =
-            if call.Model.name = "compact_context" then
+            if call.Model.name = "compact_context" && tool_allowed tools call.Model.name then
               compact_context_result ~store ~id ~call
+            else if call.Model.name = "view_image" && tool_allowed tools call.Model.name then (
+              let output, content = view_image_intercept ~store ~model ~id call in
+              viewed_image_content := content;
+              Ok (output, None, None))
             else
               Ok
                 (match
@@ -864,6 +966,13 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
               ~is_error:(output.Tool.exit_code <> 0) ~details
           with
           | Ok _ ->
+            let* () =
+              match !viewed_image_content with
+              | None -> Ok ()
+              | Some content ->
+                Result.map ignore
+                  (store.append_message_content_unlocked ~id ~role:"user" ~content)
+            in
             (match compaction with
              | Some event ->
                mark_attempted ();
@@ -895,6 +1004,13 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
             in
             with_system_prompt system_prompt messages
           in
+          let* () =
+            Image.validate_request
+              ~supports_images:model.Model.config.Model.supports_images
+              (List.map
+                 (fun message -> message.Context.role, message.Context.content)
+                 estimate_messages)
+          in
           let* session, compacted =
             maybe_auto_compact ~store ~model ~id ~settings ~session
               ~estimate_messages ~before_message_count:(List.length durable_messages)
@@ -908,6 +1024,13 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
             if first then durable_messages @ [user_message] else durable_messages
           in
           let messages = with_system_prompt system_prompt messages in
+          let* () =
+            Image.validate_request
+              ~supports_images:model.Model.config.Model.supports_images
+              (List.map
+                 (fun message -> message.Context.role, message.Context.content)
+                 messages)
+          in
           let* response =
             if use_thinking_callback then
               model.Model.complete_detailed_with_thinking ~on_thinking_delta
@@ -920,26 +1043,41 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
           usage := Model.add_usage !usage response.Model.usage;
           last_prompt_tokens := response.Model.usage.Model.prompt_tokens;
           model_calls := !model_calls + 1;
-          if response.Model.tool_calls = [] then (
+          let persist_response () =
             if first then (
               let* _ =
-                append_turn_with_thinking store ~id ~prompt ~reply:response.Model.text
-                  ~thinking:response.Model.thinking
+                append_turn_content_with_thinking store ~id ~prompt:prompt_content
+                  ~reply:response.Model.text ~thinking:response.Model.thinking
               in
-              Ok (current_run (Some response.Model.text) None))
+              Ok ())
             else (
               let* _ =
                 append_message_with_thinking store ~id ~role:"assistant"
                   ~text:response.Model.text ~thinking:response.Model.thinking
               in
-              Ok (current_run (Some response.Model.text) None)))
+              Ok ())
+          in
+          if response.Model.tool_calls = [] then (
+            if remaining <= 1 then (
+              let* pending = drain_queues ~final_turn:true true in
+              if pending then
+                Error (Printf.sprintf "tool loop exceeded %d model turns" max_turns)
+              else (
+                let* () = persist_response () in
+                Ok (current_run (Some response.Model.text) None)))
+            else (
+              let* () = persist_response () in
+              let* drained = drain_queues ~final_turn:false true in
+              if drained then loop false (remaining - 1)
+              else Ok (current_run (Some response.Model.text) None)))
           else if remaining <= 1 then
             Error (Printf.sprintf "tool loop exceeded %d model turns" max_turns)
           else (
             let* () =
               if first then (
                 let* _ =
-                  store.append_message_unlocked ~id ~role:"user" ~text:prompt
+                  store.append_message_content_unlocked ~id ~role:"user"
+                    ~content:prompt_content
                 in
                 Ok ())
               else Ok ()
@@ -955,6 +1093,7 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
                 ~text:response.Model.text ~calls ~thinking:response.Model.thinking
             in
             let* () = run_calls response.Model.tool_calls in
+            let* _ = drain_queues ~final_turn:false false in
             loop false (remaining - 1))
       in
       let cancelled_run run =
@@ -998,7 +1137,7 @@ let run_tools_with_system_prompt_and_metadata_and_compaction_callback
   run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback:false
     ~on_thinking_delta:(fun _ -> ()) ~on_context_compacted ~system_prompt ~metadata
     ~model ~store ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result
-    ~id ~prompt ~max_turns
+    ~id ~prompt_content:(`String prompt) ~max_turns ~drain_queues:no_queue_drain
 
 let run_tools_with_system_prompt_and_metadata ~system_prompt ~metadata ~model ~store ~tools
     ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id ~prompt ~max_turns =
@@ -1011,8 +1150,26 @@ let run_tools_with_thinking_and_compaction_callbacks ~on_thinking_delta
     ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id ~prompt ~max_turns =
   run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback:true
     ~on_thinking_delta ~on_context_compacted ~system_prompt ~metadata ~model ~store
-    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id ~prompt
-    ~max_turns
+    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id
+    ~prompt_content:(`String prompt) ~max_turns ~drain_queues:no_queue_drain
+
+let run_tools_with_thinking_and_compaction_callbacks_content
+    ~on_thinking_delta ~on_context_compacted ~system_prompt ~metadata ~model ~store
+    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id
+    ~prompt_content ~max_turns =
+  run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback:true
+    ~on_thinking_delta ~on_context_compacted ~system_prompt ~metadata ~model ~store
+    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id
+    ~prompt_content ~max_turns ~drain_queues:no_queue_drain
+
+let run_tools_with_thinking_and_compaction_callbacks_content_and_queue_drain
+    ~drain_queues ~on_thinking_delta ~on_context_compacted ~system_prompt ~metadata
+    ~model ~store ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result
+    ~id ~prompt_content ~max_turns =
+  run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback:true
+    ~on_thinking_delta ~on_context_compacted ~system_prompt ~metadata ~model ~store
+    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id
+    ~prompt_content ~max_turns ~drain_queues
 
 let run_tools_with_thinking_callback ~on_thinking_delta ~system_prompt ~metadata ~model
     ~store ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id ~prompt

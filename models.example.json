@@ -6,6 +6,7 @@
       "models": [
         {
           "id": "model-name",
+          "input": ["text", "image"],
           "contextWindow": 32768,
           "reasoning": true,
           "thinkingLevelMap": {

@@ -57,9 +57,10 @@ let test_tool_call_and_other_blocks () =
   assert
     (text [`Assoc ["type", `String "toolCall"]]
      = "> [toolCall: unknown {}]");
-  assert
-    (text [`Assoc ["type", `String "image"; "src", `String "x"]]
-     = "> [content block: image {\"type\":\"image\",\"src\":\"x\"}]");
+  expect_error
+    (Content.text
+       (`Assoc ["content", `List [`Assoc ["type", `String "image"; "src", `String "x"]]]))
+    "image content";
   assert
     (text [`Assoc ["text", `String "orphan"]]
      = "> [content block without type {\"text\":\"orphan\"}]")

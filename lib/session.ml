@@ -462,13 +462,8 @@ let header_json ~id ~cwd ~timestamp ?parent_session ?project_dir
       "timestamp", `String timestamp; "cwd", `String cwd]
      @ project @ parent)
 
-let message_json_with_thinking ~thinking ~id ~parent_id ~timestamp ~role ~text
-    ~message_timestamp =
-  let content =
-    if role = "assistant" then
-      `List [`Assoc ["type", `String "text"; "text", `String text]]
-    else `String text
-  in
+let message_content_json_with_thinking ~thinking ~id ~parent_id ~timestamp ~role
+    ~content ~message_timestamp =
   let thinking_fields =
     match thinking with
     | Some thinking when role = "assistant" && thinking <> "" ->
@@ -481,6 +476,20 @@ let message_json_with_thinking ~thinking ~id ~parent_id ~timestamp ~role ~text
      "timestamp", `String timestamp;
      "message", `Assoc (["role", `String role; "content", content;
                          "timestamp", `Int message_timestamp] @ thinking_fields)]
+
+let message_json_with_thinking ~thinking ~id ~parent_id ~timestamp ~role ~text
+    ~message_timestamp =
+  let content =
+    if role = "assistant" then
+      `List [`Assoc ["type", `String "text"; "text", `String text]]
+    else `String text
+  in
+  message_content_json_with_thinking ~thinking ~id ~parent_id ~timestamp ~role
+    ~content ~message_timestamp
+
+let message_content_json ~id ~parent_id ~timestamp ~role ~content ~message_timestamp =
+  message_content_json_with_thinking ~thinking:None ~id ~parent_id ~timestamp ~role
+    ~content ~message_timestamp
 
 let message_json ~id ~parent_id ~timestamp ~role ~text ~message_timestamp =
   message_json_with_thinking ~thinking:None ~id ~parent_id ~timestamp ~role ~text

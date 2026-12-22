@@ -1,0 +1,1116 @@
+module Markdown = Ocaml_agent.Tui_markdown
+module State = Ocaml_agent.Tui_state
+module Images = Ocaml_agent.Tui_images
+module Editor = Ocaml_agent.Tui_editor
+module Keys = Ocaml_agent.Tui_keys
+module Sessions = Ocaml_agent.Tui_sessions
+module View = Ocaml_agent.Tui_view
+module Rpc = Ocaml_agent.Rpc
+module Tui = Ocaml_agent.Tui
+module Store = Ocaml_agent.Store
+
+let ok = function Ok value -> value | Error error -> failwith error
+let contains text fragment =
+  let length = String.length fragment in
+  let rec loop index =
+    index + length <= String.length text
+    && (String.sub text index length = fragment || loop (index + 1))
+  in
+  loop 0
+
+let index_of text fragment =
+  let length = String.length fragment in
+  let rec loop index =
+    if index + length > String.length text then -1
+    else if String.sub text index length = fragment then index
+    else loop (index + 1)
+  in
+  loop 0
+
+let write path text =
+  let channel = open_out_bin path in
+  Fun.protect ~finally:(fun () -> close_out channel) (fun () -> output_string channel text)
+
+let read_all channel =
+  let buffer = Buffer.create 4096 in
+  (try
+     while true do
+       Buffer.add_string buffer (input_line channel);
+       Buffer.add_char buffer '\n'
+     done
+   with End_of_file -> ());
+  Buffer.contents buffer
+
+let rec remove_tree path =
+  if (Unix.lstat path).Unix.st_kind = Unix.S_DIR then (
+    Array.iter (fun name -> remove_tree (Filename.concat path name)) (Sys.readdir path);
+    Unix.rmdir path)
+  else Sys.remove path
+
+let with_temp_dir f =
+  let path = Filename.temp_file "ocaml-agent-tui-test" "" in
+  Sys.remove path;
+  Unix.mkdir path 0o755;
+  Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
+
+let plain lines = Markdown.lines_text lines |> String.concat "\n"
+let span text = [ { Markdown.text; style = Markdown.default_style } ]
+
+let test_markdown_blocks_and_inlines () =
+  let rendered =
+    Markdown.render
+      "# Head\n**bold** and *em* and `code`\n- item\n> quote\n[site](https://example.com)\n```ocaml\nlet x = 1\n```"
+  in
+  let text = plain rendered in
+  assert (contains text "Head");
+  assert (contains text "bold");
+  assert (contains text "em");
+  assert (contains text "code");
+  assert (contains text "- item");
+  assert (contains text "> quote");
+  assert (contains text "site <https://example.com>");
+  assert (contains text "let x = 1");
+  assert (not (contains text "```"));
+  let spans = List.concat rendered in
+  assert (List.exists (fun item -> item.Markdown.style.bold) spans);
+  assert (List.exists (fun item -> item.Markdown.style.italic) spans);
+  assert (List.exists (fun item -> item.Markdown.style.code) spans)
+
+let test_markdown_sanitises_controls_and_bad_utf8 () =
+  let rendered = Markdown.render "\027[31mred\027[0m \255" in
+  let text = plain rendered in
+  assert (not (contains text "\027"));
+  assert (contains text "\\x1B");
+  assert (contains text "\\xFF");
+  assert (Markdown.display_width "\027[31m" >= 0)
+
+let test_markdown_wrap_and_clip () =
+  let wrapped = Markdown.wrap ~width:3 (span "abcd") in
+  assert (plain wrapped = "abc\nd");
+  let wide = Markdown.wrap ~width:3 (span "界界") in
+  assert (List.length wide = 2);
+  assert (Markdown.clip ~offset:1 ~width:2 "abcde" = "bc");
+  assert (Markdown.clip ~offset:0 ~width:1 "界" = " ")
+
+let find_entry kind state =
+  List.find (fun entry -> entry.State.kind = kind) (State.entries state)
+
+let test_state_streaming_thinking_and_errors () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.handle_record state
+    (`Assoc ["type", `String "message_start";
+             "message", `Assoc ["role", `String "user"; "content", `String "hello"]]);
+  State.handle_record state
+    (`Assoc ["type", `String "message_update";
+             "message", `Assoc ["role", `String "assistant";
+                                "content", `List [`Assoc ["type", `String "text"; "text", `String "Hel"]]]]);
+  State.handle_record state
+    (`Assoc ["type", `String "message_update";
+             "message", `Assoc ["role", `String "assistant";
+                                "content", `List [`Assoc ["type", `String "text"; "text", `String "lo"]]]]);
+  State.handle_record state
+    (`Assoc ["type", `String "message_end";
+             "message", `Assoc ["role", `String "assistant"; "content", `String "Hello"]]);
+  let assistant = find_entry State.Assistant state in
+  assert (assistant.text = "Hello");
+  State.handle_record state
+    (`Assoc ["type", `String "thinking_update"; "text", `String "reason"]);
+  assert (List.for_all (fun entry -> entry.State.kind <> State.Thinking)
+           (State.visible_entries state));
+  State.toggle_thinking state;
+  assert (List.exists (fun entry -> entry.State.kind = State.Thinking)
+           (State.visible_entries state));
+  State.handle_record state
+    (`Assoc ["type", `String "agent_settled"; "aborted", `Bool true;
+             "error", `String "generation cancelled"]);
+  assert (not state.active);
+  assert (List.exists (fun entry -> entry.State.kind = State.Error)
+           (State.entries state))
+
+let test_state_tool_turn_separation () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.handle_record state
+    (`Assoc ["type", `String "message_update";
+             "message", `Assoc ["role", `String "assistant"; "content", `String "first"]]);
+  State.handle_record state
+    (`Assoc ["type", `String "tool_result"; "toolName", `String "shell"; "summary", `String "done"]);
+  State.handle_record state
+    (`Assoc ["type", `String "message_update";
+             "message", `Assoc ["role", `String "assistant"; "content", `String "second"]]);
+  let assistants =
+    List.filter (fun entry -> entry.State.kind = State.Assistant) (State.entries state)
+  in
+  assert (List.length assistants = 2);
+  assert ((List.hd assistants).text = "first");
+  assert ((List.nth assistants 1).text = "second")
+
+let test_messages_preserve_active_transcript () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.handle_record state
+    (`Assoc ["type", `String "message_update";
+             "message", `Assoc ["role", `String "assistant"; "content", `String "live"]]);
+  State.handle_record state
+    (`Assoc ["type", `String "response"; "command", `String "get_messages";
+             "success", `Bool true;
+             "data", `Assoc ["messages", `List [`Assoc ["role", `String "user"; "content", `String "old"]]]]);
+  let texts = List.map (fun entry -> entry.State.text) (State.entries state) in
+  assert (List.mem "live" texts);
+  assert (List.mem "old" texts)
+
+let test_state_state_and_queue_fields () =
+  let state = State.create ~session_id:"old" ~show_thinking:false in
+  State.handle_record state
+    (`Assoc ["type", `String "response"; "command", `String "get_state";
+             "success", `Bool true;
+             "data", `Assoc ["sessionId", `String "new";
+                             "model", `Assoc ["provider", `String "p"; "modelId", `String "m";
+                                              "profile", `String "routine"; "thinking", `String "high"];
+                             "isStreaming", `Bool true; "totalTokens", `Int 42;
+                             "contextMessages", `Int 7;
+                             "pendingQueue", `Assoc ["steer", `Int 2; "followUp", `Int 1]]]);
+  assert (state.session_id = "new");
+  assert (state.model = "p/m");
+  assert (state.profile = Some "routine");
+  assert (state.total_tokens = Some 42);
+  assert (state.context_messages = Some 7);
+  assert (state.pending_steer = 2);
+  assert (state.pending_follow_up = 1);
+  State.handle_record state
+    (`Assoc ["type", `String "response"; "command", `String "clear_queue";
+             "success", `Bool true; "data", `Assoc ["queuedText", `String "queued draft"]]);
+  assert (state.queued_text = Some "queued draft")
+
+let test_state_clear_queue_and_settlement () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.handle_record state
+    (`Assoc ["type", `String "response"; "command", `String "get_state";
+             "success", `Bool true;
+             "data", `Assoc ["isStreaming", `Bool true;
+                             "pendingQueue", `Assoc ["steer", `Int 2; "followUp", `Int 1]]]);
+  State.handle_record state
+    (`Assoc ["type", `String "response"; "command", `String "clear_queue";
+             "success", `Bool true;
+             "data", `Assoc ["steering", `List [`String "steer one"; `String "steer two"];
+                             "followUp", `List [`String "follow one"]]]);
+  assert (state.pending_steer = 0);
+  assert (state.pending_follow_up = 0);
+  assert (state.queued_text = Some "steer one\nsteer two\nfollow one");
+  state.pending_steer <- 1;
+  state.pending_follow_up <- 1;
+  state.active <- true;
+  State.handle_record state
+    (`Assoc ["type", `String "agent_settled"; "aborted", `Bool false]);
+  assert (not state.active);
+  assert (state.pending_steer = 0);
+  assert (state.pending_follow_up = 0)
+
+let test_state_queue_response_ordering () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.note_steer_submission state;
+  State.handle_record state
+    (`Assoc ["type", `String "response"; "command", `String "get_state";
+             "success", `Bool true;
+             "data", `Assoc ["pendingQueue", `Assoc ["steer", `Int 0; "followUp", `Int 0]]]);
+  assert (state.pending_steer = 1);
+  State.handle_record state
+    (`Assoc ["type", `String "response"; "command", `String "steer";
+             "success", `Bool true; "data", `Assoc ["disposition", `String "queued"]]);
+  assert (state.pending_steer = 1);
+  State.handle_record state
+    (`Assoc ["type", `String "response"; "command", `String "get_state";
+             "success", `Bool true;
+             "data", `Assoc ["pendingQueue", `Assoc ["steer", `Int 1; "followUp", `Int 0]]]);
+  assert (state.pending_steer = 1);
+  State.note_follow_up_submission state;
+  State.handle_record state
+    (`Assoc ["type", `String "response"; "command", `String "get_state";
+             "success", `Bool true;
+             "data", `Assoc ["pendingQueue", `Assoc ["steer", `Int 1; "followUp", `Int 0]]]);
+  assert (state.pending_follow_up = 1);
+  State.handle_record state
+    (`Assoc ["type", `String "response"; "command", `String "follow_up";
+             "success", `Bool true; "data", `Assoc ["disposition", `String "queued"]]);
+  assert (state.pending_follow_up = 1);
+  State.handle_record state
+    (`Assoc ["type", `String "response"; "command", `String "get_state";
+             "success", `Bool true;
+             "data", `Assoc ["pendingQueue", `Assoc ["steer", `Int 1; "followUp", `Int 1]]]);
+  assert (state.pending_steer = 1);
+  assert (state.pending_follow_up = 1)
+
+let test_request_shapes () =
+  let image =
+    { Images.path = "pixel.png"; mime_type = "image/png"; data = "AA=="; size = 1 }
+  in
+  let images = [ image ] in
+  let prompt =
+    State.prompt_request ~streaming_behavior:(Some "stream") ~id:"tui-1"
+      ~message:"hello" ~images |> Yojson.Basic.to_string
+  in
+  assert (contains prompt "\"streamingBehavior\":\"stream\"");
+  assert (contains prompt
+           "\"images\":[{\"type\":\"image\",\"data\":\"AA==\",\"mimeType\":\"image/png\"}]");
+  let steer = State.steer_request ~id:"tui-2" ~message:"next" ~images |> Yojson.Basic.to_string in
+  let follow = State.follow_up_request ~id:"tui-3" ~message:"next" ~images |> Yojson.Basic.to_string in
+  assert (contains steer "\"type\":\"steer\"");
+  assert (contains follow "\"type\":\"follow_up\"");
+  assert (contains steer "\"images\"");
+  assert (contains follow "\"images\"");
+  let clear = State.clear_queue_request ~id:"tui-4" |> Yojson.Basic.to_string in
+  assert (contains clear "\"type\":\"clear_queue\"");
+  assert (not (contains clear "images"))
+
+let test_slash_dispatch () =
+  assert (State.parse_slash "/new" = State.New);
+  assert (State.parse_slash "/resume" = State.Resume);
+  assert (State.parse_slash "/compact 2" = State.Compact (Some 2));
+  assert (State.parse_slash "/thinking off" = State.Thinking false);
+  assert (State.parse_slash "/image a.png b.jpg" = State.Image_add ["a.png"; "b.jpg"]);
+  assert (State.parse_slash "/image" = State.Image_list);
+  assert (State.parse_slash "/image clear" = State.Image_clear);
+  assert (match State.parse_slash "/image clear extra" with State.Invalid _ -> true | _ -> false);
+  assert (match State.parse_slash "/compact -1" with State.Invalid _ -> true | _ -> false);
+  assert (match State.parse_slash "/unknown" with State.Invalid _ -> true | _ -> false)
+
+let test_image_staging () =
+  with_temp_dir (fun directory ->
+      let png = Filename.concat directory "pixel.png" in
+      write png "\137PNG\013\010\026\010";
+      let images = ok (Images.stage Images.empty [ png ]) in
+      assert (Images.count images = 1);
+      let image = List.hd images in
+      assert (image.mime_type = "image/png");
+      assert (image.data = "iVBORw0KGgo=");
+      assert (contains (Images.list_text images) "pixel.png");
+      assert (contains (Yojson.Basic.to_string (Images.to_json images))
+                "\"mimeType\":\"image/png\"");
+      let bad = Filename.concat directory "bad.txt" in
+      write bad "not an image";
+      assert (match Images.stage images [ bad ] with Error _ -> true | Ok _ -> false);
+      let large = Filename.concat directory "large.png" in
+      write large "";
+      Unix.truncate large (Images.max_file_bytes + 1);
+      assert (match Images.stage Images.empty [ large ] with Error _ -> true | Ok _ -> false);
+      let many = List.init (Images.max_images + 1) (fun index ->
+          Filename.concat directory (Printf.sprintf "missing-%d.png" index))
+      in
+      assert (match Images.stage Images.empty many with
+              | Error error -> contains error "at most"
+              | Ok _ -> false);
+      assert (Images.clear = []))
+
+let test_editor_and_keys () =
+  let editor = Editor.create () in
+  Editor.insert_text editor "abc";
+  Editor.left editor;
+  Editor.backspace editor;
+  assert (Editor.text editor = "ac");
+  Editor.newline editor;
+  Editor.insert_text editor "next";
+  assert (contains (Editor.text editor) "\n");
+  let undo = Editor.create () in
+  Editor.insert undo (Uchar.of_char 'x');
+  Editor.undo undo;
+  assert (Editor.text undo = "");
+  assert (Keys.of_event (`Key (`Enter, [])) = Keys.Submit);
+  assert (Keys.of_event (`Key (`ASCII 'F', [ `Ctrl ])) = Keys.Follow_up);
+  assert (Keys.of_event (`Key (`Enter, [ `Meta ])) = Keys.Newline);
+  assert (Keys.of_event (`Key (`Arrow `Up, [ `Ctrl ])) = Keys.Scroll_up);
+  assert (Keys.of_event (`Key (`Escape, [])) = Keys.Cancel);
+  assert (Keys.of_event (`Paste `Start) = Keys.Paste_start)
+
+let test_sessions_and_injected_reconnect () =
+  with_temp_dir (fun directory ->
+      ignore (ok (Store.create ~session_dir:directory ~id:"b" ~cwd:"/tmp/b"));
+      ignore (ok (Store.create ~session_dir:directory ~id:"a" ~cwd:"/tmp/a"));
+      let infos = ok (Sessions.list directory) in
+      assert (List.map (fun info -> info.Sessions.id) infos = [ "a"; "b" ]);
+      let selector = Sessions.selector ~current:"b" ~height:1 infos in
+      assert ((Option.get (Sessions.selected selector)).id = "b");
+      let selector = Sessions.move ~height:1 (-1) selector in
+      assert ((Option.get (Sessions.selected selector)).id = "a");
+      assert (List.length (Sessions.visible selector) = 1);
+      assert (Sessions.switch_plan ~active:true = Sessions.Switch_after_settlement);
+      assert (Sessions.switch_plan ~active:false = Sessions.Immediate_switch));
+  let log = ref [] in
+  let open_connection ~id =
+    log := !log @ [ "open:" ^ id ];
+    if id = "bad" then Error "cannot open" else Ok id
+  in
+  let close_connection current =
+    log := !log @ [ "close:" ^ current ];
+    Ok ()
+  in
+  let switched =
+    ok (Sessions.reconnect ~open_connection ~close_connection ~current:"old" ~target_id:"new")
+  in
+  assert (switched = ("new", "new"));
+  assert (!log = [ "open:new"; "close:old" ]);
+  log := [];
+  assert (match Sessions.reconnect ~open_connection ~close_connection ~current:"old"
+                  ~target_id:"bad" with Error _ -> true | Ok _ -> false);
+  assert (!log = [ "open:bad" ])
+
+let test_view_layout () =
+  let state = State.create ~session_id:"session" ~show_thinking:false in
+  State.add_entry state State.User "hello";
+  let footer = View.footer_lines state ~image_count:2 ~width:120 in
+  let text = plain footer in
+  assert (contains text "session:session");
+  assert (contains text "images:2");
+  let editor = Editor.create () in
+  Editor.insert_text editor "draft";
+  let lines, cursor = View.editor_lines editor ~width:20 ~height:3 in
+  assert (List.length lines = 3);
+  assert (cursor <> None);
+  let padded = View.viewport ~top:0 ~height:3 [ span "one" ] in
+  assert (List.length padded = 3);
+  assert (View.scroll_offset ~total_lines:10 ~height:4 ~offset:99 = 6)
+
+let write_fake_server directory script =
+  let path = Filename.concat directory "fake-rpc-server" in
+  write path script;
+  Unix.chmod path 0o755;
+  path
+
+let test_nonblocking_rpc_and_cli_non_tty () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let server =
+            write_fake_server directory
+              "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*) while [ ! -f \"$RPC_RELEASE\" ]; do sleep 0.01; done; printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"fake\"}}' ;;\n  esac\ndone\n"
+          in
+          let release = Filename.concat directory "release" in
+          Unix.putenv "RPC_RELEASE" release;
+          Unix.putenv "OCAML_AGENT_BIN" server;
+          let connection =
+            ok (Rpc.open_connection ~session_dir:directory ~id:"fake"
+                  ~provider_model:"provider/model" ~models_path:"unused")
+          in
+          ok (Rpc.send_request connection (State.get_state_request ~id:"one"));
+          (match ok (Rpc.read_line_nonblocking connection) with
+           | `Would_block -> ()
+           | _ -> failwith "nonblocking read blocked or returned unexpected data");
+          write release "";
+          let fd = Rpc.output_fd connection in
+          let deadline = Unix.gettimeofday () +. 5. in
+          let rec read_line () =
+            match ok (Rpc.read_line_nonblocking connection) with
+            | `Line line -> line
+            | `Eof -> failwith "fake RPC server reached EOF"
+            | `Would_block ->
+              if Unix.gettimeofday () >= deadline then failwith "timed out waiting for RPC line";
+              let ready, _, _ = Unix.select [ fd ] [] [] 0.05 in
+              ignore ready;
+              read_line ()
+          in
+          let line = read_line () in
+          let state = State.create ~session_id:"fake" ~show_thinking:false in
+          State.handle_record state (Yojson.Basic.from_string line);
+          assert (state.session_id = "fake");
+          ok (Rpc.close_connection connection));
+      let executable =
+        Unix.realpath (Filename.concat (Filename.dirname Sys.executable_name) "../bin/main.exe")
+      in
+      let session_dir = Filename.temp_file "tui-nontty" "" in
+      Sys.remove session_dir;
+      let out, input, err =
+        Unix.open_process_args_full executable
+          [| executable; "--session-dir"; session_dir;
+             "tui"; "--id"; "demo"; "--provider-model"; "provider/model";
+             "--models-path"; "unused" |]
+          (Unix.environment ())
+      in
+      output_string input "/quit\n";
+      close_out input;
+      let output = read_all out in
+      let errors = read_all err in
+      let status = Unix.close_process_full (out, input, err) in
+      ignore output;
+      assert (match status with Unix.WEXITED 1 -> true | _ -> false);
+      assert (contains errors "requires a TTY"))
+
+let test_fake_rpc_cancellation () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let server =
+            write_fake_server directory
+              "#!/usr/bin/env python3\nimport sys, signal\ndef stop(signum, frame):\n  print('{\"type\":\"agent_settled\",\"aborted\":true,\"error\":\"generation cancelled\"}', flush=True)\n  sys.exit(0)\nsignal.signal(signal.SIGINT, stop)\nfor line in sys.stdin:\n  if '\"prompt\"' in line:\n    print('{\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}', flush=True)\n"
+          in
+          Unix.putenv "OCAML_AGENT_BIN" server;
+          let connection =
+            ok (Rpc.open_connection ~session_dir:directory ~id:"cancel"
+                  ~provider_model:"provider/model" ~models_path:"unused")
+          in
+          ok (Rpc.send_request connection (State.prompt_request ~streaming_behavior:None
+                                           ~id:"cancel-1" ~message:"work" ~images:[]));
+          let fd = Rpc.output_fd connection in
+          let deadline = Unix.gettimeofday () +. 5. in
+          let rec read_line () =
+            match ok (Rpc.read_line_nonblocking connection) with
+            | `Line line -> line
+            | `Eof -> failwith "fake cancellation server reached EOF"
+            | `Would_block ->
+              if Unix.gettimeofday () >= deadline then failwith "timed out waiting for cancellation";
+              ignore (Unix.select [ fd ] [] [] 0.05);
+              read_line ()
+          in
+          let state = State.create ~session_id:"cancel" ~show_thinking:false in
+          State.handle_record state (Yojson.Basic.from_string (read_line ()));
+          assert (state.active);
+          ok (Rpc.interrupt_connection connection);
+          let rec wait_settled () =
+            let record = Yojson.Basic.from_string (read_line ()) in
+            State.handle_record state record;
+            match record with
+            | `Assoc fields -> (
+              match List.assoc_opt "type" fields with
+              | Some (`String "agent_settled") -> ()
+              | _ -> wait_settled ())
+            | _ -> wait_settled ()
+          in
+          wait_settled ();
+          assert (not state.active);
+          assert (List.exists (fun entry -> entry.State.kind = State.Error)
+                   (State.entries state));
+          ok (Rpc.close_connection connection)))
+
+let runtime_options directory id =
+  { Tui.session_dir = directory; id; provider_model = "provider/model";
+    models_path = "unused"; profile = None; thinking = None; show_thinking = false }
+
+let read_file path =
+  let channel = open_in_bin path in
+  Fun.protect ~finally:(fun () -> close_in channel) (fun () -> read_all channel)
+
+let wait_for_path path =
+  let deadline = Unix.gettimeofday () +. 5. in
+  let rec loop () =
+    if Sys.file_exists path then ()
+    else if Unix.gettimeofday () >= deadline then failwith ("timed out waiting for " ^ path)
+    else (
+      ignore (Unix.select [] [] [] 0.01);
+      loop ())
+  in
+  loop ()
+
+let wait_for_lines path count =
+  let deadline = Unix.gettimeofday () +. 5. in
+  let rec loop () =
+    let lines =
+      if Sys.file_exists path then
+        read_file path |> String.split_on_char '\n' |> List.filter (fun line -> line <> "")
+      else []
+    in
+    if List.length lines >= count then ()
+    else if Unix.gettimeofday () >= deadline then failwith ("timed out waiting for lines in " ^ path)
+    else (
+      ignore (Unix.select [] [] [] 0.01);
+      loop ())
+  in
+  loop ()
+
+let with_runtime directory script f =
+  let server = write_fake_server directory script in
+  Unix.putenv "OCAML_AGENT_BIN" server;
+  let connection =
+    ok (Rpc.open_connection ~session_dir:directory ~id:"old"
+          ~provider_model:"provider/model" ~models_path:"unused")
+  in
+  let runtime = Tui.create_runtime (runtime_options directory "old") connection in
+  Fun.protect
+    ~finally:(fun () -> ignore (Rpc.close_connection (Tui.connection runtime)))
+    (fun () -> f runtime)
+
+let write_png directory =
+  let path = Filename.concat directory "pixel.png" in
+  write path "\137PNG\013\010\026\010";
+  path
+
+let real_main_exe () =
+  Unix.realpath (Filename.concat (Filename.dirname Sys.executable_name) "../bin/main.exe")
+
+let write_real_registry ?(reasoning=false) directory ~images =
+  let path = Filename.concat directory "models.json" in
+  let input = if images then "[\"text\",\"image\"]" else "[\"text\"]" in
+  let compatibility =
+    if reasoning then ",\"compat\":{\"supportsReasoningEffort\":true}" else ""
+  in
+  let reasoning_metadata =
+    if reasoning then
+      ",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"minimal\":\"low\",\"low\":\"low\",\"medium\":\"high\",\"high\":\"high\",\"xhigh\":\"max\",\"max\":\"max\"}"
+    else ""
+  in
+  write path
+    ("{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\","
+     ^ "\"apiKey\":\"local\"" ^ compatibility
+     ^ ",\"models\":[{\"id\":\"model\",\"input\":" ^ input
+     ^ reasoning_metadata ^ "}]}}}");
+  path
+
+let write_real_curl directory =
+  let path = Filename.concat directory "fake-curl" in
+  write path
+    ("#!/bin/sh\nout=\nrequest=\n"
+     ^ "while [ $# -gt 0 ]; do\n"
+     ^ "  case \"$1\" in\n"
+     ^ "    --output) out=$2; shift 2 ;;\n"
+     ^ "    --data-binary) request=$2; shift 2 ;;\n"
+     ^ "    *) shift ;;\n"
+     ^ "  esac\ndone\n"
+     ^ "dir=$CURL_DIR\ncount=0\n"
+     ^ "if [ -f \"$dir/count\" ]; then count=$(cat \"$dir/count\"); fi\n"
+     ^ "count=$((count + 1))\nprintf '%s' \"$count\" > \"$dir/count\"\n"
+     ^ "if [ -n \"$request\" ]; then\n"
+     ^ "  cp \"${request#@}\" \"$dir/request-$count.json\"\n"
+     ^ "else\n  cat > \"$dir/request-$count.json\"\nfi\n"
+     ^ ": > \"$dir/call-$count.ready\"\n"
+     ^ "while [ ! -s \"$dir/release-$count\" ]; do sleep 0.02; done\n"
+     ^ "printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"reply\"}}]}' > \"$out\"\n");
+  Unix.chmod path 0o755;
+  path
+
+let with_real_runtime ?(profile=None) ?(thinking=None)
+    ?(provider_model="local/model") ?(profiles="") directory id config f =
+  let executable = real_main_exe () in
+  Unix.putenv "OCAML_AGENT_BIN" executable;
+  Unix.putenv "OCAML_AGENT_CONFIG" "";
+  Unix.putenv "OCAML_AGENT_PROFILES" profiles;
+  Unix.putenv "OCAML_AGENT_PROJECT_DIR" "";
+  Unix.putenv "OCAML_AGENT_PROJECT_READ_ONLY" "";
+  Unix.putenv "CURL_DIR" directory;
+  Unix.putenv "CURL" (Filename.concat directory "fake-curl");
+  let options =
+    { Tui.session_dir = directory; id; provider_model;
+      models_path = config; profile; thinking; show_thinking = false }
+  in
+  let connection =
+    ok
+      (Rpc.open_connection_with_options ~session_dir:directory ~id
+         ~provider_model ~models_path:config ~profile ~thinking)
+  in
+  let runtime = Tui.create_runtime options connection in
+  Fun.protect
+    ~finally:(fun () ->
+      for number = 1 to 16 do
+        write (Filename.concat directory (Printf.sprintf "release-%d" number)) "release"
+      done;
+      if (Tui.state runtime).active then
+        ignore (Rpc.interrupt_connection (Tui.connection runtime));
+      ignore (Rpc.close_connection (Tui.connection runtime)))
+    (fun () -> f runtime)
+
+let json_field name json =
+  match json with `Assoc fields -> List.assoc_opt name fields | _ -> None
+
+let read_runtime_record runtime =
+  let deadline = Unix.gettimeofday () +. 10. in
+  let rec loop () =
+    let connection = Tui.connection runtime in
+    match Rpc.read_line_nonblocking connection with
+    | Error error -> failwith error
+    | Ok `Eof ->
+      Tui.read_errors runtime;
+      failwith ("real RPC server reached EOF: " ^ Tui.server_errors runtime)
+    | Ok (`Line line) ->
+      let record = Yojson.Basic.from_string line in
+      Tui.handle_rpc_record runtime record;
+      record
+    | Ok `Would_block ->
+      if Unix.gettimeofday () >= deadline then
+        failwith "timed out waiting for real RPC record";
+      ignore (Unix.select [ Rpc.output_fd connection ] [] [] 0.05);
+      loop ()
+  in
+  loop ()
+
+let read_response runtime command =
+  let rec loop () =
+    let record = read_runtime_record runtime in
+    match json_field "type" record, json_field "command" record with
+    | Some (`String "response"), Some (`String name) when name = command -> record
+    | _ -> loop ()
+  in
+  loop ()
+
+let read_settled runtime =
+  let rec loop () =
+    let record = read_runtime_record runtime in
+    match json_field "type" record with
+    | Some (`String "agent_settled") -> record
+    | _ -> loop ()
+  in
+  loop ()
+
+let release_model_call directory number =
+  write (Filename.concat directory (Printf.sprintf "release-%d" number)) "release"
+
+let assert_disposition record expected =
+  match json_field "data" record with
+  | Some (`Assoc fields) ->
+    assert (List.assoc_opt "disposition" fields = Some (`String expected))
+  | _ -> failwith "submission response has no data object"
+
+let test_real_server_tui_steering_and_images () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let config = write_real_registry directory ~images:true in
+          ignore (write_real_curl directory);
+          with_real_runtime directory "real" config (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "start";
+              Tui.submit runtime ~follow_up:false;
+              assert_disposition (read_response runtime "prompt") "started";
+              wait_for_path (Filename.concat directory "call-1.ready");
+              ok (Tui.stage_images runtime [ write_png directory ]);
+              Editor.set_text (Tui.editor runtime) "steer image";
+              Tui.submit runtime ~follow_up:false;
+              assert_disposition (read_response runtime "steer") "queued";
+              Editor.set_text (Tui.editor runtime) "follow final";
+              Tui.submit runtime ~follow_up:true;
+              assert_disposition (read_response runtime "follow_up") "queued";
+              assert ((Tui.state runtime).pending_steer = 1);
+              assert ((Tui.state runtime).pending_follow_up = 1);
+              ok
+                (Rpc.send_request (Tui.connection runtime)
+                   (State.get_state_request ~id:"real-state"));
+              let state_response = read_response runtime "get_state" in
+              (match json_field "data" state_response with
+               | Some data -> (
+                 match json_field "pendingQueue" data with
+                 | Some (`Assoc fields) ->
+                   assert (List.assoc_opt "steer" fields = Some (`Int 1));
+                   assert (List.assoc_opt "followUp" fields = Some (`Int 1))
+                 | _ -> failwith "get_state has no nested pendingQueue")
+               | None -> failwith "get_state has no data");
+              release_model_call directory 1;
+              wait_for_path (Filename.concat directory "call-2.ready");
+              let second_request =
+                read_file (Filename.concat directory "request-2.json")
+              in
+              if not (contains second_request "steer image") then
+                failwith second_request;
+              assert (contains second_request "image_url");
+              release_model_call directory 2;
+              wait_for_path (Filename.concat directory "call-3.ready");
+              let third_request = read_file (Filename.concat directory "request-3.json") in
+              assert (index_of third_request "steer image"
+                      < index_of third_request "follow final");
+              release_model_call directory 3;
+              let settled = read_settled runtime in
+              assert (json_field "aborted" settled = Some (`Bool false));
+              assert (not (Tui.state runtime).active);
+              assert ((Tui.state runtime).pending_steer = 0);
+              assert ((Tui.state runtime).pending_follow_up = 0);
+
+              Editor.set_text (Tui.editor runtime) "cancel";
+              Tui.submit runtime ~follow_up:false;
+              assert_disposition (read_response runtime "prompt") "started";
+              wait_for_path (Filename.concat directory "call-4.ready");
+              Editor.set_text (Tui.editor runtime) "discard steer";
+              Tui.submit runtime ~follow_up:false;
+              assert_disposition (read_response runtime "steer") "queued";
+              Editor.set_text (Tui.editor runtime) "discard follow";
+              Tui.submit runtime ~follow_up:true;
+              assert_disposition (read_response runtime "follow_up") "queued";
+              ok
+                (Rpc.send_request (Tui.connection runtime)
+                   (State.clear_queue_request ~id:"real-clear"));
+              let cleared = read_response runtime "clear_queue" in
+              (match json_field "data" cleared with
+               | Some (`Assoc fields) ->
+                 assert (List.assoc_opt "steering" fields
+                         = Some (`List [ `String "discard steer" ]));
+                 assert (List.assoc_opt "followUp" fields
+                         = Some (`List [ `String "discard follow" ]))
+               | _ -> failwith "clear_queue has no data object");
+              assert ((Tui.state runtime).pending_steer = 0);
+              assert ((Tui.state runtime).pending_follow_up = 0);
+              Tui.cancel_generation runtime;
+              let cancelled = read_settled runtime in
+              assert (json_field "aborted" cancelled = Some (`Bool true));
+              assert (not (Tui.state runtime).active))))
+
+let test_real_server_tui_rejected_image_restores () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let config = write_real_registry directory ~images:false in
+          ignore (write_real_curl directory);
+          with_real_runtime directory "rejected" config (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "start";
+              Tui.submit runtime ~follow_up:false;
+              assert_disposition (read_response runtime "prompt") "started";
+              wait_for_path (Filename.concat directory "call-1.ready");
+              ok (Tui.stage_images runtime [ write_png directory ]);
+              Editor.set_text (Tui.editor runtime) "bad image";
+              Tui.submit runtime ~follow_up:false;
+              let rejected = read_response runtime "steer" in
+              assert (json_field "success" rejected = Some (`Bool false));
+              assert (Editor.text (Tui.editor runtime) = "bad image");
+              assert (List.length (Tui.images runtime) = 1);
+              assert ((Tui.state runtime).pending_steer = 0);
+              Tui.cancel_generation runtime;
+              ignore (read_settled runtime))))
+
+let test_real_server_tui_session_switch_and_compact () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let config = write_real_registry ~reasoning:true directory ~images:false in
+          ignore (write_real_curl directory);
+          ignore (ok (Store.create ~session_dir:directory ~id:"old" ~cwd:directory));
+          List.iteri
+            (fun index role ->
+              ignore
+                (ok
+                   (Store.append_message ~session_dir:directory ~id:"old" ~role
+                      ~text:(Printf.sprintf "message-%d" index))))
+            [ "user"; "assistant"; "user"; "assistant" ];
+          let profiles =
+            "{\"routine\":{\"provider\":\"local\",\"model\":\"model\",\"thinking\":\"high\"}}"
+          in
+          with_real_runtime ~profile:(Some "routine") ~thinking:(Some "medium")
+            ~provider_model:"" ~profiles directory "old" config (fun runtime ->
+              ok
+                (Rpc.send_request (Tui.connection runtime)
+                   (State.get_state_request ~id:"initial-state"));
+              let initial = read_response runtime "get_state" in
+              (match json_field "data" initial with
+               | Some data -> (
+                 match json_field "model" data with
+                 | Some (`Assoc fields) ->
+                   assert (List.assoc_opt "provider" fields = Some (`String "local"));
+                   assert (List.assoc_opt "modelId" fields = Some (`String "model"));
+                   assert (List.assoc_opt "profile" fields = Some (`String "routine"));
+                   assert (List.assoc_opt "thinking" fields = Some (`String "medium"))
+                 | _ -> failwith "initial state has no model")
+               | None -> failwith "initial state has no data");
+              Tui.request_new runtime;
+              let new_id = (Tui.state runtime).session_id in
+              assert (new_id <> "old");
+              let switched = read_response runtime "get_state" in
+              assert (json_field "sessionId" (Option.get (json_field "data" switched))
+                      = Some (`String new_id));
+              ignore (read_response runtime "get_messages");
+              Tui.open_resume runtime;
+              Tui.handle_action runtime (fun () -> ()) Keys.Up;
+              Tui.handle_action runtime (fun () -> ()) Keys.Submit;
+              let resumed = read_response runtime "get_state" in
+              assert (json_field "sessionId" (Option.get (json_field "data" resumed))
+                      = Some (`String "old"));
+              ignore (read_response runtime "get_messages");
+              Editor.set_text (Tui.editor runtime) "/compact 0";
+              Tui.submit runtime ~follow_up:false;
+              let compacted = read_response runtime "compact" in
+              assert (json_field "success" compacted = Some (`Bool true));
+              assert (json_field "entryId" (Option.get (json_field "data" compacted))
+                      <> None))))
+
+let test_tui_image_project_root () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let project = Filename.concat directory "project" in
+          Unix.mkdir project 0o755;
+          write (Filename.concat project "pixel.png") "\137PNG\013\010\026\010";
+          Unix.putenv "OCAML_AGENT_PROJECT_DIR" project;
+          Unix.putenv "OCAML_AGENT_PROJECT_READ_ONLY" "true";
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              ok (Tui.stage_images runtime [ "pixel.png" ]);
+              assert (List.length (Tui.images runtime) = 1);
+              assert ((List.hd (Tui.images runtime)).path = "pixel.png"))))
+
+let test_rejected_prompt_restores_input () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let marker = Filename.concat directory "prompt-response" in
+          Unix.putenv "RPC_RESPONSE_MARKER" marker;
+          with_runtime directory
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*) printf '%s\\n' '{\"id\":\"tui-1\",\"type\":\"response\",\"command\":\"prompt\",\"success\":false,\"error\":\"rejected\"}' ; : > \"$RPC_RESPONSE_MARKER\" ;;\n  esac\ndone\n"
+            (fun runtime ->
+              ok (Tui.stage_images runtime [ write_png directory ]);
+              Editor.set_text (Tui.editor runtime) "draft";
+              Tui.submit runtime ~follow_up:false;
+              assert (Editor.text (Tui.editor runtime) = "");
+              wait_for_path marker;
+              Tui.read_rpc runtime;
+              assert (Editor.text (Tui.editor runtime) = "draft");
+              assert (List.length (Tui.images runtime) = 1))))
+
+let test_empty_clear_does_not_restore_draft () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let prompt = Filename.concat directory "empty-clear-prompt" in
+          let cleared = Filename.concat directory "empty-clear-response" in
+          Unix.putenv "RPC_PROMPT_MARKER" prompt;
+          Unix.putenv "RPC_CLEAR_MARKER" cleared;
+          with_runtime directory
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*) printf '%s\\n' '{\"id\":\"tui-1\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}' ; : > \"$RPC_PROMPT_MARKER\" ;;\n    *clear_queue*) printf '%s\\n' '{\"id\":\"clear\",\"type\":\"response\",\"command\":\"clear_queue\",\"success\":true,\"data\":{\"steering\":[],\"followUp\":[]}}' ; : > \"$RPC_CLEAR_MARKER\" ;;\n  esac\ndone\n"
+            (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "draft";
+              Tui.submit runtime ~follow_up:false;
+              wait_for_path prompt;
+              Tui.read_rpc runtime;
+              assert ((Tui.state runtime).active);
+              Editor.set_text (Tui.editor runtime) "";
+              ok
+                (Rpc.send_request (Tui.connection runtime)
+                   (State.clear_queue_request ~id:"clear"));
+              wait_for_path cleared;
+              Tui.read_rpc runtime;
+              assert (Editor.text (Tui.editor runtime) = ""))))
+
+let test_successful_prompt_does_not_restore () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let marker = Filename.concat directory "prompt-started" in
+          Unix.putenv "RPC_RESPONSE_MARKER" marker;
+          with_runtime directory
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*) printf '%s\\n' '{\"id\":\"tui-1\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}' ; printf '%s\\n' '{\"id\":\"tui-1\",\"type\":\"response\",\"command\":\"prompt\",\"success\":false,\"error\":\"late rejection\"}' ; : > \"$RPC_RESPONSE_MARKER\" ;;\n  esac\ndone\n"
+            (fun runtime ->
+              ok (Tui.stage_images runtime [ write_png directory ]);
+              Editor.set_text (Tui.editor runtime) "draft";
+              Tui.submit runtime ~follow_up:false;
+              wait_for_path marker;
+              Tui.read_rpc runtime;
+              assert (Editor.text (Tui.editor runtime) = "");
+              assert (Tui.images runtime = []))))
+
+let test_active_rejections_restore_each_request () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let marker = Filename.concat directory "active-responses" in
+          let requests = Filename.concat directory "active-requests" in
+          Unix.putenv "RPC_RESPONSE_MARKER" marker;
+          Unix.putenv "RPC_REQUEST_LOG" requests;
+          with_runtime directory
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\n  case \"$line\" in\n    *steer*) printf '%s\\n' '{\"id\":\"tui-1\",\"type\":\"response\",\"command\":\"steer\",\"success\":false,\"error\":\"rejected steer\"}' ;;\n    *follow_up*) printf '%s\\n' '{\"id\":\"tui-2\",\"type\":\"response\",\"command\":\"follow_up\",\"success\":false,\"error\":\"rejected follow\"}' ;;\n  esac\n  printf 'x\\n' >> \"$RPC_RESPONSE_MARKER\"\ndone\n"
+            (fun runtime ->
+              (Tui.state runtime).active <- true;
+              ok (Tui.stage_images runtime [ write_png directory ]);
+              Editor.set_text (Tui.editor runtime) "steer draft";
+              Tui.submit runtime ~follow_up:false;
+              ok (Tui.stage_images runtime [ write_png directory ]);
+              Editor.set_text (Tui.editor runtime) "follow draft";
+              Tui.submit runtime ~follow_up:true;
+              wait_for_lines marker 2;
+              Tui.read_rpc runtime;
+              let log = read_file requests in
+              assert (contains log "\"type\":\"steer\"");
+              assert (contains log "\"type\":\"follow_up\"");
+              assert (contains log "\"images\"");
+              let restored = Editor.text (Tui.editor runtime) in
+              assert (contains restored "steer draft");
+              assert (contains restored "follow draft");
+              assert (List.length (Tui.images runtime) = 2))))
+
+let test_out_of_order_responses_restore_only_rejected_request () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let marker = Filename.concat directory "out-of-order" in
+          Unix.putenv "RPC_RESPONSE_MARKER" marker;
+          with_runtime directory
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *tui-2*) printf '%s\\n' '{\"id\":\"tui-2\",\"type\":\"response\",\"command\":\"steer\",\"success\":true,\"data\":{\"disposition\":\"queued\"}}' ; printf '%s\\n' '{\"id\":\"tui-1\",\"type\":\"response\",\"command\":\"steer\",\"success\":false,\"error\":\"rejected first\"}' ; : > \"$RPC_RESPONSE_MARKER\" ;;\n  esac\ndone\n"
+            (fun runtime ->
+              (Tui.state runtime).active <- true;
+              ok (Tui.stage_images runtime [ write_png directory ]);
+              Editor.set_text (Tui.editor runtime) "first";
+              Tui.submit runtime ~follow_up:false;
+              Editor.set_text (Tui.editor runtime) "second";
+              Tui.submit runtime ~follow_up:false;
+              wait_for_path marker;
+              Tui.read_rpc runtime;
+              let restored = Editor.text (Tui.editor runtime) in
+              assert (restored = "first");
+              assert (not (contains restored "second"));
+              assert (List.length (Tui.images runtime) = 1))))
+
+let test_idle_ctrl_f_is_noop () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let requests = Filename.concat directory "idle-requests" in
+          Unix.putenv "RPC_REQUEST_LOG" requests;
+          with_runtime directory
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\ndone\n"
+            (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "draft";
+              Tui.handle_action runtime (fun () -> ()) Keys.Follow_up;
+              assert (Editor.text (Tui.editor runtime) = "draft");
+              Tui.handle_action runtime (fun () -> ()) Keys.Paste_start;
+              Tui.handle_action runtime (fun () -> ()) Keys.Follow_up;
+              Tui.handle_action runtime (fun () -> ()) Keys.Paste_end;
+              assert (Editor.text (Tui.editor runtime) = "draft");
+              assert (not (Sys.file_exists requests) || read_file requests = ""))))
+
+let test_rpc_burst_is_drained () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let marker = Filename.concat directory "burst-done" in
+          Unix.putenv "RPC_BURST_MARKER" marker;
+          with_runtime directory
+            "#!/usr/bin/env python3\nimport os, sys\nfor line in sys.stdin:\n  if '\"get_state\"' in line:\n    for i in range(10):\n      print('{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"contextMessages\":%d}}' % i, flush=True)\n    open(os.environ['RPC_BURST_MARKER'], 'w').close()\n"
+            (fun runtime ->
+              ok (Rpc.send_request (Tui.connection runtime)
+                    (State.get_state_request ~id:"burst"));
+              wait_for_path marker;
+              Tui.read_rpc runtime;
+              assert ((Tui.state runtime).context_messages = Some 9))))
+
+let test_stderr_drains_and_eof_is_quiescent () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let marker = Filename.concat directory "stderr-done" in
+          Unix.putenv "RPC_STDERR_MARKER" marker;
+          with_runtime directory
+            "#!/usr/bin/env python3\nimport os, sys\nsys.stderr.write('x' * 5000)\nsys.stderr.flush()\nos.close(2)\nopen(os.environ['RPC_STDERR_MARKER'], 'w').close()\nfor line in sys.stdin:\n  pass\n"
+            (fun runtime ->
+              wait_for_path marker;
+              Tui.read_errors runtime;
+              assert (Tui.error_eof runtime);
+              assert (String.length (Tui.server_errors runtime) >= 5000))))
+
+let test_resume_selector_switches_session () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          ignore (ok (Store.create ~session_dir:directory ~id:"old" ~cwd:"/tmp/old"));
+          ignore (ok (Store.create ~session_dir:directory ~id:"new" ~cwd:"/tmp/new"));
+          let log = Filename.concat directory "connections" in
+          Unix.putenv "RPC_SESSION_LOG" log;
+          with_runtime directory
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$RPC_SESSION_LOG\"\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              Tui.open_resume runtime;
+              Tui.handle_action runtime (fun () -> ()) Keys.Up;
+              Tui.handle_action runtime (fun () -> ()) Keys.Submit;
+              assert ((Tui.state runtime).session_id = "new");
+              wait_for_lines log 2;
+              assert (contains (read_file log) "--id new");
+              assert (Sys.file_exists (Store.session_path directory "old")))))
+
+let test_accepted_active_requests_do_not_restore () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let marker = Filename.concat directory "accepted-active" in
+          Unix.putenv "RPC_RESPONSE_MARKER" marker;
+          with_runtime directory
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *steer*) printf '%s\\n' '{\"id\":\"tui-1\",\"type\":\"response\",\"command\":\"steer\",\"success\":true,\"data\":{\"disposition\":\"queued\"}}' ; printf '%s\\n' '{\"id\":\"tui-1\",\"type\":\"response\",\"command\":\"steer\",\"success\":false,\"error\":\"late rejection\"}' ;;\n    *follow_up*) printf '%s\\n' '{\"id\":\"tui-2\",\"type\":\"response\",\"command\":\"follow_up\",\"success\":true,\"data\":{\"disposition\":\"queued\"}}' ; printf '%s\\n' '{\"id\":\"tui-2\",\"type\":\"response\",\"command\":\"follow_up\",\"success\":false,\"error\":\"late rejection\"}' ;;\n  esac\n  printf 'x\\n' >> \"$RPC_RESPONSE_MARKER\"\ndone\n"
+            (fun runtime ->
+              (Tui.state runtime).active <- true;
+              ok (Tui.stage_images runtime [ write_png directory ]);
+              Editor.set_text (Tui.editor runtime) "steer draft";
+              Tui.submit runtime ~follow_up:false;
+              ok (Tui.stage_images runtime [ write_png directory ]);
+              Editor.set_text (Tui.editor runtime) "follow draft";
+              Tui.submit runtime ~follow_up:true;
+              wait_for_lines marker 2;
+              Tui.read_rpc runtime;
+              assert (Editor.text (Tui.editor runtime) = "");
+              assert (Tui.images runtime = []))))
+
+let cancellation_server_script =
+  "#!/bin/sh\n: > \"$RPC_STARTED_MARKER\"\ntrap '' INT\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$RPC_EVENT_LOG\"\n  case \"$line\" in\n    *clear_queue*) printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":true,\"error\":\"generation cancelled\"}' ; printf 'settled\\n' >> \"$RPC_EVENT_LOG\" ; : > \"$RPC_SETTLED_MARKER\" ;;\n  esac\ndone\n"
+
+let test_cancel_observes_clear_queue_before_settlement () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let events = Filename.concat directory "cancel-events" in
+          let marker = Filename.concat directory "cancel-settled" in
+          let started = Filename.concat directory "cancel-started" in
+          Unix.putenv "RPC_EVENT_LOG" events;
+          Unix.putenv "RPC_SETTLED_MARKER" marker;
+          Unix.putenv "RPC_STARTED_MARKER" started;
+          with_runtime directory cancellation_server_script (fun runtime ->
+              wait_for_path started;
+              (Tui.state runtime).active <- true;
+              assert ((Tui.state runtime).active);
+              Tui.cancel_generation runtime;
+              wait_for_path marker;
+              Tui.read_rpc runtime;
+              let log = read_file events in
+              assert (index_of log "clear_queue" >= 0);
+              assert (index_of log "clear_queue" < index_of log "settled");
+              assert (not (Tui.state runtime).active))))
+
+let test_switch_waits_for_cancellation () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          ignore (ok (Store.create ~session_dir:directory ~id:"old" ~cwd:"/tmp/old"));
+          ignore (ok (Store.create ~session_dir:directory ~id:"new" ~cwd:"/tmp/new"));
+          let events = Filename.concat directory "switch-events" in
+          let marker = Filename.concat directory "switch-settled" in
+          let started = Filename.concat directory "switch-started" in
+          Unix.putenv "RPC_EVENT_LOG" events;
+          Unix.putenv "RPC_SETTLED_MARKER" marker;
+          Unix.putenv "RPC_STARTED_MARKER" started;
+          with_runtime directory cancellation_server_script (fun runtime ->
+              wait_for_path started;
+              (Tui.state runtime).active <- true;
+              Tui.request_switch runtime "new";
+              wait_for_path marker;
+              Tui.read_rpc runtime;
+              assert ((Tui.state runtime).session_id = "new");
+              let log = read_file events in
+              assert (index_of log "clear_queue" >= 0);
+              assert (index_of log "clear_queue" < index_of log "settled");
+              assert (Sys.file_exists (Store.session_path directory "old")))))
+
+let test_late_rejection_after_cancel_does_not_duplicate_input () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let started = Filename.concat directory "late-started" in
+          let prompt_started = Filename.concat directory "late-prompt-started" in
+          let late = Filename.concat directory "late-rejected" in
+          Unix.putenv "RPC_STARTED_MARKER" started;
+          Unix.putenv "RPC_PROMPT_STARTED" prompt_started;
+          Unix.putenv "RPC_LATE_MARKER" late;
+          with_runtime directory
+            "#!/bin/sh\n: > \"$RPC_STARTED_MARKER\"\ntrap '' INT\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*) printf '%s\\n' '{\"id\":\"tui-1\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}' ; : > \"$RPC_PROMPT_STARTED\" ;;\n    *clear_queue*) printf '%s\\n' '{\"id\":\"tui-1\",\"type\":\"response\",\"command\":\"prompt\",\"success\":false,\"error\":\"late rejection\"}' ; : > \"$RPC_LATE_MARKER\" ;;\n  esac\ndone\n"
+            (fun runtime ->
+              wait_for_path started;
+              ok (Tui.stage_images runtime [ write_png directory ]);
+              Editor.set_text (Tui.editor runtime) "draft";
+              Tui.submit runtime ~follow_up:false;
+              wait_for_path prompt_started;
+              Tui.read_rpc runtime;
+              assert ((Tui.state runtime).active);
+              Tui.cancel_generation runtime;
+              wait_for_path late;
+              Tui.read_rpc runtime;
+              assert (Editor.text (Tui.editor runtime) = "draft");
+              assert (Tui.images runtime = []))))
+
+let () =
+  Test_support.run_tests
+    [ test_cancel_observes_clear_queue_before_settlement;
+      test_markdown_blocks_and_inlines;
+      test_markdown_sanitises_controls_and_bad_utf8;
+      test_markdown_wrap_and_clip;
+      test_state_streaming_thinking_and_errors;
+      test_state_tool_turn_separation;
+      test_messages_preserve_active_transcript;
+      test_state_state_and_queue_fields;
+      test_state_clear_queue_and_settlement;
+      test_state_queue_response_ordering;
+      test_request_shapes;
+      test_slash_dispatch;
+      test_image_staging;
+      test_tui_image_project_root;
+      test_editor_and_keys;
+      test_sessions_and_injected_reconnect;
+      test_view_layout;
+      test_nonblocking_rpc_and_cli_non_tty;
+      test_fake_rpc_cancellation;
+      test_rejected_prompt_restores_input;
+      test_empty_clear_does_not_restore_draft;
+      test_successful_prompt_does_not_restore;
+      test_active_rejections_restore_each_request;
+      test_out_of_order_responses_restore_only_rejected_request;
+      test_idle_ctrl_f_is_noop;
+      test_rpc_burst_is_drained;
+      test_stderr_drains_and_eof_is_quiescent;
+      test_resume_selector_switches_session;
+      test_accepted_active_requests_do_not_restore;
+      test_switch_waits_for_cancellation;
+      test_real_server_tui_steering_and_images;
+      test_real_server_tui_rejected_image_restores;
+      test_real_server_tui_session_switch_and_compact;
+      test_late_rejection_after_cancel_does_not_duplicate_input ];
+  print_endline "test_tui: ok"
