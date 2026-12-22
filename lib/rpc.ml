@@ -72,13 +72,20 @@ let handle_get_messages ~session_dir ~id command =
   let data = `Assoc ["messages", `List (List.map message_json messages)] in
   response (Util.string_field "id" command) "get_messages" true (`Data data)
 
+let migrate_first_error =
+  "version 1 sessions must be migrated with import-pi before mutation"
+
+let ensure_mutable session =
+  if Session.header_version session = 1 then Error migrate_first_error else Ok ()
+
 let handle_prompt ~session_dir ~id ~provider_model ~models_path ~prompt_active command =
+  let* session = Store.read ~session_dir ~id in
+  let* () = ensure_mutable session in
   let* message =
     match Util.string_field "message" command with
     | Some message -> Ok message
     | None -> Error "prompt command requires a message string"
   in
-  let* _ = Store.read ~session_dir ~id in
   let* () =
     response (Util.string_field "id" command) "prompt" true
       (`Data (`Assoc ["disposition", `String "started"]))
@@ -146,6 +153,41 @@ let handle_prompt ~session_dir ~id ~provider_model ~models_path ~prompt_active c
         | Error error -> settle true (Some error)
       with exn -> settle true (Some (Printexc.to_string exn)))
 
+let handle_rollback ~session_dir ~id command =
+  let* session = Store.read ~session_dir ~id in
+  let* () = ensure_mutable session in
+  let* target_id =
+    match Util.string_field "targetId" command with
+    | Some target_id when target_id <> "" -> Ok target_id
+    | _ -> Error "rollback command requires a non-empty targetId string"
+  in
+  let* entry_id = Store.rollback ~session_dir ~id ~target_id in
+  response (Util.string_field "id" command) "rollback" true
+    (`Data (`Assoc ["entryId", `String entry_id]))
+
+let handle_context_edit ~session_dir ~id command =
+  let* session = Store.read ~session_dir ~id in
+  let* () = ensure_mutable session in
+  let* target_id =
+    match Util.string_field "targetId" command with
+    | Some target_id when target_id <> "" -> Ok target_id
+    | _ -> Error "context_edit command requires a non-empty targetId string"
+  in
+  let* replacement =
+    match Util.field "replacement" command with
+    | None -> Error "context_edit command requires a replacement object or null"
+    | Some (`Null as replacement) -> Ok replacement
+    | Some (`Assoc fields as replacement) ->
+      if List.exists (fun (name, _) -> name = "content") fields then Ok replacement
+      else Error "context_edit replacement has no content"
+    | Some _ -> Error "context_edit replacement must be an object or null"
+  in
+  let* entry_id =
+    Store.append_context_edit ~session_dir ~id ~target_id ~replacement
+  in
+  response (Util.string_field "id" command) "context_edit" true
+    (`Data (`Assoc ["entryId", `String entry_id]))
+
 let handle_command ~session_dir ~id ~provider_model ~models_path ~prompt_active command =
   match Util.string_field "type" command with
   | Some "get_state" ->
@@ -153,6 +195,8 @@ let handle_command ~session_dir ~id ~provider_model ~models_path ~prompt_active 
   | Some "get_messages" -> handle_get_messages ~session_dir ~id command
   | Some "prompt" ->
     handle_prompt ~session_dir ~id ~provider_model ~models_path ~prompt_active command
+  | Some "rollback" -> handle_rollback ~session_dir ~id command
+  | Some "context_edit" -> handle_context_edit ~session_dir ~id command
   | _ -> response (Util.string_field "id" command) "unknown" false (`Error "unknown command")
 
 let handle_command_safely ~session_dir ~id ~provider_model ~models_path ~prompt_active command =
@@ -238,8 +282,16 @@ let read_all_with_callback on_line channel =
 
 let read_all channel = read_all_with_callback (fun _ -> ()) channel
 
-let client_with_callback ~on_line ~session_dir ~id ~provider_model ~models_path ~prompt =
-  let spawned = ref None in
+type connection = {
+  server_out : in_channel;
+  server_in : out_channel;
+  server_err : in_channel;
+  pid : int;
+  mutable closed : bool;
+  mutable input_closed : bool;
+}
+
+let open_connection ~session_dir ~id ~provider_model ~models_path =
   try
     let executable =
       match Sys.getenv_opt "OCAML_AGENT_BIN" with
@@ -253,31 +305,118 @@ let client_with_callback ~on_line ~session_dir ~id ~provider_model ~models_path 
     let server_out, server_in, server_err =
       Unix.open_process_args_full executable arguments (Unix.environment ())
     in
-    spawned := Some (server_out, server_in, server_err);
+    let pid = Unix.process_full_pid (server_out, server_in, server_err) in
+    Ok
+      { server_out; server_in; server_err; pid; closed = false; input_closed = false }
+  with exn -> Error (Printexc.to_string exn)
+
+let send_request connection request =
+  if connection.closed then Error "RPC connection is closed"
+  else
+    try
+      output_string connection.server_in (Yojson.Basic.to_string request);
+      output_char connection.server_in '\n';
+      flush connection.server_in;
+      Ok ()
+    with exn -> Error (Printexc.to_string exn)
+
+let read_line connection =
+  if connection.closed then Error "RPC connection is closed"
+  else
+    try Ok (Some (input_line connection.server_out))
+    with
+    | End_of_file -> Ok None
+    | exn -> Error (Printexc.to_string exn)
+
+let close_input connection =
+  if connection.input_closed then Ok ()
+  else
+    try
+      close_out connection.server_in;
+      connection.input_closed <- true;
+      Ok ()
+    with exn -> Error (Printexc.to_string exn)
+
+let rec wait_for_process pid =
+  try Unix.waitpid [] pid with
+  | Unix.Unix_error (Unix.EINTR, _, _) -> wait_for_process pid
+
+let reap_connection connection =
+  (try close_in connection.server_out with _ -> ());
+  (try close_in connection.server_err with _ -> ());
+  (try close_out connection.server_in with _ -> ());
+  connection.input_closed <- true;
+  try
+    let _, status = wait_for_process connection.pid in
+    connection.closed <- true;
+    Ok status
+  with exn ->
+    connection.closed <- true;
+    Error (Printexc.to_string exn)
+
+let close_connection connection =
+  if connection.closed then Ok ()
+  else
+    let input_result = close_input connection in
+    let output_result =
+      try
+        ignore (read_all connection.server_out);
+        Ok ()
+      with exn -> Error (Printexc.to_string exn)
+    in
+    let errors_result =
+      try
+        ignore (read_all connection.server_err);
+        Ok ()
+      with exn -> Error (Printexc.to_string exn)
+    in
+    let local_error =
+      match input_result, output_result, errors_result with
+      | Error error, _, _ | _, Error error, _ | _, _, Error error -> Some error
+      | Ok (), Ok (), Ok () -> None
+    in
+    match reap_connection connection with
+    | Error error -> Error error
+    | Ok (Unix.WEXITED 0) -> (
+      match local_error with
+      | Some error -> Error error
+      | None -> Ok ())
+    | Ok _ -> (
+      match local_error with
+      | Some error -> Error error
+      | None -> Error "RPC server exited with a non-zero status")
+
+let client_with_callback ~on_line ~session_dir ~id ~provider_model ~models_path ~prompt =
+  match open_connection ~session_dir ~id ~provider_model ~models_path with
+  | Error error -> Error error
+  | Ok connection ->
     let command =
       `Assoc ["id", `String "prompt-1"; "type", `String "prompt";
               "message", `String prompt]
     in
-    output_string server_in (Yojson.Basic.to_string command);
-    output_char server_in '\n';
-    flush server_in;
-    close_out server_in;
-    let output = read_all_with_callback on_line server_out in
-    let errors = read_all server_err in
-    let status = Unix.close_process_full (server_out, server_in, server_err) in
-    spawned := None;
-    match status with
-    | Unix.WEXITED 0 -> (
-      match check_response output with
-      | Ok () -> Ok output
-      | Error error -> Error error)
-    | _ -> Error (if output = "" then errors else output ^ errors)
-  with exn ->
-    (match !spawned with
-     | Some channels ->
-       (try ignore (Unix.close_process_full channels) with _ -> ())
-     | None -> ());
-    Error (Printexc.to_string exn)
+    (match send_request connection command with
+     | Error error ->
+       ignore (close_connection connection);
+       Error error
+     | Ok () -> (
+       match close_input connection with
+       | Error error ->
+         ignore (close_connection connection);
+         Error error
+       | Ok () -> (
+         try
+           let output = read_all_with_callback on_line connection.server_out in
+           let errors = read_all connection.server_err in
+           (match reap_connection connection with
+            | Error error -> Error error
+            | Ok (Unix.WEXITED 0) -> (
+              match check_response output with
+              | Ok () -> Ok output
+              | Error error -> Error error)
+            | Ok _ -> Error (if output = "" then errors else output ^ errors))
+         with exn ->
+           ignore (close_connection connection);
+           Error (Printexc.to_string exn))))
 
 let client ~session_dir ~id ~provider_model ~models_path ~prompt =
   client_with_callback ~on_line:(fun _ -> ()) ~session_dir ~id ~provider_model

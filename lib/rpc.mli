@@ -1,4 +1,15 @@
 val read_all : in_channel -> string
+
+type connection
+
+val open_connection :
+  session_dir:string -> id:string -> provider_model:string -> models_path:string ->
+  (connection, string) result
+
+val send_request : connection -> Yojson.Basic.t -> (unit, string) result
+val read_line : connection -> (string option, string) result
+val close_connection : connection -> (unit, string) result
+
 val tool_result_event :
   string -> string -> Yojson.Basic.t option -> Yojson.Basic.t
 val serve :

@@ -2359,6 +2359,221 @@ let test_main_cli_branch_summary_and_custom_message () =
       assert (errors <> "");
       assert (read_file session_path = before))
 
+let run_main_with_input input arguments =
+  let exe = main_exe () in
+  let server_out, server_in, server_err =
+    Unix.open_process_args_full exe (Array.of_list (exe :: arguments))
+      (Unix.environment ())
+  in
+  output_string server_in input;
+  close_out server_in;
+  let output = read_all server_out in
+  let errors = read_all server_err in
+  let status = Unix.close_process_full (server_out, server_in, server_err) in
+  status, output, errors
+
+let test_rpc_persistent_connection_api () =
+  with_temp_dir (fun directory ->
+      let script =
+        write_fake_server directory
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"n\":1}}' ;;\n    *get_messages*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_messages\",\"success\":true,\"data\":{\"messages\":[]}}' ;;\n  esac\ndone\n"
+      in
+      with_fake_server script (fun () ->
+          let connection =
+            ok
+              (Rpc.open_connection ~session_dir:directory ~id:"persistent"
+                 ~provider_model:"ninfer-jupiter/nemochonk-nano"
+                 ~models_path:(Filename.concat directory "models.json"))
+          in
+          ok (Rpc.send_request connection (`Assoc ["type", `String "get_state"]));
+          (match ok (Rpc.read_line connection) with
+           | Some line -> assert (contains line "\"command\":\"get_state\"")
+           | None -> failwith "persistent connection reached EOF too early");
+          ok
+            (Rpc.send_request connection
+               (`Assoc ["type", `String "get_messages"]));
+          (match ok (Rpc.read_line connection) with
+           | Some line -> assert (contains line "\"command\":\"get_messages\"")
+           | None -> failwith "persistent connection lost its second response");
+          ok (Rpc.close_connection connection);
+          ok (Rpc.close_connection connection)));
+  with_temp_dir (fun directory ->
+      let script =
+        write_fake_server directory
+          "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{}}'\n"
+      in
+      with_fake_server script (fun () ->
+          let connection =
+            ok
+              (Rpc.open_connection ~session_dir:directory ~id:"eof"
+                 ~provider_model:"ninfer-jupiter/nemochonk-nano"
+                 ~models_path:(Filename.concat directory "models.json"))
+          in
+          ok (Rpc.send_request connection (`Assoc ["type", `String "get_state"]));
+          (match ok (Rpc.read_line connection) with
+           | Some _ -> ()
+           | None -> failwith "missing response before EOF");
+          assert (ok (Rpc.read_line connection) = None);
+          ok (Rpc.close_connection connection)))
+
+let test_rpc_rollback_and_context_edit_commands () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let id = "rpc-mutations" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let target =
+        ok (Store.append_message ~session_dir:directory ~id ~role:"user"
+              ~text:"original")
+      in
+      let edit =
+        Printf.sprintf
+          "{\"id\":\"edit\",\"type\":\"context_edit\",\"targetId\":\"%s\",\"replacement\":{\"content\":\"edited\"}}"
+          target
+      in
+      let bad_edit =
+        Printf.sprintf
+          "{\"id\":\"bad-edit\",\"type\":\"context_edit\",\"targetId\":\"%s\",\"replacement\":42}"
+          target
+      in
+      let rollback =
+        Printf.sprintf
+          "{\"id\":\"rollback\",\"type\":\"rollback\",\"targetId\":\"%s\"}"
+          target
+      in
+      let output, errors, status =
+        run_rpc_commands ~id ~directory ~config
+          ~commands:
+            [ "{\"id\":\"bad-rollback\",\"type\":\"rollback\",\"targetId\":\"\"}";
+              edit; bad_edit; rollback ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (contains output "\"command\":\"rollback\",\"success\":false");
+      assert (contains output "\"command\":\"context_edit\",\"success\":false");
+      assert (contains output "\"command\":\"context_edit\",\"success\":true");
+      assert (contains output "\"command\":\"rollback\",\"success\":true");
+      assert (occurrences output "\"entryId\"" = 2);
+      let session = ok (Store.read ~session_dir:directory ~id) in
+      let kinds = List.map (fun entry -> entry.Session.kind) session.Session.entries in
+      assert (List.mem "context_edit" kinds);
+      assert (List.mem "custom" kinds))
+
+let test_rpc_prompt_rejects_version_one_before_start () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let counter = Filename.concat directory "model-called" in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl "#!/bin/sh\nprintf called > \"$CURL_CALL_COUNT\"\nexit 0\n";
+      Unix.chmod curl 0o755;
+      write (Filename.concat directory "v1.jsonl")
+        "{\"type\":\"session\",\"version\":1,\"id\":\"v1\",\"timestamp\":\"2026-12-22T00:00:00.000Z\",\"cwd\":\"/tmp/work\"}\n";
+      with_env [("CURL", Some curl); ("CURL_CALL_COUNT", Some counter)] (fun () ->
+          let output, errors, status =
+            run_rpc_commands ~id:"v1" ~directory ~config
+              ~commands:
+                [ "{\"id\":\"p\",\"type\":\"prompt\",\"message\":\"hello\"}" ]
+          in
+          assert_clean_exit status;
+          assert (errors = "");
+          assert
+            (contains output
+               "version 1 sessions must be migrated with import-pi before mutation");
+          assert (contains output "\"command\":\"prompt\",\"success\":false");
+          assert (not (contains output "disposition"));
+          assert (not (contains output "message_start"));
+          assert (not (contains output "agent_settled"));
+          assert (not (Sys.file_exists counter))))
+
+let test_terminal_repl_commands_and_delta_display () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let replacement = Filename.concat directory "replacement.json" in
+      let trailing = Filename.concat directory "trailing.json" in
+      write replacement "{\"content\":\"edited\"}\n";
+      write trailing "{\"content\":\"one\"} {\"content\":\"two\"}\n";
+      let request_log = Filename.concat directory "requests.jsonl" in
+      let server =
+        write_fake_server directory
+          ("#!/bin/sh\nwhile IFS= read -r line; do\n"
+           ^ "  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\n"
+           ^ "  case \"$line\" in\n"
+           ^ "    *prompt*)\n"
+           ^ "      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}'\n"
+           ^ "      printf '%s\\n' '{\"type\":\"message_start\"}'\n"
+           ^ "      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hel\"}]}}'\n"
+           ^ "      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"lo\"}]}}'\n"
+           ^ "      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}}'\n"
+           ^ "      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n"
+           ^ "      ;;\n"
+           ^ "    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"state\":true}}' ;;\n"
+           ^ "    *get_messages*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_messages\",\"success\":true,\"data\":{\"messages\":[]}}' ;;\n"
+           ^ "    *rollback*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"rollback\",\"success\":true,\"data\":{\"entryId\":\"rollback-id\"}}' ;;\n"
+           ^ "    *context_edit*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"context_edit\",\"success\":true,\"data\":{\"entryId\":\"edit-id\"}}' ;;\n"
+           ^ "  esac\ndone\n")
+      in
+      with_fake_server server (fun () ->
+          Unix.putenv "RPC_REQUEST_LOG" request_log;
+          let input =
+            "/state\n/messages\n/rollback target\n/context-edit target "
+            ^ replacement
+            ^ "\n/context-edit --delete target\n/help\n/bogus\n/state extra\n/context-edit target "
+            ^ trailing
+            ^ "\nhello\n/quit\n"
+          in
+          let status, output, errors =
+            run_main_with_input input
+              ["--session-dir"; directory; "terminal"; "--id"; "terminal";
+               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--models-path"; config]
+          in
+          assert_clean_exit status;
+          assert (contains output "\"state\":true");
+          assert (contains output "\"messages\":[]");
+          assert (contains output "rollback-id");
+          assert (occurrences output "edit-id" = 2);
+          assert (contains output "/context-edit");
+          assert (occurrences output "Hello" = 1);
+          assert (contains errors "unknown terminal command");
+          assert (contains errors "invalid arguments");
+          let requests = read_file request_log in
+          assert (occurrences requests "\"type\":\"prompt\"" = 1);
+          assert (contains requests "\"id\":\"terminal-1\"");
+          assert (not (contains requests "terminal-2"));
+          assert (occurrences requests "\"type\":\"context_edit\"" = 2);
+          assert (occurrences requests "\"type\":\"get_state\"" = 1)))
+
+let test_terminal_early_error_and_eof () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let server =
+        write_fake_server directory
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":false,\"error\":\"early boom\"}' ;;\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"ok\":true}}' ;;\n  esac\ndone\n"
+      in
+      with_fake_server server (fun () ->
+          let status, output, errors =
+            run_main_with_input "hello\n/state\n/quit\n"
+              ["--session-dir"; directory; "terminal";
+               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--models-path"; config]
+          in
+          assert_clean_exit status;
+          assert (contains output "\"ok\":true");
+          assert (contains errors "early boom"));
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let server =
+        write_fake_server directory "#!/bin/sh\nexit 0\n"
+      in
+      with_fake_server server (fun () ->
+          let status, _output, errors =
+            run_main_with_input "hello\n"
+              ["--session-dir"; directory; "terminal";
+               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--models-path"; config]
+          in
+          assert (match status with Unix.WEXITED code -> code <> 0 | _ -> true);
+          assert (contains errors "RPC server closed the connection"))))
+
 let () =
   Test_support.run_tests
     [ test_read_all_bounds_output;
@@ -2414,5 +2629,10 @@ let () =
       test_rpc_tool_prompt;
       test_rpc_provider_model_slashes;
       test_main_cli_context_edit_mutations;
-      test_main_cli_branch_summary_and_custom_message ];
+      test_main_cli_branch_summary_and_custom_message;
+      test_rpc_persistent_connection_api;
+      test_rpc_rollback_and_context_edit_commands;
+      test_rpc_prompt_rejects_version_one_before_start;
+      test_terminal_repl_commands_and_delta_display;
+      test_terminal_early_error_and_eof ];
   print_endline "test_rpc: ok"

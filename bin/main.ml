@@ -14,7 +14,7 @@ exception Usage of string
 
 let usage () =
   prerr_endline
-    "usage: ocaml-agent [--session-dir DIR] <new|append|continue|run|run-tools|rpc|rpc-client|shell|web-search|fetch-content|get-search-results|get-search-content|skills-list|skill|memory|show|page|search|fork|rollback|context-edit|branch-summary|custom-message|compact|compact-auto|import-pi|list> ..."
+    "usage: ocaml-agent [--session-dir DIR] <new|append|continue|run|run-tools|rpc|rpc-client|terminal|shell|web-search|fetch-content|get-search-results|get-search-content|skills-list|skill|memory|show|page|search|fork|rollback|context-edit|branch-summary|custom-message|compact|compact-auto|import-pi|list> ..."
 
 let rec parse_global directory = function
   | [] -> (directory, [])
@@ -39,6 +39,284 @@ let read_json_file path =
   | Sys_error message -> Error message
   | End_of_file -> Error (Printf.sprintf "%s: unexpected end of file" path)
   | Yojson.Json_error message -> Error (Printf.sprintf "%s: %s" path message)
+
+let terminal_field name json =
+  match json with
+  | `Assoc fields -> List.assoc_opt name fields
+  | _ -> None
+
+let terminal_string_field name json =
+  match terminal_field name json with
+  | Some (`String value) -> Some value
+  | _ -> None
+
+let terminal_error_text record =
+  match terminal_string_field "error" record with
+  | Some error -> error
+  | None -> "RPC command failed"
+
+let terminal_print_error message =
+  prerr_endline message;
+  flush stderr
+
+let terminal_print_json json =
+  print_endline (Yojson.Basic.to_string json);
+  flush stdout
+
+let terminal_print_data_response record =
+  match terminal_field "success" record with
+  | Some (`Bool false) -> terminal_print_error (terminal_error_text record)
+  | Some (`Bool true) -> (
+    match terminal_field "data" record with
+    | Some data -> terminal_print_json data
+    | None -> terminal_print_error "RPC response has no data")
+  | _ -> terminal_print_error "RPC response has no success status"
+
+let terminal_print_entry_response record =
+  match terminal_field "success" record with
+  | Some (`Bool false) -> terminal_print_error (terminal_error_text record)
+  | Some (`Bool true) -> (
+    match terminal_field "data" record with
+    | Some (`Assoc fields) -> (
+      match List.assoc_opt "entryId" fields with
+      | Some (`String entry_id) ->
+        print_endline entry_id;
+        flush stdout
+      | _ -> terminal_print_error "RPC response has no entryId")
+    | _ -> terminal_print_error "RPC response has no entryId")
+  | _ -> terminal_print_error "RPC response has no success status"
+
+let rec terminal_read_response connection =
+  match Rpc.read_line connection with
+  | Error error -> Error error
+  | Ok None -> Error "RPC server closed the connection"
+  | Ok (Some line) ->
+    (match Yojson.Basic.from_string line with
+     | exception Yojson.Json_error message ->
+       Error ("invalid RPC response: " ^ message)
+     | record -> (
+       match terminal_field "type" record with
+       | Some (`String "response") -> Ok record
+       | _ -> terminal_read_response connection))
+
+let terminal_request connection ~entry_id request =
+  match Rpc.send_request connection request with
+  | Error error -> Error error
+  | Ok () -> (
+    match terminal_read_response connection with
+    | Error error -> Error error
+    | Ok response ->
+      if entry_id then terminal_print_entry_response response
+      else terminal_print_data_response response;
+      Ok ())
+
+let terminal_texts content =
+  match content with
+  | `String text -> [text]
+  | `List blocks ->
+    List.filter_map
+      (fun block ->
+        match block with
+        | `Assoc fields -> (
+          match List.assoc_opt "type" fields, List.assoc_opt "text" fields with
+          | Some (`String "text"), Some (`String text) -> Some text
+          | _ -> None)
+        | _ -> None)
+      blocks
+  | _ -> []
+
+let terminal_message_texts record =
+  match terminal_field "message" record with
+  | Some message -> (match terminal_field "content" message with
+                     | Some content -> terminal_texts content
+                     | None -> [])
+  | None -> []
+
+let terminal_print_deltas record final_delta =
+  List.iter
+    (fun text ->
+      if text <> "" then (
+        print_string text;
+        flush stdout;
+        final_delta := true))
+    (terminal_message_texts record)
+
+let terminal_print_final_text record final_delta =
+  if not !final_delta then
+    let texts = terminal_message_texts record in
+    if texts <> [] then (
+      List.iter print_string texts;
+      print_newline ();
+      flush stdout)
+
+let terminal_print_tool_result record final_delta =
+  final_delta := false;
+  (match terminal_string_field "toolName" record with
+   | Some tool_name -> print_endline ("tool_result: " ^ tool_name)
+   | None -> print_endline "tool_result");
+  flush stdout
+
+let rec terminal_read_prompt connection final_delta =
+  match Rpc.read_line connection with
+  | Error error -> Error error
+  | Ok None -> Error "RPC server closed the connection"
+  | Ok (Some line) ->
+    (match Yojson.Basic.from_string line with
+     | exception Yojson.Json_error message ->
+       Error ("invalid RPC response: " ^ message)
+     | record -> terminal_handle_prompt_record connection final_delta record)
+
+and terminal_handle_prompt_record connection final_delta record =
+  match terminal_field "type" record with
+  | Some (`String "response") -> (
+    match terminal_field "success" record with
+    | Some (`Bool false) ->
+      terminal_print_error (terminal_error_text record);
+      Ok ()
+    | _ -> terminal_read_prompt connection final_delta)
+  | Some (`String "message_update") ->
+    terminal_print_deltas record final_delta;
+    terminal_read_prompt connection final_delta
+  | Some (`String "tool_result") ->
+    terminal_print_tool_result record final_delta;
+    terminal_read_prompt connection final_delta
+  | Some (`String "message_end") ->
+    terminal_print_final_text record final_delta;
+    terminal_read_prompt connection final_delta
+  | Some (`String "agent_settled") ->
+    if terminal_field "aborted" record = Some (`Bool true) then
+      terminal_print_error (terminal_error_text record)
+    else ();
+    Ok ()
+  | _ -> terminal_read_prompt connection final_delta
+
+let rec terminal_skip_separators line index =
+  if index < String.length line then
+    match line.[index] with
+    | ' ' | '\t' | '\r' -> terminal_skip_separators line (index + 1)
+    | _ -> index
+  else index
+
+let rec terminal_word_end line index =
+  if index < String.length line then
+    match line.[index] with
+    | ' ' | '\t' | '\r' -> index
+    | _ -> terminal_word_end line (index + 1)
+  else index
+
+let terminal_words line =
+  let rec collect index acc =
+    let index = terminal_skip_separators line index in
+    if index = String.length line then List.rev acc
+    else
+      let ending = terminal_word_end line index in
+      collect ending (String.sub line index (ending - index) :: acc)
+  in
+  collect 0 []
+
+let terminal_read_replacement path =
+  match read_json_file path with
+  | Error error -> Error error
+  | Ok (`Null as replacement) -> Ok replacement
+  | Ok (`Assoc fields as replacement) ->
+    if List.exists (fun (name, _) -> name = "content") fields then Ok replacement
+    else Error "context_edit replacement has no content"
+  | Ok _ -> Error "context_edit replacement must be an object or null"
+
+let terminal_help () =
+  print_endline "/state - show session state";
+  print_endline "/messages - show session messages";
+  print_endline "/rollback ENTRY_ID - roll back to an entry";
+  print_endline "/context-edit TARGET FILE - replace message content";
+  print_endline "/context-edit --delete TARGET - delete message content";
+  print_endline "/help - show this help";
+  print_endline "/quit - exit the terminal";
+  flush stdout
+
+type terminal_slash_result =
+  | Terminal_continue
+  | Terminal_quit
+  | Terminal_error of string
+
+let terminal_continue_request connection ~entry_id request =
+  match terminal_request connection ~entry_id request with
+  | Ok () -> Terminal_continue
+  | Error error -> Terminal_error error
+
+let terminal_handle_slash connection line =
+  match terminal_words line with
+  | ["/quit"] -> Terminal_quit
+  | ["/help"] ->
+    terminal_help ();
+    Terminal_continue
+  | ["/state"] ->
+    terminal_continue_request connection ~entry_id:false
+      (`Assoc ["type", `String "get_state"])
+  | ["/messages"] ->
+    terminal_continue_request connection ~entry_id:false
+      (`Assoc ["type", `String "get_messages"])
+  | ["/rollback"; target_id] when target_id <> "" ->
+    terminal_continue_request connection ~entry_id:true
+      (`Assoc ["type", `String "rollback"; "targetId", `String target_id])
+  | ["/context-edit"; "--delete"; target_id] when target_id <> "" ->
+    terminal_continue_request connection ~entry_id:true
+      (`Assoc ["type", `String "context_edit"; "targetId", `String target_id;
+               "replacement", `Null])
+  | ["/context-edit"; target_id; file] when target_id <> "" && target_id <> "--delete" -> (
+    match terminal_read_replacement file with
+    | Error error ->
+      terminal_print_error error;
+      Terminal_continue
+    | Ok replacement ->
+      terminal_continue_request connection ~entry_id:true
+        (`Assoc ["type", `String "context_edit"; "targetId", `String target_id;
+                 "replacement", replacement]))
+  | command :: _
+    when List.mem command
+           ["/quit"; "/help"; "/state"; "/messages"; "/rollback";
+            "/context-edit"] ->
+    terminal_print_error ("invalid arguments for " ^ command);
+    Terminal_continue
+  | command :: _ ->
+    terminal_print_error ("unknown terminal command: " ^ command);
+    Terminal_continue
+  | [] -> Terminal_continue
+
+let run_terminal ~session_dir ~id ~provider_model ~models_path =
+  match Rpc.open_connection ~session_dir ~id ~provider_model ~models_path with
+  | Error error -> Error error
+  | Ok connection ->
+    let next_prompt = ref 0 in
+    let rec loop () =
+      let input =
+        try Some (input_line stdin) with End_of_file -> None
+      in
+      match input with
+      | None -> Rpc.close_connection connection
+      | Some line when String.trim line = "" -> loop ()
+      | Some line when line.[0] = '/' -> (
+        match terminal_handle_slash connection line with
+        | Terminal_quit -> Rpc.close_connection connection
+        | Terminal_continue -> loop ()
+        | Terminal_error error -> Error error)
+      | Some line ->
+        incr next_prompt;
+        let request_id = Printf.sprintf "terminal-%d" !next_prompt in
+        let final_delta = ref false in
+        let request =
+          `Assoc ["id", `String request_id; "type", `String "prompt";
+                  "message", `String line]
+        in
+        (match Rpc.send_request connection request with
+         | Error error -> Error error
+         | Ok () -> (
+           match terminal_read_prompt connection final_delta with
+           | Ok () -> loop ()
+           | Error error -> Error error))
+    in
+    Fun.protect
+      ~finally:(fun () -> ignore (Rpc.close_connection connection))
+      (fun () -> loop ())
 
 let parse_nonnegative value =
   match int_of_string_opt value with
@@ -161,6 +439,12 @@ let execute session_dir = function
     | Error error -> Error error
     | Ok (id, provider_model, models_path) ->
       Rpc.serve ~session_dir ~id ~provider_model ~models_path)
+
+  | "terminal" :: arguments -> (
+    match parse_rpc_options arguments with
+    | Error error -> Error error
+    | Ok (id, provider_model, models_path) ->
+      run_terminal ~session_dir ~id ~provider_model ~models_path)
 
   | ["new"; id] ->
     let* path = Store.create ~session_dir ~id ~cwd:(Sys.getcwd ()) in
