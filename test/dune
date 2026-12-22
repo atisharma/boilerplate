@@ -1,87 +1,117 @@
+(copy_files fixtures/*)
+
 (test
  (name test_session)
+ (modules test_session)
  (libraries ocaml_agent yojson unix))
 
 (test
+ (name test_migration)
+ (modules test_migration)
+ (libraries ocaml_agent yojson unix)
+ (deps (glob_files fixtures/*)))
+
+(test
  (name test_store)
+ (modules test_store)
  (libraries ocaml_agent yojson unix))
 
 (test
  (name test_model)
+ (modules test_model)
  (libraries ocaml_agent yojson unix test_support))
 
 (test
  (name test_tool)
+ (modules test_tool)
  (libraries ocaml_agent yojson unix))
 
 (test
  (name test_sandbox)
+ (modules test_sandbox)
  (libraries ocaml_agent yojson unix))
 
 (test
  (name test_inputs)
+ (modules test_inputs)
  (libraries ocaml_agent yojson unix))
 
 (test
  (name test_tools)
+ (modules test_tools)
  (libraries ocaml_agent yojson unix))
 
 (test
  (name test_web)
+ (modules test_web)
  (libraries ocaml_agent yojson unix test_support))
 
 (test
  (name test_rerank)
+ (modules test_rerank)
  (libraries ocaml_agent yojson unix test_support))
 
 (test
  (name test_fetch)
+ (modules test_fetch)
  (libraries ocaml_agent yojson unix test_support))
 
 (test
  (name test_search_store)
+ (modules test_search_store)
  (libraries ocaml_agent yojson unix))
 
 (test
  (name test_subagent)
+ (modules test_subagent)
  (libraries ocaml_agent yojson unix test_support))
 
 (test
  (name test_agent_loop)
+ (modules test_agent_loop)
  (libraries ocaml_agent yojson unix))
 
 (test
  (name test_rpc)
+ (modules test_rpc)
  (libraries ocaml_agent yojson unix test_support))
 
 (test
  (name test_search_stats)
+ (modules test_search_stats)
  (libraries ocaml_agent yojson unix))
 
 (test
  (name test_content)
+ (modules test_content)
  (libraries ocaml_agent yojson unix))
 
 (test
  (name test_view)
+ (modules test_view)
  (libraries ocaml_agent yojson unix))
 
 (test
  (name test_net)
+ (modules test_net)
  (libraries ocaml_agent yojson unix))
 
 (test
  (name test_process)
+ (modules test_process)
  (libraries ocaml_agent yojson unix))
 
 (test
  (name test_component)
+ (modules test_component)
  (libraries ocaml_agent yojson unix))
 
 (test
  (name test_service_context)
+ (modules test_service_context)
  (libraries ocaml_agent yojson unix))
 
 (test
  (name test_profile)
+ (modules test_profile)
  (libraries ocaml_agent yojson unix))

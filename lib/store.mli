@@ -18,6 +18,10 @@ type capability = {
     id:string -> first_kept_entry_id:string -> summary:string -> (string, string) result;
   compact_auto : id:string -> keep_user_turns:int -> (string, string) result;
   rollback : id:string -> target_id:string -> (string, string) result;
+  append_context_edit :
+    id:string -> target_id:string -> replacement:Yojson.Basic.t -> (string, string) result;
+  append_branch_summary : id:string -> summary:string -> (string, string) result;
+  append_custom_message : id:string -> content:Yojson.Basic.t -> (string, string) result;
   append_tool_call :
     id:string -> text:string ->
     calls:(string * string * Yojson.Basic.t) list -> (string, string) result;
@@ -82,6 +86,16 @@ val compact_auto :
 
 val rollback :
   session_dir:string -> id:string -> target_id:string -> (string, string) result
+
+val append_context_edit :
+  session_dir:string -> id:string -> target_id:string -> replacement:Yojson.Basic.t ->
+  (string, string) result
+
+val append_branch_summary :
+  session_dir:string -> id:string -> summary:string -> (string, string) result
+
+val append_custom_message :
+  session_dir:string -> id:string -> content:Yojson.Basic.t -> (string, string) result
 
 val append_tool_call :
   session_dir:string -> id:string -> text:string ->

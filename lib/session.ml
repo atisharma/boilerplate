@@ -360,6 +360,25 @@ let rollback_json ~id ~parent_id ~timestamp ~target_id =
      "timestamp", `String timestamp; "customType", `String "ocaml-agent.rollback";
      "data", `Assoc ["targetId", `String target_id]]
 
+let context_edit_json ~id ~parent_id ~timestamp ~target_id ~replacement =
+  `Assoc
+    ["type", `String "context_edit"; "id", `String id;
+     "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
+     "timestamp", `String timestamp; "targetId", `String target_id;
+     "replacement", replacement]
+
+let branch_summary_json ~id ~parent_id ~timestamp ~summary =
+  `Assoc
+    ["type", `String "branch_summary"; "id", `String id;
+     "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
+     "timestamp", `String timestamp; "summary", `String summary]
+
+let custom_message_json ~id ~parent_id ~timestamp ~content =
+  `Assoc
+    ["type", `String "custom_message"; "id", `String id;
+     "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
+     "timestamp", `String timestamp; "content", content]
+
 let tool_call_message_json ~id ~parent_id ~timestamp ~text ~calls ~message_timestamp =
   let text_blocks =
     if text = "" then []

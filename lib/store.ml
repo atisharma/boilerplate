@@ -22,6 +22,10 @@ type capability = {
     id:string -> first_kept_entry_id:string -> summary:string -> (string, string) result;
   compact_auto : id:string -> keep_user_turns:int -> (string, string) result;
   rollback : id:string -> target_id:string -> (string, string) result;
+  append_context_edit :
+    id:string -> target_id:string -> replacement:Yojson.Basic.t -> (string, string) result;
+  append_branch_summary : id:string -> summary:string -> (string, string) result;
+  append_custom_message : id:string -> content:Yojson.Basic.t -> (string, string) result;
   append_tool_call :
     id:string -> text:string ->
     calls:(string * string * Yojson.Basic.t) list -> (string, string) result;
@@ -290,6 +294,48 @@ let rollback_jsonl ~session_dir ~id ~target_id =
       (fun _ _ new_id parent_id timestamp ->
         Ok (Session.rollback_json ~id:new_id ~parent_id ~timestamp ~target_id))
 
+let validate_context_edit_replacement replacement =
+  match replacement with
+  | `Null -> Ok ()
+  | `Assoc fields ->
+    if List.exists (fun (name, _) -> name = "content") fields then Ok ()
+    else Error "context_edit replacement has no content"
+  | _ -> Error "context_edit replacement must be an object or null"
+
+let validate_context_edit_target active target_id replacement =
+  let* selected = Session.selected_context active in
+  match
+    List.find_opt
+      (fun entry -> entry.Session.id = Some target_id)
+      selected
+  with
+  | None ->
+    errorf "context_edit target %s does not exist in the selected context" target_id
+  | Some target ->
+    if target.Session.kind <> "message" && target.Session.kind <> "custom_message" then
+      Error "context_edit target kind is not supported"
+    else validate_context_edit_replacement replacement
+
+let append_context_edit_jsonl ~session_dir ~id ~target_id ~replacement =
+  append_with ~session_dir ~id
+    ~validate:(fun _ active -> validate_context_edit_target active target_id replacement)
+    (fun _ _ new_id parent_id timestamp ->
+      Ok
+        (Session.context_edit_json ~id:new_id ~parent_id ~timestamp ~target_id
+           ~replacement))
+
+let append_branch_summary_jsonl ~session_dir ~id ~summary =
+  append_with ~session_dir ~id
+    ~validate:(fun _ _ ->
+      if summary = "" then errorf "branch summary is empty" else Ok ())
+    (fun _ _ new_id parent_id timestamp ->
+      Ok (Session.branch_summary_json ~id:new_id ~parent_id ~timestamp ~summary))
+
+let append_custom_message_jsonl ~session_dir ~id ~content =
+  append_with ~session_dir ~id ~validate:(fun _ _ -> Ok ())
+    (fun _ _ new_id parent_id timestamp ->
+      Ok (Session.custom_message_json ~id:new_id ~parent_id ~timestamp ~content))
+
 let validate_tool_calls calls =
   let rec loop seen = function
     | [] -> Ok ()
@@ -448,6 +494,9 @@ let jsonl ~session_dir =
     compact = compact_jsonl ~session_dir;
     compact_auto = compact_auto_jsonl ~session_dir;
     rollback = rollback_jsonl ~session_dir;
+    append_context_edit = append_context_edit_jsonl ~session_dir;
+    append_branch_summary = append_branch_summary_jsonl ~session_dir;
+    append_custom_message = append_custom_message_jsonl ~session_dir;
     append_tool_call = append_tool_call_jsonl ~session_dir;
     append_tool_call_unlocked = append_tool_call_unlocked_jsonl ~session_dir;
     append_tool_result = append_tool_result_jsonl ~session_dir;
@@ -489,6 +538,15 @@ let compact_auto ~session_dir ~id ~keep_user_turns =
 
 let rollback ~session_dir ~id ~target_id =
   (jsonl ~session_dir).rollback ~id ~target_id
+
+let append_context_edit ~session_dir ~id ~target_id ~replacement =
+  (jsonl ~session_dir).append_context_edit ~id ~target_id ~replacement
+
+let append_branch_summary ~session_dir ~id ~summary =
+  (jsonl ~session_dir).append_branch_summary ~id ~summary
+
+let append_custom_message ~session_dir ~id ~content =
+  (jsonl ~session_dir).append_custom_message ~id ~content
 
 let append_tool_call ~session_dir ~id ~text ~calls =
   (jsonl ~session_dir).append_tool_call ~id ~text ~calls

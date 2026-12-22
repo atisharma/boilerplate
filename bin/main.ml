@@ -14,7 +14,7 @@ exception Usage of string
 
 let usage () =
   prerr_endline
-    "usage: ocaml-agent [--session-dir DIR] <new|append|continue|run|run-tools|rpc|rpc-client|shell|web-search|fetch-content|get-search-results|get-search-content|skills-list|skill|memory|show|page|search|fork|rollback|compact|compact-auto|import-pi|list> ..."
+    "usage: ocaml-agent [--session-dir DIR] <new|append|continue|run|run-tools|rpc|rpc-client|shell|web-search|fetch-content|get-search-results|get-search-content|skills-list|skill|memory|show|page|search|fork|rollback|context-edit|branch-summary|custom-message|compact|compact-auto|import-pi|list> ..."
 
 let rec parse_global directory = function
   | [] -> (directory, [])
@@ -25,6 +25,20 @@ let rec parse_global directory = function
     (directory, first :: arguments)
 
 let join_words words = String.concat " " words
+
+let read_json_file path =
+  try
+    let channel = open_in_bin path in
+    let text =
+      Fun.protect
+        ~finally:(fun () -> close_in channel)
+        (fun () -> really_input_string channel (in_channel_length channel))
+    in
+    Ok (Yojson.Basic.from_string ~fname:path text)
+  with
+  | Sys_error message -> Error message
+  | End_of_file -> Error (Printf.sprintf "%s: unexpected end of file" path)
+  | Yojson.Json_error message -> Error (Printf.sprintf "%s: %s" path message)
 
 let parse_nonnegative value =
   match int_of_string_opt value with
@@ -292,6 +306,31 @@ let execute session_dir = function
     Ok ()
   | ["rollback"; id; target_id] ->
     let* _ = Store.rollback ~session_dir ~id ~target_id in
+    Ok ()
+  | ["context-edit"; id; target_id; "--delete"] ->
+    let* entry_id =
+      Store.append_context_edit ~session_dir ~id ~target_id ~replacement:`Null
+    in
+    print_endline entry_id;
+    Ok ()
+  | ["context-edit"; id; target_id; file] ->
+    let* replacement = read_json_file file in
+    let* entry_id =
+      Store.append_context_edit ~session_dir ~id ~target_id ~replacement
+    in
+    print_endline entry_id;
+    Ok ()
+  | "branch-summary" :: id :: words when words <> [] ->
+    let* entry_id =
+      Store.append_branch_summary ~session_dir ~id ~summary:(join_words words)
+    in
+    print_endline entry_id;
+    Ok ()
+  | ["branch-summary"; _] -> Error "branch summary is empty"
+  | ["custom-message"; id; file] ->
+    let* content = read_json_file file in
+    let* entry_id = Store.append_custom_message ~session_dir ~id ~content in
+    print_endline entry_id;
     Ok ()
   | "compact-auto" :: id :: arguments ->
     let keep_user_turns = keep_argument arguments in

@@ -606,7 +606,22 @@ let test_session_constructors () =
     (json
        (Session.rollback_json ~id:"r" ~parent_id:(Some "a") ~timestamp:"T"
           ~target_id:"a")
-     = "{\"type\":\"custom\",\"id\":\"r\",\"parentId\":\"a\",\"timestamp\":\"T\",\"customType\":\"ocaml-agent.rollback\",\"data\":{\"targetId\":\"a\"}}")
+     = "{\"type\":\"custom\",\"id\":\"r\",\"parentId\":\"a\",\"timestamp\":\"T\",\"customType\":\"ocaml-agent.rollback\",\"data\":{\"targetId\":\"a\"}}");
+  assert
+    (json
+       (Session.context_edit_json ~id:"e" ~parent_id:(Some "a") ~timestamp:"T"
+          ~target_id:"a" ~replacement:(`Assoc ["content", `String "new"]))
+     = "{\"type\":\"context_edit\",\"id\":\"e\",\"parentId\":\"a\",\"timestamp\":\"T\",\"targetId\":\"a\",\"replacement\":{\"content\":\"new\"}}");
+  assert
+    (json
+       (Session.branch_summary_json ~id:"b" ~parent_id:None ~timestamp:"T"
+          ~summary:"branch")
+     = "{\"type\":\"branch_summary\",\"id\":\"b\",\"parentId\":null,\"timestamp\":\"T\",\"summary\":\"branch\"}");
+  assert
+    (json
+       (Session.custom_message_json ~id:"c" ~parent_id:(Some "b") ~timestamp:"T"
+          ~content:(`List [`String "custom"; `Int 1]))
+     = "{\"type\":\"custom_message\",\"id\":\"c\",\"parentId\":\"b\",\"timestamp\":\"T\",\"content\":[\"custom\",1]}")
 
 let test_tool_message_constructors () =
   let json = Yojson.Basic.to_string in

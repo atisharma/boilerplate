@@ -2225,6 +2225,140 @@ let test_rpc_multi_content_details () =
            | _ -> failwith "failed fetch has no per-url error"));
       ())
 
+let test_main_cli_context_edit_mutations () =
+  with_temp_dir (fun directory ->
+      let id = "cli-edit" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let target =
+        ok (Store.append_message ~session_dir:directory ~id ~role:"user" ~text:"original")
+      in
+      let session_path = Store.session_path directory id in
+      let replacement = Filename.concat directory "replacement.json" in
+      write replacement "{\"content\":\"edited\"}\n";
+      let status, output, errors =
+        run_main
+          ["--session-dir"; directory; "context-edit"; id; target; replacement]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      let edit_id = String.trim output in
+      assert (edit_id <> "");
+      let session = ok (Store.read ~session_dir:directory ~id) in
+      let last = List.hd (List.rev session.Session.entries) in
+      assert (last.Session.id = Some edit_id);
+      assert (last.Session.kind = "context_edit");
+      let status, output, errors =
+        run_main
+          ["--session-dir"; directory; "context-edit"; id; target; "--delete"]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      let delete_id = String.trim output in
+      let session = ok (Store.read ~session_dir:directory ~id) in
+      let last = List.hd (List.rev session.Session.entries) in
+      assert (last.Session.id = Some delete_id);
+      assert (ok (Context.messages session) = []);
+      let trailing = Filename.concat directory "trailing.json" in
+      write trailing "{\"content\":\"one\"} {\"content\":\"two\"}\n";
+      let before = read_file session_path in
+      let status, output, errors =
+        run_main
+          ["--session-dir"; directory; "context-edit"; id; target; trailing]
+      in
+      assert (match status with Unix.WEXITED 1 -> true | _ -> false);
+      assert (output = "");
+      assert (errors <> "");
+      assert (read_file session_path = before);
+      let scalar = Filename.concat directory "scalar.json" in
+      write scalar "\"not-an-object\"\n";
+      let status, output, errors =
+        run_main
+          ["--session-dir"; directory; "context-edit"; id; target; scalar]
+      in
+      assert (match status with Unix.WEXITED 1 -> true | _ -> false);
+      assert (output = "");
+      assert (contains errors "context_edit replacement must be an object or null");
+      assert (read_file session_path = before))
+
+let test_main_cli_branch_summary_and_custom_message () =
+  with_temp_dir (fun directory ->
+      let id = "cli-custom" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let session_path = Store.session_path directory id in
+      let status, output, errors =
+        run_main
+          ["--session-dir"; directory; "branch-summary"; id; "branch"; "summary"; "words"]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      let summary_id = String.trim output in
+      let session = ok (Store.read ~session_dir:directory ~id) in
+      let last = List.hd (List.rev session.Session.entries) in
+      assert (last.Session.id = Some summary_id);
+      assert (last.Session.kind = "branch_summary");
+      (match Session.json last with
+       | `Assoc fields ->
+         assert (List.assoc_opt "summary" fields = Some (`String "branch summary words"))
+       | _ -> failwith "branch summary is not an object");
+      let before = read_file session_path in
+      let status, output, errors =
+        run_main ["--session-dir"; directory; "branch-summary"; id; ""]
+      in
+      assert (match status with Unix.WEXITED 1 -> true | _ -> false);
+      assert (output = "");
+      assert (contains errors "branch summary is empty");
+      assert (read_file session_path = before);
+      let status, _output, _errors =
+        run_main ["--session-dir"; directory; "branch-summary"; id]
+      in
+      assert (match status with Unix.WEXITED 1 -> true | _ -> false);
+      assert (read_file session_path = before);
+      let content_file = Filename.concat directory "content.json" in
+      write content_file "{\"nested\":[1,true,null]}\n";
+      let status, output, errors =
+        run_main
+          ["--session-dir"; directory; "custom-message"; id; content_file]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      let custom_id = String.trim output in
+      let session = ok (Store.read ~session_dir:directory ~id) in
+      let last = List.hd (List.rev session.Session.entries) in
+      assert (last.Session.id = Some custom_id);
+      assert (last.Session.kind = "custom_message");
+      let expected = `Assoc ["nested", `List [`Int 1; `Bool true; `Null]] in
+      (match Session.json last with
+       | `Assoc fields -> assert (List.assoc_opt "content" fields = Some expected)
+       | _ -> failwith "custom message is not an object");
+      let scalar_file = Filename.concat directory "content-scalar.json" in
+      write scalar_file "42\n";
+      let status, _output, errors =
+        run_main
+          ["--session-dir"; directory; "custom-message"; id; scalar_file]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      let trailing = Filename.concat directory "content-trailing.json" in
+      write trailing "null null\n";
+      let before = read_file session_path in
+      let status, output, errors =
+        run_main
+          ["--session-dir"; directory; "custom-message"; id; trailing]
+      in
+      assert (match status with Unix.WEXITED 1 -> true | _ -> false);
+      assert (output = "");
+      assert (errors <> "");
+      assert (read_file session_path = before);
+      let status, output, errors =
+        run_main
+          ["--session-dir"; directory; "custom-message"; id;
+           Filename.concat directory "missing.json"]
+      in
+      assert (match status with Unix.WEXITED 1 -> true | _ -> false);
+      assert (output = "");
+      assert (errors <> "");
+      assert (read_file session_path = before))
+
 let () =
   Test_support.run_tests
     [ test_read_all_bounds_output;
@@ -2278,5 +2412,7 @@ let () =
       test_rpc_client_missing_models_error;
       test_rpc_multi_content_details;
       test_rpc_tool_prompt;
-      test_rpc_provider_model_slashes ];
+      test_rpc_provider_model_slashes;
+      test_main_cli_context_edit_mutations;
+      test_main_cli_branch_summary_and_custom_message ];
   print_endline "test_rpc: ok"

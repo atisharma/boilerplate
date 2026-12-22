@@ -736,6 +736,270 @@ let test_unlocked_append_parity () =
       assert (not (Sys.file_exists (capability.session_path "demo" ^ ".lock")));
       assert_projection_parity legacy_dir "demo" capability)
 
+let test_context_edit_append_preserves_raw_history () =
+  with_temp_dir (fun directory ->
+      let path = ok (Store.create ~session_dir:directory ~id:"demo" ~cwd:"/tmp/work") in
+      let target =
+        ok (Store.append_message ~session_dir:directory ~id:"demo" ~role:"user"
+              ~text:"original")
+      in
+      let before = read_bytes path in
+      let edit =
+        ok
+          (Store.append_context_edit ~session_dir:directory ~id:"demo" ~target_id:target
+             ~replacement:(`Assoc ["content", `String "edited"]))
+      in
+      assert (edit <> "");
+      let after = read_bytes path in
+      assert (String.starts_with ~prefix:before after);
+      let session = ok (Store.read ~session_dir:directory ~id:"demo") in
+      let messages = ok (Context.messages session) in
+      assert (List.length messages = 1);
+      let content = Yojson.Basic.to_string (List.hd messages).Context.content in
+      assert (contains content "edited");
+      assert (not (contains content "original"));
+      assert (contains after "\"content\":\"original\"");
+      let before_delete = read_bytes path in
+      let _ =
+        ok
+          (Store.append_context_edit ~session_dir:directory ~id:"demo" ~target_id:target
+             ~replacement:`Null)
+      in
+      assert (String.starts_with ~prefix:before_delete (read_bytes path));
+      let deleted = ok (Store.read ~session_dir:directory ~id:"demo") in
+      assert (ok (Context.messages deleted) = []);
+      assert (contains (read_bytes path) "\"content\":\"original\""))
+
+let test_context_edit_last_edit_wins () =
+  with_temp_dir (fun directory ->
+      let _ = ok (Store.create ~session_dir:directory ~id:"demo" ~cwd:"/tmp/work") in
+      let target =
+        ok (Store.append_message ~session_dir:directory ~id:"demo" ~role:"user"
+              ~text:"original")
+      in
+      let _ =
+        ok
+          (Store.append_context_edit ~session_dir:directory ~id:"demo" ~target_id:target
+             ~replacement:(`Assoc ["content", `String "first"]))
+      in
+      let _ =
+        ok
+          (Store.append_context_edit ~session_dir:directory ~id:"demo" ~target_id:target
+             ~replacement:(`Assoc ["content", `String "second"]))
+      in
+      let session = ok (Store.read ~session_dir:directory ~id:"demo") in
+      let messages = ok (Context.messages session) in
+      assert (List.length messages = 1);
+      let content = Yojson.Basic.to_string (List.hd messages).Context.content in
+      assert (contains content "second");
+      assert (not (contains content "first"));
+      assert (not (contains content "original")))
+
+let test_context_edit_can_follow_deletion () =
+  with_temp_dir (fun directory ->
+      let _ = ok (Store.create ~session_dir:directory ~id:"demo" ~cwd:"/tmp/work") in
+      let target =
+        ok (Store.append_message ~session_dir:directory ~id:"demo" ~role:"user"
+              ~text:"original")
+      in
+      let _ =
+        ok
+          (Store.append_context_edit ~session_dir:directory ~id:"demo" ~target_id:target
+             ~replacement:`Null)
+      in
+      let _ =
+        ok
+          (Store.append_context_edit ~session_dir:directory ~id:"demo" ~target_id:target
+             ~replacement:(`Assoc ["content", `String "restored"]))
+      in
+      let session = ok (Store.read ~session_dir:directory ~id:"demo") in
+      let messages = ok (Context.messages session) in
+      assert (List.length messages = 1);
+      assert
+        (contains
+           (Yojson.Basic.to_string (List.hd messages).Context.content)
+           "restored"))
+
+let test_context_edit_and_custom_append_validation () =
+  with_temp_dir (fun directory ->
+      let path = ok (Store.create ~session_dir:directory ~id:"demo" ~cwd:"/tmp/work") in
+      let target =
+        ok (Store.append_message ~session_dir:directory ~id:"demo" ~role:"user"
+              ~text:"original")
+      in
+      let branch =
+        ok (Store.append_branch_summary ~session_dir:directory ~id:"demo" ~summary:"branch")
+      in
+      let expect_unchanged fragment f =
+        let before = read_bytes path in
+        expect_store_error fragment (f ());
+        assert (read_bytes path = before)
+      in
+      expect_unchanged "does not exist in the selected context" (fun () ->
+          Store.append_context_edit ~session_dir:directory ~id:"demo"
+            ~target_id:"missing" ~replacement:`Null);
+      expect_unchanged "context_edit replacement must be an object or null" (fun () ->
+          Store.append_context_edit ~session_dir:directory ~id:"demo"
+            ~target_id:target ~replacement:(`String "invalid"));
+      expect_unchanged "context_edit replacement has no content" (fun () ->
+          Store.append_context_edit ~session_dir:directory ~id:"demo"
+            ~target_id:target ~replacement:(`Assoc []));
+      expect_unchanged "context_edit target kind is not supported" (fun () ->
+          Store.append_context_edit ~session_dir:directory ~id:"demo"
+            ~target_id:branch ~replacement:`Null);
+      expect_unchanged "branch summary is empty" (fun () ->
+          Store.append_branch_summary ~session_dir:directory ~id:"demo" ~summary:"");
+      let content = `Assoc ["nested", `List [`Int 1; `Bool true; `Null]] in
+      let custom =
+        ok (Store.append_custom_message ~session_dir:directory ~id:"demo" ~content)
+      in
+      let session = ok (Store.read ~session_dir:directory ~id:"demo") in
+      let entry =
+        List.find (fun entry -> entry.Session.id = Some custom) session.Session.entries
+      in
+      assert (entry.Session.kind = "custom_message");
+      (match Session.json entry with
+       | `Assoc fields -> assert (List.assoc_opt "content" fields = Some content)
+       | _ -> failwith "custom message is not an object"))
+
+let test_context_edit_compaction_boundaries () =
+  with_temp_dir (fun directory ->
+      let retained_path =
+        ok (Store.create ~session_dir:directory ~id:"retained" ~cwd:"/tmp/work")
+      in
+      let retained =
+        ok (Store.append_message ~session_dir:directory ~id:"retained" ~role:"user"
+              ~text:"retained")
+      in
+      let system =
+        ok (Store.append_message ~session_dir:directory ~id:"retained" ~role:"system"
+              ~text:"system")
+      in
+      let _ =
+        ok (Store.append_message ~session_dir:directory ~id:"retained" ~role:"user"
+              ~text:"tail")
+      in
+      let _ =
+        ok
+          (Store.compact ~session_dir:directory ~id:"retained"
+             ~first_kept_entry_id:retained ~summary:"checkpoint")
+      in
+      let before = read_bytes retained_path in
+      expect_store_error "does not exist in the selected context"
+        (Store.append_context_edit ~session_dir:directory ~id:"retained"
+           ~target_id:system ~replacement:`Null);
+      assert (read_bytes retained_path = before);
+      let _ =
+        ok
+          (Store.append_context_edit ~session_dir:directory ~id:"retained"
+             ~target_id:retained ~replacement:`Null)
+      in
+      let dropped_path =
+        ok (Store.create ~session_dir:directory ~id:"dropped" ~cwd:"/tmp/work")
+      in
+      let dropped =
+        ok (Store.append_message ~session_dir:directory ~id:"dropped" ~role:"user"
+              ~text:"dropped")
+      in
+      let kept =
+        ok (Store.append_message ~session_dir:directory ~id:"dropped" ~role:"user"
+              ~text:"kept")
+      in
+      let _ =
+        ok
+          (Store.compact ~session_dir:directory ~id:"dropped"
+             ~first_kept_entry_id:kept ~summary:"checkpoint")
+      in
+      let before = read_bytes dropped_path in
+      expect_store_error "does not exist in the selected context"
+        (Store.append_context_edit ~session_dir:directory ~id:"dropped"
+           ~target_id:dropped ~replacement:`Null);
+      assert (read_bytes dropped_path = before);
+      let _ =
+        ok
+          (Store.append_context_edit ~session_dir:directory ~id:"dropped"
+             ~target_id:kept ~replacement:`Null)
+      in
+      ())
+
+let test_context_edit_ignores_inactive_branch () =
+  with_temp_dir (fun directory ->
+      let path = ok (Store.create ~session_dir:directory ~id:"demo" ~cwd:"/tmp/work") in
+      let target =
+        ok (Store.append_message ~session_dir:directory ~id:"demo" ~role:"user"
+              ~text:"original")
+      in
+      let inactive =
+        ok (Store.append_message ~session_dir:directory ~id:"demo" ~role:"user"
+              ~text:"inactive")
+      in
+      let _ = ok (Store.rollback ~session_dir:directory ~id:"demo" ~target_id:target) in
+      let _ =
+        ok (Store.append_message ~session_dir:directory ~id:"demo" ~role:"user"
+              ~text:"branch")
+      in
+      let before = read_bytes path in
+      expect_store_error "does not exist in the selected context"
+        (Store.append_context_edit ~session_dir:directory ~id:"demo"
+           ~target_id:inactive ~replacement:`Null);
+      assert (read_bytes path = before);
+      let _ =
+        ok
+          (Store.append_context_edit ~session_dir:directory ~id:"demo"
+             ~target_id:target
+             ~replacement:(`Assoc ["content", `String "branch edit"]))
+      in
+      let _ = ok (Store.rollback ~session_dir:directory ~id:"demo" ~target_id:target) in
+      let session = ok (Store.read ~session_dir:directory ~id:"demo") in
+      let messages = ok (Context.messages session) in
+      assert (List.length messages = 1);
+      let content = Yojson.Basic.to_string (List.hd messages).Context.content in
+      assert (contains content "original");
+      assert (not (contains content "branch edit"));
+      assert (contains (read_bytes path) "branch edit"))
+
+let test_capability_context_append_parity () =
+  with_temp_dir (fun directory ->
+      let legacy_dir, _, capability = make_capability_pair directory in
+      let legacy_target =
+        ok (Store.append_message ~session_dir:legacy_dir ~id:"demo" ~role:"user"
+              ~text:"original")
+      in
+      let capability_target =
+        ok (capability.append_message ~id:"demo" ~role:"user" ~text:"original")
+      in
+      let replacement = `Assoc ["content", `String "edited"] in
+      let _ =
+        ok
+          (Store.append_context_edit ~session_dir:legacy_dir ~id:"demo"
+             ~target_id:legacy_target ~replacement)
+      in
+      let _ =
+        ok (capability.append_context_edit ~id:"demo" ~target_id:capability_target ~replacement)
+      in
+      let _ =
+        ok (Store.append_branch_summary ~session_dir:legacy_dir ~id:"demo" ~summary:"branch")
+      in
+      let _ = ok (capability.append_branch_summary ~id:"demo" ~summary:"branch") in
+      let content = `Assoc ["value", `Int 1] in
+      let _ =
+        ok (Store.append_custom_message ~session_dir:legacy_dir ~id:"demo" ~content)
+      in
+      let _ = ok (capability.append_custom_message ~id:"demo" ~content) in
+      assert_projection_parity legacy_dir "demo" capability;
+      let legacy = ok (Store.read ~session_dir:legacy_dir ~id:"demo") in
+      let via_capability = ok (capability.read ~id:"demo") in
+      assert
+        (List.map (fun entry -> entry.Session.kind) legacy.Session.entries
+         = List.map (fun entry -> entry.Session.kind) via_capability.Session.entries);
+      assert_error_parity
+        (Store.append_context_edit ~session_dir:legacy_dir ~id:"demo"
+           ~target_id:"missing" ~replacement:`Null)
+        (capability.append_context_edit ~id:"demo" ~target_id:"missing" ~replacement:`Null);
+      assert_error_parity
+        (Store.append_branch_summary ~session_dir:legacy_dir ~id:"demo" ~summary:"")
+        (capability.append_branch_summary ~id:"demo" ~summary:""))
+
 let () =
   test_create_append_and_view ();
   test_fork_preserves_source ();
@@ -759,4 +1023,11 @@ let () =
   test_capability_fork_import_source_preservation ();
   test_capability_validation_parity ();
   test_unlocked_append_parity ();
+  test_context_edit_append_preserves_raw_history ();
+  test_context_edit_last_edit_wins ();
+  test_context_edit_can_follow_deletion ();
+  test_context_edit_and_custom_append_validation ();
+  test_context_edit_compaction_boundaries ();
+  test_context_edit_ignores_inactive_branch ();
+  test_capability_context_append_parity ();
   print_endline "test_store: ok"

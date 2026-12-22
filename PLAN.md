@@ -147,7 +147,7 @@ Define the target component semantics in `SPEC.md` before implementing them.
 - **Verified:** Commit `8150342`; fresh-eyes review approved the tests and full
   verification passes.
 
-## Phase 9: Capability interfaces, one at a time (P2) — IN PROGRESS
+## Phase 9: Capability interfaces, one at a time (P2) — COMPLETED
 
 ### Goal
 
@@ -165,10 +165,14 @@ changing behaviour, verifying each seam before the next.
 3. [x] Wrap tool execution while preserving the web/search/fetch/rerank pipeline.
    - **Verified:** Tools capability seam `20ff195`, freshly reviewed and merged
      into main; focused and worker-reported full verification pass.
-4. [ ] Wrap sandbox execution around the existing process/sandbox path.
-5. [ ] Extract the agent loop from `runner` and parallel `subagent` fan-out last.
+4. [x] Wrap sandbox execution around the existing process/sandbox path.
+   - **Verified:** Sandbox seam `aef1a03`, freshly reviewed and merged into main;
+     full build, unit, sandbox, Python, and diff checks pass.
+5. [x] Extract the agent loop from `runner` and parallel `subagent` fan-out last.
+   - **Verified:** Agent-loop extraction `fe477f1`, freshly reviewed and merged
+     at `b5432a7`; full verification passes.
 - **Verified:** Existing behaviour characterization tests and fresh-eyes review
-  at each step; no additional capability is added during the conversion.
+  at each step; no additional capability was added during the conversion.
 
 ## Phase 10: Profiles, bundles, ordered patches (P3) — COMPLETED
 
@@ -201,10 +205,12 @@ changing behaviour, verifying each seam before the next.
   - **Verified:** Fresh reviews approved after corrections; full verification
     will be rerun on the merged main tip.
 
-## Phase 12: Migration and clients (P3) — NOT STARTED
+## Phase 12: Migration and clients (P3) — IN PROGRESS
 
-- [ ] Specify pi v1/v2 entry shapes and complete branch/context-edit semantics
+- [x] Specify pi v1/v2 entry shapes and complete branch/context-edit semantics
   in `SPEC.md` before implementing migration.
+  - **Verified:** Phase 12 contract and acceptance criteria defined in `SPEC.md`;
+    strict spec lint reports zero errors and warnings. Implementation pending.
 - [ ] Implement migration with byte-preservation and golden-fixture tests.
 - [ ] Freeze the RPC event surface, then add a terminal client.
 - [ ] Add a web client only after an individual requirement is recorded in

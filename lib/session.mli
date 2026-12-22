@@ -20,6 +20,7 @@ type t = {
 val parse_values : Jsonl.value list -> (t, string) result
 val read_file : string -> (t, string) result
 val active_path : t -> (entry list, string) result
+val selected_context : entry list -> (entry list, string) result
 val context_entries : t -> (entry list, string) result
 val path_to : t -> string -> (entry list, string) result
 val raw_line : entry -> string
@@ -37,6 +38,14 @@ val compaction_json :
   first_kept_entry_id:string -> Yojson.Basic.t
 val rollback_json :
   id:string -> parent_id:string option -> timestamp:string -> target_id:string -> Yojson.Basic.t
+val context_edit_json :
+  id:string -> parent_id:string option -> timestamp:string -> target_id:string ->
+  replacement:Yojson.Basic.t -> Yojson.Basic.t
+val branch_summary_json :
+  id:string -> parent_id:string option -> timestamp:string -> summary:string -> Yojson.Basic.t
+val custom_message_json :
+  id:string -> parent_id:string option -> timestamp:string -> content:Yojson.Basic.t ->
+  Yojson.Basic.t
 val tool_call_message_json :
   id:string -> parent_id:string option -> timestamp:string -> text:string ->
   calls:(string * string * Yojson.Basic.t) list -> message_timestamp:int -> Yojson.Basic.t
