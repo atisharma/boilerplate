@@ -18,6 +18,8 @@ val images : runtime -> Tui_images.t
 val connection : runtime -> Rpc.connection
 val error_eof : runtime -> bool
 val server_errors : runtime -> string
+val redraw_requested : runtime -> bool
+val mark_drawn : runtime -> unit
 val stage_images : runtime -> string list -> (unit, string) result
 val submit : runtime -> follow_up:bool -> unit
 val handle_rpc_record : runtime -> Yojson.Basic.t -> unit

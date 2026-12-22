@@ -68,6 +68,8 @@ let images runtime = runtime.images
 let connection runtime = runtime.connection
 let error_eof runtime = runtime.error_eof
 let server_errors runtime = runtime.server_errors
+let redraw_requested runtime = runtime.needs_draw
+let mark_drawn runtime = runtime.needs_draw <- false
 
 let request_id runtime =
   runtime.next_request <- runtime.next_request + 1;
@@ -447,7 +449,7 @@ let handle_action runtime redraw action =
   if handle_selector_action runtime action then ()
   else
     let editor = runtime.editor in
-    match action with
+    (match action with
     | Insert uchar -> Tui_editor.insert editor uchar
     | Insert_text text -> Tui_editor.insert_text editor text
     | Newline -> Tui_editor.newline editor
@@ -481,7 +483,7 @@ let handle_action runtime redraw action =
     | Redraw -> redraw ()
     | Paste_start -> runtime.paste <- true
     | Paste_end -> runtime.paste <- false
-    | Ignore -> ();
+    | Ignore -> ());
     runtime.needs_draw <- true
 
 let handle_event runtime term event =

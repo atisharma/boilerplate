@@ -522,6 +522,17 @@ let with_runtime directory script f =
     ~finally:(fun () -> ignore (Rpc.close_connection (Tui.connection runtime)))
     (fun () -> f runtime)
 
+let test_typing_requests_redraw () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nexit 0\n" (fun runtime ->
+              Tui.mark_drawn runtime;
+              assert (not (Tui.redraw_requested runtime));
+              Tui.handle_action runtime (fun () -> ())
+                (Keys.Insert (Uchar.of_char 'a'));
+              assert (Editor.text (Tui.editor runtime) = "a");
+              assert (Tui.redraw_requested runtime))))
+
 let write_png directory =
   let path = Filename.concat directory "pixel.png" in
   write path "\137PNG\013\010\026\010";
@@ -1094,6 +1105,7 @@ let () =
       test_image_staging;
       test_tui_image_project_root;
       test_editor_and_keys;
+      test_typing_requests_redraw;
       test_sessions_and_injected_reconnect;
       test_view_layout;
       test_nonblocking_rpc_and_cli_non_tty;
