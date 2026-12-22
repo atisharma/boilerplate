@@ -290,7 +290,7 @@ let test_web_search () =
       in
       assert (contains combined_error "\"error\":\"failed\"");
       let empty_with_providers : Web.search_output =
-        { output = { Tool.stdout = ""; stderr = ""; exit_code = 0 };
+        { output = { Tool.stdout = ""; stderr = ""; exit_code = 0; truncated = false };
           has_results = false; result_count = 0; results = []; notes = [];
           search_id = None; winner = Some "all";
           providers = ["mojeek"; "searxng"] }
@@ -891,6 +891,7 @@ let test_long_output () =
       in
       assert (String.length long_output.Tool.stdout <= 8000);
       assert (contains long_output.Tool.stdout "[results truncated]");
+      assert (long_output.Tool.truncated);
       assert (contains long_output.Tool.stdout "Engine notes:");
       (match search_id_of long_output.Tool.stdout with
        | Some id ->
@@ -910,6 +911,7 @@ let test_long_output () =
       in
       assert (String.length aggregate_output.Tool.stdout <= 8000);
       assert (contains aggregate_output.Tool.stdout "[results truncated]");
+      assert (aggregate_output.Tool.truncated);
       let direct_aggregate =
         ok
           (Web.execute_provider_queries ~provider:"searxng"
@@ -917,6 +919,7 @@ let test_long_output () =
       in
       assert (String.length direct_aggregate.Tool.stdout <= 8000);
       assert (contains direct_aggregate.Tool.stdout "[results truncated]");
+      assert (direct_aggregate.Tool.truncated);
       let content_response = Filename.concat directory "content-response.json" in
       write content_response
         "{\"results\":[{\"title\":\"Content\",\"url\":\"https://93.184.216.34\",\"content\":\"short\"}]}";
@@ -935,7 +938,8 @@ let test_long_output () =
                           "includeContent", `Bool true] })
       in
       assert (String.length long_content.Tool.stdout <= 8000);
-      assert (contains long_content.Tool.stdout "[results truncated]")
+      assert (contains long_content.Tool.stdout "[results truncated]");
+      assert (long_content.Tool.truncated)
       )
 
 let test_endpoint_join () =

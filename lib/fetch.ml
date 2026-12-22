@@ -114,10 +114,11 @@ let execute_detailed ~url =
             if status <> 0 then Error (status_error status error_path)
             else
               let* content = Util.read_text ~max_bytes:5_242_880 ~max_message:"fetched content exceeds 5 MiB" text_path in
-              let truncated = Web.truncate content 30000 in
+              let content_truncated = String.length content > 30000 in
+              let truncated_content = Web.truncate content 30000 in
               let output =
-                if String.length content > 30000 then truncated ^ "\n...[truncated]"
-                else truncated
+                if content_truncated then truncated_content ^ "\n...[truncated]"
+                else truncated_content
               in
               let response_id =
                 match Search_store.save_fetch ~url ~text:output with
@@ -130,7 +131,9 @@ let execute_detailed ~url =
                 | None -> output
               in
               Ok
-                { output = { Tool.stdout = stdout; stderr = ""; exit_code = 0 };
+                { output =
+                    { Tool.stdout = stdout; stderr = ""; exit_code = 0;
+                      truncated = content_truncated };
                   response_id; text = output; url })
 
 let execute ~url =
@@ -244,7 +247,16 @@ let execute_many ~urls =
           | Error _ -> false)
         results
     in
+    let truncated =
+      List.exists
+        (fun (_, result) ->
+          match result with
+          | Ok output -> output.Tool.truncated
+          | Error _ -> false)
+        results
+    in
     Ok
       { Tool.stdout = String.concat "\n\n" sections;
         stderr = String.concat "; " errors;
-        exit_code = if succeeded then 0 else 1 }
+        exit_code = if succeeded then 0 else 1;
+        truncated }

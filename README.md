@@ -151,7 +151,7 @@ Implemented:
 - A session-scoped bubblewrap wrapper with no shared network or host environment, plus
   captured shell execution with timeout and output limits.
 - Parallel model subagents with bounded task execution and result aggregation.
-- A JSONL RPC server and client with correlated errors and streaming tool-result events. Model output streams incrementally as `message_update` text deltas; `message_end` carries the final reply text and `agent_settled` ends the prompt.
+- A JSONL RPC server and client with correlated errors and streaming tool-result events. Model output streams incrementally as `message_update` text deltas; `message_end` carries the final reply text and `agent_settled` ends the prompt. The RPC client emits complete server lines through `Rpc.client_with_callback`, and `run-tools --stream` prints model deltas without duplicating the final reply.
 
 Planned, not yet implemented:
 
@@ -161,5 +161,6 @@ Planned, not yet implemented:
 
 The sandbox provides filesystem containment, not a hard security boundary. It does not
 mount pi's credential store or shared model registry into the workspace. A failed tool
-step can leave a partial turn for inspection and resume. Tool output capture has a 1 MiB
-post-capture limit; streaming truncation is planned.
+step can leave a partial turn for inspection and resume. Tool output capture is bounded to
+1 MiB per stream; overflow is truncated with a marker, sets `truncated`, and preserves the
+command exit status.

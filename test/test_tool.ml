@@ -23,6 +23,21 @@ let write path text =
   output_string channel text;
   close_out channel
 
+let with_fake_sandbox f =
+  with_temp_dir (fun directory ->
+      let workspace = Filename.concat directory "demo.workspace" in
+      Unix.mkdir workspace 0o755;
+      let sandbox = Filename.concat directory "fake-sandbox" in
+      write sandbox "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\nexec \"$@\"\n";
+      Unix.chmod sandbox 0o755;
+      Unix.putenv "OCAML_AGENT_SANDBOX" sandbox;
+      f directory)
+
+let execute_shell directory command =
+  ok
+    (Tool.execute ~session_dir:directory ~id:"demo"
+       ~argv:["/bin/sh"; "-c"; command])
+
 let test_execute_captures_output_and_status () =
   with_temp_dir (fun directory ->
       let workspace = Filename.concat directory "demo.workspace" in
@@ -34,11 +49,102 @@ let test_execute_captures_output_and_status () =
       let output = ok (Tool.execute ~session_dir:directory ~id:"demo" ~argv:["/bin/sh"; "-c"; "printf hello"]) in
       assert (output.Tool.stdout = "hello");
       assert (output.Tool.exit_code = 0);
+      assert (not output.Tool.truncated);
       let output =
         ok (Tool.execute ~session_dir:directory ~id:"demo" ~argv:["/bin/sh"; "-c"; "printf error >&2; exit 3"])
       in
       assert (output.Tool.exit_code = 3);
-      assert (output.Tool.stderr = "error"))
+      assert (output.Tool.stderr = "error");
+      assert (not output.Tool.truncated))
+
+let test_execute_output_limit () =
+  with_fake_sandbox (fun directory ->
+      let limit = Tool.max_output_bytes in
+      let marker = "\n[output truncated]" in
+      let at_limit =
+        execute_shell directory (Printf.sprintf "head -c %d /dev/zero" limit)
+      in
+      assert (at_limit.Tool.exit_code = 0);
+      assert (String.length at_limit.Tool.stdout = limit);
+      assert (not at_limit.Tool.truncated);
+      let over_limit =
+        execute_shell directory (Printf.sprintf "head -c %d /dev/zero" (limit + 1))
+      in
+      assert (over_limit.Tool.exit_code = 0);
+      assert (over_limit.Tool.truncated);
+      assert (String.length over_limit.Tool.stdout = limit);
+      assert
+        (String.sub over_limit.Tool.stdout (limit - String.length marker)
+           (String.length marker) = marker))
+
+let test_execute_stderr_overflow () =
+  with_fake_sandbox (fun directory ->
+      let limit = Tool.max_output_bytes in
+      let marker = "\n[output truncated]" in
+      let output =
+        execute_shell directory
+          (Printf.sprintf "head -c %d /dev/zero >&2" (limit + 1))
+      in
+      assert (output.Tool.exit_code = 0);
+      assert (output.Tool.stdout = "");
+      assert (output.Tool.truncated);
+      assert (String.length output.Tool.stderr = limit);
+      assert
+        (String.sub output.Tool.stderr (limit - String.length marker)
+           (String.length marker) = marker))
+
+let test_execute_overflow_preserves_nonzero_status () =
+  with_fake_sandbox (fun directory ->
+      let output =
+        execute_shell directory
+          (Printf.sprintf "head -c %d /dev/zero; exit 7"
+             (Tool.max_output_bytes + 1))
+      in
+      assert (output.Tool.exit_code = 7);
+      assert (output.Tool.truncated))
+
+let test_execute_preserves_signal_status () =
+  with_fake_sandbox (fun directory ->
+      let output = execute_shell directory "kill -TERM $$" in
+      assert (output.Tool.exit_code = 255))
+
+let test_execute_preserves_timeout_status () =
+  with_fake_sandbox (fun directory ->
+      Unix.putenv "OCAML_AGENT_TOOL_TIMEOUT" "1";
+      Fun.protect
+        ~finally:(fun () -> Unix.putenv "OCAML_AGENT_TOOL_TIMEOUT" "10")
+        (fun () ->
+          let output = execute_shell directory "sleep 2" in
+          assert (output.Tool.exit_code = 124)))
+
+let test_execute_utf8_boundary () =
+  with_fake_sandbox (fun directory ->
+      let marker = "\n[output truncated]" in
+      let prefix_length = Tool.max_output_bytes - String.length marker in
+      let payload =
+        String.make (prefix_length - 1) 'a' ^ "\xC3\xA9"
+        ^ String.make (String.length marker + 10) 'b'
+      in
+      let path = Filename.concat directory "utf8-payload" in
+      write path payload;
+      let output =
+        ok
+          (Tool.execute ~session_dir:directory ~id:"demo"
+             ~argv:["/bin/cat"; "--"; path])
+      in
+      assert (output.Tool.truncated);
+      assert (String.length output.Tool.stdout <= Tool.max_output_bytes);
+      assert (output.Tool.stdout = String.make (prefix_length - 1) 'a' ^ marker))
+
+let test_execute_drains_oversize_output () =
+  with_fake_sandbox (fun directory ->
+      let output =
+        execute_shell directory
+          (Printf.sprintf "head -c %d /dev/zero" (2 * Tool.max_output_bytes))
+      in
+      assert (output.Tool.exit_code = 0);
+      assert (output.Tool.truncated);
+      assert (String.length output.Tool.stdout <= Tool.max_output_bytes))
 
 let test_sandbox_path_must_be_absolute () =
   with_temp_dir (fun directory ->
@@ -88,12 +194,7 @@ let test_execute_validation () =
          Unix.rmdir workspace;
          Unix.symlink "/" workspace;
          Tool.execute ~session_dir:directory ~id:"demo" ~argv:["/bin/true"]);
-      Sys.remove workspace;
-      expect_error "tool output exceeds 1 MiB"
-        (Unix.putenv "OCAML_AGENT_SANDBOX" sandbox;
-         Unix.mkdir workspace 0o755;
-         Tool.execute ~session_dir:directory ~id:"demo"
-           ~argv:["/bin/sh"; "-c"; "head -c 1048577 /dev/zero"]))
+      Sys.remove workspace)
 
 let test_execute_timeout_validation () =
   with_temp_dir (fun directory ->
@@ -162,6 +263,13 @@ let test_execute_sandbox_unset_via_child () =
 
 let () =
   test_execute_captures_output_and_status ();
+  test_execute_output_limit ();
+  test_execute_stderr_overflow ();
+  test_execute_overflow_preserves_nonzero_status ();
+  test_execute_preserves_signal_status ();
+  test_execute_preserves_timeout_status ();
+  test_execute_utf8_boundary ();
+  test_execute_drains_oversize_output ();
   test_sandbox_path_must_be_absolute ();
   test_execute_validation ();
   test_execute_timeout_validation ();

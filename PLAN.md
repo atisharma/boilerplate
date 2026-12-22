@@ -158,8 +158,10 @@ changing behaviour, verifying each seam before the next.
    validation, config-driven `provider/model` selection, and streaming.
    - **Verified:** Commit `0a19f0a`, freshly reviewed and merged at `9205aed`;
      focused and worker-reported full verification pass.
-2. [ ] Wrap session persistence (`session`, `store`, `jsonl`) while keeping the
+2. [x] Wrap session persistence (`session`, `store`, `jsonl`) while keeping the
    JSONL file authoritative.
+   - **Verified:** Store capability seam `3bfc63c`, freshly reviewed and merged
+     at `81137b4`; full verification passes.
 3. [ ] Wrap tool execution while preserving the web/search/fetch/rerank pipeline.
 4. [ ] Wrap sandbox execution around the existing process/sandbox path.
 5. [ ] Extract the agent loop from `runner` and parallel `subagent` fan-out last.
@@ -178,12 +180,17 @@ changing behaviour, verifying each seam before the next.
 - **Constraint:** No hot reload, reconciliation, or plugin loading in this
   phase; output is a resolved configuration value consumed once at startup.
 
-## Phase 11: Remaining planned product increments (P3) — NOT STARTED
+## Phase 11: Remaining planned product increments (P3) — IN PROGRESS
 
-- [ ] Verify the CLI and RPC consumer paths expose incremental model deltas and
+- [x] Verify the CLI and RPC consumer paths expose incremental model deltas and
   preserve `agent_settled` state-reset guarantees.
-- [ ] Define and implement bounded streaming truncation for tool output,
+  - **Verified:** RPC client callback and `run-tools --stream` implemented in
+    `20ea9fd`, freshly reviewed and merged at `584c189`; new streaming tests and
+    existing RPC settlement/message-update tests pass.
+- [x] Define and implement bounded streaming truncation for tool output,
   replacing the post-capture-only limit where appropriate.
+  - **Verified:** Commit `3902068`, freshly reviewed and merged into main;
+    full verification passes.
 - [ ] Define the multi-item structured-output shape and extend
   `includeContent` search metadata for multi-query/provider-array cases.
 - [ ] Obtain fresh-eyes review and full verification for each increment.

@@ -147,4 +147,4 @@ let execute ~session_dir ~parent_id ~provider_model ~models_path ~tasks =
       |> List.mapi (fun index (_, reply) -> Printf.sprintf "[Task %d]\n%s" (index + 1) reply)
       |> String.concat "\n\n"
     in
-    Ok { Tool.stdout = output; stderr = ""; exit_code = 0 }
+    Ok { Tool.stdout = output; stderr = ""; exit_code = 0; truncated = false }

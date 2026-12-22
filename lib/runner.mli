@@ -28,6 +28,14 @@ val run_tools_with_capability_and_callback :
   session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
   (detailed_run, string) result
 
+val run_tools_with_capabilities_and_callback :
+  model_capability:Model.capability ->
+  tools:Tools.capability ->
+  on_text_delta:(string -> unit) ->
+  on_tool_result:(string * string * Yojson.Basic.t option -> unit) ->
+  session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
+  (detailed_run, string) result
+
 val run_tools_detailed :
   session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
   (detailed_run, string) result

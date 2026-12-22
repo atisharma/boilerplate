@@ -1,6 +1,18 @@
 
 let ( let* ) = Result.bind
 
+type capability = {
+  schemas : Yojson.Basic.t list;
+  execute :
+    session_dir:string -> id:string -> call:Model.tool_call ->
+    (Tool.output, string) result;
+  execute_detailed :
+    provider_model:string -> models_path:string -> session_dir:string -> id:string ->
+    call:Model.tool_call ->
+    (Tool.output * Yojson.Basic.t option, string) result;
+  output_text : Tool.output -> string;
+}
+
 let function_schema name description properties required =
   `Assoc
     ["type", `String "function";
@@ -136,8 +148,8 @@ let optional_string name arguments =
 let bound_tool_output text =
   if String.length text > Web.max_output_bytes then
     let marker = "\n[results truncated]" in
-    Web.truncate text (Web.max_output_bytes - String.length marker) ^ marker
-  else text
+    (Web.truncate text (Web.max_output_bytes - String.length marker) ^ marker), true
+  else text, false
 
 let combine_tool_results ~label ~empty_error ~run items =
   if items = [] then Error empty_error
@@ -187,21 +199,30 @@ let combine_tool_results ~label ~empty_error ~run items =
           | Error _ -> false)
         results
     in
-    let stdout = bound_tool_output (String.concat "\n\n" sections) in
+    let input_truncated =
+      List.exists
+        (fun (_, result) ->
+          match result with
+          | Ok output -> output.Tool.truncated
+          | Error _ -> false)
+        results
+    in
+    let stdout, stdout_truncated = bound_tool_output (String.concat "\n\n" sections) in
     Ok
       { Tool.stdout = stdout;
         stderr = String.concat "; " errors;
-        exit_code = if succeeded then 0 else 1 }
+        exit_code = if succeeded then 0 else 1;
+        truncated = input_truncated || stdout_truncated }
 
-let fetch_search_content_and_details ~details_fetch_items search =
-  let rec collect sections errors fetched = function
-    | [] -> Ok (List.rev sections, List.rev errors, List.rev fetched)
+let fetch_search_content_and_details ~query ~details_fetch_items search =
+  let rec collect sections errors fetched truncated = function
+    | [] -> Ok (List.rev sections, List.rev errors, List.rev fetched, truncated)
     | result :: rest -> (
       let item : Fetch.detailed_result =
         { Fetch.url = result.Rerank.url;
           output = Fetch.execute_detailed ~url:result.Rerank.url }
       in
-      details_fetch_items := item :: !details_fetch_items;
+      details_fetch_items := (query, item) :: !details_fetch_items;
       match item.output with
       | Ok detailed ->
         let section =
@@ -211,17 +232,25 @@ let fetch_search_content_and_details ~details_fetch_items search =
         let fetched =
           (result.Rerank.url, detailed.text, detailed.response_id) :: fetched
         in
-        collect (section :: sections) errors fetched rest
+        let truncated = truncated || detailed.output.Tool.truncated in
+        collect (section :: sections) errors fetched truncated rest
       | Error error ->
         let error = Printf.sprintf "%s: %s" result.Rerank.url error in
-        collect sections (error :: errors) fetched rest)
+        collect sections (error :: errors) fetched truncated rest)
   in
-  let* sections, errors, fetched = collect [] [] [] search.Web.results in
+  let* sections, errors, fetched, content_truncated =
+    collect [] [] [] false search.Web.results
+  in
   let output = search.Web.output in
+  let stdout, stdout_truncated =
+    bound_tool_output (output.Tool.stdout ^ String.concat "" sections)
+  in
+  let truncated = output.Tool.truncated || content_truncated || stdout_truncated in
   let output =
     { output with
-      Tool.stdout = bound_tool_output (output.Tool.stdout ^ String.concat "" sections);
-      Tool.stderr = String.concat "; " errors }
+      Tool.stdout = stdout;
+      Tool.stderr = String.concat "; " errors;
+      Tool.truncated = truncated }
   in
   let fetch_id =
     match fetched with
@@ -240,7 +269,7 @@ let fetch_search_content_and_details ~details_fetch_items search =
   in
   Ok (output, fetch_id)
 
-let combined_query_details query results =
+let combined_query_details ~fetch_items query results =
   let successful =
     List.filter_map
       (fun result ->
@@ -281,12 +310,20 @@ let combined_query_details query results =
     List.concat
       (List.map (fun search -> List.map Web.result_details search.Web.results) successful)
   in
-  `Assoc
+  let fields =
     ["query", `String query; "answer", `String ""; "error", error;
      "provider", provider; "providers", `List (List.map (fun provider -> `String provider) providers);
      "results", `List results]
+  in
+  match fetch_items with
+  | [] -> `Assoc fields
+  | _ ->
+    `Assoc
+      (fields
+       @ ["fetches", Fetch.combined_details_for_results ~query fetch_items])
 
-let combined_search_details ~query items fetch_items =
+let combined_search_details_by_query ~query items fetch_items =
+  let flat_fetch_items = List.map snd fetch_items in
   let successful_searches =
     List.filter_map
       (fun (_, result) ->
@@ -310,7 +347,7 @@ let combined_search_details ~query items fetch_items =
     | None -> `Null
   in
   let fetch_id =
-    match Fetch.combined_response_id ~query fetch_items with
+    match Fetch.combined_response_id ~query flat_fetch_items with
     | Some id -> `String id
     | None -> `Null
   in
@@ -326,10 +363,54 @@ let combined_search_details ~query items fetch_items =
       [] items
     |> List.map (fun (query, results) -> query, List.rev results)
   in
+  let fetches_for query =
+    fetch_items
+    |> List.filter (fun (fetch_query, _) -> fetch_query = query)
+    |> List.map snd
+  in
   `Assoc
     ["responseId", response_id; "fetchId", fetch_id;
      "queries",
-     `List (List.map (fun (query, results) -> combined_query_details query results) groups)]
+     `List
+       (List.map
+          (fun (query, results) ->
+            combined_query_details ~fetch_items:(fetches_for query) query results)
+          groups)]
+
+let combined_search_details ~query items fetch_items =
+  (* The flat-list entry point predates query tagging. Prefer the query owning
+     the result URL; execution supplies explicit tags directly. *)
+  let fetch_queries =
+    List.concat
+      (List.map
+         (fun (query, result) ->
+           match result with
+           | Ok search ->
+             List.map (fun result -> result.Rerank.url, query) search.Web.results
+           | Error _ -> [])
+         items)
+  in
+  let fallback_query =
+    match items with
+    | (first_query, _) :: _ -> first_query
+    | [] -> query
+  in
+  let fetch_items =
+    List.map
+      (fun item ->
+        let fetch_query =
+          match
+            List.find_opt
+              (fun (url, _) -> url = item.Fetch.url)
+              fetch_queries
+          with
+          | Some (_, fetch_query) -> fetch_query
+          | None -> fallback_query
+        in
+        fetch_query, item)
+      fetch_items
+  in
+  combined_search_details_by_query ~query items fetch_items
 
 let execute_with_models_and_details ~details_out ~details_items ~details_fetch_items
     ~provider_model ~models_path ~session_dir ~id ~call =
@@ -531,7 +612,7 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
     let execute_one_with_content query =
       let* search = execute_one_detailed query in
       let* output, fetch_id =
-        fetch_search_content_and_details ~details_fetch_items search
+        fetch_search_content_and_details ~query ~details_fetch_items search
       in
       if details_enabled then
         details_out := Some (Web.search_details_with_fetch ~query ~fetch_id search);
@@ -540,7 +621,7 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
     let execute_one_with_content_for_provider provider query =
       let* search = execute_one_for_provider provider query in
       let* output, fetch_id =
-        fetch_search_content_and_details ~details_fetch_items search
+        fetch_search_content_and_details ~query ~details_fetch_items search
       in
       if details_enabled then
         details_out := Some (Web.search_details_with_fetch ~query ~fetch_id search);
@@ -630,7 +711,7 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
   | "get_search_results" -> (
     let* id = required_string "searchId" call.Model.arguments in
     let* text = Search_store.load_search ~id in
-    Ok { Tool.stdout = text; stderr = ""; exit_code = 0 })
+    Ok { Tool.stdout = text; stderr = ""; exit_code = 0; truncated = false })
   | "subagent" -> (
     let rec parse_tasks = function
       | [] -> Ok []
@@ -663,7 +744,7 @@ let execute_with_models_and_details ~details_out ~details_items ~details_fetch_i
         let offset = match offset with Some value -> value | None -> 0 in
         Search_store.slice ~text ~offset ~limit
     in
-    Ok { Tool.stdout = output; stderr = ""; exit_code = 0 })
+    Ok { Tool.stdout = output; stderr = ""; exit_code = 0; truncated = false })
   | name -> Error ("unsupported tool: " ^ name)
 
 let execute_with_models ~provider_model ~models_path ~session_dir ~id ~call =
@@ -690,7 +771,9 @@ let execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~
           | (query, _) :: _ -> query
           | [] -> ""
         in
-        Some (combined_search_details ~query items (List.rev !details_fetch_items))
+        Some
+          (combined_search_details_by_query ~query items
+             (List.rev !details_fetch_items))
   in
   Ok (output, details_out)
 
@@ -716,3 +799,9 @@ let output_text output =
   if output.Tool.exit_code = 0 then text
   else if text = "" then Printf.sprintf "[exit %d]" output.Tool.exit_code
   else text ^ Printf.sprintf "\n[exit %d]" output.Tool.exit_code
+
+let default_capability : capability =
+  { schemas;
+    execute;
+    execute_detailed = execute_with_models_detailed;
+    output_text }

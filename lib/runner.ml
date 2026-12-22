@@ -30,7 +30,9 @@ let max_turns () =
     | Some turns when turns > 0 -> Ok turns
     | _ -> Error "OCAML_AGENT_MAX_TURNS must be a positive integer")
 
-let run_tools_with_capability_and_callback ~capability ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
+let run_tools_with_capabilities_and_callback
+    ~(model_capability : Model.capability) ~(tools : Tools.capability)
+    ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
   try
     let* max_turns = max_turns () in
   Store.with_run_lock ~session_dir ~id (fun () ->
@@ -47,19 +49,18 @@ let run_tools_with_capability_and_callback ~capability ~on_text_delta ~on_tool_r
         | call :: rest -> (
           let output, details =
             match
-              Tools.execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id
-                ~call
+              tools.execute_detailed ~provider_model ~models_path ~session_dir ~id ~call
             with
             | Ok (output, details) -> output, details
             | Error error ->
               if !first_error = None then first_error := Some error;
-              { Tool.stdout = ""; stderr = error; exit_code = 125 }, None
+              { Tool.stdout = ""; stderr = error; exit_code = 125; truncated = false }, None
           in
           tool_results := (call.Model.id, call.Model.name, details) :: !tool_results;
           (match
              Store.append_tool_result_with_details_unlocked ~session_dir ~id
                ~tool_call_id:call.Model.id ~tool_name:call.Model.name
-               ~text:(Tools.output_text output) ~is_error:(output.Tool.exit_code <> 0) ~details
+               ~text:(tools.output_text output) ~is_error:(output.Tool.exit_code <> 0) ~details
            with
            | Ok _ -> on_tool_result (call.Model.id, call.Model.name, details)
            | Error error ->
@@ -81,8 +82,8 @@ let run_tools_with_capability_and_callback ~capability ~on_text_delta ~on_tool_r
           let* messages = Context.messages session in
           let messages = if first then messages @ [user_message] else messages in
           let* response =
-            capability.Model.complete_detailed ~on_text_delta ~messages
-              ~tools:Tools.schemas
+            model_capability.Model.complete_detailed ~on_text_delta ~messages
+              ~tools:tools.schemas
           in
           if response.Model.tool_calls = [] then (
             if first then (
@@ -130,6 +131,11 @@ let run_tools_with_capability_and_callback ~capability ~on_text_delta ~on_tool_r
         Ok
           { reply = None; tool_results = List.rev !tool_results; error = Some error })
   with exn -> Error (Printexc.to_string exn)
+
+let run_tools_with_capability_and_callback ~capability ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
+  run_tools_with_capabilities_and_callback ~model_capability:capability
+    ~tools:Tools.default_capability ~on_text_delta ~on_tool_result ~session_dir ~id
+    ~provider_model ~models_path ~prompt
 
 let run_tools_with_callback ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
   try

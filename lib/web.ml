@@ -221,12 +221,18 @@ type search_output = {
   providers : string list;
 }
 
+let bound_results_text text =
+  if String.length text > max_output_bytes then
+    let marker = "\n[results truncated]" in
+    (truncate text (max_output_bytes - String.length marker) ^ marker), true
+  else text, false
+
 let render_results_text ~notes results =
   let notes_text =
     if notes = [] then ""
     else "\n\nEngine notes: " ^ String.concat "; " notes
   in
-  if results = [] then "No results" ^ notes_text
+  if results = [] then ("No results" ^ notes_text, false)
   else
     let formatted = List.map render_result results in
     let text =
@@ -236,29 +242,26 @@ let render_results_text ~notes results =
         "[Untrusted search results]" ^ notes_text ^ "\n"
         ^ String.concat "\n\n" formatted
     in
-    if String.length text > max_output_bytes then
-      let marker = "\n[results truncated]" in
-      truncate text (max_output_bytes - String.length marker) ^ marker
-    else text
+    bound_results_text text
 
-let make_search_output ~text ~has_results ~notes results =
-  { output = { Tool.stdout = text; stderr = ""; exit_code = 0 };
+let make_search_output ~text ~truncated ~has_results ~notes results =
+  { output = { Tool.stdout = text; stderr = ""; exit_code = 0; truncated };
     has_results; result_count = List.length results; results; notes; search_id = None;
     winner = None; providers = [] }
 
 let append_search_id stdout search_id =
   match search_id with
-  | None -> stdout
+  | None -> (stdout, false)
   | Some id ->
     let suffix = "\n\nSearch ID: " ^ id in
     if String.length stdout + String.length suffix <= max_output_bytes then
-      stdout ^ suffix
+      (stdout ^ suffix, false)
     else
       let marker = "\n[results truncated]" in
       let available =
         max 0 (max_output_bytes - String.length marker - String.length suffix)
       in
-      truncate stdout available ^ marker ^ suffix
+      (truncate stdout available ^ marker ^ suffix, true)
 
 let finish_search ~query search =
   let text = search.output.Tool.stdout in
@@ -269,8 +272,12 @@ let finish_search ~query search =
       | Error _ -> None
     else None
   in
-  let stdout = append_search_id text search_id in
-  Ok { search with output = { search.output with Tool.stdout = stdout }; search_id }
+  let stdout, appended_truncated = append_search_id text search_id in
+  let truncated = search.output.Tool.truncated || appended_truncated in
+  Ok
+    { search with
+      output = { search.output with Tool.stdout = stdout; Tool.truncated = truncated };
+      search_id }
 
 let normalize_host host =
   let host = String.lowercase_ascii host in
@@ -409,13 +416,15 @@ let format_response ~query ~result_limit ~domain_filter response =
             parsed
       in
       if parsed = [] then
-        Ok (make_search_output ~text:(render_results_text ~notes:(notes) []) ~has_results:false ~notes:(notes) [])
+        let text, truncated = render_results_text ~notes:(notes) [] in
+        Ok
+          (make_search_output ~text ~truncated ~has_results:false ~notes:(notes) [])
       else
         let* ranked = Rerank.rank_with_python ~query parsed in
         let selected = take result_limit ranked in
+        let text, truncated = render_results_text ~notes:(notes) selected in
         Ok
-          (make_search_output ~text:(render_results_text ~notes:(notes) selected)
-             ~has_results:true ~notes:(notes) selected)
+          (make_search_output ~text ~truncated ~has_results:true ~notes:(notes) selected)
     | _ -> Error "search response has no results array"
 
 let valid_recency_filter value = List.mem value ["day"; "week"; "month"; "year"]
@@ -794,9 +803,13 @@ let append_notes ~query search notes =
   if notes = [] then Ok search
   else
     let notes = search.notes @ notes in
-    let text = render_results_text ~notes search.results in
+    let text, truncated = render_results_text ~notes search.results in
+    let output_truncated = search.output.Tool.truncated || truncated in
     let search =
-      { search with notes; output = { search.output with Tool.stdout = text } }
+      { search with
+        notes;
+        output =
+          { search.output with Tool.stdout = text; Tool.truncated = output_truncated } }
     in
     finish_search ~query search
 
@@ -879,6 +892,9 @@ let execute_all_detailed_with_options ~result_limit ~domain_filter ~query =
           | _ -> None)
         results
     in
+    let input_truncated =
+      List.exists (fun (_, search) -> search.output.Tool.truncated) successes
+    in
     let errors =
       List.filter_map
         (fun (provider, result) ->
@@ -935,12 +951,7 @@ let execute_all_detailed_with_options ~result_limit ~domain_filter ~query =
       let stdout =
         String.concat "\n\n" (output_sections @ error_sections) ^ notes_text
       in
-      let stdout =
-        if String.length stdout > max_output_bytes then
-          let marker = "\n[results truncated]" in
-          truncate stdout (max_output_bytes - String.length marker) ^ marker
-        else stdout
-      in
+      let stdout, stdout_truncated = bound_results_text stdout in
       let stderr =
         String.concat "; "
           (List.map (fun (provider, error) -> provider ^ ": " ^ error) errors)
@@ -957,10 +968,11 @@ let execute_all_detailed_with_options ~result_limit ~domain_filter ~query =
           | Error _ -> None
         else None
       in
-      let stdout = append_search_id stdout search_id in
+      let stdout, appended_truncated = append_search_id stdout search_id in
+      let truncated = input_truncated || stdout_truncated || appended_truncated in
       let winner = if has_results then Some "all" else None in
       let search =
-        { output = { Tool.stdout = stdout; stderr; exit_code = 0 };
+        { output = { Tool.stdout = stdout; stderr; exit_code = 0; truncated };
           has_results; result_count; results; notes; search_id;
           winner; providers }
       in
@@ -1129,17 +1141,22 @@ let execute_items_with ~label ~empty_error ~run ~items =
           | Error _ -> false)
         results
     in
-    let stdout = String.concat "\n\n" sections in
-    let stdout =
-      if String.length stdout > max_output_bytes then
-        let marker = "\n[results truncated]" in
-        truncate stdout (max_output_bytes - String.length marker) ^ marker
-      else stdout
+    let input_truncated =
+      List.exists
+        (fun (_, result) ->
+          match result with
+          | Ok output -> output.Tool.truncated
+          | Error _ -> false)
+        results
+    in
+    let stdout, stdout_truncated =
+      bound_results_text (String.concat "\n\n" sections)
     in
     Ok
       { Tool.stdout = stdout;
         stderr = String.concat "; " errors;
-        exit_code = if succeeded then 0 else 1 }
+        exit_code = if succeeded then 0 else 1;
+        truncated = input_truncated || stdout_truncated }
 
 let execute_queries_with ~search ~queries =
   execute_items_with ~label:"Query" ~empty_error:"at least one query is required"

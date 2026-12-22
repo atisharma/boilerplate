@@ -5,9 +5,30 @@ val get_search_results_schema : Yojson.Basic.t
 val get_search_content_schema : Yojson.Basic.t
 val subagent_schema : Yojson.Basic.t
 val schemas : Yojson.Basic.t list
+
+type capability = {
+  schemas : Yojson.Basic.t list;
+  execute :
+    session_dir:string -> id:string -> call:Model.tool_call ->
+    (Tool.output, string) result;
+  execute_detailed :
+    provider_model:string -> models_path:string -> session_dir:string -> id:string ->
+    call:Model.tool_call ->
+    (Tool.output * Yojson.Basic.t option, string) result;
+  output_text : Tool.output -> string;
+}
+
+val default_capability : capability
+
 val execute_with_models :
   provider_model:string -> models_path:string -> session_dir:string -> id:string ->
   call:Model.tool_call -> (Tool.output, string) result
+(* Combined query entries retain first-seen order and carry a `fetches` object
+   when at least one fetch was attempted for that query. The flat fetch-list
+   entry point attributes a duplicate URL to the first query in execution
+   order and an unattributed URL to the first item's query, or to the query
+   argument when the item list is empty; execution paths use explicit query
+   tags. *)
 val combined_search_details :
   query:string -> (string * (Web.search_output, string) result) list ->
   Fetch.detailed_result list -> Yojson.Basic.t

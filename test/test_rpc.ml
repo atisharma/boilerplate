@@ -3,6 +3,9 @@ module Rpc = Ocaml_agent.Rpc
 module Runner = Ocaml_agent.Runner
 module Context = Ocaml_agent.Context
 module Session = Ocaml_agent.Session
+module Model = Ocaml_agent.Model
+module Tool = Ocaml_agent.Tool
+module Tools = Ocaml_agent.Tools
 
 let ok = function
   | Ok value -> value
@@ -46,6 +49,23 @@ let contains text fragment =
     && (String.sub text index length = fragment || loop (index + 1))
   in
   loop 0
+
+let find_on_path name =
+  let path =
+    match Sys.getenv_opt "PATH" with
+    | Some value -> value
+    | None -> "/usr/bin:/bin"
+  in
+  let rec search = function
+    | [] -> failwith ("executable not found on PATH: " ^ name)
+    | directory :: rest ->
+      let candidate = Filename.concat directory name in
+      (try
+         Unix.access candidate [Unix.X_OK];
+         candidate
+       with Unix.Unix_error _ -> search rest)
+  in
+  search (String.split_on_char ':' path)
 
 let index_of text fragment =
   let length = String.length fragment in
@@ -1256,6 +1276,152 @@ let test_run_tools_detailed_unknown_tool_reports_error () =
             assert (run.Runner.error = Some "unsupported tool: nope")
           | Error error -> failwith ("expected Ok with error=Some, got Error: " ^ error)))
 
+let injected_model_config : Model.config =
+  { Model.provider = "injected";
+    model_id = "model";
+    base_url = "http://127.0.0.1";
+    host = "127.0.0.1";
+    port = 9;
+    addresses = ["127.0.0.1"];
+    api_key = None }
+
+let injected_model_capability ~responses ~completions ~received_schemas :
+    Model.capability =
+  { Model.config = injected_model_config;
+    complete = (fun ~messages:_ -> Error "unexpected complete");
+    complete_detailed =
+      (fun ~on_text_delta ~messages:_ ~tools ->
+        completions := !completions + 1;
+        received_schemas := tools :: !received_schemas;
+        match !responses with
+        | [] -> failwith "unexpected second model turn"
+        | response :: rest ->
+          responses := rest;
+          if response.Model.text <> "" then on_text_delta response.Model.text;
+          Ok response) }
+
+let injected_tool_schema = `Assoc ["name", `String "injected"]
+
+let injected_tools_capability ~execute_detailed : Tools.capability =
+  { Tools.schemas = [injected_tool_schema];
+    execute = (fun ~session_dir:_ ~id:_ ~call:_ -> Error "unexpected execute");
+    execute_detailed;
+    output_text = (fun output -> "injected:" ^ Tools.output_text output) }
+
+let test_run_tools_injected_capabilities () =
+  with_temp_dir (fun directory ->
+      let id = "injected-success" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let tool_call =
+        { Model.id = "call-1"; name = "injected"; arguments = `Assoc [] }
+      in
+      let responses =
+        ref
+          [ { Model.text = ""; tool_calls = [tool_call] };
+            { Model.text = "final reply"; tool_calls = [] } ]
+      in
+      let completions = ref 0 in
+      let received_schemas = ref [] in
+      let model_capability =
+        injected_model_capability ~responses ~completions ~received_schemas
+      in
+      let forwarded = ref [] in
+      let details = `Assoc ["responseId", `String "injected-details"] in
+      let tools =
+        injected_tools_capability
+          ~execute_detailed:(fun ~provider_model ~models_path ~session_dir ~id ~call ->
+            forwarded :=
+              (provider_model, models_path, session_dir, id, call) :: !forwarded;
+            Ok
+              ({ Tool.stdout = "tool output"; stderr = ""; exit_code = 0;
+                 truncated = false },
+               Some details))
+      in
+      let callbacks = ref [] in
+      let deltas = ref [] in
+      let run =
+        ok
+          (Runner.run_tools_with_capabilities_and_callback ~model_capability ~tools
+             ~on_text_delta:(fun text -> deltas := text :: !deltas)
+             ~on_tool_result:(fun result -> callbacks := result :: !callbacks)
+             ~session_dir:directory ~id ~provider_model:"injected/provider"
+             ~models_path:"injected-models.json" ~prompt:"go")
+      in
+      assert (!completions = 2);
+      assert
+        (List.rev !received_schemas = [[injected_tool_schema]; [injected_tool_schema]]);
+      assert
+        (List.rev !forwarded =
+         [("injected/provider", "injected-models.json", directory, id, tool_call)]);
+      assert (List.rev !callbacks = [("call-1", "injected", Some details)]);
+      assert (List.rev !deltas = ["final reply"]);
+      assert (run.Runner.reply = Some "final reply");
+      assert (run.Runner.error = None);
+      assert (run.Runner.tool_results = [("call-1", "injected", Some details)]);
+      let session = ok (Store.read ~session_dir:directory ~id) in
+      let messages = ok (Context.messages session) in
+      assert
+        (List.map (fun message -> message.Context.role) messages
+         = ["user"; "assistant"; "toolResult"; "assistant"]);
+      let tool_message =
+        List.find (fun message -> message.Context.role = "toolResult") messages
+      in
+      assert (tool_message.Context.tool_call_id = Some "call-1");
+      assert (tool_message.Context.tool_name = Some "injected");
+      assert (tool_message.Context.details = Some details);
+      assert
+        (contains (Yojson.Basic.to_string tool_message.Context.content)
+           "injected:tool output"))
+
+let test_run_tools_injected_tool_error_stops_loop () =
+  with_temp_dir (fun directory ->
+      let id = "injected-error" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let tool_call =
+        { Model.id = "call-1"; name = "injected"; arguments = `Assoc [] }
+      in
+      let responses = ref [{ Model.text = ""; tool_calls = [tool_call] }] in
+      let completions = ref 0 in
+      let received_schemas = ref [] in
+      let model_capability =
+        injected_model_capability ~responses ~completions ~received_schemas
+      in
+      let executions = ref 0 in
+      let tools =
+        injected_tools_capability
+          ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            executions := !executions + 1;
+            Error "injected tool failure")
+      in
+      let callbacks = ref [] in
+      let run =
+        ok
+          (Runner.run_tools_with_capabilities_and_callback ~model_capability ~tools
+             ~on_text_delta:(fun _ -> ())
+             ~on_tool_result:(fun result -> callbacks := result :: !callbacks)
+             ~session_dir:directory ~id ~provider_model:"injected/provider"
+             ~models_path:"injected-models.json" ~prompt:"go")
+      in
+      assert (!completions = 1);
+      assert (!executions = 1);
+      assert (List.rev !received_schemas = [[injected_tool_schema]]);
+      assert (run.Runner.reply = None);
+      assert (run.Runner.error = Some "injected tool failure");
+      assert (run.Runner.tool_results = [("call-1", "injected", None)]);
+      assert (List.rev !callbacks = [("call-1", "injected", None)]);
+      let session = ok (Store.read ~session_dir:directory ~id) in
+      let messages = ok (Context.messages session) in
+      assert
+        (List.map (fun message -> message.Context.role) messages
+         = ["user"; "assistant"; "toolResult"]);
+      let tool_message =
+        List.find (fun message -> message.Context.role = "toolResult") messages
+      in
+      assert (tool_message.Context.details = None);
+      let text = Yojson.Basic.to_string tool_message.Context.content in
+      assert (contains text "injected tool failure");
+      assert (contains text "[exit 125]"))
+
 let test_rpc_prompt_model_exit_failure_resets_streaming () =
   (* A nonzero curl exit must surface its status and stderr in the aborted
      settlement, and no user turn may be persisted. *)
@@ -1929,6 +2095,136 @@ let test_default_turn_limit_ignores_ambient_setting () =
   test_run_tools_loop_exhaustion_exits_one ();
   test_rpc_prompt_tool_loop_exhaustion_resets_streaming ()
 
+let test_rpc_multi_content_details () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let stubs = Filename.concat directory "python-stubs" in
+      Unix.mkdir stubs 0o755;
+      write (Filename.concat stubs "torch.py") "";
+      write (Filename.concat stubs "transformers.py") "";
+      let python =
+        match Sys.getenv_opt "OCAML_AGENT_PYTHON" with
+        | Some value when value <> "" -> value
+        | _ -> find_on_path "python3"
+      in
+      let pythonpath =
+        match Sys.getenv_opt "PYTHONPATH" with
+        | Some value when value <> "" -> stubs ^ ":" ^ value
+        | _ -> stubs
+      in
+      let reranker = Filename.concat directory "fake_reranker.py" in
+      write reranker
+        "#!/usr/bin/env python3\nimport json, sys\nrequest = json.load(sys.stdin)\njson.dump({'scores': [{'position': result['position'], 'score': 0.0} for result in request['results']]}, sys.stdout)\n";
+      Unix.chmod reranker 0o755;
+      let model_dir = Filename.concat directory "model" in
+      Unix.mkdir model_dir 0o755;
+      write (Filename.concat model_dir "model.safetensors") "";
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        "#!/bin/sh\nout=\nargs=\"$@\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$args\" in\n  *\"/v1/chat/completions\"*)\n    count=0\n    if [ -f \"$CURL_MODEL_COUNT\" ]; then count=$(cat \"$CURL_MODEL_COUNT\"); fi\n    count=$((count + 1))\n    printf '%s' \"$count\" > \"$CURL_MODEL_COUNT\"\n    if [ \"$count\" -eq 1 ]; then\n      printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call-1\",\"function\":{\"name\":\"web_search\",\"arguments\":{\"queries\":[\"first\",\"second\"],\"provider\":[\"searxng\",\"mwmbl\"],\"includeContent\":true}}}]}}]}' > \"$out\"\n    else\n      printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"final reply\"}}]}' > \"$out\"\n    fi\n    ;;\n  *mwmbl.org*)\n    case \"$args\" in\n      *q=second*) exit 7 ;;\n      *) printf '%s' '{\"results\":[{\"title\":\"First mwmbl\",\"url\":\"https://93.184.216.35/first-mwmbl\",\"content\":\"first mwmbl\"}]}' > \"$out\" ;;\n    esac\n    ;;\n  *\"/search\"*)\n    case \"$args\" in\n      *q=second*)\n        printf '%s' '{\"results\":[{\"title\":\"Second searxng\",\"url\":\"http://127.0.0.1/\",\"content\":\"second\"}]}' > \"$out\" ;;\n      *)\n        printf '%s' '{\"results\":[{\"title\":\"First searxng\",\"url\":\"https://93.184.216.34/first-searxng\",\"content\":\"first searxng\"}]}' > \"$out\" ;;\n    esac\n    ;;\n  *)\n    printf '%s' '<html><body><p>Fetched content</p></body></html>' > \"$out\" ;;\nesac\n";
+      Unix.chmod curl 0o755;
+      with_env
+        [("CURL", Some curl);
+         ("CURL_MODEL_COUNT", Some (Filename.concat directory "model-count"));
+         ("OCAML_AGENT_SEARCH_URL", Some "http://127.0.0.1:9/search");
+         ("OCAML_AGENT_SEARCH_CACHE", Some (Filename.concat directory "cache"));
+         ("SEARCH_STATS_PATH", Some (Filename.concat directory "stats.jsonl"));
+         ("OCAML_AGENT_RERANK", Some reranker);
+         ("OCAML_AGENT_PYTHON", Some python);
+         ("PYTHONPATH", Some pythonpath);
+         ("OCAML_AGENT_RERANKER_MODEL", Some model_dir);
+         ("OCAML_AGENT_RERANK_TIMEOUT", Some "5");
+         ("OCAML_AGENT_MAX_TURNS", Some "20")]
+        (fun () ->
+          let _ =
+            ok
+              (Store.create ~session_dir:directory ~id:"rpc-multi-content"
+                 ~cwd:"/tmp/work")
+          in
+          let output, errors, status =
+            run_rpc_commands ~id:"rpc-multi-content" ~directory ~config
+              ~commands:
+                ["{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"search\"}"]
+          in
+          assert_clean_exit status;
+          assert (errors = "");
+          assert (contains output "final reply");
+          assert (occurrences output "\"type\":\"tool_result\"" = 1);
+          let field name json =
+            match json with
+            | `Assoc fields -> List.assoc_opt name fields
+            | _ -> None
+          in
+          let list_field name json =
+            match field name json with
+            | Some (`List values) -> values
+            | _ -> failwith ("expected JSON array field: " ^ name)
+          in
+          let string_field name json =
+            match field name json with
+            | Some (`String value) -> value
+            | _ -> failwith ("expected JSON string field: " ^ name)
+          in
+          let event_line =
+            match
+              List.find_opt
+                (fun line ->
+                  contains line "\"type\":\"tool_result\""
+                  && contains line "\"toolCallId\":\"call-1\"")
+                (String.split_on_char '\n' output)
+            with
+            | Some line -> line
+            | None -> failwith "missing multi-content tool result"
+          in
+          let event = Yojson.Basic.from_string event_line in
+          let details =
+            match field "details" event with
+            | Some details -> details
+            | None -> failwith "multi-content tool result has no details"
+          in
+          assert (match field "responseId" details with
+                  | Some (`String _) -> true | _ -> false);
+          assert (match field "fetchId" details with
+                  | Some (`String _) -> true | _ -> false);
+          let queries = list_field "queries" details in
+          assert (List.length queries = 2);
+          let first = List.nth queries 0 in
+          let second = List.nth queries 1 in
+          assert (string_field "query" first = "first");
+          assert (string_field "query" second = "second");
+          assert (list_field "providers" first =
+                    [`String "mwmbl"; `String "searxng"]);
+          let result_urls entry =
+            List.map (fun result -> string_field "url" result)
+              (list_field "results" entry)
+          in
+          let first_url = "https://93.184.216.34/first-searxng" in
+          let other_first_url = "https://93.184.216.35/first-mwmbl" in
+          let second_url = "http://127.0.0.1/" in
+          assert (result_urls first = [first_url; other_first_url]);
+          assert (result_urls second = [second_url]);
+          let fetches entry =
+            match field "fetches" entry with
+            | Some fetches -> fetches
+            | None -> failwith "query has no fetch details"
+          in
+          let fetch_urls fetches =
+            List.map (fun url -> string_field "url" url)
+              (list_field "urls" fetches)
+          in
+          let first_fetches = fetches first in
+          let second_fetches = fetches second in
+          assert (fetch_urls first_fetches = [first_url; other_first_url]);
+          assert (fetch_urls second_fetches = [second_url]);
+          assert (match field "responseId" first_fetches with
+                  | Some (`String _) -> true | _ -> false);
+          assert (field "responseId" second_fetches = Some `Null);
+          let second_fetch = List.hd (list_field "urls" second_fetches) in
+          (match field "error" second_fetch with
+           | Some (`String error) -> assert (contains error "non-public")
+           | _ -> failwith "failed fetch has no per-url error"));
+      ())
+
 let () =
   Test_support.run_tests
     [ test_read_all_bounds_output;
@@ -1960,6 +2256,8 @@ let () =
       test_rpc_prompt_later_append_failure;
       test_run_tools_detailed_result_ordering;
       test_run_tools_detailed_unknown_tool_reports_error;
+      test_run_tools_injected_capabilities;
+      test_run_tools_injected_tool_error_stops_loop;
       test_rpc_prompt_model_exit_failure_resets_streaming;
       test_rpc_prompt_context_failure_resets_streaming;
       test_rpc_durable_live_event_boundary;
@@ -1978,6 +2276,7 @@ let () =
       test_rpc_get_state_provider_model_fallback;
       test_rpc_client_unconfigured_model_error;
       test_rpc_client_missing_models_error;
+      test_rpc_multi_content_details;
       test_rpc_tool_prompt;
       test_rpc_provider_model_slashes ];
   print_endline "test_rpc: ok"

@@ -115,6 +115,17 @@ These rules define the target pure configuration layer; they do not add hot relo
 - Folding expanded assignments over the base: an absent key is inserted with source `Definition name`; an identical key/value keeps the existing first source; a differing value overrides a `Base` entry with the definition as source; differing values from two definitions MUST error naming the key and both definitions and MUST NOT include either value. Resolution errors and logs MUST NOT echo assignment values.
 - Resolved entries are unique, sorted by key with `String.compare`, and carry first-source provenance. Repeated selection of the same profile and diamond expansion are idempotent when each repeated assignment has the same value; an empty selection, patch, or bundle returns the sorted deduplicated base. `get` and environment-list conversion are deterministic views of the resolved value.
 
+### Streaming clients
+
+- `Rpc.client_with_callback` invokes its `on_line` callback for each complete server output line as it is read, before the server process exits. Live callback delivery is uncapped; the returned transcript retains the 1 MiB cap and `\n[output truncated]` marker, and `check_response` validates that capped transcript. The existing `Rpc.client` signature and behaviour are preserved.
+- The `rpc-client` CLI prints each callback line once with a newline and flush, and MUST NOT re-print the returned transcript after the client returns.
+- `run-tools --stream` prints model text deltas as they arrive, flushing each delta, and MUST NOT print a second copy of the final reply; durable session appends, exit status, and error handling remain identical to non-streaming `run-tools`. Supplying `--stream` without id, provider model, and prompt is an explicit error. Non-streaming `run-tools` behaviour is unchanged.
+
+### Bounded tool output
+
+- Tool output capture bounds stdout and stderr independently to 1_048_576 bytes per stream. When a stream exceeds the bound, retain the first `1_048_576 - length(marker)` bytes cut back to a valid UTF-8 boundary and append `\n[output truncated]`, so the retained stream is at most the bound. Output exactly at the bound is not truncated.
+- Truncation sets `Tool.output.truncated = true`, preserves the command's real exit status (including signal termination and timeout), returns `Ok`, and continues draining the child without killing it for output size alone. Aggregating tool surfaces propagate the truncated flag from their inputs and local bounds.
+
 ### Errors
 
 Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, reranker failures, and sandbox failures are reported to the caller. No partial result is presented as complete.
@@ -132,6 +143,8 @@ Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, 
 - Search and fetch results are cached as JSON files under `OCAML_AGENT_SEARCH_CACHE`. Cache writes are best-effort and parent directories are created recursively. `get_search_results` retrieves a prior search, and `get_search_content` pages through or finds retained fetched text. Find mode honors offset and limit and supports `exact` and `case-insensitive` matching (the default), with ASCII case folding for case-insensitive mode. A limit of `0` means unlimited. Standalone search-attempt usage records include a UTC timestamp; aggregate search records retain their attempt details.
 - Sandbox commands cannot write outside the workspace, read pi credentials, or inherit host environment variables.
 - Model output streams incrementally: a delayed second SSE chunk is emitted as a `message_update` before the model process exits, and plain JSON responses remain accepted when the endpoint ignores the streaming request.
+- RPC client callbacks receive complete lines before server exit, `rpc-client` prints callback lines once, and `run-tools --stream` prints deltas without duplicating the final reply while preserving durable history and errors.
+- Bounded tool output retains at most 1_048_576 bytes per stream, appends the truncation marker and sets `truncated` on overflow, preserves real exit status, and continues draining the child.
 
 ### Target architecture acceptance criteria (planned)
 
@@ -173,3 +186,5 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
 - 2026-12-21: Defined the target component lifecycle states and transitions, ownership and disposer rules, dependency rollback, `ID.jsonl.lock` active-run locking, and fail-closed session-event recovery before implementation.
 - 2026-12-21: Refined the component contract after review: added `mounted -> failed` for activation rollback, defined deactivation as non-failing and registration-preserving, specified exactly-once disposer tracking and primary-error precedence, dependency teardown order, non-destructive recovery destination, and live/durable payload separation.
 - 2026-12-21: Defined the pure profiles and ordered configuration patch contract: shared profile/bundle namespace, immutable definitions, caller-supplied base, depth-first expansion with cycles/diamonds, conflict and value-secrecy policy, sorted resolved entries, and idempotence. Hot reload, reconciliation, and plugin loading remain gated.
+- 2026-12-21: Defined streaming RPC client callbacks and CLI `run-tools --stream`. Added replaceable in-process Model and Store capability seams while preserving existing APIs and JSONL authority; JSONL remains the sole persistence implementation.
+- 2026-12-22: Defined bounded per-stream tool-output capture with UTF-8-safe truncation markers, real exit-status preservation, and truncated-flag propagation across aggregating tools.
