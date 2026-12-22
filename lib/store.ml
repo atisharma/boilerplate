@@ -62,14 +62,26 @@ let valid_id id =
 let session_path session_dir id = Filename.concat session_dir (id ^ ".jsonl")
 let workspace_path session_dir id = Filename.concat session_dir (id ^ ".workspace")
 
+let migrate_first_error =
+  "version 1 sessions must be migrated with import-pi before mutation"
+
+let ensure_mutable session =
+  if Session.header_version session = 1 then Error migrate_first_error else Ok ()
+
 let ensure_dir directory =
   try
     Unix.mkdir directory 0o755;
     Ok ()
   with
-  | Unix.Unix_error (Unix.EEXIST, _, _) -> Ok ()
+  | Unix.Unix_error (Unix.EEXIST, _, _) -> (
+    try
+      if (Unix.stat directory).Unix.st_kind = Unix.S_DIR then Ok ()
+      else errorf "%s: mkdir: %s" directory (Unix.error_message Unix.ENOTDIR)
+    with Unix.Unix_error (error, operation, argument) ->
+      errorf "%s: %s %s: %s" directory operation argument (Unix.error_message error))
   | Unix.Unix_error (error, operation, argument) ->
     errorf "%s: %s %s: %s" directory operation argument (Unix.error_message error)
+  | Sys_error message -> Error message
 
 let rec write_all fd bytes offset =
   if offset < Bytes.length bytes then
@@ -95,6 +107,16 @@ let write_new_file path text =
   | Sys_error message ->
     if !created then (try Sys.remove path with Sys_error _ -> ());
     Error message
+
+let write_new_file_with_workspace ~session_dir ~id ~path ~contents =
+  match write_new_file path contents with
+  | Error error -> Error error
+  | Ok () -> (
+    match ensure_dir (workspace_path session_dir id) with
+    | Ok () -> Ok path
+    | Error error ->
+      (try Sys.remove path with Sys_error _ -> ());
+      Error error)
 
 let append_file path text =
   try
@@ -149,14 +171,19 @@ let timestamp () =
 
 let unix_milliseconds () = int_of_float (Unix.gettimeofday () *. 1000.)
 
-let fresh_entry_id session =
+let fresh_entry_id_against used =
   let rec generate () =
     let id = entry_id () in
-    if List.exists (fun entry -> entry.Session.id = Some id) session.Session.entries then
-      generate ()
-    else id
+    if List.mem id used then generate () else id
   in
   generate ()
+
+let fresh_entry_id session =
+  let used =
+    Session.header_id session ::
+    List.filter_map (fun entry -> entry.Session.id) session.Session.entries
+  in
+  fresh_entry_id_against used
 
 let create_jsonl ~session_dir ~id ~cwd =
   if not (valid_id id) then errorf "invalid session id %s" id
@@ -164,9 +191,8 @@ let create_jsonl ~session_dir ~id ~cwd =
     let* () = ensure_dir session_dir in
     let path = session_path session_dir id in
     let header = Session.header_json ~id ~cwd ~timestamp:(timestamp ()) () in
-    let* () = write_new_file path (Jsonl.encode header) in
-    let* () = ensure_dir (workspace_path session_dir id) in
-    Ok path
+    write_new_file_with_workspace ~session_dir ~id ~path
+      ~contents:(Jsonl.encode header)
 
 let with_run_lock_jsonl ~session_dir ~id f =
   if not (valid_id id) then errorf "invalid session id %s" id
@@ -192,6 +218,7 @@ let append_with ?(locked = false) ~session_dir ~id ~validate make_json =
     let path = session_path session_dir id in
     let body () =
       let* session = read_checked ~session_dir ~id in
+      let* () = ensure_mutable session in
       let* active = Session.active_path session in
       let* () = validate session active in
       let parent_id =
@@ -207,14 +234,15 @@ let append_with ?(locked = false) ~session_dir ~id ~validate make_json =
     if locked then body () else with_lock path body
 
 let append_message_impl ~locked ~session_dir ~id ~role ~text =
-  if not (List.mem role ["user"; "assistant"; "system"]) then
-    errorf "unsupported message role %s" role
-  else
-    append_with ~locked ~session_dir ~id ~validate:(fun _ _ -> Ok ())
-      (fun _ _ new_id parent_id timestamp ->
-        Ok
-          (Session.message_json ~id:new_id ~parent_id ~timestamp ~role ~text
-             ~message_timestamp:(unix_milliseconds ())))
+  append_with ~locked ~session_dir ~id
+    ~validate:(fun _ _ ->
+      if not (List.mem role ["user"; "assistant"; "system"]) then
+        errorf "unsupported message role %s" role
+      else Ok ())
+    (fun _ _ new_id parent_id timestamp ->
+      Ok
+        (Session.message_json ~id:new_id ~parent_id ~timestamp ~role ~text
+           ~message_timestamp:(unix_milliseconds ())))
 
 let append_turn_impl ~locked ~session_dir ~id ~prompt ~reply =
   if not (valid_id id) then errorf "invalid session id %s" id
@@ -222,6 +250,7 @@ let append_turn_impl ~locked ~session_dir ~id ~prompt ~reply =
     let path = session_path session_dir id in
     let body () =
       let* session = read_checked ~session_dir ~id in
+      let* () = ensure_mutable session in
       let* active = Session.active_path session in
       let parent_id =
         match List.rev active with
@@ -263,17 +292,16 @@ let append_turn_unlocked_jsonl ~session_dir ~id ~prompt ~reply =
   append_turn_impl ~locked:true ~session_dir ~id ~prompt ~reply
 
 let compact_jsonl ~session_dir ~id ~first_kept_entry_id ~summary =
-  if first_kept_entry_id = "" then errorf "compaction target is empty"
-  else if summary = "" then errorf "compaction summary is empty"
-  else
-    append_with ~session_dir ~id
-      ~validate:(fun _ active ->
-        if target_on_path active first_kept_entry_id then Ok ()
-        else errorf "compaction target %s is not on the active path" first_kept_entry_id)
-      (fun _ _ new_id parent_id timestamp ->
-        Ok
-          (Session.compaction_json ~id:new_id ~parent_id ~timestamp ~summary
-             ~first_kept_entry_id))
+  append_with ~session_dir ~id
+    ~validate:(fun _ active ->
+      if first_kept_entry_id = "" then Error "compaction target is empty"
+      else if summary = "" then Error "compaction summary is empty"
+      else if target_on_path active first_kept_entry_id then Ok ()
+      else errorf "compaction target %s is not on the active path" first_kept_entry_id)
+    (fun _ _ new_id parent_id timestamp ->
+      Ok
+        (Session.compaction_json ~id:new_id ~parent_id ~timestamp ~summary
+           ~first_kept_entry_id))
 
 let compact_auto_jsonl ~session_dir ~id ~keep_user_turns =
   append_with ~session_dir ~id ~validate:(fun _ _ -> Ok ())
@@ -285,14 +313,13 @@ let compact_auto_jsonl ~session_dir ~id ~keep_user_turns =
            ~first_kept_entry_id:plan.Compaction.first_kept_entry_id))
 
 let rollback_jsonl ~session_dir ~id ~target_id =
-  if target_id = "" then errorf "rollback target is empty"
-  else
-    append_with ~session_dir ~id
-      ~validate:(fun _ active ->
-        if target_on_path active target_id then Ok ()
-        else errorf "rollback target %s is not on the active path" target_id)
-      (fun _ _ new_id parent_id timestamp ->
-        Ok (Session.rollback_json ~id:new_id ~parent_id ~timestamp ~target_id))
+  append_with ~session_dir ~id
+    ~validate:(fun _ active ->
+      if target_id = "" then Error "rollback target is empty"
+      else if target_on_path active target_id then Ok ()
+      else errorf "rollback target %s is not on the active path" target_id)
+    (fun _ _ new_id parent_id timestamp ->
+      Ok (Session.rollback_json ~id:new_id ~parent_id ~timestamp ~target_id))
 
 let validate_context_edit_replacement replacement =
   match replacement with
@@ -395,31 +422,106 @@ let source_cwd session =
   | Some cwd -> cwd
   | None -> Sys.getcwd ()
 
+let path_exists path =
+  try
+    ignore (Unix.lstat path);
+    Ok true
+  with
+  | Unix.Unix_error (Unix.ENOENT, _, _) -> Ok false
+  | Unix.Unix_error (error, operation, argument) ->
+    errorf "%s: %s %s: %s" path operation argument (Unix.error_message error)
+  | Sys_error message -> Error message
+
+let canonical_path path =
+  try Ok (Unix.realpath path) with
+  | Unix.Unix_error (error, operation, argument) ->
+    errorf "%s: %s %s: %s" path operation argument (Unix.error_message error)
+  | Sys_error message -> Error message
+
+let canonical_intended_path path =
+  let* exists = path_exists path in
+  if exists then canonical_path path
+  else
+    try
+      let parent = Unix.realpath (Filename.dirname path) in
+      Ok (Filename.concat parent (Filename.basename path))
+    with
+    | Unix.Unix_error (error, operation, argument) ->
+      errorf "%s: %s %s: %s" path operation argument (Unix.error_message error)
+    | Sys_error message -> Error message
+
+let reject_existing_destination path =
+  let* exists = path_exists path in
+  if exists then errorf "%s: File exists" path else Ok ()
+
+let check_distinct_paths ~source_path ~new_path ~overlap_message =
+  let* source = canonical_path source_path in
+  let* destination = canonical_intended_path new_path in
+  if source = destination then Error overlap_message else Ok ()
+
+let check_destination_id new_id entries =
+  if List.exists (fun entry -> entry.Session.id = Some new_id) entries then
+    errorf "destination id %s collides with an entry id" new_id
+  else Ok ()
+
+let json_value json =
+  { Jsonl.json = json; raw = Jsonl.encode json; line = 1; offset = 0 }
+
 let fork_jsonl ~session_dir ~source_id ~entry_id ~new_id =
   if not (valid_id source_id) then errorf "invalid source session id %s" source_id
-  else if not (valid_id new_id) then errorf "invalid new session id %s" new_id
   else
     let source_path = session_path session_dir source_id in
     with_lock source_path (fun () ->
-        let* source = Session.read_file source_path in
-        if Session.header_version source = 1 then
-          Error "forking version 1 sessions is not supported yet"
+        let* source = read_checked ~session_dir ~id:source_id in
+        let* () = ensure_mutable source in
+        if not (valid_id new_id) then errorf "invalid new session id %s" new_id
+        else if source.Session.entries = [] then Error "cannot fork an empty session"
         else
+          let new_path = session_path session_dir new_id in
+          let* () = reject_existing_destination new_path in
+          let* () = ensure_dir session_dir in
+          let* () =
+            check_distinct_paths ~source_path ~new_path
+              ~overlap_message:"refusing to overwrite the source session"
+          in
           let* path = Session.path_to source entry_id in
           if path = [] then Error "cannot fork an empty session"
           else
-            let* () = ensure_dir session_dir in
-            let new_path = session_path session_dir new_id in
+            let* () = check_destination_id new_id path in
             let header =
               Session.header_json ~id:new_id ~cwd:(source_cwd source)
                 ~timestamp:(timestamp ()) ~parent_session:source_path ()
             in
+            let candidate_values =
+              json_value header :: List.map (fun entry -> entry.Session.raw) path
+            in
+            let* candidate = Session.parse_values candidate_values in
+            let* active = Session.active_path candidate in
+            let leaf_id =
+              match List.rev active with
+              | [] -> None
+              | entry :: _ -> entry.Session.id
+            in
+            let marker_line =
+              if leaf_id = Some entry_id then ""
+              else
+                let used =
+                  new_id ::
+                  List.filter_map (fun entry -> entry.Session.id) path
+                in
+                let marker_id = fresh_entry_id_against used in
+                let marker =
+                  Session.rollback_json ~id:marker_id ~parent_id:(Some entry_id)
+                    ~timestamp:(timestamp ()) ~target_id:entry_id
+                in
+                Jsonl.encode marker
+            in
             let contents =
               Jsonl.encode header ^ copy_lines (List.map Session.raw_line path)
+              ^ marker_line
             in
-            let* () = write_new_file new_path contents in
-            let* () = ensure_dir (workspace_path session_dir new_id) in
-            Ok new_path)
+            write_new_file_with_workspace ~session_dir ~id:new_id ~path:new_path
+              ~contents)
 
 let file_signature path =
   try
@@ -428,43 +530,33 @@ let file_signature path =
   with Unix.Unix_error (error, operation, argument) ->
     errorf "%s: %s %s: %s" path operation argument (Unix.error_message error)
 
-let same_file first second =
-  try
-    let a = Unix.stat first in
-    let b = Unix.stat second in
-    a.st_dev = b.st_dev && a.st_ino = b.st_ino
-  with Unix.Unix_error _ -> false
-
 let import_pi_jsonl ~session_dir ~source_path ~new_id =
   if not (valid_id new_id) then errorf "invalid new session id %s" new_id
   else
     let* before = file_signature source_path in
-    let* source = Session.read_file source_path in
-    let* after = file_signature source_path in
-    if before <> after then Error "pi input changed while it was being imported"
-    else if Session.header_version source = 1 then
-      Error "importing version 1 sessions is not supported yet"
+    let new_path = session_path session_dir new_id in
+    if new_path = source_path then Error "refusing to overwrite the pi input"
     else
-      let* () = ensure_dir session_dir in
-      let new_path = session_path session_dir new_id in
-      if new_path = source_path || (Sys.file_exists new_path && same_file source_path new_path) then
-        Error "refusing to overwrite the pi input"
+      let* values = Jsonl.parse_file source_path in
+      let* contents =
+        Pi_migration.convert ~new_id ~parent_session:source_path
+          ~timestamp:(timestamp ()) ~fallback_cwd:(Sys.getcwd ()) values
+      in
+      let* after_conversion = file_signature source_path in
+      if before <> after_conversion then
+        Error "pi input changed while it was being imported"
       else
-        let header =
-          Session.header_json ~id:new_id ~cwd:(source_cwd source)
-            ~timestamp:(timestamp ()) ~parent_session:source_path ()
-        in
-        let contents =
-          Jsonl.encode header ^ copy_lines (List.map Session.raw_line source.Session.entries)
-        in
+        let* () = ensure_dir session_dir in
         let* () =
-          let* current = file_signature source_path in
-          if before <> current then Error "pi input changed before the import write"
-          else Ok ()
+          check_distinct_paths ~source_path ~new_path
+            ~overlap_message:"refusing to overwrite the pi input"
         in
-        let* () = write_new_file new_path contents in
-        let* () = ensure_dir (workspace_path session_dir new_id) in
-        Ok new_path
+        let* () = reject_existing_destination new_path in
+        let* current = file_signature source_path in
+        if before <> current then Error "pi input changed before the import write"
+        else
+          write_new_file_with_workspace ~session_dir ~id:new_id ~path:new_path
+            ~contents
 
 (* Record fields cannot be polymorphic; this wrapper preserves arbitrary callback
    results. *)

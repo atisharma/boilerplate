@@ -1,0 +1,3 @@
+{"type":"session","version":2,"id":"bad"}
+{"type":"message","id":"a","parentId":null,"timestamp":"2026-01-01T00:00:00Z"}
+{"type":"compaction","id":"c","parentId":"a","timestamp":"2026-01-01T00:00:00Z","summary":"sum","firstKeptEntryId":7}

@@ -25,6 +25,12 @@ let read_bytes path =
     ~finally:(fun () -> close_in channel)
     (fun () -> really_input_string channel (in_channel_length channel))
 
+let write_bytes path text =
+  let channel = open_out_bin path in
+  Fun.protect
+    ~finally:(fun () -> close_out channel)
+    (fun () -> output_string channel text)
+
 let contains text fragment =
   let fragment_length = String.length fragment in
   let rec loop index =
@@ -114,6 +120,99 @@ let write_version_one_session path id =
      ^ "\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":0}}\n");
   close_out channel
 
+let versioned_pi_source version =
+  let header =
+    Printf.sprintf
+      "{\"type\":\"session\",\"version\":%d,\"id\":\"source-v%d\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/source/work\"}\n"
+      version version
+  in
+  let message id parent =
+    let id_field =
+      match id with
+      | None -> ""
+      | Some id -> Printf.sprintf ",\"id\":\"%s\"" id
+    in
+    let parent_json =
+      match parent with
+      | None -> "null"
+      | Some id -> Printf.sprintf "\"%s\"" id
+    in
+    Printf.sprintf
+      "{\"type\":\"message\"%s,\"parentId\":%s,\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"from pi\",\"timestamp\":0},\"future_entry\":true}\n"
+      id_field parent_json
+  in
+  let compaction id parent first_kept =
+    let id_field =
+      match id with
+      | None -> ""
+      | Some id -> Printf.sprintf ",\"id\":\"%s\"" id
+    in
+    let parent_json =
+      match parent with
+      | None -> "null"
+      | Some id -> Printf.sprintf "\"%s\"" id
+    in
+    Printf.sprintf
+      "{\"type\":\"compaction\"%s,\"parentId\":%s,\"timestamp\":\"2026-01-01T00:00:00Z\",\"summary\":\"sum\",\"firstKeptEntryId\":\"%s\"}\n"
+      id_field parent_json first_kept
+  in
+  let first_id = if version = 1 then None else Some "a" in
+  let second_parent = if version = 1 then Some "ignored" else Some "a" in
+  let third_id = if version = 1 then None else Some "c" in
+  let third_parent = if version = 1 then Some "ignored" else Some "target" in
+  let first_kept = if version = 1 then "target" else "a" in
+  let body =
+    message first_id None ^ message (Some "target") second_parent
+    ^ compaction third_id third_parent first_kept
+  in
+  header ^ "\n" ^ body, body
+
+let test_import_pi_accepts_all_versions () =
+  with_temp_dir (fun directory ->
+      List.iter
+        (fun version ->
+          let source_path =
+            Filename.concat directory (Printf.sprintf "source-v%d.jsonl" version)
+          in
+          let source_text, raw_body = versioned_pi_source version in
+          write_bytes source_path source_text;
+          let before = read_bytes source_path in
+          let destination_dir =
+            Filename.concat directory (Printf.sprintf "imported-v%d" version)
+          in
+          let new_id = Printf.sprintf "imported-v%d" version in
+          let destination =
+            ok (Store.import_pi ~session_dir:destination_dir ~source_path ~new_id)
+          in
+          assert (read_bytes source_path = before);
+          let session = ok (Store.read ~session_dir:destination_dir ~id:new_id) in
+          assert (Session.header_version session = 3);
+          assert (Session.cwd session = Some "/source/work");
+          if version = 1 then (
+            let entry_ids =
+              List.map
+                (fun entry ->
+                  match entry.Session.id with
+                  | Some id -> id
+                  | None -> assert false)
+                session.Session.entries
+            in
+            let parents =
+              List.map (fun entry -> entry.Session.parent_id) session.Session.entries
+            in
+            assert (entry_ids = ["imported-1"; "target"; "imported-3"]);
+            assert (parents = [None; Some "imported-1"; Some "target"]);
+            assert (contains (read_bytes destination) "\"firstKeptEntryId\":\"target\""))
+          else (
+            let destination_text = read_bytes destination in
+            let index = String.index destination_text '\n' in
+            let destination_body =
+              String.sub destination_text (index + 1)
+                (String.length destination_text - index - 1)
+            in
+            assert (destination_body = raw_body)))
+        [1; 2; 3])
+
 let test_fork_error_paths () =
   with_temp_dir (fun directory ->
       let _ = ok (Store.create ~session_dir:directory ~id:"source" ~cwd:"/tmp/work") in
@@ -135,7 +234,8 @@ let test_fork_error_paths () =
            ~new_id:"source");
       let _ = ok (Store.create ~session_dir:directory ~id:"v1" ~cwd:"/tmp/work") in
       write_version_one_session (Store.session_path directory "v1") "v1";
-      expect_store_error "forking version 1 sessions is not supported yet"
+      expect_store_error
+        "version 1 sessions must be migrated with import-pi before mutation"
         (Store.fork ~session_dir:directory ~source_id:"v1" ~entry_id:"a"
            ~new_id:"fork-v1"))
 
@@ -156,8 +256,270 @@ let test_import_pi_error_paths () =
         (Store.import_pi ~session_dir:imported_dir ~source_path ~new_id:"imported");
       let v1_path = Filename.concat pi_dir "v1.jsonl" in
       write_version_one_session v1_path "v1";
-      expect_store_error "importing version 1 sessions is not supported yet"
-        (Store.import_pi ~session_dir:imported_dir ~source_path:v1_path ~new_id:"imported-v1"))
+      let v1_before = read_bytes v1_path in
+      let _ =
+        ok
+          (Store.import_pi ~session_dir:imported_dir ~source_path:v1_path
+             ~new_id:"imported-v1")
+      in
+      assert (read_bytes v1_path = v1_before);
+      let migrated = ok (Store.read ~session_dir:imported_dir ~id:"imported-v1") in
+      assert (Session.header_version migrated = 3))
+
+let test_version_one_mutation_guard () =
+  with_temp_dir (fun directory ->
+      let _ = ok (Store.create ~session_dir:directory ~id:"v1" ~cwd:"/tmp/work") in
+      let path = Store.session_path directory "v1" in
+      write_version_one_session path "v1";
+      let before = read_bytes path in
+      let expected =
+        "version 1 sessions must be migrated with import-pi before mutation"
+      in
+      let check f =
+        (match f () with
+         | Error error -> assert (error = expected)
+         | Ok _ -> failwith "version 1 mutation was accepted");
+        assert (read_bytes path = before)
+      in
+      check (fun () ->
+          Store.append_message ~session_dir:directory ~id:"v1" ~role:"invalid"
+            ~text:"text");
+      check (fun () ->
+          Store.append_message_unlocked ~session_dir:directory ~id:"v1"
+            ~role:"user" ~text:"text");
+      check (fun () ->
+          Store.append_turn ~session_dir:directory ~id:"v1" ~prompt:"p" ~reply:"r");
+      check (fun () ->
+          Store.append_turn_unlocked ~session_dir:directory ~id:"v1" ~prompt:"p"
+            ~reply:"r");
+      check (fun () ->
+          Store.append_tool_call ~session_dir:directory ~id:"v1" ~text:""
+            ~calls:["", "shell", `Assoc []]);
+      check (fun () ->
+          Store.append_tool_call_unlocked ~session_dir:directory ~id:"v1" ~text:""
+            ~calls:["", "shell", `Assoc []]);
+      check (fun () ->
+          Store.append_tool_result ~session_dir:directory ~id:"v1" ~tool_call_id:""
+            ~tool_name:"" ~text:"out" ~is_error:false);
+      check (fun () ->
+          Store.append_tool_result_unlocked ~session_dir:directory ~id:"v1"
+            ~tool_call_id:"" ~tool_name:"" ~text:"out" ~is_error:false);
+      check (fun () ->
+          Store.append_tool_result_with_details ~session_dir:directory ~id:"v1"
+            ~tool_call_id:"" ~tool_name:"" ~text:"out" ~is_error:false ~details:None);
+      check (fun () ->
+          Store.append_tool_result_with_details_unlocked ~session_dir:directory ~id:"v1"
+            ~tool_call_id:"" ~tool_name:"" ~text:"out" ~is_error:false ~details:None);
+      check (fun () ->
+          Store.compact ~session_dir:directory ~id:"v1" ~first_kept_entry_id:""
+            ~summary:"");
+      check (fun () ->
+          Store.compact_auto ~session_dir:directory ~id:"v1" ~keep_user_turns:(-1));
+      check (fun () -> Store.rollback ~session_dir:directory ~id:"v1" ~target_id:"");
+      check (fun () ->
+          Store.append_context_edit ~session_dir:directory ~id:"v1" ~target_id:""
+            ~replacement:(`String "invalid"));
+      check (fun () ->
+          Store.append_branch_summary ~session_dir:directory ~id:"v1" ~summary:"");
+      check (fun () ->
+          Store.append_custom_message ~session_dir:directory ~id:"v1" ~content:`Null);
+      check (fun () ->
+          Store.fork ~session_dir:directory ~source_id:"v1" ~entry_id:""
+            ~new_id:"../bad");
+      check (fun () ->
+          Store.fork ~session_dir:directory ~source_id:"v1" ~entry_id:""
+            ~new_id:"fork-v1");
+      assert (not (Sys.file_exists (Store.session_path directory "fork-v1"))))
+
+let test_import_pi_failures_leave_no_destination () =
+  with_temp_dir (fun directory ->
+      let malformed_path = Filename.concat directory "malformed.jsonl" in
+      write_bytes malformed_path
+        "{\"type\":\"session\",\"version\":3,\"id\":\"bad-source\"}\n{\"type\":\"message\",\"id\":\"a\",\"parentId\":\"missing\"}\n";
+      let malformed_before = read_bytes malformed_path in
+      let malformed_dir = Filename.concat directory "malformed-import" in
+      expect_store_error "missing parent entry missing"
+        (Store.import_pi ~session_dir:malformed_dir ~source_path:malformed_path
+           ~new_id:"bad-dest");
+      assert (not (Sys.file_exists (Store.session_path malformed_dir "bad-dest")));
+      assert (read_bytes malformed_path = malformed_before);
+      let valid_path = Filename.concat directory "valid.jsonl" in
+      write_bytes valid_path
+        "{\"type\":\"session\",\"version\":2,\"id\":\"good-source\"}\n{\"type\":\"message\",\"id\":\"a\",\"parentId\":null}\n";
+      let valid_before = read_bytes valid_path in
+      let collision_dir = Filename.concat directory "collision" in
+      let existing = ok (Store.create ~session_dir:collision_dir ~id:"taken" ~cwd:"/tmp/work") in
+      let existing_before = read_bytes existing in
+      expect_store_error "File exists"
+        (Store.import_pi ~session_dir:collision_dir ~source_path:valid_path
+           ~new_id:"taken");
+      assert (read_bytes existing = existing_before);
+      assert (read_bytes valid_path = valid_before);
+      expect_store_error "refusing to overwrite the pi input"
+        (Store.import_pi ~session_dir:(Filename.dirname valid_path)
+           ~source_path:valid_path ~new_id:"valid");
+      assert (read_bytes valid_path = valid_before);
+      let bad_v1_path = Filename.concat directory "bad-v1.jsonl" in
+      write_bytes bad_v1_path
+        "{\"type\":\"session\",\"version\":1,\"id\":\"bad-v1\"}\n{\"type\":\"compaction\",\"id\":\"c\",\"parentId\":null,\"firstKeptEntryId\":\"missing\"}\n";
+      let bad_v1_before = read_bytes bad_v1_path in
+      let bad_v1_dir = Filename.concat directory "bad-v1-import" in
+      expect_store_error "does not name a source entry"
+        (Store.import_pi ~session_dir:bad_v1_dir ~source_path:bad_v1_path
+           ~new_id:"bad-v1-dest");
+      assert (not (Sys.file_exists (Store.session_path bad_v1_dir "bad-v1-dest")));
+      assert (read_bytes bad_v1_path = bad_v1_before))
+
+let test_import_pi_workspace_failure_cleans_destination () =
+  with_temp_dir (fun directory ->
+      let source_path = Filename.concat directory "source.jsonl" in
+      write_bytes source_path
+        "{\"type\":\"session\",\"version\":3,\"id\":\"source\"}\n{\"type\":\"message\",\"id\":\"a\",\"parentId\":null}\n";
+      let before = read_bytes source_path in
+      let destination_dir = Filename.concat directory "imported" in
+      Unix.mkdir destination_dir 0o755;
+      let workspace = Store.workspace_path destination_dir "imported" in
+      write_bytes workspace "keep";
+      expect_store_error "Not a directory"
+        (Store.import_pi ~session_dir:destination_dir ~source_path ~new_id:"imported");
+      assert (not (Sys.file_exists (Store.session_path destination_dir "imported")));
+      assert (read_bytes workspace = "keep");
+      assert (read_bytes source_path = before))
+
+let test_fork_rollback_prefix_restores_requested_leaf () =
+  with_temp_dir (fun directory ->
+      let source_path = ok (Store.create ~session_dir:directory ~id:"source" ~cwd:"/tmp/work") in
+      let first = ok (Store.append_message ~session_dir:directory ~id:"source" ~role:"user" ~text:"first") in
+      let second = ok (Store.append_message ~session_dir:directory ~id:"source" ~role:"user" ~text:"second") in
+      let rollback =
+        ok (Store.rollback ~session_dir:directory ~id:"source" ~target_id:first)
+      in
+      let source = ok (Store.read ~session_dir:directory ~id:"source") in
+      let path = ok (Session.path_to source rollback) in
+      let copied =
+        String.concat ""
+          (List.map (fun entry -> Session.raw_line entry ^ "\n") path)
+      in
+      let before = read_bytes source_path in
+      let fork_path =
+        ok
+          (Store.fork ~session_dir:directory ~source_id:"source" ~entry_id:rollback
+             ~new_id:"fork")
+      in
+      assert (read_bytes source_path = before);
+      let fork = ok (Store.read ~session_dir:directory ~id:"fork") in
+      let active = ok (Session.active_path fork) in
+      let active_ids =
+        List.map
+          (fun entry ->
+            match entry.Session.id with
+            | Some id -> id
+            | None -> assert false)
+          active
+      in
+      assert (active_ids = [first; second; rollback]);
+      assert (List.length fork.Session.entries = 4);
+      let marker = List.nth fork.Session.entries 3 in
+      let copied_ids =
+        List.filter_map (fun entry -> entry.Session.id) path
+      in
+      (match marker.Session.id with
+       | Some id -> assert (id <> "fork" && not (List.mem id copied_ids))
+       | None -> assert false);
+      assert (marker.Session.parent_id = Some rollback);
+      (match Session.json marker with
+       | `Assoc fields ->
+         assert
+           (List.assoc_opt "customType" fields
+            = Some (`String "ocaml-agent.rollback"));
+         (match List.assoc_opt "data" fields with
+          | Some (`Assoc data) ->
+            assert (List.assoc_opt "targetId" data = Some (`String rollback))
+          | _ -> assert false)
+       | _ -> assert false);
+      let destination_text = read_bytes fork_path in
+      let index = String.index destination_text '\n' in
+      let destination_body =
+        String.sub destination_text (index + 1)
+          (String.length destination_text - index - 1)
+      in
+      assert (String.starts_with ~prefix:copied destination_body))
+
+let test_fork_accepts_version_two_and_copies_raw_lines () =
+  with_temp_dir (fun directory ->
+      let source_path = Filename.concat directory "source-v2.jsonl" in
+      let first_raw =
+        "{ \"type\":\"message\", \"id\":\"a\", \"parentId\":null, \"future\":true }"
+      in
+      let second_raw =
+        "{\"type\":\"message\",\"id\":\"b\",\"parentId\":\"a\",\"future\":false}"
+      in
+      write_bytes source_path
+        ("{\"type\":\"session\",\"version\":2,\"id\":\"source-v2\"}\n"
+         ^ first_raw ^ "\n" ^ second_raw ^ "\n");
+      let before = read_bytes source_path in
+      let fork_path =
+        ok
+          (Store.fork ~session_dir:directory ~source_id:"source-v2" ~entry_id:"b"
+             ~new_id:"fork-v2")
+      in
+      assert (read_bytes source_path = before);
+      let fork = ok (Store.read ~session_dir:directory ~id:"fork-v2") in
+      assert (Session.header_version fork = 3);
+      assert (List.length fork.Session.entries = 2);
+      let destination_text = read_bytes fork_path in
+      let index = String.index destination_text '\n' in
+      let destination_body =
+        String.sub destination_text (index + 1)
+          (String.length destination_text - index - 1)
+      in
+      assert (destination_body = first_raw ^ "\n" ^ second_raw ^ "\n"))
+
+let test_fork_failures_leave_no_destination () =
+  with_temp_dir (fun directory ->
+      let _ = ok (Store.create ~session_dir:directory ~id:"source" ~cwd:"/tmp/work") in
+      let first =
+        ok (Store.append_message ~session_dir:directory ~id:"source" ~role:"user" ~text:"first")
+      in
+      let source_path = Store.session_path directory "source" in
+      let before = read_bytes source_path in
+      expect_store_error "entry missing not found"
+        (Store.fork ~session_dir:directory ~source_id:"source" ~entry_id:"missing"
+           ~new_id:"missing-fork");
+      assert (not (Sys.file_exists (Store.session_path directory "missing-fork")));
+      expect_store_error "destination id"
+        (Store.fork ~session_dir:directory ~source_id:"source" ~entry_id:first
+           ~new_id:first);
+      assert (not (Sys.file_exists (Store.session_path directory first)));
+      assert (read_bytes source_path = before);
+      let branch_path = Filename.concat directory "branch-source.jsonl" in
+      write_bytes branch_path
+        "{\"type\":\"session\",\"version\":3,\"id\":\"branch-source\"}\n{\"type\":\"message\",\"id\":\"a\",\"parentId\":null}\n{\"type\":\"message\",\"id\":\"b\",\"parentId\":\"a\"}\n{\"type\":\"message\",\"id\":\"x\",\"parentId\":\"a\"}\n{\"type\":\"custom\",\"id\":\"r\",\"parentId\":\"b\",\"customType\":\"ocaml-agent.rollback\",\"data\":{\"targetId\":\"x\"}}\n";
+      let branch_before = read_bytes branch_path in
+      expect_store_error "does not name a source entry"
+        (Store.fork ~session_dir:directory ~source_id:"branch-source" ~entry_id:"r"
+           ~new_id:"unevaluable");
+      assert (not (Sys.file_exists (Store.session_path directory "unevaluable")));
+      assert (read_bytes branch_path = branch_before);
+      let _ = ok (Store.create ~session_dir:directory ~id:"empty" ~cwd:"/tmp/work") in
+      expect_store_error "cannot fork an empty session"
+        (Store.fork ~session_dir:directory ~source_id:"empty" ~entry_id:"missing"
+           ~new_id:"empty-fork");
+      assert (not (Sys.file_exists (Store.session_path directory "empty-fork"))))
+
+let test_fork_workspace_failure_cleans_destination () =
+  with_temp_dir (fun directory ->
+      let source_path = ok (Store.create ~session_dir:directory ~id:"source" ~cwd:"/tmp/work") in
+      let first = ok (Store.append_message ~session_dir:directory ~id:"source" ~role:"user" ~text:"first") in
+      let before = read_bytes source_path in
+      let workspace = Store.workspace_path directory "fork" in
+      write_bytes workspace "keep";
+      expect_store_error "Not a directory"
+        (Store.fork ~session_dir:directory ~source_id:"source" ~entry_id:first
+           ~new_id:"fork");
+      assert (not (Sys.file_exists (Store.session_path directory "fork")));
+      assert (read_bytes workspace = "keep");
+      assert (read_bytes source_path = before))
 
 let test_append_validation () =
   with_temp_dir (fun directory ->
@@ -1004,9 +1366,17 @@ let () =
   test_create_append_and_view ();
   test_fork_preserves_source ();
   test_import_pi_preserves_input ();
+  test_import_pi_accepts_all_versions ();
+  test_import_pi_failures_leave_no_destination ();
+  test_import_pi_workspace_failure_cleans_destination ();
   test_invalid_role_is_rejected ();
   test_append_validation ();
+  test_version_one_mutation_guard ();
   test_fork_error_paths ();
+  test_fork_rollback_prefix_restores_requested_leaf ();
+  test_fork_accepts_version_two_and_copies_raw_lines ();
+  test_fork_failures_leave_no_destination ();
+  test_fork_workspace_failure_cleans_destination ();
   test_import_pi_error_paths ();
   test_rollback_preserves_history_and_restores_parent ();
   test_compaction_appends_checkpoint ();

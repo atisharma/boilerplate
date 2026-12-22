@@ -55,6 +55,108 @@ let parse_entry (value : Jsonl.value) =
       | Error error -> Error error
       | Ok parent_id -> Ok { raw = value; id; parent_id; kind }))
 
+type reference =
+  | Compaction_reference of string
+  | Rollback_reference of string
+  | Context_edit_reference of string
+
+let reference_of_entry (entry : entry) =
+  match entry.kind with
+  | "compaction" -> (
+    match Util.field "firstKeptEntryId" entry.raw.json with
+    | Some (`String target) -> Ok (Some (Compaction_reference target))
+    | _ -> Error "compaction entry requires string firstKeptEntryId")
+  | "custom" ->
+    if Util.string_field "customType" entry.raw.json
+       = Some "ocaml-agent.rollback"
+    then
+      match Util.field "data" entry.raw.json with
+      | Some (`Assoc data) -> (
+        match List.assoc_opt "targetId" data with
+        | Some (`String target) -> Ok (Some (Rollback_reference target))
+        | _ -> Error "rollback entry requires string data.targetId")
+      | _ -> Error "rollback entry requires object data"
+    else Ok None
+  | "context_edit" -> (
+    match Util.field "targetId" entry.raw.json with
+    | Some (`String target) -> (
+      match Util.field "replacement" entry.raw.json with
+      | None -> Error "context_edit entry requires replacement"
+      | Some `Null -> Ok (Some (Context_edit_reference target))
+      | Some (`Assoc fields) when List.mem_assoc "content" fields ->
+        Ok (Some (Context_edit_reference target))
+      | Some (`Assoc _) -> Error "context_edit replacement requires content"
+      | Some _ ->
+        Error "context_edit replacement must be null or an object with content")
+    | _ -> Error "context_edit entry requires string targetId")
+  | _ -> Ok None
+
+let reference_label = function
+  | Compaction_reference _ -> "compaction"
+  | Rollback_reference _ -> "rollback"
+  | Context_edit_reference _ -> "context_edit"
+
+let reference_target = function
+  | Compaction_reference target
+  | Rollback_reference target
+  | Context_edit_reference target -> target
+
+let find_entry_for_validation id entries =
+  List.find_opt (fun (entry : entry) -> entry.id = Some id) entries
+
+let rec visit_entry entries finished visiting (entry : entry) =
+  match entry.id with
+  | None -> Error "version 2 or 3 entry has no id"
+  | Some id when List.mem id finished -> Ok finished
+  | Some id when List.mem id visiting ->
+    Error (Printf.sprintf "entry parent cycle at %s" id)
+  | Some id ->
+    let visiting = id :: visiting in
+    (match entry.parent_id with
+     | None -> Ok (id :: finished)
+     | Some parent -> (
+       match find_entry_for_validation parent entries with
+       | None -> Error (Printf.sprintf "missing parent entry %s" parent)
+       | Some parent_entry ->
+         let* finished = visit_entry entries finished visiting parent_entry in
+         Ok (id :: finished)))
+
+let validate_parent_graph entries =
+  let rec loop finished = function
+    | [] -> Ok ()
+    | (entry : entry) :: rest ->
+      let* finished = visit_entry entries finished [] entry in
+      loop finished rest
+  in
+  loop [] entries
+
+let validate_references entries =
+  let target_exists target =
+    List.exists (fun (entry : entry) -> entry.id = Some target) entries
+  in
+  let rec loop = function
+    | [] -> Ok ()
+    | (entry : entry) :: rest -> (
+      let* reference = reference_of_entry entry in
+      match reference with
+      | None -> loop rest
+      | Some reference ->
+        let target = reference_target reference in
+        if target = "" &&
+           (match reference with Compaction_reference _ -> true | _ -> false)
+        then loop rest
+        else if target = "" then
+          Error
+            (Printf.sprintf "%s reference has an empty target"
+               (reference_label reference))
+        else if not (target_exists target) then
+          Error
+            (Printf.sprintf "%s reference %s does not name a source entry"
+               (reference_label reference) target)
+        else loop rest)
+  in
+  loop entries
+
 let parse_values values =
   match values with
   | [] -> Error "session has no header"
@@ -63,7 +165,13 @@ let parse_values values =
     | Error error -> Error error
     | Ok header ->
       let rec loop acc seen = function
-        | [] -> Ok { header; entries = List.rev acc }
+        | [] ->
+          let session = { header; entries = List.rev acc } in
+          if header.version = 1 then Ok session
+          else
+            let* () = validate_parent_graph session.entries in
+            let* () = validate_references session.entries in
+            Ok session
         | value :: remaining -> (
           match parse_entry value with
           | Error error -> Error error

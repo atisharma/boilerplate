@@ -68,6 +68,11 @@ let contains text fragment =
   in
   loop 0
 
+let expect_parse_error values fragment =
+  match Session.parse_values values with
+  | Error error -> assert (contains error fragment)
+  | Ok _ -> failwith ("parse_values accepted input expected to fail with: " ^ fragment)
+
 let ids (entries : Session.entry list) =
   List.map
     (fun entry ->
@@ -294,10 +299,9 @@ let test_tool_call_text_preserves_name_and_arguments () =
   assert (contains text "ls")
 
 let test_context_edit_dangling_target_is_rejected () =
-  let session = parse [header "s"; context_edit "a" None "missing" `Null] in
-  match Session.context_entries session with
-  | Error _ -> ()
-  | Ok _ -> failwith "dangling context_edit target was accepted"
+  expect_parse_error
+    [header "s"; context_edit "a" None "missing" `Null]
+    "context_edit reference missing does not name a source entry"
 
 let test_context_edit_dropped_by_compaction_is_rejected () =
   let session =
@@ -317,11 +321,6 @@ let test_context_edit_forward_reference_is_rejected () =
   match Session.context_entries session with
   | Error _ -> ()
   | Ok _ -> failwith "forward context_edit reference was accepted"
-
-let expect_parse_error values fragment =
-  match Session.parse_values values with
-  | Error error -> assert (contains error fragment)
-  | Ok _ -> failwith ("parse_values accepted input expected to fail with: " ^ fragment)
 
 let test_parse_values_rejects_malformed_input () =
   expect_parse_error [] "session has no header";
@@ -354,16 +353,10 @@ let test_parse_values_rejects_malformed_input () =
     "has no entry id";
   expect_parse_error [ header "s"; entry "s" None "message" ] "duplicate entry id s"
 
-let expect_active_path_error values fragment =
-  let session = parse values in
-  match Session.active_path session with
-  | Error error -> assert (contains error fragment)
-  | Ok _ -> failwith ("active_path accepted input expected to fail with: " ^ fragment)
-
 let test_active_path_rejects_bad_parent_links () =
-  expect_active_path_error [ header "s"; entry "a" (Some "missing") "message" ]
+  expect_parse_error [ header "s"; entry "a" (Some "missing") "message" ]
     "missing parent entry missing";
-  expect_active_path_error
+  expect_parse_error
     [ header "s"; entry "a" (Some "b") "message"; entry "b" (Some "a") "message" ]
     "entry parent cycle at";
   let session = parse [ header "s"; entry "a" None "message" ] in
@@ -390,26 +383,26 @@ let test_rollback_selection_edges () =
         entry "c" (Some "a") "message" ]
   in
   assert (ids (ok (Session.active_path session)) = [ "a"; "c" ]);
-  (* Malformed rollback entries and missing targets are errors. *)
-  expect_active_path_error
+  (* Malformed rollback entries and missing targets fail while parsing. *)
+  expect_parse_error
     [ header "s"; entry "a" None "message";
       value
         (`Assoc
           ["type", `String "custom"; "id", `String "r"; "parentId", `String "a";
            "timestamp", `String "2026-01-01T00:00:00Z";
            "customType", `String "ocaml-agent.rollback"]) ]
-    "rollback entry has no data object";
-  expect_active_path_error
+    "rollback entry requires object data";
+  expect_parse_error
     [ header "s"; entry "a" None "message";
       value
         (`Assoc
           ["type", `String "custom"; "id", `String "r"; "parentId", `String "a";
            "timestamp", `String "2026-01-01T00:00:00Z";
            "customType", `String "ocaml-agent.rollback"; "data", `Assoc []]) ]
-    "rollback entry has no targetId";
-  expect_active_path_error
+    "rollback entry requires string data.targetId";
+  expect_parse_error
     [ header "s"; entry "a" None "message"; rollback_entry "r" (Some "a") "missing" ]
-    "rollback target missing not found"
+    "rollback reference missing does not name a source entry"
 
 let test_session_read_file () =
   let path = Filename.temp_file "ocaml-agent-session" ".jsonl" in
@@ -444,29 +437,29 @@ let expect_context_ids values expected =
   assert (ids (ok (Session.context_entries (parse values))) = expected)
 
 let test_compaction_error_edges () =
-  expect_context_error
+  expect_parse_error
     [ header "s"; entry "a" None "message";
       value
         (`Assoc
           ["type", `String "compaction"; "id", `String "c"; "parentId", `String "a";
            "timestamp", `String "2026-01-01T00:00:00Z"; "summary", `String "s"]) ]
-    "compaction entry has no firstKeptEntryId";
-  expect_context_error
+    "compaction entry requires string firstKeptEntryId";
+  expect_parse_error
     [ header "s"; entry "a" None "message";
       value
         (`Assoc
           ["type", `String "compaction"; "id", `String "c"; "parentId", `String "a";
            "timestamp", `String "2026-01-01T00:00:00Z"; "summary", `String "s";
            "firstKeptEntryId", `Int 1]) ]
-    "compaction entry has no firstKeptEntryId";
+    "compaction entry requires string firstKeptEntryId";
   (* A first-kept target that is not before the compaction is rejected. *)
   expect_context_error
     [ header "s"; entry "a" None "message"; compaction "c" (Some "a") "b";
       entry "b" (Some "c") "message" ]
     "compaction firstKeptEntryId is not before the compaction";
-  expect_context_error
+  expect_parse_error
     [ header "s"; entry "a" None "message"; compaction "c" (Some "a") "missing" ]
-    "compaction firstKeptEntryId is not before the compaction"
+    "compaction reference missing does not name a source entry"
 
 let test_compaction_selection_edges () =
   expect_context_ids
@@ -491,29 +484,29 @@ let test_compaction_selection_edges () =
     [ "c"; "a"; "b" ]
 
 let test_context_edit_error_edges () =
-  expect_context_error
+  expect_parse_error
     [ header "s"; entry "a" None "message";
       value
         (`Assoc
           ["type", `String "context_edit"; "id", `String "e"; "parentId", `String "a";
            "timestamp", `String "2026-01-01T00:00:00Z";
            "replacement", `Assoc ["content", `String "new"]]) ]
-    "context_edit entry has no targetId";
-  expect_context_error
+    "context_edit entry requires string targetId";
+  expect_parse_error
     [ header "s"; entry "a" None "message";
       value
         (`Assoc
           ["type", `String "context_edit"; "id", `String "e"; "parentId", `String "a";
            "timestamp", `String "2026-01-01T00:00:00Z"; "targetId", `String "a"]) ]
-    "context_edit entry has no replacement";
-  expect_context_error
+    "context_edit entry requires replacement";
+  expect_parse_error
     [ header "s"; entry "a" None "message";
       context_edit "e" (Some "a") "a" (`String "scalar") ]
-    "context_edit replacement must be an object or null";
-  expect_context_error
+    "context_edit replacement must be null or an object with content";
+  expect_parse_error
     [ header "s"; entry "a" None "message";
       context_edit "e" (Some "a") "a" (`Assoc []) ]
-    "context_edit replacement has no content";
+    "context_edit replacement requires content";
   (* A message entry without a message object cannot be replaced. *)
   expect_context_error
     [ header "s";
@@ -825,6 +818,48 @@ let test_context_projection_tool_results () =
     (Yojson.Basic.to_string message.Context.content
      = "[{\"type\":\"text\",\"text\":\"hit\"}]")
 
+let test_parse_validation_by_version () =
+  let malformed_v1 =
+    [ header ~version:1 "s";
+      entry "a" (Some "missing") "message";
+      value
+        (`Assoc
+          ["type", `String "compaction"; "id", `String "c";
+           "parentId", `String "a"; "timestamp", `String "2026-01-01T00:00:00Z"]);
+      value
+        (`Assoc
+          ["type", `String "context_edit"; "id", `String "e";
+           "parentId", `String "c"; "timestamp", `String "2026-01-01T00:00:00Z"]) ]
+  in
+  (match Session.parse_values malformed_v1 with
+   | Ok session -> assert (List.length session.Session.entries = 3)
+   | Error error -> failwith ("v1 structural validation rejected input: " ^ error));
+  expect_parse_error
+    [header ~version:1 "s"; entry "s" None "message"]
+    "duplicate entry id s";
+  List.iter
+    (fun version ->
+      expect_parse_error
+        [header ~version "s"; entry "a" (Some "missing") "message"]
+        "missing parent entry missing";
+      expect_parse_error
+        [header ~version "s"; entry "a" (Some "b") "message";
+         entry "b" (Some "a") "message"]
+        "entry parent cycle";
+      expect_parse_error
+        [header ~version "s"; compaction "c" None "missing"]
+        "compaction reference missing does not name a source entry";
+      expect_parse_error
+        [header ~version "s"; rollback_entry "r" None "missing"]
+        "rollback reference missing does not name a source entry";
+      expect_parse_error
+        [header ~version "s"; context_edit "e" None "missing" `Null]
+        "context_edit reference missing does not name a source entry";
+      expect_parse_error
+        [header ~version "s"; entry "s" None "message"]
+        "duplicate entry id s")
+    [2; 3]
+
 let () =
   test_reads_one_jsonl_record ();
   test_blank_jsonl_lines_are_ignored ();
@@ -862,4 +897,5 @@ let () =
   test_jsonl_read_file_errors ();
   test_context_projection_shapes ();
   test_context_projection_tool_results ();
+  test_parse_validation_by_version ();
   print_endline "test_session: ok"

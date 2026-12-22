@@ -1,0 +1,12 @@
+{"type":"session","version":1,"id":"pi-v1","cwd":"/source/work","ignored":"drop"}
+
+{"type":"message","parentId":"ignored","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"one","timestamp":1}}
+{"type":"compaction","parentId":"ignored","timestamp":"2026-01-01T00:00:00Z","summary":"sum","firstKeptEntryId":"target"}
+{"type":"message","parentId":"ignored","timestamp":"2026-01-01T00:00:00Z","message":{"role":"assistant","content":"two","timestamp":2}}
+{"type":"message","id":"imported-2","parentId":"imported-3-3","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"three","timestamp":3}}
+{"type":"message","id":"imported-3","parentId":"imported-2","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"four","timestamp":4}}
+{"type":"message","id":"imported-3-2","parentId":"imported-3","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"five","timestamp":5}}
+{"type":"message","id":"target","parentId":"imported-3-2","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"six","timestamp":6}}
+{"type":"custom","parentId":"ignored","timestamp":"2026-01-01T00:00:00Z","customType":"ocaml-agent.rollback","data":{"targetId":"target","note":"keep"}}
+{"type":"context_edit","parentId":"ignored","timestamp":"2026-01-01T00:00:00Z","targetId":"target","replacement":{"content":"edited"}}
+{"type":"compaction","parentId":"ignored","timestamp":"2026-01-01T00:00:00Z","summary":"empty","firstKeptEntryId":""}

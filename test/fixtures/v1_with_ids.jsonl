@@ -1,0 +1,5 @@
+{"type":"session","version":1,"id":"pi-v1-ids","cwd":"/ids/work","extra":true}
+{"type":"message", "id":"a", "parentId":null, "timestamp":"2026-01-01T00:00:00Z", "message":{"role":"user","content":"one","timestamp":1}}
+
+{"type":"custom","id":"b","parentId":"a","timestamp":"2026-01-01T00:00:00Z","customType":"other","data":{"x":1}}
+{"type":"compaction","id":"c","parentId":"b","timestamp":"2026-01-01T00:00:00Z","summary":"sum","firstKeptEntryId":"a"}

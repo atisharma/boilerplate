@@ -168,50 +168,6 @@ let id_map identified =
       | None -> None)
     identified
 
-let validate_references identified =
-  let references = id_map identified in
-  let rec loop = function
-    | [] -> Ok ()
-    | entry :: rest -> (
-      let* reference = reference_of_entry entry.source in
-      match reference with
-      | None -> loop rest
-      | Some reference ->
-        let* _ = map_reference references reference in
-        loop rest)
-  in
-  loop identified
-
-let find_entry id entries =
-  List.find_opt (fun (entry : Session.entry) -> entry.Session.id = Some id) entries
-
-let rec visit entries finished visiting (entry : Session.entry) =
-  match entry.Session.id with
-  | None -> Error "version 2 or 3 entry has no id"
-  | Some id ->
-    if List.mem id finished then Ok finished
-    else if List.mem id visiting then
-      Error (Printf.sprintf "entry parent cycle at %s" id)
-    else
-      let visiting = id :: visiting in
-      match entry.Session.parent_id with
-      | None -> Ok (id :: finished)
-      | Some parent -> (
-        match find_entry parent entries with
-        | None -> Error (Printf.sprintf "missing parent entry %s" parent)
-        | Some parent_entry ->
-          let* finished = visit entries finished visiting parent_entry in
-          Ok (id :: finished))
-
-let validate_graph entries =
-  let rec loop finished = function
-    | [] -> Ok ()
-    | (entry : Session.entry) :: rest ->
-      let* finished = visit entries finished [] entry in
-      loop finished rest
-  in
-  loop [] entries
-
 let output_header session ~new_id ~parent_session ~timestamp ~fallback_cwd =
   let cwd =
     match session.Session.header.cwd with
@@ -264,7 +220,5 @@ let convert ~new_id ~parent_session ~timestamp ~fallback_cwd values =
     | 2 | 3 -> (
       let* identified = identify_existing session in
       let* () = check_destination new_id identified in
-      let* () = validate_references identified in
-      let* () = validate_graph session.entries in
       Ok (Jsonl.encode header ^ raw_body session.entries))
     | _ -> Error "unsupported session header version"

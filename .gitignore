@@ -4,6 +4,7 @@ _build/
 sessions/
 *.lock
 *.jsonl
+!test/fixtures/*.jsonl
 *.workspace/
 models.json
 models/

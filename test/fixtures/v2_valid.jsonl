@@ -1,0 +1,7 @@
+{"type":"session","version":2,"id":"pi-v2","cwd":"/v2/work","extra":"drop"}
+{"type":"message", "id":"m1", "parentId":null, "timestamp":"2026-01-01T00:00:00Z", "message":{"role":"user","content":"hello","timestamp":1}}
+{"type":"future_entry","id":"u1","parentId":"m1","timestamp":"2026-01-01T00:00:00Z","future":{"x":1}}
+{"type":"custom","id":"c1","parentId":"u1","timestamp":"2026-01-01T00:00:00Z","customType":"other","data":{"x":2}}
+{"type":"custom","id":"r1","parentId":"c1","timestamp":"2026-01-01T00:00:00Z","customType":"ocaml-agent.rollback","data":{"targetId":"m1"}}
+{"type":"context_edit","id":"e1","parentId":"r1","timestamp":"2026-01-01T00:00:00Z","targetId":"m1","replacement":{"content":"updated"}}
+{"type":"compaction","id":"k1","parentId":"e1","timestamp":"2026-01-01T00:00:00Z","summary":"sum","firstKeptEntryId":""}
