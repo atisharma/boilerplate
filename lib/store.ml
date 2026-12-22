@@ -2,6 +2,48 @@ let ( let* ) = Result.bind
 
 let errorf format = Printf.ksprintf (fun message -> Error message) format
 
+type capability = {
+  session_dir : string;
+  session_path : string -> string;
+  workspace_path : string -> string;
+  create : id:string -> cwd:string -> (string, string) result;
+  with_run_lock :
+    id:string -> (unit -> (unit, string) result) -> (unit, string) result;
+  read : id:string -> (Session.t, string) result;
+  append_message :
+    id:string -> role:string -> text:string -> (string, string) result;
+  append_message_unlocked :
+    id:string -> role:string -> text:string -> (string, string) result;
+  append_turn :
+    id:string -> prompt:string -> reply:string -> (string * string, string) result;
+  append_turn_unlocked :
+    id:string -> prompt:string -> reply:string -> (string * string, string) result;
+  compact :
+    id:string -> first_kept_entry_id:string -> summary:string -> (string, string) result;
+  compact_auto : id:string -> keep_user_turns:int -> (string, string) result;
+  rollback : id:string -> target_id:string -> (string, string) result;
+  append_tool_call :
+    id:string -> text:string ->
+    calls:(string * string * Yojson.Basic.t) list -> (string, string) result;
+  append_tool_call_unlocked :
+    id:string -> text:string ->
+    calls:(string * string * Yojson.Basic.t) list -> (string, string) result;
+  append_tool_result :
+    id:string -> tool_call_id:string -> tool_name:string -> text:string ->
+    is_error:bool -> (string, string) result;
+  append_tool_result_unlocked :
+    id:string -> tool_call_id:string -> tool_name:string -> text:string ->
+    is_error:bool -> (string, string) result;
+  append_tool_result_with_details :
+    id:string -> tool_call_id:string -> tool_name:string -> text:string ->
+    is_error:bool -> details:Yojson.Basic.t option -> (string, string) result;
+  append_tool_result_with_details_unlocked :
+    id:string -> tool_call_id:string -> tool_name:string -> text:string ->
+    is_error:bool -> details:Yojson.Basic.t option -> (string, string) result;
+  fork : source_id:string -> entry_id:string -> new_id:string -> (string, string) result;
+  import_pi : source_path:string -> new_id:string -> (string, string) result;
+}
+
 let valid_id id =
   let length = String.length id in
   let rec check index =
@@ -112,7 +154,7 @@ let fresh_entry_id session =
   in
   generate ()
 
-let create ~session_dir ~id ~cwd =
+let create_jsonl ~session_dir ~id ~cwd =
   if not (valid_id id) then errorf "invalid session id %s" id
   else
     let* () = ensure_dir session_dir in
@@ -122,7 +164,7 @@ let create ~session_dir ~id ~cwd =
     let* () = ensure_dir (workspace_path session_dir id) in
     Ok path
 
-let with_run_lock ~session_dir ~id f =
+let with_run_lock_jsonl ~session_dir ~id f =
   if not (valid_id id) then errorf "invalid session id %s" id
   else with_lock (session_path session_dir id) f
 
@@ -135,7 +177,7 @@ let read_checked ~session_dir ~id =
         (Session.header_id session) id
     else Ok session
 
-let read ~session_dir ~id = read_checked ~session_dir ~id
+let read_jsonl ~session_dir ~id = read_checked ~session_dir ~id
 
 let target_on_path active id =
   List.exists (fun entry -> entry.Session.id = Some id) active
@@ -204,19 +246,19 @@ let append_turn_impl ~locked ~session_dir ~id ~prompt ~reply =
     in
     if locked then body () else with_lock path body
 
-let append_message ~session_dir ~id ~role ~text =
+let append_message_jsonl ~session_dir ~id ~role ~text =
   append_message_impl ~locked:false ~session_dir ~id ~role ~text
 
-let append_message_unlocked ~session_dir ~id ~role ~text =
+let append_message_unlocked_jsonl ~session_dir ~id ~role ~text =
   append_message_impl ~locked:true ~session_dir ~id ~role ~text
 
-let append_turn ~session_dir ~id ~prompt ~reply =
+let append_turn_jsonl ~session_dir ~id ~prompt ~reply =
   append_turn_impl ~locked:false ~session_dir ~id ~prompt ~reply
 
-let append_turn_unlocked ~session_dir ~id ~prompt ~reply =
+let append_turn_unlocked_jsonl ~session_dir ~id ~prompt ~reply =
   append_turn_impl ~locked:true ~session_dir ~id ~prompt ~reply
 
-let compact ~session_dir ~id ~first_kept_entry_id ~summary =
+let compact_jsonl ~session_dir ~id ~first_kept_entry_id ~summary =
   if first_kept_entry_id = "" then errorf "compaction target is empty"
   else if summary = "" then errorf "compaction summary is empty"
   else
@@ -229,7 +271,7 @@ let compact ~session_dir ~id ~first_kept_entry_id ~summary =
           (Session.compaction_json ~id:new_id ~parent_id ~timestamp ~summary
              ~first_kept_entry_id))
 
-let compact_auto ~session_dir ~id ~keep_user_turns =
+let compact_auto_jsonl ~session_dir ~id ~keep_user_turns =
   append_with ~session_dir ~id ~validate:(fun _ _ -> Ok ())
     (fun session _active new_id parent_id timestamp ->
       let* plan = Compaction.plan session ~keep_user_turns in
@@ -238,7 +280,7 @@ let compact_auto ~session_dir ~id ~keep_user_turns =
            ~summary:plan.Compaction.summary
            ~first_kept_entry_id:plan.Compaction.first_kept_entry_id))
 
-let rollback ~session_dir ~id ~target_id =
+let rollback_jsonl ~session_dir ~id ~target_id =
   if target_id = "" then errorf "rollback target is empty"
   else
     append_with ~session_dir ~id
@@ -264,10 +306,10 @@ let append_tool_call_impl ~locked ~session_dir ~id ~text ~calls =
       Ok (Session.tool_call_message_json ~id:new_id ~parent_id ~timestamp ~text ~calls
             ~message_timestamp:(unix_milliseconds ())))
 
-let append_tool_call ~session_dir ~id ~text ~calls =
+let append_tool_call_jsonl ~session_dir ~id ~text ~calls =
   append_tool_call_impl ~locked:false ~session_dir ~id ~text ~calls
 
-let append_tool_call_unlocked ~session_dir ~id ~text ~calls =
+let append_tool_call_unlocked_jsonl ~session_dir ~id ~text ~calls =
   append_tool_call_impl ~locked:true ~session_dir ~id ~text ~calls
 
 let append_tool_result_impl ~locked ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error
@@ -282,22 +324,22 @@ let append_tool_result_impl ~locked ~session_dir ~id ~tool_call_id ~tool_name ~t
         (Session.tool_result_json ~id:new_id ~parent_id ~timestamp ~tool_call_id ~tool_name
            ~text ~is_error ~message_timestamp:(unix_milliseconds ()) ~details))
 
-let append_tool_result_with_details ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error
-    ~details =
+let append_tool_result_with_details_jsonl ~session_dir ~id ~tool_call_id ~tool_name ~text
+    ~is_error ~details =
   append_tool_result_impl ~locked:false ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error
     ~details
 
-let append_tool_result_with_details_unlocked ~session_dir ~id ~tool_call_id ~tool_name ~text
-    ~is_error ~details =
+let append_tool_result_with_details_unlocked_jsonl ~session_dir ~id ~tool_call_id ~tool_name
+    ~text ~is_error ~details =
   append_tool_result_impl ~locked:true ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error
     ~details
 
-let append_tool_result ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error =
-  append_tool_result_with_details ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error
+let append_tool_result_jsonl ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error =
+  append_tool_result_with_details_jsonl ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error
     ~details:None
 
-let append_tool_result_unlocked ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error =
-  append_tool_result_with_details_unlocked ~session_dir ~id ~tool_call_id ~tool_name ~text
+let append_tool_result_unlocked_jsonl ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error =
+  append_tool_result_with_details_unlocked_jsonl ~session_dir ~id ~tool_call_id ~tool_name ~text
     ~is_error ~details:None
 
 let copy_lines lines = String.concat "" (List.map (fun line -> line ^ "\n") lines)
@@ -307,7 +349,7 @@ let source_cwd session =
   | Some cwd -> cwd
   | None -> Sys.getcwd ()
 
-let fork ~session_dir ~source_id ~entry_id ~new_id =
+let fork_jsonl ~session_dir ~source_id ~entry_id ~new_id =
   if not (valid_id source_id) then errorf "invalid source session id %s" source_id
   else if not (valid_id new_id) then errorf "invalid new session id %s" new_id
   else
@@ -347,7 +389,7 @@ let same_file first second =
     a.st_dev = b.st_dev && a.st_ino = b.st_ino
   with Unix.Unix_error _ -> false
 
-let import_pi ~session_dir ~source_path ~new_id =
+let import_pi_jsonl ~session_dir ~source_path ~new_id =
   if not (valid_id new_id) then errorf "invalid new session id %s" new_id
   else
     let* before = file_signature source_path in
@@ -377,3 +419,102 @@ let import_pi ~session_dir ~source_path ~new_id =
         let* () = write_new_file new_path contents in
         let* () = ensure_dir (workspace_path session_dir new_id) in
         Ok new_path
+
+(* Record fields cannot be polymorphic; this wrapper preserves arbitrary callback
+   results. *)
+let with_capability_run_lock capability ~id f =
+  let result = ref None in
+  match capability.with_run_lock ~id (fun () ->
+      let value = f () in
+      result := Some value;
+      Ok ()) with
+  | Error error -> Error error
+  | Ok () -> (
+      match !result with
+      | Some value -> value
+      | None -> Error "run lock did not invoke callback")
+
+let jsonl ~session_dir =
+  { session_dir;
+    session_path = session_path session_dir;
+    workspace_path = workspace_path session_dir;
+    create = create_jsonl ~session_dir;
+    with_run_lock = with_run_lock_jsonl ~session_dir;
+    read = read_jsonl ~session_dir;
+    append_message = append_message_jsonl ~session_dir;
+    append_message_unlocked = append_message_unlocked_jsonl ~session_dir;
+    append_turn = append_turn_jsonl ~session_dir;
+    append_turn_unlocked = append_turn_unlocked_jsonl ~session_dir;
+    compact = compact_jsonl ~session_dir;
+    compact_auto = compact_auto_jsonl ~session_dir;
+    rollback = rollback_jsonl ~session_dir;
+    append_tool_call = append_tool_call_jsonl ~session_dir;
+    append_tool_call_unlocked = append_tool_call_unlocked_jsonl ~session_dir;
+    append_tool_result = append_tool_result_jsonl ~session_dir;
+    append_tool_result_unlocked = append_tool_result_unlocked_jsonl ~session_dir;
+    append_tool_result_with_details = append_tool_result_with_details_jsonl ~session_dir;
+    append_tool_result_with_details_unlocked =
+      append_tool_result_with_details_unlocked_jsonl ~session_dir;
+    fork = fork_jsonl ~session_dir;
+    import_pi = import_pi_jsonl ~session_dir;
+  }
+
+let session_path session_dir id = (jsonl ~session_dir).session_path id
+let workspace_path session_dir id = (jsonl ~session_dir).workspace_path id
+
+let create ~session_dir ~id ~cwd = (jsonl ~session_dir).create ~id ~cwd
+
+let with_run_lock ~session_dir ~id f =
+  with_capability_run_lock (jsonl ~session_dir) ~id f
+
+let read ~session_dir ~id = (jsonl ~session_dir).read ~id
+
+let append_message ~session_dir ~id ~role ~text =
+  (jsonl ~session_dir).append_message ~id ~role ~text
+
+let append_message_unlocked ~session_dir ~id ~role ~text =
+  (jsonl ~session_dir).append_message_unlocked ~id ~role ~text
+
+let append_turn ~session_dir ~id ~prompt ~reply =
+  (jsonl ~session_dir).append_turn ~id ~prompt ~reply
+
+let append_turn_unlocked ~session_dir ~id ~prompt ~reply =
+  (jsonl ~session_dir).append_turn_unlocked ~id ~prompt ~reply
+
+let compact ~session_dir ~id ~first_kept_entry_id ~summary =
+  (jsonl ~session_dir).compact ~id ~first_kept_entry_id ~summary
+
+let compact_auto ~session_dir ~id ~keep_user_turns =
+  (jsonl ~session_dir).compact_auto ~id ~keep_user_turns
+
+let rollback ~session_dir ~id ~target_id =
+  (jsonl ~session_dir).rollback ~id ~target_id
+
+let append_tool_call ~session_dir ~id ~text ~calls =
+  (jsonl ~session_dir).append_tool_call ~id ~text ~calls
+
+let append_tool_call_unlocked ~session_dir ~id ~text ~calls =
+  (jsonl ~session_dir).append_tool_call_unlocked ~id ~text ~calls
+
+let append_tool_result ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error =
+  (jsonl ~session_dir).append_tool_result ~id ~tool_call_id ~tool_name ~text ~is_error
+
+let append_tool_result_unlocked ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error =
+  (jsonl ~session_dir).append_tool_result_unlocked ~id ~tool_call_id ~tool_name ~text
+    ~is_error
+
+let append_tool_result_with_details ~session_dir ~id ~tool_call_id ~tool_name ~text ~is_error
+    ~details =
+  (jsonl ~session_dir).append_tool_result_with_details ~id ~tool_call_id ~tool_name ~text
+    ~is_error ~details
+
+let append_tool_result_with_details_unlocked ~session_dir ~id ~tool_call_id ~tool_name ~text
+    ~is_error ~details =
+  (jsonl ~session_dir).append_tool_result_with_details_unlocked ~id ~tool_call_id ~tool_name
+    ~text ~is_error ~details
+
+let fork ~session_dir ~source_id ~entry_id ~new_id =
+  (jsonl ~session_dir).fork ~source_id ~entry_id ~new_id
+
+let import_pi ~session_dir ~source_path ~new_id =
+  (jsonl ~session_dir).import_pi ~source_path ~new_id

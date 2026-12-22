@@ -166,13 +166,15 @@ changing behaviour, verifying each seam before the next.
 - **Verified:** Existing behaviour characterization tests and fresh-eyes review
   at each step; no additional capability is added during the conversion.
 
-## Phase 10: Profiles, bundles, ordered patches (P3) — NOT STARTED
+## Phase 10: Profiles, bundles, ordered patches (P3) — COMPLETED
 
-- [ ] Add pure configuration data structures for named profiles, bundles, and
-  ordered patches over existing `OCAML_AGENT_*` settings.
-- [ ] Define and test ordering, duplicate-key conflict handling, idempotence,
+- [x] Add pure configuration data structures for named profiles, bundles, and
+  ordered patches over environment-style settings.
+- [x] Define and test ordering, duplicate-key conflict handling, idempotence,
   sorted first-source provenance, and resolution against a caller-supplied base
   already merged from defaults and environment.
+- **Verified:** Contract committed at `3631bd7`; implementation `6de4181`,
+  freshly reviewed and merged at `a71329b`.
 - **Constraint:** No hot reload, reconciliation, or plugin loading in this
   phase; output is a resolved configuration value consumed once at startup.
 
