@@ -17,7 +17,7 @@ let contains text fragment =
 let enqueue queue kind text =
   ok (Steering.enqueue queue kind (message text) (fun () -> Ok ()))
 
-let test_final_empty_drain_closes_acceptance () =
+let test_nonfinal_empty_drain_closes_acceptance () =
   let queue = Steering.create ~accepting:true in
   let appended = ref [] in
   let result =
@@ -183,7 +183,7 @@ let test_concurrent_enqueue_clear_and_snapshot () =
   assert (Steering.snapshot queue = (0, 0))
 
 let () =
-  test_final_empty_drain_closes_acceptance ();
+  test_nonfinal_empty_drain_closes_acceptance ();
   test_final_turn_probe_preserves_pending_work ();
   test_clear_returns_only_text_and_empties_queues ();
   test_commit_failure_leaves_queue_unchanged ();

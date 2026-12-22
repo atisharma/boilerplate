@@ -42,13 +42,15 @@ type runtime = {
 
 let help_text =
   "Enter: prompt while idle, steer while generating; Ctrl-F: follow_up while generating\n\
-   Ctrl-F while idle is ignored; use Alt/Ctrl/Shift-Enter for a newline\n\
+   Ctrl-F while idle is ignored\n\
    Alt-Enter, Ctrl-Enter, or Shift-Enter: insert a newline\n\
    Up/Down: move in the editor; Ctrl-Up/Down or PageUp/PageDown: scroll transcript\n\
-   Home/End: line; Ctrl-Home/Ctrl-End: buffer; Ctrl-K/Ctrl-U: kill line; Ctrl-W: delete word\n\
+   Home/End: line; Ctrl-A/Ctrl-E: line; Ctrl-B: left; Ctrl-Home/Ctrl-End: buffer\n\
+   Ctrl-K/Ctrl-U: kill line; Ctrl-W: delete word\n\
    Ctrl-C or Esc: cancel generation, or clear the editor while idle; Ctrl-Q: quit\n\
    Ctrl-T: toggle thinking; F1: help; Ctrl-L: redraw; Ctrl-Z: undo\n\
-   /resume selector: Up/Down choose, Enter reconnect, Esc cancel\n\
+   Bracketed paste: Enter inserts a newline until the paste ends\n\
+   /resume selector: Up/Down choose, PageUp/PageDown scroll, Enter reconnect, Esc cancel\n\
    /state /messages /compact [N] /thinking on|off /image [PATH...|clear]\n\
    /new /resume /help /quit"
 
@@ -87,22 +89,26 @@ let resolve_submission runtime id = Hashtbl.remove runtime.submissions id
 
 let resolve_all_submissions runtime = Hashtbl.clear runtime.submissions
 
+let restore_editor_text runtime text =
+  let current = Tui_editor.text runtime.editor in
+  let restored =
+    if current = "" then text
+    else if current = text then current
+    else text ^ "\n" ^ current
+  in
+  if restored <> current then Tui_editor.set_text runtime.editor restored;
+  runtime.needs_draw <- true
+
 let restore_submission runtime id =
   match Hashtbl.find_opt runtime.submissions id with
   | Some submission ->
     Hashtbl.remove runtime.submissions id;
     if not runtime.cancel_requested then (
-      let current = Tui_editor.text runtime.editor in
-      let restored =
-        if current = "" then submission.text
-        else submission.text ^ "\n" ^ current
-      in
-      Tui_editor.set_text runtime.editor restored;
-      (match Tui_images.merge submission.images runtime.images with
-       | Ok images -> runtime.images <- images
-       | Error error ->
-         Tui_state.add_error runtime.state ("could not restore images: " ^ error));
-      runtime.needs_draw <- true)
+      restore_editor_text runtime submission.text;
+      match Tui_images.merge submission.images runtime.images with
+      | Ok images -> runtime.images <- images
+      | Error error ->
+        Tui_state.add_error runtime.state ("could not restore images: " ^ error))
   | _ -> ()
 
 let handle_submission_response runtime record =
@@ -158,6 +164,8 @@ let switch_now runtime target_id =
   | Ok (connection, id) ->
     runtime.connection <- connection;
     Hashtbl.clear runtime.submissions;
+    runtime.images <- Tui_images.empty;
+    runtime.last_submission <- "";
     Tui_state.reset_for_session runtime.state ~session_id:id;
     runtime.pending_switch <- None;
     runtime.selector <- None;
@@ -202,27 +210,26 @@ let request_switch runtime target_id =
       cancel_generation runtime
 
 let request_new runtime =
-  match Tui_sessions.fresh_id runtime.options.session_dir with
-  | Error error -> Tui_state.add_error runtime.state error
-  | Ok id -> (
-    match Tui_sessions.create ~session_dir:runtime.options.session_dir ~id with
-    | Error error -> Tui_state.add_error runtime.state error
-    | Ok () -> request_switch runtime id)
-  ;
+  (match Tui_sessions.fresh_id runtime.options.session_dir with
+   | Error error -> Tui_state.add_error runtime.state error
+   | Ok id -> (
+     match Tui_sessions.create ~session_dir:runtime.options.session_dir ~id with
+     | Error error -> Tui_state.add_error runtime.state error
+     | Ok () -> request_switch runtime id));
   runtime.needs_draw <- true
 
 let open_resume runtime =
-  match Tui_sessions.list runtime.options.session_dir with
-  | Error error -> Tui_state.add_error runtime.state error
-  | Ok [] -> Tui_state.add_notice runtime.state "no sessions found"
-  | Ok infos ->
-    runtime.selector <-
-      Some
-        (Tui_sessions.selector ~current:runtime.state.session_id
-           ~height:(max 1 (runtime.transcript_height - 1)) infos);
-    Tui_state.add_notice runtime.state
-      "resume selector: Up/Down choose, Enter reconnect, Esc cancel";
-    runtime.needs_draw <- true
+  (match Tui_sessions.list runtime.options.session_dir with
+   | Error error -> Tui_state.add_error runtime.state error
+   | Ok [] -> Tui_state.add_notice runtime.state "no sessions found"
+   | Ok infos ->
+     runtime.selector <-
+       Some
+         (Tui_sessions.selector ~current:runtime.state.session_id
+            ~height:(max 1 (runtime.transcript_height - 1)) infos);
+     Tui_state.add_notice runtime.state
+       "resume selector: Up/Down choose, PageUp/PageDown scroll, Enter reconnect, Esc cancel");
+  runtime.needs_draw <- true
 
 let request_quit runtime =
   if runtime.selector <> None then runtime.selector <- None
@@ -256,7 +263,7 @@ let stage_images runtime paths =
     Ok ()
 
 let handle_command runtime line =
-  match Tui_state.parse_slash line with
+  (match Tui_state.parse_slash line with
   | State -> send_state runtime
   | Messages -> send_messages runtime
   | Compact keep ->
@@ -276,7 +283,7 @@ let handle_command runtime line =
   | Resume -> open_resume runtime
   | Help -> Tui_state.add_notice runtime.state help_text
   | Quit -> request_quit runtime
-  | Invalid error -> Tui_state.add_error runtime.state error;
+  | Invalid error -> Tui_state.add_error runtime.state error);
   runtime.needs_draw <- true
 
 let submit runtime ~follow_up =
@@ -339,13 +346,10 @@ let handle_rpc_record runtime record =
       | _ -> false)
     | _ -> false
   in
-  if runtime.cancel_requested || clear_queue_response then
-    match runtime.state.queued_text with
-    | Some text when text <> "" -> Tui_editor.set_text runtime.editor text
-    | _ when runtime.cancel_requested
-             && Tui_editor.text runtime.editor = "" && runtime.last_submission <> "" ->
-      Tui_editor.set_text runtime.editor runtime.last_submission
-    | _ -> ();
+  (if clear_queue_response then
+     match runtime.state.queued_text with
+     | Some text when text <> "" -> restore_editor_text runtime text
+     | _ -> ());
   (match record with
    | `Assoc fields -> (
      match List.assoc_opt "type" fields with
@@ -613,9 +617,9 @@ let require_tty () =
   else Error "tui requires a TTY on stdin and stdout"
 
 let run options =
-  if not (is_tty Unix.stdin && is_tty Unix.stdout) then
-    Error "tui requires a TTY on stdin and stdout"
-  else
+  match require_tty () with
+  | Error error -> Error error
+  | Ok () -> (
     match Sys.getenv_opt "TERM" with
     | None | Some "" | Some "dumb" -> Error "tui requires TERM to name an ANSI terminal"
     | Some _ -> (
@@ -655,4 +659,4 @@ let run options =
            (match result, close_result with
             | Error error, _ -> Error error
             | Ok (), Error error -> Error error
-            | Ok (), Ok () -> Ok ())))
+            | Ok (), Ok () -> Ok ()))))

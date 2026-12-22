@@ -83,7 +83,7 @@ let custom_message entry =
     | None -> `List []
   in
   let* () =
-    Result.map ignore (Image.validate_message_content ~role:"user" content)
+    Result.map ignore (Image.validate_custom_content content)
   in
   Ok
     (Some

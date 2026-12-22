@@ -50,6 +50,8 @@ let add_usage a b =
     cache_creation_tokens =
       add_optional_int a.cache_creation_tokens b.cache_creation_tokens }
 
+(* Stream usage is cumulative: the newest present field replaces the old
+   value, while an absent field retains the previous value. *)
 let merge_usage current next =
   let choose current next =
     match next with Some _ -> next | None -> current
@@ -235,6 +237,8 @@ let authority_parts authority =
         | None -> Error "model baseUrl has an invalid port")
       | None -> Ok (authority, None)
 
+(* Resolve every address before returning; request-time curl --resolve uses
+   this pinned set rather than performing a second host lookup. *)
 let resolve_base_url url =
   let scheme_length =
     if starts_with "http://" url then 7
@@ -1002,6 +1006,8 @@ let credential_words raw =
     Error "credential command contains unsupported shell syntax"
   else Ok words
 
+(* Credential commands are trusted configuration, executed without a shell.
+   Their stderr is included only when the command fails. *)
 let resolve_api_key = function
   | None -> Ok None
   | Some raw when String.length raw > 0 && raw.[0] = '!' ->

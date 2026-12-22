@@ -15,9 +15,11 @@ let text t =
 
 let lines t = String.split_on_char '\n' (text t)
 
+let decode_utf8 text = Zed_string.of_utf8 text
+
 let safe_utf8 text =
   let text = Tui_markdown.sanitize text in
-  try ignore (Zed_string.of_utf8 text); text
+  try ignore (decode_utf8 text); text
   with _ ->
     let buffer = Buffer.create (String.length text) in
     String.iter
@@ -30,12 +32,12 @@ let safe_utf8 text =
       text;
     Buffer.contents buffer
 
+let utf8_rope text =
+  let decoded = try decode_utf8 text with _ -> decode_utf8 "" in
+  Zed_rope.of_string decoded
+
 let set_text t value =
-  let value = safe_utf8 value in
-  let decoded =
-    try Zed_string.of_utf8 value with _ -> Zed_string.of_utf8 ""
-  in
-  let rope = Zed_rope.of_string decoded in
+  let rope = utf8_rope (safe_utf8 value) in
   let ctx = context t in
   Zed_edit.goto ctx 0;
   Zed_edit.remove_next ctx (Zed_rope.length (Zed_edit.text t.edit));
@@ -45,11 +47,7 @@ let set_text t value =
 let insert t uchar = Zed_edit.insert_char (context t) uchar
 
 let insert_text t value =
-  let value = safe_utf8 value in
-  let decoded =
-    try Zed_string.of_utf8 value with _ -> Zed_string.of_utf8 ""
-  in
-  Zed_edit.insert (context t) (Zed_rope.of_string decoded)
+  Zed_edit.insert (context t) (utf8_rope (safe_utf8 value))
 
 let newline t = Zed_edit.newline (context t)
 let backspace t = Zed_edit.delete_prev_char (context t)

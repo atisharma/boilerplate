@@ -795,6 +795,8 @@ let test_path_and_array_validation () =
       expect_error "tool path must be a non-empty relative path" (read_file "");
       expect_error "tool path must be a non-empty relative path" (read_file "/abs");
       expect_error "tool path contains traversal" (read_file "a/../b");
+      expect_error "empty" (read_file "a//b");
+      expect_error "backslashes" (read_file "a\\b");
       expect_error "path must be a string"
         (Tools.execute ~session_dir:directory ~id:"demo"
            ~call:(call "read_file" (`Assoc ["path", `Int 1])));
@@ -808,6 +810,51 @@ let test_path_and_array_validation () =
       expect_error "Invalid token"
         (Tools.execute ~session_dir:directory ~id:"demo"
            ~call:(call "fetch_content" (`Assoc ["urls", `String "not json"]))))
+
+let test_dot_path_components () =
+  with_temp_dir (fun directory ->
+      let id = "dot-paths" in
+      let workspace = make_workspace directory id in
+      Unix.mkdir (Filename.concat workspace "a") 0o755;
+      Unix.mkdir (Filename.concat workspace "sub") 0o755;
+      write (Filename.concat workspace "sub/note.txt") "nested hello";
+      with_fake_sandbox directory (fun () ->
+        with_env "OCAML_AGENT_PROJECT_DIR" None (fun () ->
+          let read_file path =
+            Tools.execute ~session_dir:directory ~id
+              ~call:(call "read_file" (`Assoc ["path", `String path]))
+          in
+          let write_file path content =
+            Tools.execute ~session_dir:directory ~id
+              ~call:
+                (call "write_file"
+                   (`Assoc ["path", `String path; "content", `String content]))
+          in
+          let written = ok (write_file "./note.txt" "dot write") in
+          assert (written.Tool.exit_code = 0);
+          assert (read (Filename.concat workspace "note.txt") = "dot write");
+          let read_result = ok (read_file "./note.txt") in
+          assert (read_result.Tool.stdout = "dot write");
+          let _ = ok (write_file "a/./b" "old") in
+          let edited =
+            ok
+              (edit ~session_dir:directory ~id
+                 (`Assoc
+                    ["path", `String "a/./b"; "oldText", `String "old";
+                     "newText", `String "new"]))
+          in
+          assert (edited.Tool.exit_code = 0);
+          assert (read (Filename.concat workspace "a/b") = "new");
+          let nested_read = ok (read_file "a/./b") in
+          assert (nested_read.Tool.stdout = "new");
+          let found =
+            ok
+              (Tools.execute ~session_dir:directory ~id
+                 ~call:
+                   (call "search_files"
+                      (`Assoc ["pattern", `String "nested"; "path", `String "./sub"])))
+          in
+          assert (contains found.Tool.stdout "nested"))))
 
 let test_web_search_schema () =
   let schema = Yojson.Basic.to_string Tools.web_search_schema in
@@ -1658,6 +1705,7 @@ let () =
   test_subagent_profile_validation ();
   test_output_text ();
   test_path_and_array_validation ();
+  test_dot_path_components ();
   test_file_tools ();
   test_project_file_tools ();
   test_edit_file_schema ();

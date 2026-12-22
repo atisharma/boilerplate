@@ -180,6 +180,29 @@ let test_state_state_and_queue_fields () =
              "success", `Bool true; "data", `Assoc ["queuedText", `String "queued draft"]]);
   assert (state.queued_text = Some "queued draft")
 
+let test_state_nested_queue_precedes_flat_aliases () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.handle_record state
+    (`Assoc ["type", `String "response"; "command", `String "get_state";
+             "success", `Bool true;
+             "data", `Assoc ["pendingQueue",
+                             `Assoc ["total", `Int 9; "steer", `Int 2;
+                                     "followUp", `Int 1; "clearQueue", `Int 3];
+                             "pendingSteer", `Int 7; "pendingFollowUp", `Int 8;
+                             "pendingClearQueue", `Int 9]]);
+  assert (state.pending_steer = 2);
+  assert (state.pending_follow_up = 1);
+  assert (state.pending_clear = 3);
+  assert (state.pending_total = Some 9);
+  State.handle_record state
+    (`Assoc ["type", `String "response"; "command", `String "get_state";
+             "success", `Bool true;
+             "data", `Assoc ["pendingQueue", `Assoc ["steer", `Int 4];
+                             "pendingSteer", `Int 8; "pendingFollowUp", `Int 6]]);
+  assert (state.pending_steer = 4);
+  assert (state.pending_follow_up = 6);
+  assert (state.pending_total = None)
+
 let test_state_clear_queue_and_settlement () =
   let state = State.create ~session_id:"s" ~show_thinking:false in
   State.handle_record state
@@ -316,6 +339,12 @@ let test_editor_and_keys () =
   assert (Keys.of_event (`Key (`ASCII 'F', [ `Ctrl ])) = Keys.Follow_up);
   assert (Keys.of_event (`Key (`Enter, [ `Meta ])) = Keys.Newline);
   assert (Keys.of_event (`Key (`Arrow `Up, [ `Ctrl ])) = Keys.Scroll_up);
+  assert (Keys.of_event (`Key (`ASCII 'B', [ `Ctrl ])) = Keys.Left);
+  assert (Keys.of_event (`Key (`ASCII 'F', [ `Ctrl; `Meta ])) = Keys.Ignore);
+  assert (Keys.of_event (`Key (`Backspace, [ `Ctrl; `Meta ])) = Keys.Ignore);
+  assert (Keys.of_event (`Key (`Tab, [])) = Keys.Insert_text "  ");
+  assert (Keys.of_event (`Key (`Tab, [ `Ctrl ])) = Keys.Ignore);
+  assert (Keys.of_event (`Key (`Tab, [ `Meta ])) = Keys.Ignore);
   assert (Keys.of_event (`Key (`Escape, [])) = Keys.Cancel);
   assert (Keys.of_event (`Paste `Start) = Keys.Paste_start)
 
@@ -357,7 +386,8 @@ let test_view_layout () =
   let footer = View.footer_lines state ~image_count:2 ~width:120 in
   let text = plain footer in
   assert (contains text "session:session");
-  assert (contains text "images:2");
+  assert (contains text "pending queue total:0");
+  assert (contains text "image count:2");
   let editor = Editor.create () in
   Editor.insert_text editor "draft";
   let lines, cursor = View.editor_lines editor ~width:20 ~height:3 in
@@ -531,6 +561,19 @@ let test_typing_requests_redraw () =
               Tui.handle_action runtime (fun () -> ())
                 (Keys.Insert (Uchar.of_char 'a'));
               assert (Editor.text (Tui.editor runtime) = "a");
+              assert (Tui.redraw_requested runtime);
+              Tui.mark_drawn runtime;
+              Tui.handle_action runtime (fun () -> ()) (Keys.Insert_text "b");
+              assert (Editor.text (Tui.editor runtime) = "ab");
+              assert (Tui.redraw_requested runtime))))
+
+let test_slash_command_requests_redraw () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nexit 0\n" (fun runtime ->
+              Tui.mark_drawn runtime;
+              Editor.set_text (Tui.editor runtime) "/help";
+              Tui.submit runtime ~follow_up:false;
               assert (Tui.redraw_requested runtime))))
 
 let write_png directory =
@@ -1088,6 +1131,70 @@ let test_late_rejection_after_cancel_does_not_duplicate_input () =
               assert (Editor.text (Tui.editor runtime) = "draft");
               assert (Tui.images runtime = []))))
 
+let ignore_interrupt_server =
+  "#!/bin/sh\ntrap '' INT\nwhile IFS= read -r line; do :; done\n"
+
+let test_clear_queue_prepends_to_editor_text () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory ignore_interrupt_server (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "typed during generation";
+              Tui.handle_rpc_record runtime
+                (`Assoc ["type", `String "response"; "command", `String "clear_queue";
+                         "success", `Bool true;
+                         "data", `Assoc ["steering", `List [`String "queued steer"];
+                                         "followUp", `List []]]);
+              assert
+                (Editor.text (Tui.editor runtime)
+                 = "queued steer\ntyped during generation"))))
+
+let test_cancel_clear_queue_preserves_typed_text () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory ignore_interrupt_server (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "last draft";
+              Tui.submit runtime ~follow_up:false;
+              Editor.set_text (Tui.editor runtime) "typed during generation";
+              Tui.cancel_generation runtime;
+              Tui.handle_rpc_record runtime
+                (`Assoc ["type", `String "response"; "command", `String "clear_queue";
+                         "success", `Bool true;
+                         "data", `Assoc ["steering", `List [`String "queued steer"];
+                                         "followUp", `List []]]);
+              assert
+                (Editor.text (Tui.editor runtime)
+                 = "queued steer\ntyped during generation");
+              (Tui.state runtime).active <- false)))
+
+let test_switch_clears_staged_images () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory ignore_interrupt_server (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "old draft";
+              Tui.submit runtime ~follow_up:false;
+              (Tui.state runtime).active <- false;
+              ok (Tui.stage_images runtime [ write_png directory ]);
+              assert (List.length (Tui.images runtime) = 1);
+              Tui.request_switch runtime "new";
+              assert ((Tui.state runtime).session_id = "new");
+              assert (Tui.images runtime = []))))
+
+let test_switch_clears_cancel_restore_state () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory ignore_interrupt_server (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "old draft";
+              Tui.submit runtime ~follow_up:false;
+              (Tui.state runtime).active <- false;
+              Tui.request_switch runtime "new";
+              Editor.set_text (Tui.editor runtime) "";
+              (Tui.state runtime).active <- true;
+              Tui.cancel_generation runtime;
+              Tui.handle_rpc_record runtime
+                (`Assoc ["type", `String "agent_settled"; "aborted", `Bool true]);
+              assert (Editor.text (Tui.editor runtime) = "");
+              assert (Tui.images runtime = []))))
+
 let () =
   Test_support.run_tests
     [ test_cancel_observes_clear_queue_before_settlement;
@@ -1098,6 +1205,7 @@ let () =
       test_state_tool_turn_separation;
       test_messages_preserve_active_transcript;
       test_state_state_and_queue_fields;
+      test_state_nested_queue_precedes_flat_aliases;
       test_state_clear_queue_and_settlement;
       test_state_queue_response_ordering;
       test_request_shapes;
@@ -1106,6 +1214,7 @@ let () =
       test_tui_image_project_root;
       test_editor_and_keys;
       test_typing_requests_redraw;
+      test_slash_command_requests_redraw;
       test_sessions_and_injected_reconnect;
       test_view_layout;
       test_nonblocking_rpc_and_cli_non_tty;
@@ -1124,5 +1233,9 @@ let () =
       test_real_server_tui_steering_and_images;
       test_real_server_tui_rejected_image_restores;
       test_real_server_tui_session_switch_and_compact;
-      test_late_rejection_after_cancel_does_not_duplicate_input ];
+      test_late_rejection_after_cancel_does_not_duplicate_input;
+      test_clear_queue_prepends_to_editor_text;
+      test_cancel_clear_queue_preserves_typed_text;
+      test_switch_clears_staged_images;
+      test_switch_clears_cancel_restore_state ];
   print_endline "test_tui: ok"

@@ -1,11 +1,11 @@
 (* Run a command without a shell.
 
    Stdout, stderr, and stdin are redirected to files when requested and
-   inherited otherwise. The return value is the raw wait status, the
-   same encoding Sys.command returns, so callers can report
-   "failed with status %d" unchanged. Callers that need a timeout pass
-   GNU timeout as the first argv entries; this module does not impose
-   its own kill policy. *)
+   inherited otherwise. The return value is the child exit code, or 255
+   when it is signaled, matching Sys.command. Callers that need a timeout
+   pass GNU timeout as the first argv entries; this module does not impose
+   its own kill policy. Descriptors are not forced close-on-exec, so
+   descendants can keep inherited streams open. *)
 
 let redirect_to_file fd path mode =
   let flags =
@@ -33,7 +33,9 @@ let status_code status =
   | Unix.WEXITED code -> code
   (* Sys.command uses 255 for signal termination on this runtime. *)
   | Unix.WSIGNALED _ -> 255
-  | Unix.WSTOPPED signal -> signal
+  (* [status_code] is called only with [wait_for_pid]'s [Unix.waitpid []]
+     result; stopped and continued statuses are never requested. *)
+  | _ -> assert false
 
 let close_noerr fd = try Unix.close fd with _ -> ()
 

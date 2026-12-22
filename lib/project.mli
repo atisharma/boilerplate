@@ -20,10 +20,12 @@ val of_env : unit -> (attachment option, string) result
 
 (** Canonicalize the attachment and require the session directory to be outside
     it. Equal paths and project ancestors of the session directory are rejected;
-    project descendants of the session directory are allowed. *)
+    project descendants of the session directory are allowed. The session
+    canonicalization permits filesystem root, unlike project canonicalization. *)
 val validate_session_dir :
   attachment -> session_dir:string -> (unit, string) result
 
-(** Store the canonical directory and normalized read-only mode for child
-    processes. *)
+(** Store [attachment.directory] and the normalized read-only mode in the
+    process environment for child processes. The supplied directory is expected
+    to have been canonicalized by [canonical_directory] or [of_env]. *)
 val set_env : attachment -> unit

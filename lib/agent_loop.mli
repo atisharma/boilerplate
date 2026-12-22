@@ -1,3 +1,7 @@
+(** Agent-loop orchestration for durable turns, tool execution, compaction,
+    usage records, and queued user content. The store run lock covers model
+    calls, tool execution, queue delivery, and unlocked appends. *)
+
 type tool_capability = {
   schemas : Yojson.Basic.t list;
   execute_detailed :
@@ -7,6 +11,9 @@ type tool_capability = {
   output_text : Tool.output -> string;
 }
 
+(** A completed or failed tool run. [reply] is [None] when [error] is set;
+    usage-append failure is returned in this record rather than as an outer
+    [Error], and suppresses the reply even if a turn was already durable. *)
 type detailed_run = {
   reply : string option;
   tool_results : (string * string * Yojson.Basic.t option) list;
@@ -54,6 +61,8 @@ val run_chat_with_metadata :
   metadata:Model_profile.metadata -> model:Model.capability -> store:Store.capability ->
   id:string -> prompt:string -> (string, string) result
 
+(** Append the turn before its usage record. If usage append fails, return
+    [Error] and do not surface the reply; the already-appended turn remains. *)
 val run_chat_with_system_prompt_and_metadata :
   system_prompt:string -> metadata:Model_profile.metadata ->
   model:Model.capability -> store:Store.capability -> id:string -> prompt:string ->
@@ -83,6 +92,9 @@ val run_tools_with_thinking_and_compaction_callbacks_content :
   id:string -> prompt_content:Yojson.Basic.t -> max_turns:int ->
   (detailed_run, string) result
 
+(** On the last allowed turn, [drain_queues] probes without delivery. Pending
+    work produces the max-turn error before the response is persisted; an empty
+    probe closes acceptance and preserves the successful response. *)
 val run_tools_with_thinking_and_compaction_callbacks_content_and_queue_drain :
   drain_queues:queue_drain ->
   on_thinking_delta:(string -> unit) -> on_context_compacted:(context_compacted -> unit) ->

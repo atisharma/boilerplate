@@ -1,5 +1,8 @@
 let ( let* ) = Result.bind
 
+let nothing_to_compact = "nothing to compact"
+let is_nothing_to_compact error = error = nothing_to_compact
+
 type plan = {
   first_kept_entry_id : string;
   summary : string;
@@ -105,18 +108,18 @@ let plan session ~keep_user_turns =
   let* context = Session.context_entries session in
   let* messages = message_infos [] context in
   let previous = previous_summary context in
-  if List.length messages <= 2 then Error "nothing to compact"
+  if List.length messages <= 2 then Error nothing_to_compact
   else
     let user_indices =
       List.mapi (fun index (_, role, _) -> if role = "user" then Some index else None) messages
       |> List.filter_map (fun value -> value)
     in
-    if user_indices = [] then Error "nothing to compact"
+    if user_indices = [] then Error nothing_to_compact
     else
       let keep = max 0 keep_user_turns in
       let target = List.length user_indices - keep in
       if keep = 0 then compact_all messages previous
-      else if target <= 0 then Error "nothing to compact"
+      else if target <= 0 then Error nothing_to_compact
       else
         let cut = List.nth user_indices target in
         let rec take count values =

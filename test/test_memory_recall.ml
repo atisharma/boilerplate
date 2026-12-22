@@ -646,6 +646,32 @@ let test_memory_search_matching_and_bounds () =
       expect_error "between 1 and 20" (memory_search root ["query", string "match"; "limit", int 0]);
       expect_error "non-empty" (memory_search root ["query", string " "]))
 
+let test_memory_search_diagnoses_escaping_symlink () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      let outside = Filename.concat directory "outside" in
+      make_dirs outside;
+      let secret = Filename.concat outside "secret.md" in
+      write secret "outside secret match";
+      write (Filename.concat root "safe.md") "safe match";
+      Unix.symlink secret (Filename.concat root "escape.md");
+      let result = ok (memory_search root ["query", string "match"]) in
+      assert (contains result.Tool.stdout "safe.md:1");
+      assert (not (contains result.Tool.stdout "outside secret"));
+      assert (contains result.Tool.stderr "escape.md");
+      assert (contains result.Tool.stderr "escapes");
+      assert (read secret = "outside secret match"))
+
+let test_memory_search_follows_confined_symlink () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      write (Filename.concat root "actual.md") "inside match";
+      Unix.symlink "actual.md" (Filename.concat root "alias.md");
+      let result = ok (memory_search root ["query", string "match"]) in
+      assert (contains result.Tool.stdout "actual.md:1");
+      assert (contains result.Tool.stdout "alias.md:1");
+      assert (result.Tool.stderr = ""))
+
 let test_memory_rejects_path_for_fixed_targets () =
   with_temp_dir (fun directory ->
       let root = Filename.concat directory "memory" in
@@ -1190,6 +1216,8 @@ let () =
   test_memory_exact_change_lock_serializes_writers ();
   test_memory_scratchpad_stale_lock_requires_manual_removal ();
   test_memory_search_matching_and_bounds ();
+  test_memory_search_diagnoses_escaping_symlink ();
+  test_memory_search_follows_confined_symlink ();
   test_memory_rejects_path_for_fixed_targets ();
   test_memory_rejects_unsafe_paths_and_preserves_mode ();
   test_memory_read_and_write_bounds ();

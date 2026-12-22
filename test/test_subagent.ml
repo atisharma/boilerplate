@@ -321,10 +321,11 @@ let test_subagent_default_has_no_tool_schemas () =
       in
       Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
       let output =
-        ok
-          (Subagent.execute ~session_dir:directory ~parent_id:"parent"
-             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
-             ["work"])
+        with_env "OCAML_AGENT_SUBAGENT_MAX_TURNS" (Some "invalid") (fun () ->
+            ok
+              (Subagent.execute ~session_dir:directory ~parent_id:"parent"
+                 ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                 ["work"]))
       in
       assert (output.Tool.stdout = "[Task 1]\ntool-less reply");
       let request =
@@ -512,6 +513,62 @@ let test_subagent_tool_turn_limit_and_validation () =
            ~parent_id:"parent"
            ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
            ["x"]))
+
+let run_subagent_result_write_failure_case () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let config = write_config directory in
+          use_fake_sandbox directory;
+          let marker = Filename.concat directory "sabotaged-result-path" in
+          Unix.putenv "RESULT_MARKER" marker;
+          let command =
+            "for path in \"$TMPDIR\"/ocaml-agent-subagent-result*.txt; do " ^
+            "if [ -f \"$path\" ]; then rm -f \"$path\"; mkdir \"$path\"; " ^
+            "printf '%s' \"$path\" > \"$RESULT_MARKER\"; fi; done"
+          in
+          let _ =
+            write_sequence_curl directory
+              [ model_response ""
+                  [ "sabotage", "shell",
+                    `Assoc ["command", `String command] ];
+                model_response "unreachable" [] ]
+          in
+          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "5";
+          let call =
+            { Model.id = "parent-call"; name = "subagent";
+              arguments =
+                `Assoc
+                  ["tasks", `List [`String "work"];
+                   "tools", `List [`String "shell"]] }
+          in
+          let result =
+            Tools.execute_with_models_detailed
+              ~provider_model:"ninfer-jupiter/nemochonk-nano"
+              ~models_path:config ~session_dir:directory ~id:"parent" ~call
+          in
+          expect_error "subagent could not write child result" result;
+          let sabotaged = read marker in
+          assert ((Unix.lstat sabotaged).Unix.st_kind = Unix.S_DIR);
+          Unix.rmdir sabotaged))
+
+(* Exec a fresh process because Filename caches TMPDIR at startup. Its unique
+   temp directory keeps the sabotage away from parallel subagent tests. *)
+let test_subagent_result_write_failure_is_observable () =
+  with_temp_dir (fun directory ->
+      let tmp = Filename.concat directory "tmp" in
+      Unix.mkdir tmp 0o755;
+      let pid = Unix.fork () in
+      if pid = 0 then (
+        try
+          Unix.putenv "TMPDIR" tmp;
+          Unix.putenv "OCAML_AGENT_TEST_SUBAGENT_RESULT_WRITE_FAILURE" "1";
+          Unix.execv (Unix.realpath Sys.executable_name) Sys.argv
+        with _ -> Unix._exit 127)
+      else if pid < 0 then failwith "could not fork write-failure test"
+      else
+        let _, status = Unix.waitpid [] pid in
+        assert (status = Unix.WEXITED 0))
 
 let test_subagent_child_uses_system_prompt () =
   with_temp_dir (fun directory ->
@@ -1299,7 +1356,7 @@ let test_subagent_inherits_project_attachment () =
               assert (List.assoc_opt "projectReadOnly" fields = Some (`Bool true))
             | _ -> failwith "child session header is not an object"))))
 
-let () =
+let run_standard_tests () =
   Test_support.run_tests
     [ test_subagent_child_model_load_failure;
       test_subagent_child_uses_system_prompt;
@@ -1318,6 +1375,7 @@ let () =
       test_subagent_allowed_tools_metadata_and_isolation;
       test_subagent_disallowed_call_is_returned_to_child;
       test_subagent_tool_turn_limit_and_validation;
+      test_subagent_result_write_failure_is_observable;
       test_subagent_default_depth_rejects_nested_allowlist;
       test_subagent_depth_exhaustion_rejects_before_spawn;
       test_subagent_cycle_and_environment_validation;
@@ -1332,3 +1390,9 @@ let () =
       test_subagent_nested_timeout_kills_grandchild;
       test_subagent_inherits_project_attachment ];
   print_endline "test_subagent: ok"
+
+let () =
+  if Sys.getenv_opt "OCAML_AGENT_TEST_SUBAGENT_RESULT_WRITE_FAILURE" = Some "1" then
+    run_subagent_result_write_failure_case ()
+  else
+    run_standard_tests ()

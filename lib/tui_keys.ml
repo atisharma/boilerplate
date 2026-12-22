@@ -44,43 +44,45 @@ let of_event event =
   | `Key (key, modifiers) -> (
     let ctrl = mem `Ctrl modifiers in
     let meta = mem `Meta modifiers in
+    let ctrl_only = ctrl && not meta in
+    let meta_only = meta && not ctrl in
+    let unmodified = not ctrl && not meta in
     match key, modifiers with
     | `Enter, [] -> Submit
     | `Enter, _ -> Newline
     | `Escape, _ -> Cancel
-    | `ASCII 'F', [ `Ctrl ] -> Follow_up
-    | `ASCII 'C', [ `Ctrl ] -> Cancel
-    | `ASCII 'Q', [ `Ctrl ] -> Quit
-    | `ASCII 'T', [ `Ctrl ] -> Toggle_thinking
-    | `ASCII 'L', [ `Ctrl ] -> Redraw
-    | `ASCII 'Z', [ `Ctrl ] -> Undo
-    | `ASCII 'A', [ `Ctrl ] -> Home
-    | `ASCII 'E', [ `Ctrl ] -> End
-    | `ASCII 'B', [ `Ctrl ] -> Left
-    | `ASCII 'K', [ `Ctrl ] -> Kill_next_line
-    | `ASCII 'U', [ `Ctrl ] -> Kill_prev_line
-    | `ASCII 'W', [ `Ctrl ] -> Delete_word_left
+    | `ASCII 'F', _ when ctrl_only -> Follow_up
+    | `ASCII 'C', _ when ctrl_only -> Cancel
+    | `ASCII 'Q', _ when ctrl_only -> Quit
+    | `ASCII 'T', _ when ctrl_only -> Toggle_thinking
+    | `ASCII 'L', _ when ctrl_only -> Redraw
+    | `ASCII 'Z', _ when ctrl_only -> Undo
+    | `ASCII 'A', _ when ctrl_only -> Home
+    | `ASCII 'E', _ when ctrl_only -> End
+    | `ASCII 'B', _ when ctrl_only -> Left
+    | `ASCII 'K', _ when ctrl_only -> Kill_next_line
+    | `ASCII 'U', _ when ctrl_only -> Kill_prev_line
+    | `ASCII 'W', _ when ctrl_only -> Delete_word_left
     | `Function 1, _ -> Help
-    | `Backspace, _ when ctrl -> Delete_word_left
-    | `Backspace, _ -> Backspace
-    | `Delete, _ when ctrl -> Delete_word_right
-    | `Delete, _ -> Delete
-    | `Tab, _ -> Insert_text "  "
-    | `Home, _ when ctrl -> Bot
-    | `End, _ when ctrl -> Eot
-    | `Home, _ -> Home
-    | `End, _ -> End
-    | `Arrow `Up, _ when ctrl -> Scroll_up
-    | `Arrow `Down, _ when ctrl -> Scroll_down
-    | `Arrow `Left, _ when meta -> Word_left
-    | `Arrow `Right, _ when meta -> Word_right
-    | `Arrow `Up, _ -> Up
-    | `Arrow `Down, _ -> Down
-    | `Arrow `Left, _ -> Left
-    | `Arrow `Right, _ -> Right
+    | `Backspace, _ when ctrl_only -> Delete_word_left
+    | `Backspace, _ when not ctrl -> Backspace
+    | `Delete, _ when ctrl_only -> Delete_word_right
+    | `Delete, _ when not ctrl -> Delete
+    | `Tab, _ when unmodified -> Insert_text "  "
+    | `Home, _ when ctrl_only -> Bot
+    | `End, _ when ctrl_only -> Eot
+    | `Home, _ when not ctrl -> Home
+    | `End, _ when not ctrl -> End
+    | `Arrow `Up, _ when ctrl_only -> Scroll_up
+    | `Arrow `Down, _ when ctrl_only -> Scroll_down
+    | `Arrow `Left, _ when meta_only -> Word_left
+    | `Arrow `Right, _ when meta_only -> Word_right
+    | `Arrow `Up, _ when not ctrl -> Up
+    | `Arrow `Down, _ when not ctrl -> Down
+    | `Arrow `Left, _ when not ctrl -> Left
+    | `Arrow `Right, _ when not ctrl -> Right
     | `Page `Up, _ -> Page_up
     | `Page `Down, _ -> Page_down
-    | `ASCII character, _ when not ctrl && not meta ->
-      Insert (Uchar.of_char character)
-    | `Uchar uchar, _ when not ctrl && not meta -> Insert uchar
+    | `ASCII character, _ when unmodified -> Insert (Uchar.of_char character)
+    | `Uchar uchar, _ when unmodified -> Insert uchar
     | _ -> Ignore)

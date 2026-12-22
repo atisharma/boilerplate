@@ -25,6 +25,9 @@ let canonical_directory path = canonical_directory_impl ~allow_root:false path
 
 let canonical_session_directory path = canonical_directory_impl ~allow_root:true path
 
+(* The root case avoids a "//" prefix. Project canonicalization rejects "/",
+   while session canonicalization may return it; keep that distinction when
+   changing the overlap rule. *)
 let path_within root path =
   let prefix = if root = "/" then "/" else root ^ "/" in
   path = root

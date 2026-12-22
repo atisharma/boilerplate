@@ -3,13 +3,38 @@ let ( let* ) = Result.bind
 let max_response_bytes = 1_048_576
 let max_output_bytes = 8_000
 let max_results = 5
+let max_error_bytes = 1_048_576
 
+let replace_all text needle replacement =
+  if needle = "" then text
+  else
+    let buffer = Buffer.create (String.length text) in
+    let rec loop index =
+      if index >= String.length text then ()
+      else if index + String.length needle <= String.length text
+              && String.sub text index (String.length needle) = needle then (
+        Buffer.add_string buffer replacement;
+        loop (index + String.length needle))
+      else (
+        Buffer.add_char buffer text.[index];
+        loop (index + 1))
+    in
+    loop 0;
+    Buffer.contents buffer
 
+let redact_secrets secrets text =
+  List.fold_left
+    (fun text secret ->
+      if secret = "" then text else replace_all text secret "[redacted]")
+    text secrets
 
-let status_error status path =
+let status_error ?(secrets=[]) status path =
   let detail =
-    match Util.read_text path with
-    | Ok text -> String.trim text
+    match
+      Util.read_text ~max_bytes:max_error_bytes
+        ~max_message:"search error exceeds 1 MiB" path
+    with
+    | Ok text -> redact_secrets secrets (String.trim text)
     | Error _ -> ""
   in
   if detail = "" then Printf.sprintf "command failed with status %d" status
@@ -151,6 +176,40 @@ let validate_curl () =
   in
   Util.validate_executable ~label:"CURL" curl
 
+(* Curl config files support these escapes inside double quotes. NUL cannot
+   be represented in a curl config value and is rejected by the callers. *)
+let escape_curl_config value =
+  let buffer = Buffer.create (String.length value) in
+  String.iter
+    (fun character ->
+      match character with
+      | '\\' -> Buffer.add_string buffer "\\\\"
+      | '"' -> Buffer.add_string buffer "\\\""
+      | '\n' -> Buffer.add_string buffer "\\n"
+      | '\r' -> Buffer.add_string buffer "\\r"
+      | '\009' -> Buffer.add_string buffer "\\t"
+      | '\011' -> Buffer.add_string buffer "\\v"
+      | character -> Buffer.add_char buffer character)
+    value;
+  Buffer.contents buffer
+
+let curl_header name value =
+  "header = \"" ^ escape_curl_config (name ^ ": " ^ value) ^ "\"\n"
+
+let percent_encode value =
+  let buffer = Buffer.create (String.length value) in
+  String.iter
+    (fun character ->
+      let code = Char.code character in
+      if (code >= Char.code 'a' && code <= Char.code 'z')
+         || (code >= Char.code 'A' && code <= Char.code 'Z')
+         || (code >= Char.code '0' && code <= Char.code '9')
+         || character = '-' || character = '.' || character = '_' || character = '~'
+      then Buffer.add_char buffer character
+      else Buffer.add_string buffer (Printf.sprintf "%%%02X" code))
+    value;
+  Buffer.contents buffer
+
 let score_field result =
   match Util.field "score" result with
   | Some (`Float score) -> score
@@ -247,10 +306,10 @@ let render_results_text ~notes results =
     in
     bound_results_text text
 
-let make_search_output ~text ~truncated ~has_results ~notes results =
+let make_search_output ~text ~truncated ~notes results =
   { output = { Tool.stdout = text; stderr = ""; exit_code = 0; truncated };
-    has_results; result_count = List.length results; results; notes; search_id = None;
-    winner = None; providers = [] }
+    has_results = results <> []; result_count = List.length results; results; notes;
+    search_id = None; winner = None; providers = [] }
 
 let append_search_id stdout search_id =
   match search_id with
@@ -457,7 +516,10 @@ let domain_filter_query ~query domains =
     String.concat " " parts
 
 let format_response ~query ~result_limit ~domain_filter response =
-  if String.length response > max_response_bytes then Error "search response exceeds 1 MiB"
+  if result_limit <= 0 || result_limit > 20 then
+    Error "result limit must be between 1 and 20"
+  else if String.length response > max_response_bytes then
+    Error "search response exceeds 1 MiB"
   else
     let* document =
       try Ok (Yojson.Basic.from_string response) with Yojson.Json_error message -> Error message
@@ -475,14 +537,12 @@ let format_response ~query ~result_limit ~domain_filter response =
       in
       if parsed = [] then
         let text, truncated = render_results_text ~notes:(notes) [] in
-        Ok
-          (make_search_output ~text ~truncated ~has_results:false ~notes:(notes) [])
+        Ok (make_search_output ~text ~truncated ~notes [])
       else
         let* ranked = Rerank.rank ~query parsed in
         let selected = take result_limit ranked in
         let text, truncated = render_results_text ~notes:(notes) selected in
-        Ok
-          (make_search_output ~text ~truncated ~has_results:true ~notes:(notes) selected)
+        Ok (make_search_output ~text ~truncated ~notes selected)
     | _ -> Error "search response has no results array"
 
 let valid_recency_filter value = List.mem value ["day"; "week"; "month"; "year"]
@@ -544,6 +604,8 @@ let execute_url ~url ~query ~result_limit ~domain_filter ~recency_filter =
   execute_url_with_config ~config_path:None ~url ~query ~normalize:(fun response -> Ok response)
     ~result_limit ~domain_filter ~recency_filter
 
+(* technical-debt: process-local, non-reentrant attempt accumulator;
+   upgrade path: pass an explicit attempt list through search execution. *)
 let current_attempts = ref []
 
 let elapsed_ms started = int_of_float ((Unix.gettimeofday () -. started) *. 1000.)
@@ -616,16 +678,25 @@ let execute_searxng_url ~url ~query ~result_limit ~domain_filter ~recency_filter
 
 let execute_searxng_with_recency ~result_limit ~domain_filter ~recency_filter ~query =
   let started = Unix.gettimeofday () in
-  let* endpoint = endpoint () in
-  match execute_searxng_url ~url:endpoint ~query ~result_limit ~domain_filter ~recency_filter with
-  | Ok search ->
-    record_attempt ~engine:"searxng"
-      ~outcome:(if search.has_results then "answer" else "empty")
-      ~results:search.result_count ~ms:(elapsed_ms started);
-    Ok search
+  match endpoint () with
   | Error error ->
-    record_attempt ~engine:"searxng" ~outcome:"fail" ~results:0 ~ms:(elapsed_ms started);
+    record_attempt ~engine:"searxng" ~outcome:"fail" ~results:0
+      ~ms:(elapsed_ms started);
     Error error
+  | Ok endpoint -> (
+    match
+      execute_searxng_url ~url:endpoint ~query ~result_limit ~domain_filter
+        ~recency_filter
+    with
+    | Ok search ->
+      record_attempt ~engine:"searxng"
+        ~outcome:(if search.has_results then "answer" else "empty")
+        ~results:search.result_count ~ms:(elapsed_ms started);
+      Ok search
+    | Error error ->
+      record_attempt ~engine:"searxng" ~outcome:"fail" ~results:0
+        ~ms:(elapsed_ms started);
+      Error error)
 
 let execute_searxng ~result_limit ~domain_filter ~query =
   execute_searxng_with_recency ~result_limit ~domain_filter ~recency_filter:None ~query
@@ -678,24 +749,23 @@ let execute_mojeek ~result_limit ~domain_filter ~query =
   match Sys.getenv_opt "MOJEEK_API_KEY" with
   | None | Some "" -> Ok None
   | Some api_key ->
+    let* () =
+      if String.contains api_key '\000' then
+        Error "MOJEEK_API_KEY contains a NUL byte"
+      else Ok ()
+    in
     let started = Unix.gettimeofday () in
     let* config_path = Util.temp_file "ocaml-agent-mojeek-config" ".conf" in
     Fun.protect
       ~finally:(fun () -> remove config_path)
       (fun () ->
-        let escape value =
-          let buffer = Buffer.create (String.length value) in
-          String.iter
-            (fun c ->
-              match c with
-              | '\\' -> Buffer.add_string buffer "\\\\"
-              | '"' -> Buffer.add_string buffer "\\\""
-              | c -> Buffer.add_char buffer c)
-            value;
-          Buffer.contents buffer
+        let url =
+          "https://www.mojeek.com/search?fmt=json&api_key=" ^ percent_encode api_key
         in
-        let url = "https://www.mojeek.com/search?fmt=json&api_key=" ^ api_key in
-        let* () = Util.write_text ~chmod:0o600 config_path ("url = \"" ^ escape url ^ "\"\n") in
+        let* () =
+          Util.write_text ~chmod:0o600 config_path
+            ("url = \"" ^ escape_curl_config url ^ "\"\n")
+        in
         let output =
           execute_url_with_config ~config_path:(Some config_path) ~url:"" ~query
             ~normalize:normalize_mojeek ~result_limit ~domain_filter ~recency_filter:None
@@ -710,7 +780,8 @@ let execute_mojeek ~result_limit ~domain_filter ~query =
              ~ms:(elapsed_ms started));
         match output with
         | Ok value -> Ok (Some value)
-        | Error error -> Error error)
+        | Error error ->
+          Error (redact_secrets [api_key; percent_encode api_key] error))
 
 let parse_command_template value =
   let rec string_arguments = function
@@ -768,7 +839,7 @@ let substitute_command_argument argument ~query ~limit =
 
 let command_arguments template ~query ~result_limit =
   match template with
-  | [] -> assert false
+  | [] -> Error "OCAML_AGENT_SEARCH_COMMAND must not be an empty array"
   | executable :: arguments ->
     let has_query =
       List.exists (fun argument -> contains_text argument "{query}") arguments
@@ -778,7 +849,7 @@ let command_arguments template ~query ~result_limit =
         (substitute_command_argument ~query ~limit:result_limit)
         arguments
     in
-    executable :: (if has_query then arguments else arguments @ [query])
+    Ok (executable :: (if has_query then arguments else arguments @ [query]))
 
 let normalize_command_response response =
   let* document =
@@ -818,9 +889,12 @@ let execute_command_with_template ~template ~result_limit ~domain_filter ~query 
               if remaining > 0 then Buffer.add_substring output chunk 0 remaining;
               overflow := true)
         in
+        let* command_arguments =
+          command_arguments template ~query ~result_limit
+        in
         let arguments =
           [timeout_command; "--kill-after=5"; string_of_int timeout]
-          @ command_arguments template ~query ~result_limit
+          @ command_arguments
         in
         match
           Process.run ~stdin:"/dev/null" ~stderr:error_path ~on_stdout arguments
@@ -837,7 +911,8 @@ let execute_command_with_template ~template ~result_limit ~domain_filter ~query 
             match format_response ~query ~result_limit ~domain_filter normalized with
             | Error error -> Error error
             | Ok search -> finish_search ~query search))
-        | Ok _ -> assert false)
+        | Ok status ->
+          Error (Printf.sprintf "command returned unexpected status %d" status))
 
 let execute_command ~result_limit ~domain_filter ~query =
   match command_template () with
@@ -895,6 +970,10 @@ let execute_kagi ~result_limit ~domain_filter ~query =
   match Sys.getenv_opt "KAGI_API_KEY" with
   | None | Some "" -> Ok None
   | Some api_key ->
+    let* () =
+      if String.contains api_key '\000' then Error "KAGI_API_KEY contains a NUL byte"
+      else Ok ()
+    in
     let started = Unix.gettimeofday () in
     let* curl = validate_curl () in
     let* request_path = Util.temp_file "ocaml-agent-kagi-request" ".json" in
@@ -904,25 +983,14 @@ let execute_kagi ~result_limit ~domain_filter ~query =
     Fun.protect
       ~finally:(fun () -> remove request_path; remove header_path; remove response_path; remove error_path)
       (fun () ->
-        let escape value =
-          let buffer = Buffer.create (String.length value) in
-          String.iter
-            (fun c ->
-              match c with
-              | '\\' -> Buffer.add_string buffer "\\\\"
-              | '"' -> Buffer.add_string buffer "\\\""
-              | c -> Buffer.add_char buffer c)
-            value;
-          Buffer.contents buffer
-        in
         let* () =
           Util.write_text ~chmod:0o600 request_path
             (Yojson.Basic.to_string (`Assoc ["query", `String query]))
         in
         let* () =
           Util.write_text ~chmod:0o600 header_path
-            ("header = \"Authorization: Bearer " ^ escape api_key ^ "\"\n\
-             header = \"Content-Type: application/json\"\n")
+            (curl_header "Authorization" ("Bearer " ^ api_key)
+             ^ curl_header "Content-Type" "application/json")
         in
         let arguments =
           [curl; "--silent"; "--show-error"; "--fail"; "--location";
@@ -932,8 +1000,14 @@ let execute_kagi ~result_limit ~domain_filter ~query =
            "--output"; response_path; "https://kagi.com/api/v1/search"]
         in
         let* status = Process.run ~stderr:error_path arguments in
-        if status <> 0 then Error (status_error status error_path)
+        if status <> 0 then Error (status_error ~secrets:[api_key] status error_path)
         else
+          let* response_size = file_size response_path in
+          let* () =
+            if response_size > max_response_bytes then
+              Error "search response exceeds 1 MiB"
+            else Ok ()
+          in
           let* response = Util.read_text response_path in
           let* normalized = normalize_kagi response in
           let* search = format_response ~query ~result_limit ~domain_filter normalized in
@@ -1198,7 +1272,7 @@ let execute_provider_detailed_with_options ~provider ~result_limit ~domain_filte
         | Ok (Some value) -> Ok value
         | Ok None -> Error "command: not configured"
         | Error error -> Error error)
-      | _ -> assert false
+      | provider -> Error ("unknown search provider: " ^ provider)
     in
     match result with
     | Ok search ->

@@ -136,6 +136,8 @@ let usage_parser_json json =
     `Assoc (fields @ aliases)
   | _ -> json
 
+(* State JSON uses zero for absent numeric usage fields; callers distinguish
+   absence from a reported zero only through the raw usage records. *)
 let optional_int_json value =
   `Int (match value with Some number -> number | None -> 0)
 
@@ -356,6 +358,10 @@ let validate_prompt_images ~server ~session ~pending content images =
       ~supports_images:loaded.Model.capability.Model.config.Model.supports_images
       contents
 
+(* technical-debt: state mutex spans I/O; snapshot/re-check with settlement
+   tests if RPC latency matters. The lock currently covers session/model I/O,
+   response writes, and queue append callbacks to keep validation and
+   settlement atomic. *)
 let enqueue_parsed ~server ~kind ~response_command ~request ~message ~images ~content =
   with_state server.state (fun () ->
       if not server.state.prompt_active then Error "no active prompt"
@@ -400,6 +406,9 @@ let handle_clear_queue ~server command =
           ["steering", `List (List.map (fun text -> `String text) steering);
            "followUp", `List (List.map (fun text -> `String text) follow_up)]))
 
+(* The state lock also covers each durable append in Steering.drain. Moving
+   that callback outside the lock would require a settlement/cancellation
+   re-check and is intentionally left for a separately tested refactor. *)
 let drain_queues ~server ~include_follow_up ~final_turn ~append () =
   with_state server.state (fun () ->
       if not server.state.prompt_active then Error "no active prompt"

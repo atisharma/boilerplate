@@ -295,26 +295,23 @@ let list_item line =
     else None
 
 let render_line style line =
-  match fence line with
-  | Some _ -> [ [ { text = line; style = { style with code = true } } ] ]
+  match heading line with
+  | Some content ->
+    [ parse_inline 0 { style with bold = true; tone = Heading } content ]
   | None -> (
-    match heading line with
-    | Some content ->
-      [ parse_inline 0 { style with bold = true; tone = Heading } content ]
+    match quote line with
+    | Some (prefix, content) ->
+      let quoted = parse_inline 0 { style with tone = Quote } content in
+      [ { text = prefix; style = { style with tone = Quote } } :: quoted ]
     | None -> (
-      match quote line with
-      | Some (prefix, content) ->
-        let quoted = parse_inline 0 { style with tone = Quote } content in
-        [ { text = prefix; style = { style with tone = Quote } } :: quoted ]
-      | None -> (
-        match list_item line with
-        | Some content_start ->
-          let prefix = String.sub line 0 content_start in
-          let content =
-            String.sub line content_start (String.length line - content_start)
-          in
-          [ { text = prefix; style } :: parse_inline 0 style content ]
-        | None -> [ parse_inline 0 style line ])))
+      match list_item line with
+      | Some content_start ->
+        let prefix = String.sub line 0 content_start in
+        let content =
+          String.sub line content_start (String.length line - content_start)
+        in
+        [ { text = prefix; style } :: parse_inline 0 style content ]
+      | None -> [ parse_inline 0 style line ]))
 
 let rec collect_fence (marker, minimum) lines acc =
   match lines with

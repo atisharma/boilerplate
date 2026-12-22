@@ -1,3 +1,10 @@
+(** Model-facing tool schemas and dispatch.
+
+    Shell and file tools are confined by Sandbox. Relative-path checks are
+    input validation, not the confinement boundary. *)
+
+(** JSON schemas exposed to models. web_search numResults is bounded to
+    1..20; recencyFilter is supported only for SearXNG. *)
 val shell_schema : Yojson.Basic.t
 val view_image_schema : Yojson.Basic.t
 val web_search_schema : Yojson.Basic.t
@@ -16,8 +23,11 @@ val session_list_schema : Yojson.Basic.t
 val session_search_schema : Yojson.Basic.t
 val session_read_schema : Yojson.Basic.t
 val compact_context_schema : Yojson.Basic.t
+
+(** The default schema list. *)
 val schemas : Yojson.Basic.t list
 
+(** A replaceable tool schema and execution capability. *)
 type capability = {
   schemas : Yojson.Basic.t list;
   execute :
@@ -30,26 +40,36 @@ type capability = {
   output_text : Tool.output -> string;
 }
 
+(** The default schemas and environment-configured dispatcher. *)
 val default_capability : capability
 
+(** Build a subagent capability restricted to the named tools. *)
 val subagent_capability :
   tools:string list -> (Agent_loop.tool_capability, string) result
 
+(** Execute with an explicit model profile and registry. *)
 val execute_with_models :
   provider_model:string -> models_path:string -> session_dir:string -> id:string ->
   call:Model.tool_call -> (Tool.output, string) result
-(* Combined query entries retain first-seen order and carry a `fetches` object
-   when at least one fetch was attempted for that query. The flat fetch-list
-   entry point attributes a duplicate URL to the first query in execution
-   order and an unattributed URL to the first item's query, or to the query
-   argument when the item list is empty; execution paths use explicit query
-   tags. *)
+
+(** Combined query entries retain first-seen order and carry a [fetches]
+    object when at least one fetch was attempted for that query. The flat
+    fetch-list entry point attributes a duplicate URL to the first query in
+    execution order and an unattributed URL to the first item's query, or to
+    the query argument when the item list is empty; execution paths use
+    explicit query tags. *)
 val combined_search_details :
   query:string -> (string * (Web.search_output, string) result) list ->
   Fetch.detailed_result list -> Yojson.Basic.t
+
+(** Execute with explicit model configuration and optional detail metadata. *)
 val execute_with_models_detailed :
   provider_model:string -> models_path:string -> session_dir:string -> id:string ->
   call:Model.tool_call -> (Tool.output * Yojson.Basic.t option, string) result
+
+(** Execute using OCAML_AGENT_MODEL and OCAML_AGENT_MODELS defaults. *)
 val execute :
   session_dir:string -> id:string -> call:Model.tool_call -> (Tool.output, string) result
+
+(** Combine stdout and stderr and append a nonzero exit marker. *)
 val output_text : Tool.output -> string

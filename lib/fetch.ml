@@ -23,9 +23,9 @@ let url_parts url =
       Error "fetch URL must use http or https"
     else
       match Uri.host uri with
-      | None | Some "" -> Error "fetch URL has an empty host or userinfo"
+      | None | Some "" -> Error "fetch URL has an empty host"
       | Some host ->
-        if Uri.userinfo uri <> None then Error "fetch URL has an empty host or userinfo"
+        if Uri.userinfo uri <> None then Error "fetch URL must not contain userinfo"
         else if String.contains host ':' then Error "IPv6 fetch URLs are not supported"
         else if not (Web.valid_port url) then Error "fetch URL has an invalid port"
         else
@@ -39,15 +39,8 @@ let url_parts url =
   with _ -> Error "fetch URL could not be parsed"
 
 let resolved_public_ipv4 host =
-  let* addresses = Net.resolve_addresses ~kind:"fetch" host in
-  let addresses =
-    List.filter_map
-      (fun text ->
-        match Net.ipv4_octets text with Some _ -> Some text | None -> None)
-      addresses
-  in
-  if addresses = [] then Error "fetch host has no IPv4 address"
-  else if List.exists (fun address -> not (Net.is_public_ipv4 address)) addresses then
+  let* addresses = Net.resolve_ipv4_addresses ~kind:"fetch" host in
+  if List.exists (fun address -> not (Net.is_public_ipv4 address)) addresses then
     Error "fetch host resolves to a non-public address"
   else Ok addresses
 
@@ -65,10 +58,13 @@ type detailed_result = {
 
 let execute_detailed ~url =
   let url = String.trim url in
-  if url = "" || not (Web.valid_http_scheme url) then
-    Error "fetch URL must use http or https"
+  if url = "" then Error "fetch URL is empty"
   else
     let* host, port = url_parts url in
+    let* () =
+      if not (Web.valid_http_scheme url) then Error "fetch URL must use http or https"
+      else Ok ()
+    in
     let* addresses = resolved_public_ipv4 host in
     let curl =
       match Sys.getenv_opt "CURL" with

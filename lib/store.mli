@@ -1,3 +1,19 @@
+(** JSONL session persistence and capability-based mutation.
+
+    Every operation whose name ends in [_unlocked] requires the caller to hold
+    the corresponding [with_run_lock]. It does not acquire that run lock
+    itself. Locked variants hold the per-append [<session>.lock] file across
+    state-dependent reads, validation, and append; pure content-shape checks
+    may occur before lock acquisition. Unlocked variants only serialize each
+    individual read and append with the in-process [session_io_mutex]; their
+    read-validate-append sequence is not atomic and has no cross-process
+    transactional isolation without the run lock.
+
+    The per-append lock and [with_run_lock] use the same [<session>.lock] file;
+    do not nest them. Use the [_unlocked] operations inside [with_run_lock].
+    [rollback] takes the per-append session lock and must not be called while
+    holding [with_run_lock]. *)
+
 type capability = {
   session_dir : string;
   session_path : string -> string;
@@ -74,6 +90,7 @@ type capability = {
   import_pi : source_path:string -> new_id:string -> (string, string) result;
 }
 
+(** Construct a JSONL capability without performing I/O. *)
 val jsonl : session_dir:string -> capability
 
 (** Run [f] while holding [capability]'s run lock, preserving its result type.
@@ -91,9 +108,13 @@ val valid_id : string -> bool
 val create :
   session_dir:string -> id:string -> cwd:string -> (string, string) result
 
+(** Hold the cross-process run lock for [f]. Unlocked mutations must execute
+    inside this callback. *)
 val with_run_lock :
   session_dir:string -> id:string -> (unit -> ('a, string) result) -> ('a, string) result
 
+(** Read and validate the complete session; usage entries remain in raw
+    history but are excluded from the active path. *)
 val read : session_dir:string -> id:string -> (Session.t, string) result
 
 val append_message :
@@ -154,15 +175,22 @@ val compact_unlocked :
   session_dir:string -> id:string -> first_kept_entry_id:string -> summary:string ->
   (string, string) result
 
+(** Plan and append automatic compaction. [Error Compaction.nothing_to_compact]
+    is the no-op result; a compact-all plan uses an empty first-kept id. *)
 val compact_auto :
   session_dir:string -> id:string -> keep_user_turns:int -> (string, string) result
 
 val compact_auto_unlocked :
   session_dir:string -> id:string -> keep_user_turns:int -> (string, string) result
 
+(** Append a rollback marker using the per-append lock. Do not call this under
+    [with_run_lock]. *)
 val rollback :
   session_dir:string -> id:string -> target_id:string -> (string, string) result
 
+(** Append an edit whose target must be in the selected active context and
+    precede the edit. Regular message replacements require string or array
+    content; custom messages accept arbitrary non-image JSON. *)
 val append_context_edit :
   session_dir:string -> id:string -> target_id:string -> replacement:Yojson.Basic.t ->
   (string, string) result
@@ -170,6 +198,7 @@ val append_context_edit :
 val append_branch_summary :
   session_dir:string -> id:string -> summary:string -> (string, string) result
 
+(** Append arbitrary non-image JSON for a custom message. *)
 val append_custom_message :
   session_dir:string -> id:string -> content:Yojson.Basic.t -> (string, string) result
 

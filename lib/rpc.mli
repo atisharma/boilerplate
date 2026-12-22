@@ -1,3 +1,14 @@
+(** Persistent RPC server/client process management and line-oriented JSON
+    messages. Blocking reads consume complete lines; nonblocking descriptor
+    reads are for event loops and have separate buffering rules. In [get_state],
+    missing numeric usage fields are reported as zero and a missing cache-hit
+    rate is null. Prompt queue enqueue/drain holds the state mutex across
+    session/model I/O and durable append callbacks, so unrelated state
+    operations can wait for that I/O. *)
+
+(** Read until EOF, retaining at most the RPC output bound and its truncation
+    marker. This blocking operation must not share a channel with nonblocking
+    reads. *)
 val read_all : in_channel -> string
 
 type connection
@@ -13,12 +24,18 @@ val open_connection_with_options :
   profile:string option -> thinking:string option -> (connection, string) result
 
 val send_request : connection -> Yojson.Basic.t -> (unit, string) result
+
+(** Read one complete line without its newline, or [None] at EOF. Do not mix
+    this with nonblocking reads on the same connection. *)
 val read_line : connection -> (string option, string) result
 
 (** Descriptor and single-read operations for event loops. The nonblocking
     functions temporarily set and then restore the descriptor's blocking mode,
     perform at most one operating-system read, and return [Would_block] when no
-    data is ready. Do not mix them with [read_line] on the same connection. *)
+    data is ready. Use one reading style per connection: do not mix them with
+    [read_line], [read_all], or direct [input_line] calls. In particular,
+    [read_line_nonblocking] can buffer later lines in [read_pending], which
+    blocking channel reads cannot see. *)
 val output_fd : connection -> Unix.file_descr
 val error_fd : connection -> Unix.file_descr
 val read_line_nonblocking : connection -> (nonblocking_read, string) result

@@ -49,6 +49,7 @@ let rec render_entries acc = function
   | entry :: rest -> (
     match render_entry entry with
     | Error error -> Error error
+    | Ok "" -> render_entries acc rest
     | Ok text -> render_entries (text :: acc) rest)
 
 let render_markdown session =

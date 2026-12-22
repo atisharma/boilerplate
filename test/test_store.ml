@@ -791,7 +791,9 @@ let test_compact_auto_rejects_short_session () =
       let _ = ok (Store.append_message ~session_dir:directory ~id:"demo" ~role:"user" ~text:"only") in
       let before = read_bytes path in
       match Store.compact_auto ~session_dir:directory ~id:"demo" ~keep_user_turns:1 with
-      | Error _ -> assert (read_bytes path = before)
+      | Error error ->
+        assert (Ocaml_agent.Compaction.is_nothing_to_compact error);
+        assert (read_bytes path = before)
       | Ok _ -> failwith "short session was compacted")
 
 let test_compact_auto_keep_all_is_noop () =
@@ -1511,6 +1513,46 @@ let test_context_edit_and_custom_append_validation () =
        | `Assoc fields -> assert (List.assoc_opt "content" fields = Some content)
        | _ -> failwith "custom message is not an object"))
 
+let test_custom_context_edit_preserves_arbitrary_json () =
+  with_temp_dir (fun directory ->
+      let _ = ok (Store.create ~session_dir:directory ~id:"demo" ~cwd:"/tmp/work") in
+      let target =
+        ok
+          (Store.append_custom_message ~session_dir:directory ~id:"demo"
+             ~content:(`Assoc ["before", `Int 1]))
+      in
+      let replacement = `Assoc ["after", `Int 2; "nil", `Null] in
+      let _ =
+        ok
+          (Store.append_context_edit ~session_dir:directory ~id:"demo"
+             ~target_id:target
+             ~replacement:(`Assoc ["content", replacement]))
+      in
+      let session = ok (Store.read ~session_dir:directory ~id:"demo") in
+      let messages = ok (Context.messages session) in
+      assert (List.length messages = 1);
+      assert ((List.hd messages).Context.content = replacement))
+
+let test_custom_context_edit_rejects_images () =
+  with_temp_dir (fun directory ->
+      let path = ok (Store.create ~session_dir:directory ~id:"demo" ~cwd:"/tmp/work") in
+      let target =
+        ok
+          (Store.append_custom_message ~session_dir:directory ~id:"demo"
+             ~content:(`Assoc ["before", `Int 1]))
+      in
+      let raw = "\137PNG\013\010\026\010custom" in
+      let image =
+        ok (Image.validate ~mime_type:"image/png" ~data:(Image.encode_base64 raw))
+      in
+      let before = read_bytes path in
+      expect_store_error "image content"
+        (Store.append_context_edit ~session_dir:directory ~id:"demo"
+           ~target_id:target
+           ~replacement:
+             (`Assoc ["content", `List [Image.to_json image]]));
+      assert (read_bytes path = before))
+
 let test_context_edit_image_validation () =
   with_temp_dir (fun directory ->
       let path = ok (Store.create ~session_dir:directory ~id:"demo" ~cwd:"/tmp/work") in
@@ -1601,6 +1643,10 @@ let test_content_valued_store_appends () =
       expect_store_error "invalid character"
         (Store.append_custom_message ~session_dir:directory ~id:"demo"
            ~content:malformed);
+      assert (read_bytes path = before);
+      expect_store_error "string or an array"
+        (Store.append_message_content_unlocked ~session_dir:directory ~id:"demo"
+           ~role:"user" ~content:(`Int 1));
       assert (read_bytes path = before);
       expect_store_error "user messages"
         (Store.append_message_content_unlocked ~session_dir:directory ~id:"demo"
@@ -1818,6 +1864,8 @@ let () =
   test_context_edit_last_edit_wins ();
   test_context_edit_can_follow_deletion ();
   test_context_edit_and_custom_append_validation ();
+  test_custom_context_edit_preserves_arbitrary_json ();
+  test_custom_context_edit_rejects_images ();
   test_context_edit_image_validation ();
   test_content_valued_store_appends ();
   test_context_edit_compaction_boundaries ();

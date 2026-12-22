@@ -998,6 +998,153 @@ let test_terminal_style_color_decision () =
     (enabled ~mode:Terminal_style.Auto ~stdout_isatty:true ~term:None
        ~no_color:None)
 
+let test_cli_help () =
+  let env = environment_without config_env_names in
+  List.iter
+    (fun option ->
+      let status, out, err = run_command [ option ] env in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "usage:");
+      assert (contains out "README.md");
+      assert (contains out "--provider-model");
+      assert (contains out "pre-command");
+      assert (contains out "Per-command help is not provided"))
+    [ "--help"; "-h" ];
+  let status, out, _err = run_command [ "run"; "--help" ] env in
+  assert (status <> Unix.WEXITED 0);
+  assert (not (contains out "usage:"))
+
+let test_cli_global_options_stop_at_prompt_words () =
+  with_temp_dir (fun directory ->
+      let sessions = Filename.concat directory "sessions" in
+      let clean_env = environment_without config_env_names in
+      let status, _out, err =
+        run_command [ "--session-dir"; sessions; "new"; "demo" ] clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      let literal_sessions = Filename.concat directory "prompt-sessions" in
+      let literal_config = Filename.concat directory "prompt-config.toml" in
+      let status, _out, err =
+        run_command
+          [ "--session-dir"; sessions; "append"; "demo"; "user"; "hello";
+            "--session-dir"; literal_sessions; "--config"; literal_config ]
+          clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      let saved = read_text (Filename.concat sessions "demo.jsonl") in
+      assert
+        (contains saved
+           ("hello --session-dir " ^ literal_sessions ^ " --config " ^ literal_config));
+      let request_log = Filename.concat directory "rpc-request" in
+      let fake_server = Filename.concat directory "fake-rpc-server" in
+      write fake_server "#!/bin/sh\ncat > \"$RPC_REQUEST_LOG\"\n";
+      Unix.chmod fake_server 0o755;
+      let env =
+        Array.append clean_env
+          (Array.of_list
+             [ "OCAML_AGENT_BIN=" ^ fake_server; "RPC_REQUEST_LOG=" ^ request_log ])
+      in
+      let status, _out, err =
+        run_command
+          [ "--session-dir"; sessions; "rpc-client"; "--id"; "client";
+            "--provider-model"; "provider/model"; "--models-path"; "unused";
+            "--session-dir"; literal_sessions; "--config"; literal_config ]
+          env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert
+        (contains (read_text request_log)
+           ("--session-dir " ^ literal_sessions ^ " --config " ^ literal_config)))
+
+let test_cli_duplicate_global_options () =
+  with_temp_dir (fun directory ->
+      let clean_env = environment_without config_env_names in
+      let first = Filename.concat directory "first.toml" in
+      let second = Filename.concat directory "second.toml" in
+      write first "[agent]\n";
+      write second "[agent]\n";
+      let status, _out, err =
+        run_command [ "--config"; first; "--config"; second; "list" ] clean_env
+      in
+      assert (status = Unix.WEXITED 2);
+      assert (contains err "duplicate --config option");
+      let first_dir = Filename.concat directory "first-sessions" in
+      let second_dir = Filename.concat directory "second-sessions" in
+      let status, _out, err =
+        run_command
+          [ "new"; "demo"; "--session-dir"; first_dir; "--session-dir"; second_dir ]
+          clean_env
+      in
+      assert (status = Unix.WEXITED 2);
+      assert (contains err "duplicate --session-dir option"))
+
+let test_cli_value_alias_errors () =
+  let clean_env = environment_without config_env_names in
+  let color_env =
+    Array.append clean_env (Array.of_list [ "OCAML_AGENT_COLOR=sometimes" ])
+  in
+  let status, _out, err = run_command [ "terminal" ] color_env in
+  assert (status = Unix.WEXITED 1);
+  assert (contains err "true/on/yes");
+  assert (contains err "false/off/no");
+  let thinking_env =
+    Array.append clean_env (Array.of_list [ "OCAML_AGENT_SHOW_THINKING=perhaps" ])
+  in
+  let status, _out, err = run_command [ "terminal" ] thinking_env in
+  assert (status = Unix.WEXITED 1);
+  assert (contains err "true/1/on/yes");
+  assert (contains err "false/0/off/no")
+
+let test_cli_pager_shell_words () =
+  with_temp_dir (fun directory ->
+      let sessions = Filename.concat directory "sessions" in
+      let clean_env = environment_without config_env_names in
+      let status, _out, err =
+        run_command [ "--session-dir"; sessions; "new"; "page-demo" ] clean_env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      let pager = Filename.concat directory "pager with space" in
+      write pager "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$PAGER_LOG\"\n";
+      Unix.chmod pager 0o755;
+      let log = Filename.concat directory "pager-args" in
+      let pager_value = "\"" ^ pager ^ "\" --flag \"two words\"" in
+      let env =
+        Array.append clean_env
+          (Array.of_list [ "PAGER=" ^ pager_value; "PAGER_LOG=" ^ log ])
+      in
+      let status, _out, err =
+        run_command [ "--session-dir"; sessions; "page"; "page-demo" ] env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      let args = read_text log in
+      assert (contains args "--flag\n");
+      assert (contains args "two words\n"))
+
+let test_cli_list_filters_invalid_ids () =
+  with_temp_dir (fun directory ->
+      let sessions = Filename.concat directory "sessions" in
+      Unix.mkdir sessions 0o755;
+      List.iter (fun name -> write (Filename.concat sessions name) "")
+        [ "good.jsonl"; "good_2.jsonl"; "bad name.jsonl"; "bad+name.jsonl";
+          ".jsonl" ];
+      let status, out, err =
+        run_command [ "--session-dir"; sessions; "list" ]
+          (environment_without config_env_names)
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      let names =
+        String.split_on_char '\n' out |> List.filter (fun name -> name <> "")
+        |> List.sort String.compare
+      in
+      assert (names = [ "good"; "good_2" ]))
+
 let () =
   if Array.length Sys.argv = 3 && Sys.argv.(1) = "--config-child" then
     config_child Sys.argv.(2)
@@ -1036,6 +1183,12 @@ let () =
     test_project_fork_and_import_cli ();
     test_project_rpc_server_inheritance ();
     test_terminal_style_color_decision ();
+    test_cli_help ();
+    test_cli_global_options_stop_at_prompt_words ();
+    test_cli_duplicate_global_options ();
+    test_cli_value_alias_errors ();
+    test_cli_pager_shell_words ();
+    test_cli_list_filters_invalid_ids ();
     Test_support.run_isolated test_default_path_precedence;
     print_endline "test_config: ok"
   end

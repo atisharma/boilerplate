@@ -1,3 +1,5 @@
+(** Full-screen RPC client state and deterministic event-loop operations. *)
+
 type options = {
   session_dir : string;
   id : string;
@@ -18,7 +20,11 @@ val images : runtime -> Tui_images.t
 val connection : runtime -> Rpc.connection
 val error_eof : runtime -> bool
 val server_errors : runtime -> string
+
+(** [redraw_requested runtime] reports whether the next event-loop step must draw. *)
 val redraw_requested : runtime -> bool
+
+(** [mark_drawn runtime] acknowledges the most recent draw. *)
 val mark_drawn : runtime -> unit
 val stage_images : runtime -> string list -> (unit, string) result
 val submit : runtime -> follow_up:bool -> unit
@@ -32,5 +38,9 @@ val read_rpc : runtime -> unit
 val read_errors : runtime -> unit
 
 val help_text : string
+
+(** [require_tty ()] checks both terminal input and output. *)
 val require_tty : unit -> (unit, string) result
+
+(** [run options] runs the full-screen client until it exits or fails. *)
 val run : options -> (unit, string) result

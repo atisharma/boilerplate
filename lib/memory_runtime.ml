@@ -219,6 +219,8 @@ let write_all fd text =
   in
   loop 0
 
+(* Atomic replacement preserves the destination mode. No file or directory
+   fsync is performed, so a crash can lose the rename. *)
 let write_atomic path mode contents =
   let directory = Filename.dirname path in
   let* temp =
@@ -258,6 +260,12 @@ let write_atomic path mode contents =
   (match result with Error _ -> remove_temp temp | Ok () -> ());
   result
 
+(* Cooperating-process advisory lock. O_EXCL creation is deliberate rather
+   than lockf: the lock file is a persistent on-disk claim, and a crash can
+   leave it behind. Stale locks require manual removal; this timeout does not
+   reclaim them. technical-debt: stale recovery is deferred; ceiling is
+   cooperating processes only. Upgrade path: adopt an OS lock protocol with
+   explicit stale handling if that contract is needed. *)
 let lock_timeout_seconds = 5.0
 
 let rec acquire_lock ~label lock_path started =
@@ -396,7 +404,7 @@ let memory_target arguments target =
     match supplied_path with
     | Some path -> Ok (Filename.concat "notes" path)
     | None -> Error "path is required for note target")
-  | _ -> assert false
+  | _ -> Error ("unsupported memory target: " ^ target)
 
 let take count values =
   let rec loop count acc = function
@@ -408,7 +416,10 @@ let take count values =
 
 let hidden name = name <> "" && name.[0] = '.'
 
-let collect_files ~root ~relative ~recursive ~max_files ~predicate =
+(* Search includes symlink candidates so the read-time resolver can diagnose
+   escapes; other callers retain regular-file-only enumeration. *)
+let collect_files ~include_symlinks ~root ~relative ~recursive ~max_files
+    ~predicate =
   let bounded = ref false in
   let count = ref 0 in
   let rec walk prefix =
@@ -434,7 +445,11 @@ let collect_files ~root ~relative ~recursive ~max_files ~predicate =
              if stats.Unix.st_kind = Unix.S_DIR && recursive then (
                let* nested = walk child_relative in
                loop (List.rev_append nested acc) rest)
-             else if stats.Unix.st_kind = Unix.S_REG && predicate name then (
+             else if
+               (stats.Unix.st_kind = Unix.S_REG
+                || (include_symlinks && stats.Unix.st_kind = Unix.S_LNK))
+               && predicate name
+             then (
                count := !count + 1;
                loop (child_relative :: acc) rest)
              else loop acc rest
@@ -452,7 +467,8 @@ let optional_collect_files ~root ~relative ~recursive ~max_files ~predicate =
   try
     let stats = Unix.lstat path in
     if stats.Unix.st_kind = Unix.S_DIR then
-      collect_files ~root ~relative ~recursive ~max_files ~predicate
+      collect_files ~include_symlinks:false ~root ~relative ~recursive ~max_files
+        ~predicate
     else if stats.Unix.st_kind = Unix.S_LNK then
       Error (relative ^ ": symbolic links are not allowed")
     else Ok ([], false)
@@ -471,7 +487,8 @@ let section label items =
 
 let list_output root =
   let* root_files, root_bounded =
-    collect_files ~root ~relative:"" ~recursive:false ~max_files:max_list_files
+    collect_files ~include_symlinks:false ~root ~relative:"" ~recursive:false
+      ~max_files:max_list_files
       ~predicate:(fun _ -> true)
   in
   let* notes, notes_bounded =
@@ -540,7 +557,7 @@ let execute_read ~root arguments =
     let* path = required_string "path" arguments in
     let* text = read_required root path in
     success text)
-  | _ -> assert false
+  | _ -> Error ("unsupported read target: " ^ target)
 
 let write_confirmation relative mode bytes =
   Printf.sprintf "wrote %s mode=%s bytes=%d\n" relative mode bytes
@@ -763,17 +780,18 @@ let find_scratchpad_item document id =
   | _ -> Error (Printf.sprintf "ambiguous scratchpad id %S" id)
 
 let replace_scratchpad_item_slots lines replacements =
-  let remaining = ref replacements in
-  List.map
-    (function
-      | Raw _ as line -> line
-      | Item _ -> (
-        match !remaining with
-        | item :: rest ->
-          remaining := rest;
-          Item item
-        | [] -> assert false))
-    lines
+  let rec loop acc remaining = function
+    | [] -> (
+      match remaining with
+      | [] -> Ok (List.rev acc)
+      | _ -> Error "scratchpad item replacement count mismatch")
+    | line :: rest -> (
+      match line, remaining with
+      | Raw _, _ -> loop (line :: acc) remaining rest
+      | Item _, item :: more -> loop (Item item :: acc) more rest
+      | Item _, [] -> Error "scratchpad item replacement count mismatch")
+  in
+  loop [] replacements lines
 
 let rec scratchpad_item_index index id = function
   | [] -> Error (Printf.sprintf "unknown scratchpad id %S" id)
@@ -802,7 +820,11 @@ let scratchpad_text_field ~required arguments =
 
 let parse_scratchpad_add arguments =
   let* text = scratchpad_text_field ~required:true arguments in
-  let text = match text with Some text -> text | None -> assert false in
+  let* text =
+    match text with
+    | Some text -> Ok text
+    | None -> Error "text is required"
+  in
   let* id =
     match Util.field "id" arguments with
     | None -> Ok None
@@ -1001,7 +1023,7 @@ let execute_scratchpad ~root arguments =
             in
             insert_scratchpad_item position updated_item others
         in
-        let lines = replace_scratchpad_item_slots document.lines reordered in
+        let* lines = replace_scratchpad_item_slots document.lines reordered in
         let position_changed =
           match position with Some position -> position <> old_index | None -> false
         in
@@ -1038,7 +1060,7 @@ let execute_scratchpad ~root arguments =
                  document.lines)
           in
           success (Printf.sprintf "removed %d item(s)\n" count)))
-  | _ -> assert false
+  | _ -> Error ("unsupported scratchpad action: " ^ action)
 
 let is_word_character character =
   match character with
@@ -1125,19 +1147,21 @@ let snippet line =
     String.sub line 0 cut ^ "..."
 
 let find_substring text pattern start =
-  assert (String.length pattern > 0);
-  let text_length = String.length text in
-  let pattern_length = String.length pattern in
-  let last = text_length - pattern_length in
-  let rec loop index =
-    if index > last then None
-    else if text.[index] = pattern.[0]
-            && (pattern_length = 1
-                || String.sub text index pattern_length = pattern) then
-      Some index
-    else loop (index + 1)
-  in
-  loop start
+  (* An empty pattern has no match; advancing by zero would loop. *)
+  if pattern = "" then None
+  else
+    let text_length = String.length text in
+    let pattern_length = String.length pattern in
+    let last = text_length - pattern_length in
+    let rec loop index =
+      if index > last then None
+      else if text.[index] = pattern.[0]
+              && (pattern_length = 1
+                  || String.sub text index pattern_length = pattern) then
+        Some index
+      else loop (index + 1)
+    in
+    loop start
 
 let count_occurrences text pattern =
   let pattern_length = String.length pattern in
@@ -1198,11 +1222,7 @@ let change_snippet text =
   Buffer.contents buffer
 
 let change_confirmation action replacement relative count first original old_text new_text =
-  let line =
-    match first with
-    | Some index -> first_line_number original index
-    | None -> assert false
-  in
+  let line = first_line_number original first in
   Printf.sprintf
     "%s %s: %s %d occurrence(s); first at line %d; old=\"%s\" new=\"%s\"\n"
     action relative replacement count line (change_snippet old_text)
@@ -1241,6 +1261,11 @@ let execute_exact_change ~root ~arguments ~forget =
     else if String.length new_text > max_write_bytes then
       Error (Printf.sprintf "updated file exceeds %d bytes" max_write_bytes)
     else
+      let* first =
+        match first with
+        | Some index -> Ok index
+        | None -> Error "replacement has no first occurrence"
+      in
       let updated = replace_occurrences original old_text new_text in
       if String.length updated > max_write_bytes then
         Error (Printf.sprintf "updated file exceeds %d bytes" max_write_bytes)
@@ -1318,11 +1343,9 @@ let execute_search ~root arguments =
   in
   let* root = ensure_root ~create:true root in
   let* files, collection_bounded =
-    collect_files ~root ~relative:"" ~recursive:true ~max_files:max_search_files
+    collect_files ~include_symlinks:true ~root ~relative:"" ~recursive:true
+      ~max_files:max_search_files
       ~predicate:(fun name -> Filename.check_suffix name ".md")
-  in
-  let files =
-    List.map (fun relative -> relative, Filename.concat root relative) files
   in
   let bounded = ref collection_bounded in
   let diagnostics = ref [] in
@@ -1331,43 +1354,52 @@ let execute_search ~root arguments =
   let bytes_read = ref 0 in
   let rec search = function
     | [] -> Ok ()
-    | (relative, path) :: rest ->
+    | relative :: rest ->
       if !files_read >= max_search_files || !bytes_read >= max_search_bytes then (
         bounded := true;
         search rest)
       else
+        (* Collection and reading are separate filesystem passes. Re-resolve
+           each candidate immediately before reading and read the resolved
+           path. Cooperating writers use atomic rename; an untrusted writer
+           can still replace a path after realpath, so this narrows but does
+           not eliminate the TOCTOU window. *)
         try
-          let stats = Unix.lstat path in
-          if stats.Unix.st_size > max_file_bytes
-             || !bytes_read + stats.Unix.st_size > max_search_bytes
-          then (
-            bounded := true;
-            diagnostics :=
-              (relative ^ ": skipped by search size bound") :: !diagnostics;
-            search rest)
-          else (
-            files_read := !files_read + 1;
-            match Util.read_text ~max_bytes:max_file_bytes path with
-            | Error error ->
-              diagnostics := (relative ^ ": " ^ error) :: !diagnostics;
-              search rest
-            | Ok text ->
-              bytes_read := !bytes_read + String.length text;
-              let found =
-                List.map
-                  (fun (line, score, text) ->
-                    { path = relative; line; score; text })
-                  (matching_lines text query)
-              in
-              let room = max_search_candidates - List.length !matches in
-              let found =
-                if List.length found > room then (
-                  bounded := true;
-                  take room found)
-                else found
-              in
-              matches := !matches @ found;
+          match resolve_existing root relative with
+          | Error error ->
+            diagnostics := error :: !diagnostics;
+            search rest
+          | Ok (resolved, _, size) ->
+            if size > max_file_bytes
+               || !bytes_read + size > max_search_bytes
+            then (
+              bounded := true;
+              diagnostics :=
+                (relative ^ ": skipped by search size bound") :: !diagnostics;
               search rest)
+            else (
+              files_read := !files_read + 1;
+              match Util.read_text ~max_bytes:max_file_bytes resolved with
+              | Error error ->
+                diagnostics := (relative ^ ": " ^ error) :: !diagnostics;
+                search rest
+              | Ok text ->
+                bytes_read := !bytes_read + String.length text;
+                let found =
+                  List.map
+                    (fun (line, score, text) ->
+                      { path = relative; line; score; text })
+                    (matching_lines text query)
+                in
+                let room = max_search_candidates - List.length !matches in
+                let found =
+                  if List.length found > room then (
+                    bounded := true;
+                    take room found)
+                  else found
+                in
+                matches := !matches @ found;
+                search rest)
         with
         | Unix.Unix_error (error, operation, argument) ->
           diagnostics :=

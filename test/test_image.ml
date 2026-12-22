@@ -87,6 +87,14 @@ let test_json_placeholder_and_limits () =
                                       "mimeType", `String "image/png"])) "string data";
   let content count = `List (List.init count (fun _ -> Image.to_json image)) in
   assert (ok (Image.validate_content (`String "old")) = 0);
+  expect_error (Image.validate_content (`Int 1)) "string or an array";
+  expect_error (Image.validate_message_content ~role:"user" (`Assoc []))
+    "string or an array";
+  assert (ok (Image.validate_custom_content (`Assoc ["legacy", `Int 1])) = 0);
+  assert (ok (Image.validate_custom_content `Null) = 0);
+  expect_error
+    (Image.validate_custom_content (`List [Image.to_json image]))
+    "image content";
   assert (ok (Image.validate_content (content 4)) = 4);
   expect_error (Image.validate_content (content 5)) "exceeds 4 images";
   expect_error
@@ -98,9 +106,11 @@ let test_json_placeholder_and_limits () =
   ok
     (Image.validate_request ~supports_images:true
        [("user", content 4); ("user", content 4)]);
-  ok
+  let invalid_content = `Assoc ["legacy", `Int 1] in
+  expect_error
     (Image.validate_request ~supports_images:false
-       [("user", `String "text"); ("user", `Assoc ["legacy", `Int 1])])
+       [("user", `String "text"); ("user", invalid_content)])
+    "string or an array"
 
 let test_confined_file_loading () =
   with_temp_dir (fun directory ->
@@ -249,6 +259,12 @@ let test_projection_compaction_and_estimates () =
             (`List [`Assoc ["type", `String "image"; "src", `String "x"]])])
   in
   expect_error (Context.messages malformed) "image content";
+  let scalar =
+    ok
+      (Session.parse_values
+         [session_header (); session_message "scalar" None "user" (`Int 1)])
+  in
+  expect_error (Context.messages scalar) "string or an array";
   let non_user_session =
     ok
       (Session.parse_values

@@ -1,3 +1,9 @@
+(** High-level model and tool runners. Expected configuration, model, and store
+    failures use [Error]. Tool-run wrappers also convert raised exceptions to
+    [Error]; chat variants may propagate exceptions. A [detailed_run] can carry
+    a run-level [error] with no reply after model calls, including a failed
+    usage append. *)
+
 val run :
   session_dir:string -> id:string -> provider_model:string -> models_path:string -> prompt:string ->
   (string, string) result

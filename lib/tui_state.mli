@@ -1,3 +1,5 @@
+(** Transcript, queue, and request-state handling for the full-screen client. *)
+
 type entry_kind = User | Assistant | Tool_result | Thinking | Error | Notice
 
 type entry = {
@@ -56,16 +58,26 @@ val reset_for_session : t -> session_id:string -> unit
 val toggle_thinking : t -> unit
 val note_steer_submission : t -> unit
 val note_follow_up_submission : t -> unit
+
+(** [handle_record] applies one RPC event or response to the client state. *)
 val handle_record : t -> Yojson.Basic.t -> unit
+
+(** [prompt_request] includes staged images when the buffer is non-empty. *)
 val prompt_request :
   streaming_behavior:string option -> id:string -> message:string -> images:Tui_images.t ->
   Yojson.Basic.t
+
+(** [steer_request] includes staged images when the buffer is non-empty. *)
 val steer_request : id:string -> message:string -> images:Tui_images.t -> Yojson.Basic.t
+
+(** [follow_up_request] includes staged images when the buffer is non-empty. *)
 val follow_up_request :
   id:string -> message:string -> images:Tui_images.t -> Yojson.Basic.t
 val clear_queue_request : id:string -> Yojson.Basic.t
 val get_state_request : id:string -> Yojson.Basic.t
 val get_messages_request : id:string -> Yojson.Basic.t
 val compact_request : id:string -> keep_user_turns:int option -> Yojson.Basic.t
+
+(** [parse_slash] parses one TUI slash command. *)
 val parse_slash : string -> command
 val split_words : string -> string list

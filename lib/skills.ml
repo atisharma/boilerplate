@@ -328,7 +328,7 @@ let parse_block parser parent_indent header header_line =
     match style with
     | '|' -> String.concat "\n" lines
     | '>' -> fold lines
-    | _ -> assert false
+    | _ -> yaml_fail header_line "invalid block scalar header"
   in
   let with_final_newline = if lines = [] then "" else core ^ "\n" in
   match chomp with

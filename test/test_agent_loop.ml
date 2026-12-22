@@ -548,6 +548,48 @@ let test_run_tools_reports_usage_append_failure () =
         (run.Agent_loop.error
          = Some "failed to append usage record: injected usage append failure"))
 
+let test_run_chat_metadata_usage_append_failure () =
+  with_temp_dir (fun directory ->
+      let id = "chat-usage-append-error" in
+      let base = Store.jsonl ~session_dir:directory in
+      let _ = ok (base.create ~id ~cwd:"/tmp/work") in
+      let store =
+        { base with
+          Store.append_usage_with_metadata_unlocked =
+            (fun ~id:_ ~model_calls:_ ~usage:_ ~metadata:_ ->
+              Error "injected chat usage append failure") }
+      in
+      let responses =
+        ref
+          [ { Model.text = "done"; thinking = None; tool_calls = [];
+              usage = Model.empty_usage } ]
+      in
+      let completions = ref 0 in
+      let received_schemas = ref [] in
+      let received_messages = ref [] in
+      let model =
+        injected_model_capability ~responses ~completions ~received_schemas
+          ~received_messages
+      in
+      let metadata : Ocaml_agent.Model_profile.metadata =
+        { provider = "injected"; model_id = "model";
+          profile = None; thinking = "off" }
+      in
+      match
+        Agent_loop.run_chat_with_system_prompt_and_metadata ~system_prompt:""
+          ~metadata ~model ~store ~id ~prompt:"go"
+      with
+      | Ok reply -> failwith ("usage failure surfaced reply: " ^ reply)
+      | Error error ->
+        assert (error = "injected chat usage append failure");
+        let session = ok (store.read ~id) in
+        let messages = ok (Context.messages session) in
+        assert (List.length messages = 2);
+        assert
+          (contains
+             (Yojson.Basic.to_string (List.nth messages 1).Context.content)
+             "done"))
+
 let test_run_tools_max_turns_guard () =
   with_temp_dir (fun directory ->
       let id = "tools-max-turns" in
@@ -2034,6 +2076,7 @@ let () =
   test_run_tools_injected_capabilities_success ();
   test_run_tools_tool_error_allows_retry ();
   test_run_tools_reports_usage_append_failure ();
+  test_run_chat_metadata_usage_append_failure ();
   test_run_tools_max_turns_guard ();
   test_tool_result_summary_arguments ();
   test_tool_result_summary_status_and_safety ();

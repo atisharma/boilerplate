@@ -69,9 +69,9 @@ let footer_lines state ~image_count ~width =
       span (optional state.completion_tokens);
       span "  context:";
       span (optional state.context_messages);
-      span "  queue:";
+      span "  pending queue total:";
       span (string_of_int queue);
-      span "  images:";
+      span "  image count:";
       span (string_of_int image_count) ]
   in
   List.map
@@ -142,7 +142,7 @@ let selector_lines selector ~current_id ~width =
   let width = max 1 width in
   let title =
     [ span ~style:{ Tui_markdown.default_style with bold = true }
-        "resume session (Up/Down, Enter, Esc):" ]
+        "resume session (Up/Down, PageUp/PageDown, Enter, Esc):" ]
   in
   let selected_id =
     match Tui_sessions.selected selector with

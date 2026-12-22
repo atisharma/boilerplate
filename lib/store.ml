@@ -1,7 +1,9 @@
 let ( let* ) = Result.bind
 
 (* RPC readers can run while a prompt worker appends. Serialize each individual
-   read and append so a reader never observes a partially written JSONL line. *)
+   read and append so a reader never observes a partially written JSONL line.
+   This mutex does not make an unlocked read-validate-append sequence atomic;
+   callers must hold the run lock for that exclusion. *)
 let session_io_mutex = Mutex.create ()
 
 let errorf format = Printf.ksprintf (fun message -> Error message) format
@@ -276,6 +278,9 @@ let read_jsonl ~session_dir ~id = read_checked ~session_dir ~id
 let target_on_path active id =
   List.exists (fun entry -> entry.Session.id = Some id) active
 
+(* [locked = false] takes the per-append lock; [locked = true] assumes the
+   caller already holds the run lock. The mutex only protects each individual
+   file read and append. *)
 let append_with ?(locked = false) ~session_dir ~id ~validate make_json =
   if not (valid_id id) then errorf "invalid session id %s" id
   else
@@ -482,14 +487,14 @@ let validate_context_edit_replacement ~role ~custom replacement =
     match List.assoc_opt "content" fields with
     | None -> Error "context_edit replacement has no content"
     | Some content ->
-      let* () =
-        if custom then Ok ()
-        else
+      if custom then Result.map ignore (Image.validate_custom_content content)
+      else
+        let* () =
           match content with
           | `String _ | `List _ -> Ok ()
           | _ -> Error "context_edit content must be a string or an array"
-      in
-      Result.map ignore (Image.validate_message_content ~role content))
+        in
+        Result.map ignore (Image.validate_message_content ~role content))
   | _ -> Error "context_edit replacement must be an object or null"
 
 let validate_context_edit_target active target_id replacement =
@@ -532,7 +537,7 @@ let append_branch_summary_jsonl ~session_dir ~id ~summary =
 let append_custom_message_jsonl ~session_dir ~id ~content =
   append_with ~session_dir ~id
     ~validate:(fun _ _ ->
-      Result.map ignore (Image.validate_message_content ~role:"user" content))
+      Result.map ignore (Image.validate_custom_content content))
     (fun _ _ new_id parent_id timestamp ->
       Ok (Session.custom_message_json ~id:new_id ~parent_id ~timestamp ~content))
 

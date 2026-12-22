@@ -1,3 +1,5 @@
+(** Terminal input events translated into editor and client actions. *)
+
 type action =
   | Submit
   | Follow_up
@@ -34,4 +36,6 @@ type action =
   | Insert_text of string
   | Ignore
 
+(** [of_event] does not treat Ctrl+Meta as a Ctrl binding and inserts Tab only
+    without Ctrl or Meta. *)
 val of_event : Notty.Unescape.event -> action

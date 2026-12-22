@@ -117,6 +117,28 @@ let test_fetch_content () =
       assert (contains combined "\"responseId\":\"");
       assert (not (contains combined "\"responseId\":null"));
       assert (contains combined "Hello world");
+      (match Yojson.Basic.from_string combined with
+       | `Assoc fields -> (
+         match List.assoc_opt "responseId" fields with
+         | Some (`String id) -> (
+           let path =
+             Filename.concat (Filename.concat directory "cache") (id ^ ".json")
+           in
+           match Yojson.Basic.from_string (read path) with
+           | `Assoc entry_fields ->
+             assert
+               (List.assoc_opt "url" entry_fields =
+                Some (`String "https://93.184.216.34"))
+           | _ -> failwith "combined cache entry was not an object")
+         | _ -> failwith "combined fetch has no response ID")
+       | _ -> failwith "combined details were not an object");
+      let partial =
+        ok
+          (Fetch.execute_many
+             ~urls:["https://93.184.216.34"; "file:///etc/passwd"])
+      in
+      assert (partial.Tool.exit_code = 0);
+      assert (contains partial.Tool.stderr "file:///etc/passwd");
       let multi =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
@@ -220,21 +242,24 @@ let test_fetch_url_validation () =
           assert (contains error fragment)
         | Ok _ -> failwith ("fetch accepted URL: " ^ url)
       in
-      expect_error "" "fetch URL must use http or https";
+      expect_error "" "fetch URL is empty";
       expect_error "ftp://93.184.216.34/" "fetch URL must use http or https";
       expect_error "93.184.216.34" "fetch URL must use http or https";
-      expect_error "http:///path" "fetch URL must use http or https";
-      expect_error "http://user@93.184.216.34/" "fetch URL must use http or https";
+      expect_error "http:///path" "fetch URL has an empty host";
+      expect_error "http://user@93.184.216.34/" "fetch URL must not contain userinfo";
       expect_error "http://[::1]/" "IPv6 fetch URLs are not supported";
-      expect_error "http://93.184.216.34:0/" "fetch URL must use http or https";
-      expect_error "http://93.184.216.34:65536/" "fetch URL must use http or https";
+      expect_error "http://93.184.216.34:0/" "fetch URL has an invalid port";
+      expect_error "http://93.184.216.34:65536/" "fetch URL has an invalid port";
       List.iter
         (fun url ->
           expect_error url "fetch host resolves to a non-public address")
         ["http://127.0.0.1/"; "http://10.0.0.1/"; "http://172.16.0.1/";
          "http://192.168.1.1/"; "http://169.254.169.254/"; "http://100.64.0.1/";
          "http://224.0.0.1/"; "http://192.0.2.1/"; "http://198.51.100.1/";
-         "http://203.0.113.1/"];
+         "http://203.0.113.1/"; "http://192.0.0.1/"; "http://192.31.196.1/";
+         "http://192.52.193.1/"; "http://192.88.99.1/";
+         "http://192.175.48.1/"; "http://192.12.109.1/";
+         "http://198.18.0.1/"; "http://198.19.255.255/"];
       assert (not (Sys.file_exists invoked));
       (* A public address passes validation and reaches curl. *)
       let output = ok (Fetch.execute ~url:"https://93.184.216.34:8443/") in

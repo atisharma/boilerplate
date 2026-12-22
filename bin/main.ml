@@ -17,15 +17,48 @@ module Image = Ocaml_agent.Image
 module Tui = Ocaml_agent.Tui
 
 exception Usage of string
+exception Help
 
 type project_selection = {
   directory : string;
   read_only : bool;
 }
 
-let usage () =
-  prerr_endline
-    "usage: ocaml-agent [--config FILE] [--session-dir DIR] [--project DIR | --project-read-only DIR] <new|append|continue|run|run-tools|rpc|rpc-client|terminal|tui|shell|web-search|fetch-content|get-search-results|get-search-content|skills-list|skill|memory|show|page|search|fork|rollback|context-edit|branch-summary|custom-message|compact|compact-auto|import-pi|list> ..."
+let usage_text =
+  String.concat "\n"
+    [ "usage: ocaml-agent [GLOBAL OPTIONS] COMMAND [OPTIONS] [ARGUMENTS]";
+      "";
+      "Global options:";
+      "  --config FILE                 select a TOML configuration file";
+      "  --session-dir DIR             select the session directory";
+      "  --project DIR                 attach a read-write project";
+      "  --project-read-only DIR       attach a read-only project";
+      "  --help, -h                  show top-level help (pre-command only)";
+      "";
+      "RPC and model options:";
+      "  --id ID                       select the session id";
+      "  --provider-model PROVIDER/MODEL";
+      "  --models-path FILE            select the model registry";
+      "  --profile NAME                select a named profile";
+      "  --thinking LEVEL              off|minimal|low|medium|high|xhigh|max";
+      "  --show-thinking / --hide-thinking";
+      "";
+      "Commands include new, append, continue, run, run-tools, rpc, rpc-client,";
+      "terminal, tui, shell, web-search, fetch-content, get-search-results,";
+      "get-search-content, skills-list, skill, memory, show, page, search, fork,";
+      "rollback, context-edit, branch-summary, custom-message, compact,";
+      "compact-auto, import-pi, and list.";
+      "";
+      "Per-command help is not provided; see README.md for command documentation.";
+      "See README.md for the complete command and option reference." ]
+
+let print_usage channel =
+  output_string channel usage_text;
+  output_char channel '\n';
+  flush channel
+
+let usage () = print_usage stderr
+let help () = print_usage stdout
 
 let select_project project directory read_only =
   match project with
@@ -37,13 +70,44 @@ let select_project project directory read_only =
       raise (Usage "project directory must not be empty");
     { directory; read_only }
 
+let set_once option current value =
+  match current with
+  | Some _ -> raise (Usage ("duplicate " ^ option ^ " option"))
+  | None -> Some value
+
+type global_scan = Scan_all | Scan_until of int
+
+let global_scan command =
+  match command with
+  | "rpc-client" | "web-search" | "search" -> Scan_until 0
+  | "run" | "run-tools" | "continue" | "shell" | "branch-summary"
+  | "get-search-content" -> Scan_until 1
+  | "append" | "compact" -> Scan_until 2
+  | _ -> Scan_all
+
+let options_with_value command =
+  match command with
+  | "rpc-client" | "rpc" | "terminal" | "tui" ->
+    [ "--id"; "--provider-model"; "--models-path"; "--profile"; "--thinking" ]
+  | "run" | "run-tools" ->
+    [ "--provider-model"; "--models-path"; "--profile"; "--thinking" ]
+  | _ -> []
+
+let flags_without_value command =
+  match command with
+  | "run-tools" -> [ "--stream" ]
+  | "terminal" | "tui" -> [ "--show-thinking"; "--hide-thinking" ]
+  | "show" -> [ "--context" ]
+  | "context-edit" -> [ "--delete" ]
+  | _ -> []
+
 let rec parse_global config directory project = function
   | [] -> (config, directory, project, [])
   | "--config" :: path :: rest ->
-    parse_global (Some path) directory project rest
+    parse_global (set_once "--config" config path) directory project rest
   | "--config" :: [] -> raise (Usage "--config requires a file")
-  | "--session-dir" :: directory :: rest ->
-    parse_global config (Some directory) project rest
+  | "--session-dir" :: new_directory :: rest ->
+    parse_global config (set_once "--session-dir" directory new_directory) project rest
   | "--session-dir" :: [] -> raise (Usage "--session-dir requires a directory")
   | "--project" :: project_directory :: rest ->
     let project = Some (select_project project project_directory false) in
@@ -54,11 +118,63 @@ let rec parse_global config directory project = function
     parse_global config directory project rest
   | "--project-read-only" :: [] ->
     raise (Usage "--project-read-only requires a directory")
+  | ("--help" | "-h") :: [] -> raise Help
   | first :: rest ->
     let config, directory, project, arguments =
-      parse_global config directory project rest
+      parse_command_globals first config directory project rest
     in
     (config, directory, project, first :: arguments)
+and parse_command_globals command config directory project arguments =
+  let scan = global_scan command in
+  let option_with_value = options_with_value command in
+  let option_without_value = flags_without_value command in
+  let extract_globals =
+    match scan with Scan_all -> true | Scan_until limit -> limit > 0
+  in
+  let rec loop config directory project positional acc = function
+    | [] -> (config, directory, project, List.rev acc)
+    | remaining ->
+      let stopped =
+        match scan with
+        | Scan_all -> false
+        | Scan_until limit -> limit > 0 && positional >= limit
+      in
+      if stopped then (config, directory, project, List.rev acc @ remaining)
+      else
+        match remaining with
+        | [] -> (config, directory, project, List.rev acc)
+        | "--config" :: path :: rest when extract_globals ->
+          loop (set_once "--config" config path) directory project positional acc rest
+        | "--config" :: [] when extract_globals ->
+          raise (Usage "--config requires a file")
+        | "--session-dir" :: new_directory :: rest when extract_globals ->
+          loop config (set_once "--session-dir" directory new_directory) project positional acc rest
+        | "--session-dir" :: [] when extract_globals ->
+          raise (Usage "--session-dir requires a directory")
+        | "--project" :: project_directory :: rest when extract_globals ->
+          let project = Some (select_project project project_directory false) in
+          loop config directory project positional acc rest
+        | "--project" :: [] when extract_globals ->
+          raise (Usage "--project requires a directory")
+        | "--project-read-only" :: project_directory :: rest when extract_globals ->
+          let project = Some (select_project project project_directory true) in
+          loop config directory project positional acc rest
+        | "--project-read-only" :: [] when extract_globals ->
+          raise (Usage "--project-read-only requires a directory")
+        | option :: value :: rest when List.mem option option_with_value ->
+          loop config directory project positional (value :: option :: acc) rest
+        | option :: rest when List.mem option option_without_value ->
+          loop config directory project positional (option :: acc) rest
+        | first :: rest -> (
+          match scan with
+          | Scan_all ->
+            loop config directory project positional (first :: acc) rest
+          | Scan_until 0 ->
+            (config, directory, project, List.rev acc @ (first :: rest))
+          | Scan_until _ ->
+            loop config directory project (positional + 1) (first :: acc) rest)
+  in
+  loop config directory project 0 [] arguments
 
 let configured_models_path () =
   match Sys.getenv_opt "OCAML_AGENT_MODELS" with
@@ -106,7 +222,9 @@ let parse_terminal_color_mode value =
   | "" | "auto" -> Ok Terminal_style.Auto
   | "always" | "true" | "on" | "yes" -> Ok Terminal_style.Always
   | "never" | "false" | "off" | "no" -> Ok Terminal_style.Never
-  | _ -> Error "OCAML_AGENT_COLOR must be auto, always, or never"
+  | _ ->
+    Error
+      "OCAML_AGENT_COLOR must be auto, always, or never; aliases: true/on/yes, false/off/no"
 
 let configured_terminal_color_mode () =
   match Sys.getenv_opt "OCAML_AGENT_COLOR" with
@@ -119,7 +237,9 @@ let parse_terminal_show_thinking value =
   match String.lowercase_ascii (String.trim value) with
   | "true" | "1" | "on" | "yes" -> Ok true
   | "false" | "0" | "off" | "no" -> Ok false
-  | _ -> Error "OCAML_AGENT_SHOW_THINKING must be true or false"
+  | _ ->
+    Error
+      "OCAML_AGENT_SHOW_THINKING must be true/1/on/yes or false/0/off/no"
 
 let configured_terminal_show_thinking () =
   match Sys.getenv_opt "OCAML_AGENT_SHOW_THINKING" with
@@ -856,6 +976,65 @@ let keep_argument = function
     | _ -> raise (Usage "keep must be a non-negative integer"))
   | _ -> raise (Usage "compact-auto accepts at most one keep count")
 
+type shell_quote = Single_quote | Double_quote
+
+let shell_words text =
+  let length = String.length text in
+  let buffer = Buffer.create length in
+  let rec skip_space index =
+    if index < length
+       && (text.[index] = ' ' || text.[index] = '\t'
+           || text.[index] = '\r' || text.[index] = '\n')
+    then skip_space (index + 1)
+    else index
+  in
+  let rec loop index quote escaped started acc =
+    if index = length then (
+      if escaped then Error "PAGER has an unfinished escape"
+      else
+        match quote with
+        | Some _ -> Error "PAGER has an unterminated quote"
+        | None ->
+          if started then Ok (List.rev (Buffer.contents buffer :: acc))
+          else Ok (List.rev acc))
+    else
+      let character = text.[index] in
+      if escaped then (
+        Buffer.add_char buffer character;
+        loop (index + 1) quote false true acc)
+      else
+        match quote with
+        | Some Single_quote ->
+          if character = '\'' then loop (index + 1) None false true acc
+          else (
+            Buffer.add_char buffer character;
+            loop (index + 1) quote false true acc)
+        | Some Double_quote ->
+          if character = '"' then loop (index + 1) None false true acc
+          else if character = '\\' then loop (index + 1) quote true true acc
+          else (
+            Buffer.add_char buffer character;
+            loop (index + 1) quote false true acc)
+        | None ->
+          if character = ' ' || character = '\t' || character = '\r'
+             || character = '\n'
+          then (
+            if started then (
+              let word = Buffer.contents buffer in
+              Buffer.clear buffer;
+              loop (skip_space (index + 1)) None false false (word :: acc))
+            else loop (skip_space (index + 1)) None false false acc)
+          else if character = '\'' then
+            loop (index + 1) (Some Single_quote) false true acc
+          else if character = '"' then
+            loop (index + 1) (Some Double_quote) false true acc
+          else if character = '\\' then loop (index + 1) None true true acc
+          else (
+            Buffer.add_char buffer character;
+            loop (index + 1) None false true acc)
+  in
+  loop 0 None false false []
+
 let page_markdown markdown =
   let path = Filename.temp_file "ocaml-agent-view" ".md" in
   Fun.protect
@@ -867,11 +1046,10 @@ let page_markdown markdown =
       let pager =
         match Sys.getenv_opt "PAGER" with Some pager -> pager | None -> "less"
       in
-      let pager_words =
-        String.split_on_char ' ' pager |> List.filter (fun word -> word <> "")
-      in
-      if pager_words = [] then Error "PAGER is empty"
-      else
+      match shell_words pager with
+      | Error error -> Error error
+      | Ok [] -> Error "PAGER is empty"
+      | Ok pager_words ->
         let* status = Ocaml_agent.Process.run (pager_words @ [path]) in
         if status = 0 then Ok ()
         else Error (Printf.sprintf "pager exited with status %d" status))
@@ -890,10 +1068,19 @@ let list_sessions session_dir =
     Array.iter
       (fun name ->
         if Filename.check_suffix name ".jsonl" then
-          print_endline (Filename.remove_extension name))
+          let id = Filename.remove_extension name in
+          if id <> name && Store.valid_id id then print_endline id)
       entries;
     Ok ()
   with Sys_error message -> Error message
+
+let validate_profile_name value =
+  if Model_profile.valid_name value then Ok ()
+  else Error ("invalid profile name " ^ value)
+
+let validate_thinking_level value =
+  if Model_profile.valid_thinking value then Ok ()
+  else Error "thinking must be off|minimal|low|medium|high|xhigh|max"
 
 let parse_rpc_options arguments =
   let default_provider_model =
@@ -943,14 +1130,12 @@ let parse_rpc_options arguments =
       loop id provider_model (Some value) profile thinking rest
     | "--profile" :: value :: rest ->
       let* () = require_non_empty "--profile" value in
-      if not (Model_profile.valid_name value) then
-        Error ("invalid profile name " ^ value)
-      else loop id provider_model models_path (Some value) thinking rest
+      let* () = validate_profile_name value in
+      loop id provider_model models_path (Some value) thinking rest
     | "--thinking" :: value :: rest ->
       let* () = require_non_empty "--thinking" value in
-      if not (Model_profile.valid_thinking value) then
-        Error "thinking must be off|minimal|low|medium|high|xhigh|max"
-      else loop id provider_model models_path profile (Some value) rest
+      let* () = validate_thinking_level value in
+      loop id provider_model models_path profile (Some value) rest
     | _ -> Error "invalid RPC options"
   in
   loop "default" None default_models_path default_profile None arguments
@@ -998,14 +1183,14 @@ let parse_model_options (options : model_options) arguments =
         match option with
         | "--provider-model" -> { options with option_provider_model = Some value }
         | "--models-path" -> { options with option_models_path = Some value }
-        | "--profile" ->
-          if not (Model_profile.valid_name value) then
-            raise (Usage ("invalid profile name " ^ value));
-          { options with option_profile = Some value }
-        | "--thinking" ->
-          if not (Model_profile.valid_thinking value) then
-            raise (Usage "thinking must be off|minimal|low|medium|high|xhigh|max");
-          { options with option_thinking = Some value }
+        | "--profile" -> (
+          match validate_profile_name value with
+          | Error error -> raise (Usage error)
+          | Ok () -> { options with option_profile = Some value })
+        | "--thinking" -> (
+          match validate_thinking_level value with
+          | Error error -> raise (Usage error)
+          | Ok () -> { options with option_thinking = Some value })
         | _ -> options
       in
       loop options rest
@@ -1425,6 +1610,7 @@ let () =
               | _ -> prerr_endline error);
              exit 1)))
   with
+  | Help -> help ()
   | Usage message ->
     prerr_endline message;
     usage ();

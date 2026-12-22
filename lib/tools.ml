@@ -342,10 +342,13 @@ let parse_string_array value =
 let valid_relative_path path =
   if path = "" || Filename.is_relative path = false || String.contains path '\000' then
     Error "tool path must be a non-empty relative path"
+  else if String.contains path '\\' then
+    Error "tool path must not contain backslashes"
   else
     let rec check = function
       | [] -> Ok ()
       | ".." :: _ -> Error "tool path contains traversal"
+      | "" :: _ -> Error "tool path contains an empty component"
       | _ :: rest -> check rest
     in
     check (String.split_on_char '/' path)
@@ -445,19 +448,20 @@ let resolve_edit_path ~root ~root_label path =
     | Sys_error message -> Error message
 
 let find_substring text pattern start =
-  assert (String.length pattern > 0);
-  let text_length = String.length text in
-  let pattern_length = String.length pattern in
-  let last = text_length - pattern_length in
-  let rec loop index =
-    if index > last then None
-    else if text.[index] = pattern.[0]
-            && (pattern_length = 1
-                || String.sub text index pattern_length = pattern) then
-      Some index
-    else loop (index + 1)
-  in
-  loop start
+  if pattern = "" then None
+  else
+    let text_length = String.length text in
+    let pattern_length = String.length pattern in
+    let last = text_length - pattern_length in
+    let rec loop index =
+      if index > last then None
+      else if text.[index] = pattern.[0]
+              && (pattern_length = 1
+                  || String.sub text index pattern_length = pattern) then
+        Some index
+      else loop (index + 1)
+    in
+    loop start
 
 let count_occurrences text pattern =
   let pattern_length = String.length pattern in
@@ -935,6 +939,8 @@ let execute_retained_content arguments =
   in
   Ok { Tool.stdout = output; stderr = ""; exit_code = 0; truncated = false }
 
+(* technical-debt: this dispatcher and its web_search argument parser are
+   large; upgrade path: extract a private parser only with focused tests. *)
 let rec execute_with_models_and_details ~details_out ~details_items ~details_fetch_items
     ~provider_model ~models_path ~session_dir ~id ~call =
   match call.Model.name with

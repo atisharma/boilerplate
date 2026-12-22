@@ -1,3 +1,11 @@
+(** Model registry loading, provider request construction, streaming response
+    parsing, and curl-based completion. Registry and request validation fail
+    closed. Addresses are resolved and checked before use, and curl is pinned
+    to those addresses with [--resolve]. An [apiKey] beginning with [!] is a
+    trusted direct-argv credential command with a 30-second timeout; trimmed
+    stdout becomes the key and nonzero-command stderr is returned. [CURL]
+    names one executable, not shell command text. *)
+
 type config = {
   provider : string;
   model_id : string;
@@ -10,7 +18,13 @@ type config = {
   supports_images : bool;
 }
 
+(** Validate an HTTP(S) base URL and resolve its host. Every resolved address
+    must be loopback or private; public, link-local, and otherwise unapproved
+    destinations are rejected, so a public DNS answer cannot become an SSRF
+    path. The resolved addresses are retained in [config.addresses] for
+    request-time pinning. *)
 val validate_base_url : string -> (unit, string) result
+
 type effective = {
   metadata : Model_profile.metadata;
   request_fields : (string * Yojson.Basic.t) list;
@@ -32,6 +46,9 @@ type usage = {
 }
 
 val empty_usage : usage
+
+(** Add corresponding fields across separate model calls. A missing field in
+    either value is retained from the other; this is not the streaming merge. *)
 val add_usage : usage -> usage -> usage
 val usage_of_json : Yojson.Basic.t -> usage
 val usage_to_json : usage -> Yojson.Basic.t
@@ -62,24 +79,46 @@ type loaded = {
   effective : effective;
 }
 
+(** Load a registry entry using exactly two non-empty components separated by
+    one slash in [provider/model]. The selected model's [input] array is
+    validated fail-closed: only [text] and [image] are known, and a missing
+    input means text-only. Provider/model compatibility objects are merged
+    with model values taking precedence; only [chatTemplateKwargs] is merged
+    recursively. *)
 val load : path:string -> provider_model:string -> (config, string) result
-(* Legacy direct provider/model loader. It does not consult profile environment
-   variables; use load_selected_capability for profile-aware selection. *)
+
+(** Legacy direct loader. It does not consult profile environment variables;
+    use [load_selected] for profile-aware selection. *)
 val load_capability : path:string -> provider_model:string -> (capability, string) result
+
+(** Select a profile and thinking level. An explicit non-empty [provider_model]
+    supersedes the selected profile's provider/model and profile thinking, but
+    profile environment data and an explicitly named profile are still
+    validated. An explicit [thinking] overrides profile thinking. *)
 val load_selected :
   ?profile:string -> ?thinking:string -> path:string -> provider_model:string ->
   unit -> (loaded, string) result
+
+(** Alias for [load_selected], with the same [loaded] result and options. *)
 val load_selected_capability :
   ?profile:string -> ?thinking:string -> path:string -> provider_model:string ->
   unit -> (loaded, string) result
+
 val make_openai_compatible : config -> capability
 val make_loaded_capability : config -> effective -> capability
 val complete : config -> messages:Context.message list -> (string, string) result
+
+(** Both detailed completion variants return the latest cumulative usage value
+    per field; absent fields retain the previous value. Streaming usage chunks
+    are not added together. *)
 val complete_detailed :
   ?on_thinking_delta:(string -> unit) ->
   on_text_delta:(string -> unit) ->
   config -> messages:Context.message list -> tools:Yojson.Basic.t list ->
   (response, string) result
+
+(** Build a request and validate message content and image limits before any
+    provider process is started. *)
 val request_json :
   ?request_fields:(string * Yojson.Basic.t) list ->
   ?replay_thinking:bool -> config -> Context.message list -> Yojson.Basic.t list ->

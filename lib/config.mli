@@ -20,10 +20,11 @@ type document = assignment list
 (** Parse a restricted, line-based TOML subset: tables, dotted keys,
     single-line strings, integers, booleans, single-line arrays, comments,
     and blank lines. Supported string escapes are backslash, double quote,
-    newline, carriage return, and tab. Quoted keys and multiline strings are
-    not supported. Duplicate
-    keys and duplicate table headers are rejected. Errors include the line
-    number and never echo credential values. *)
+    newline, carriage return, and tab. Arrays permit a trailing comma. A
+    UTF-8 BOM is ignored at the start of each input line, and a carriage
+    return immediately before LF is removed. Quoted keys and multiline
+    strings are not supported. Duplicate keys and duplicate table headers are rejected.
+    Errors include the line number and never echo credential values. *)
 val parse : string -> (document, string) result
 
 (** Read and parse a TOML file, adding the path to parse errors. *)
@@ -38,7 +39,9 @@ val parse_file : string -> (document, string) result
     entries are collected into the JSON object in [OCAML_AGENT_PROFILES].
     Profile names, fields, string types, and thinking vocabulary are validated;
     unknown keys are rejected and validation errors do not echo credential
-    values. [models.profile] maps to [OCAML_AGENT_PROFILE]. *)
+    values. [models.profile] maps to [OCAML_AGENT_PROFILE]. The first
+    [search.command] executable must contain a non-whitespace character;
+    command strings are validated but not trimmed or otherwise rewritten. *)
 val mappings : document -> ((string * string) list, string) result
 
 (** Standard user configuration path, preferring non-empty

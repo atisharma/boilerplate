@@ -676,14 +676,14 @@ let maybe_auto_compact ~store ~model ~id ~settings ~session ~estimate_messages
     if float_of_int usage < threshold then Ok (session, false)
     else
       (match Compaction.plan session ~keep_user_turns:settings.keep_user_turns with
-       | Error "nothing to compact" -> Ok (session, false)
+       | Error error when Compaction.is_nothing_to_compact error -> Ok (session, false)
        | Error error -> Error error
        | Ok _ -> (
          match
            store.Store.compact_auto_unlocked ~id
              ~keep_user_turns:settings.keep_user_turns
          with
-         | Error "nothing to compact" -> Ok (session, false)
+         | Error error when Compaction.is_nothing_to_compact error -> Ok (session, false)
          | Error error -> Error error
          | Ok entry_id ->
            auto_compact_attempted := true;
@@ -805,7 +805,7 @@ let compact_context_result ~store ~id ~call =
       let* before_session = store.Store.read ~id in
       let* before_messages = Context.messages before_session in
       match store.Store.compact_auto_unlocked ~id ~keep_user_turns with
-      | Error "nothing to compact" -> Ok None
+      | Error error when Compaction.is_nothing_to_compact error -> Ok None
       | Error error -> Error error
       | Ok entry_id ->
         let* after_session = store.Store.read ~id in
@@ -818,8 +818,8 @@ let compact_context_result ~store ~id ~call =
     | Error error -> Error error
     | Ok None ->
       Ok
-        (compact_context_error "nothing to compact",
-         Some (`Assoc ["error", `String "nothing to compact"]), None)
+        (compact_context_error Compaction.nothing_to_compact,
+         Some (`Assoc ["error", `String Compaction.nothing_to_compact]), None)
     | Ok (Some (entry_id, before_messages, after_messages)) ->
       let output =
         { Tool.stdout =
@@ -1059,6 +1059,8 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
           in
           if response.Model.tool_calls = [] then (
             if remaining <= 1 then (
+              (* Probe before persisting the last response: pending work would
+                 require another model turn and must produce the max-turn error. *)
               let* pending = drain_queues ~final_turn:true true in
               if pending then
                 Error (Printf.sprintf "tool loop exceeded %d model turns" max_turns)
@@ -1109,6 +1111,8 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
       in
       if !model_calls = 0 then Ok run
       else
+        (* A usage append failure is fatal after model calls. Keep the detailed
+           error result but suppress the reply, even when the turn is durable. *)
         match
           (match metadata with
            | Some metadata ->

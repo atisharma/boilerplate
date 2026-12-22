@@ -17,9 +17,15 @@ cp _build/default/bin/main.exe ./ocaml-agent
 opam exec --switch=default -- dune runtest --force
 ./test/sandbox_test.sh
 python3 -m unittest discover -s scripts -p 'test_*.py'
-python3 -I /pi/nereus/skills/spec-authoring/scripts/ears-lint.py --strict SPEC.md
+python3 -m py_compile scripts/*.py
+shellcheck sandbox.sh test/sandbox_test.sh
+export EARS_LINT=/pi/nereus/skills/spec-authoring/scripts/ears-lint.py
+python3 -I "$EARS_LINT" --strict SPEC.md
 git diff --check
 ```
+
+`EARS_LINT` is not set by the project. The export uses this workspace's
+spec-authoring script path; adjust it if the skill is installed elsewhere.
 
 Skill tests use checked-in frontmatter fixtures by default. To also validate a
 local skill corpus, set `OCAML_AGENT_SKILLS_CORPUS` to its root when running
@@ -63,6 +69,14 @@ Select a configuration file with `--config FILE`,
 `$XDG_CONFIG_HOME/ocaml-agent/config.toml` (falling back to
 `$HOME/.config/ocaml-agent/config.toml`). An explicitly selected missing file
 is an error; an absent default file leaves environment variables in effect.
+`--config` and `--session-dir` may each be specified at most once; duplicates
+are usage errors. Global options are accepted before the command. Fixed-argument
+commands also accept them in trailing option positions. For prompt-bearing
+commands, use the global-option-before-command form; words after the payload
+begins are not consumed as global options.
+
+`--help` and `-h` are top-level pre-command flags, as in `ocaml-agent --help`.
+They do not provide per-command help; use this README for command documentation.
 
 `ocaml-agent.example.toml` documents every supported key. Config values are applied
 to the process environment only when the corresponding environment variable is
@@ -106,7 +120,10 @@ is unavailable. Children retain `setsid` isolation. A timeout does not abort
 unrelated siblings. Result details record depth, lineage, parent, allowed tools,
 maximum depth, and the effective timeout at top level and for each child.
 Summaries include current and maximum depth and `timeout=Ns` for an explicit
-per-call value.
+per-call value. A child that cannot write its result file exits with an error
+and writes a `subagent could not write child result` diagnostic to its error
+channel when possible; the parent propagates that failure instead of returning
+a successful result.
 
 System prompts are assembled after configuration by `Prompt_runtime`. The
 `[agent] system_prompt_file` / `OCAML_AGENT_SYSTEM_PROMPT_FILE` setting replaces
@@ -241,11 +258,11 @@ does not gain Markdown rendering or full-screen behavior.
 The TUI uses notty for full-screen display and zed for the undoable multiline
 editor. Its transcript includes user and assistant messages, tool-result
 summaries, optional thinking, errors, and notices. The footer shows the session,
-model, profile, thinking level, streaming state, token/context metrics, pending
-queue counts, and staged image count. Markdown headings, emphasis, strong text,
-inline code, fenced code, lists, blockquotes, and readable links are rendered
-with restrained styling. Control characters and malformed UTF-8 are escaped or
-clipped rather than emitted to the terminal.
+model, profile, thinking level, streaming state, token/context metrics, a
+pending queue total, and an image count. Markdown headings, emphasis, strong
+text, inline code, fenced code, lists, blockquotes, and readable links are
+rendered with restrained styling. Control characters and malformed UTF-8 are
+escaped or clipped rather than emitted to the terminal.
 
 Keybindings:
 
@@ -257,10 +274,11 @@ Keybindings:
 - Ctrl-C or Esc cancels an active generation; while idle it clears the editor.
   Cancellation sends `clear_queue` before signalling the RPC server with SIGINT.
 - Ctrl-Q quits. Ctrl-T toggles thinking, F1 shows help, Ctrl-L redraws, and
-  Ctrl-Z undoes an editor action.
-- Home/End and Ctrl-A/Ctrl-E move within a line; Ctrl-Home/Ctrl-End move to the
-  buffer boundaries. Ctrl-K/Ctrl-U kill to the line end/beginning, and
-  Ctrl-W deletes the previous word.
+  Ctrl-Z undoes an editor action. Typing and slash commands request a redraw.
+- Home/End and Ctrl-A/Ctrl-E move within a line; Ctrl-B moves left.
+  Ctrl-Home/Ctrl-End move to the buffer boundaries. Ctrl-K/Ctrl-U kill to the
+  line end/beginning, and Ctrl-W deletes the previous word.
+- Bracketed paste is enabled; Enter inserts a newline while a paste is active.
 
 Rejected prompt, steer, and follow-up requests restore their submitted text and
 staged images unless they were accepted or cancelled. Requests are correlated by
@@ -272,10 +290,10 @@ Slash commands are `/state`, `/messages`, `/compact [N]`, `/thinking on|off`,
 `/image`, `/image clear`, `/image PATH...`, `/new`, `/resume`, `/help`, and
 `/quit`. `/new` creates a fresh session and reconnects a new RPC server child.
 `/resume` opens a keyboard selector of existing session ids and readable
-metadata: Up/Down chooses, Enter reconnects, and Esc cancels. Switching during
-an active generation cancels and settles the old generation before closing its
-connection; the target connection is opened first so an open failure leaves the
-current session connected.
+metadata: Up/Down chooses, PageUp/PageDown scrolls, Enter reconnects, and Esc
+cancels. Switching during an active generation cancels and settles the old
+generation before closing its connection; the target connection is opened first
+so an open failure leaves the current session connected.
 
 The TUI staging buffer accepts regular PNG, JPEG, GIF, or WebP files of at most
 5 MiB, with eight pending files and 16 MiB total. `/image` lists staged files and
@@ -343,7 +361,9 @@ default profile, then `[models] default`. The normalized profile map is exposed
 as `OCAML_AGENT_PROFILES`, and the default name as `OCAML_AGENT_PROFILE`.
 `models.example.json` shows the registry shape, including `reasoning`, `input`, a complete
 `thinkingLevelMap`, and `compat.supportsReasoningEffort`; those fields are
-supported registry metadata, not additional TOML profile keys. The optional
+supported registry metadata, not additional TOML profile keys. The `off` mapping
+may name a provider-minimum level, as in the example, or be null to omit
+reasoning; non-`off` levels still require a string mapping. The optional
 `input` array accepts `text` and `image`; missing input means text-only, and a
 model without `image` rejects image requests before network execution.
 
@@ -388,10 +408,14 @@ and compaction summaries use placeholders such as `[image: image/png, N bytes]`
 instead of raw data. Compaction estimates also exclude base64. Model requests
 convert user image blocks to OpenAI `image_url` data URIs alongside text.
 Image blocks are valid only in user content; non-user, nested, and malformed
-image objects are rejected by projections and request validation. `context_edit`
-message replacements require string or array content and apply the same image
-validation, while custom messages retain arbitrary non-image JSON. Intercepted
-`compact_context` and `view_image` calls obey the capability's tool allowlist.
+image objects are rejected by projections and request validation. Regular
+message content and `context_edit` message replacements require string or array
+content; other top-level JSON types are rejected consistently. Custom messages
+retain arbitrary non-image JSON, but image-bearing arrays and image objects are
+rejected, including through custom context edits. Hidden `custom_message`
+entries with `display:false` are omitted from Markdown projections without
+extra blank separators. Intercepted `compact_context` and `view_image` calls
+obey the capability's tool allowlist.
 Image capability and count checks run before automatic compaction and again
 after it, preventing a rejected request from creating a compaction checkpoint.
 
@@ -532,10 +556,12 @@ commands.
 
 Use `--project DIR` for an explicit read-write project or
 `--project-read-only DIR` for a read-only project. The options are mutually
-exclusive, may appear anywhere in the global command line, and may each be
-specified at most once; duplicate same-mode options are rejected. They override
-`[agent] project_dir` and `project_read_only`, including a configured read-only
-value. Without either CLI option, the environment/config values apply.
+exclusive, may appear before the command, and may each be specified at most
+once; duplicate same-mode options are rejected. Fixed-argument commands also
+accept trailing global options. For prompt-bearing commands, use the
+global-option-before-command form; words after the payload begins are not
+consumed as global options. They override `[agent] project_dir` and
+`project_read_only`, including a configured read-only value. Without either CLI option, the environment/config values apply.
 `OCAML_AGENT_PROJECT_DIR` selects the directory. `OCAML_AGENT_PROJECT_READ_ONLY`
 accepts `true`/`false` or `1`/`0`, case-insensitively and with surrounding
 whitespace; unset or empty values default to read-write. The normalized
@@ -581,6 +607,11 @@ filesystem containment, not a hard security boundary.
 Without a project attachment, the existing isolated per-session workspace
 behavior is unchanged.
 
+The `read_file`, `write_file`, `edit_file`, and `search_files` tools accept `.`
+path components such as `./note.txt` and `a/./b`. They remain relative and are
+canonicalised within the attached project or workspace. Absolute paths, `..`,
+empty components, backslashes, NUL, and symlink escapes are rejected.
+
 ## CLI examples
 
 After building with the commands above, the executable is
@@ -604,6 +635,10 @@ After building with the commands above, the executable is
 ./ocaml-agent get-search-results SEARCH_ID
 ./ocaml-agent get-search-content RESPONSE_ID [OFFSET] [LIMIT] [FIND_TEXT] [FIND_MODE]
 ```
+
+`PAGER` supports quoted and escaped words and is executed directly without a
+shell; malformed quoting and an empty value are errors. The `list` command
+prints only filenames that are valid session ids.
 
 Use `ocaml-agent.example.toml` as a starting point, or pass `--config` to select
 it. It is intentionally incomplete: the model, sandbox, search, rerank, and optional
@@ -640,8 +675,11 @@ long-term memory, `SCRATCHPAD.md` holds stable-ID checkbox items,
 `daily/YYYY-MM-DD.md` holds daily logs, and `notes/` holds notes. Daily logs use
 UTC dates unless an explicit valid date is supplied. Writes are bounded and
 atomic, and paths are confined to the memory root. Memory search recursively
-reads non-hidden Markdown files with bounded input and results, using
-case-insensitive ASCII whole-word matching with simple `s`/`es` stemming.
+reads non-hidden Markdown files with bounded input and results, including
+symlink candidates that resolve to regular files inside the configured root,
+using case-insensitive ASCII whole-word matching with simple `s`/`es` stemming.
+Escaping, dangling, and unreadable candidates are diagnosed in `stderr` and
+skipped.
 
 `memory_edit` replaces exact text and requires a unique match unless
 `replaceAll` is true. `memory_forget` removes exact text by replacing it with an
@@ -676,9 +714,12 @@ root is new. Writes and mutating scratchpad actions create missing roots and
 directories. Relative and symlinked roots are canonicalised before confinement
 checks. A final symlink is followed only when its target remains a regular file
 inside the root; escaping and dangling final symlinks are rejected rather than
-replaced. Directory enumeration and metadata failures during memory traversal
-are fatal, while individual file read failures during search are diagnosed and
-skipped. Atomic replacement uses temporary-file rename without fsync, so crash
+replaced. Directory enumeration and collection-time metadata failures during
+memory traversal are fatal, while candidate resolution and individual file read
+failures during search are diagnosed and skipped. Search re-resolves each
+candidate immediately before reading; an untrusted writer can still replace a
+path after that check, so this narrows but does not eliminate the TOCTOU window.
+Atomic replacement uses temporary-file rename without fsync, so crash
 durability is not guaranteed. Write confirmations and summaries report input
 content bytes, excluding append separators, rather than resulting file size.
 
@@ -726,6 +767,11 @@ configured, and finally SearXNG. An unconfigured command stage adds a
 `command: not configured` note. Kagi is paid and is used only when explicitly
 configured; its bearer token is kept in a temporary curl config file. Mojeek
 credentials are kept in a temporary curl config file rather than process arguments.
+Kagi and Mojeek keys are escaped or percent-encoded in curl configuration;
+NUL-containing keys are rejected. Kagi status errors redact the key and are capped at 1 MiB;
+Mojeek errors redact both raw and encoded keys. Kagi responses are capped at
+1 MiB. Search-attempt records, including SearXNG endpoint failures, are
+best-effort JSONL.
 
 The optional command provider is configured with `[search] command` or the
 `OCAML_AGENT_SEARCH_COMMAND` JSON array string. The array must contain at least
@@ -829,9 +875,11 @@ exception for search and rerank payloads with no workspace data; shell and file
 tools remain no-network. A configured rerank endpoint receives the query and
 result documents over the validated loopback/private network path; it does not download
 weights. Reranker weight provisioning remains an explicit manual setup step
-through `scripts/fetch_rerank_model.py` for the Python fallback. Fetching accepts
-only public IPv4 destinations, pins curl to validated addresses, and does not
-follow redirects in this checkpoint. Malformed search entries are skipped with
+through `scripts/fetch_rerank_model.py` for the Python fallback. Fetching
+resolves IPv4 addresses only, requires every resolved IPv4 address to be public
+and rejects private, loopback, special-purpose, and other non-public ranges. It
+pins curl to those addresses, rejects IPv6-only hosts, and does not follow
+redirects in this checkpoint. Malformed search entries are skipped with
 engine notes while raw JSONL is preserved.
 
 ## Current scope

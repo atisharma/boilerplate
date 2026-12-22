@@ -85,33 +85,38 @@ let truncate_text text limit =
   if String.length text <= limit then text
   else String.sub text 0 (safe_cut text limit)
 
+(* Pruning is best-effort. lstat keeps symlinks out of the retention set,
+   and unreadable or malformed entries are skipped without aborting the rest. *)
 let prune_fetch_cache directory =
   try
     let files =
       Sys.readdir directory
       |> Array.to_list
       |> List.filter (fun name -> Filename.check_suffix name ".json")
-      |> List.map (fun name -> Filename.concat directory name)
-      |> List.filter (fun path ->
-             match Util.read_text path with
-             | Error _ -> false
-             | Ok text -> (
-               match Yojson.Basic.from_string text with
-               | `Assoc fields -> (
-                 match List.assoc_opt "kind" fields with
-                 | Some (`String "fetch") -> true
-                 | _ -> false)
-               | _ -> false))
-      |> List.sort (fun left right ->
-             let left_time = (Unix.stat left).Unix.st_mtime in
-             let right_time = (Unix.stat right).Unix.st_mtime in
+      |> List.filter_map (fun name ->
+             let path = Filename.concat directory name in
+             try
+               let stats = Unix.lstat path in
+               if stats.Unix.st_kind <> Unix.S_REG then None
+               else
+                 match Util.read_text ~max_bytes:5_242_880 path with
+                 | Error _ -> None
+                 | Ok text -> (
+                   match Yojson.Basic.from_string text with
+                   | `Assoc fields -> (
+                     match List.assoc_opt "kind" fields with
+                     | Some (`String "fetch") -> Some (path, stats.Unix.st_mtime)
+                     | _ -> None)
+                   | _ -> None)
+             with _ -> None)
+      |> List.sort (fun (left, left_time) (right, right_time) ->
              let order = Stdlib.compare left_time right_time in
              if order <> 0 then order else Stdlib.compare left right)
     in
     let rec remove_old count = function
       | [] -> ()
-      | path :: rest when count > 64 ->
-        (try Sys.remove path with Sys_error _ -> ());
+      | (path, _) :: rest when count > 64 ->
+        (try Sys.remove path with Sys_error _ | Unix.Unix_error _ -> ());
         remove_old (count - 1) rest
       | _ -> ()
     in

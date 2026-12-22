@@ -1416,6 +1416,124 @@ esac
         (List.map (fun result -> result.Rerank.position) search.Web.results = [1; 0]);
       assert (contains (read args_log) "http://127.0.0.1:9/rerank"))
 
+let configure_web_curl directory =
+  let response = Filename.concat directory "curl-response.json" in
+  let args_log = Filename.concat directory "curl-args.log" in
+  let config_log = Filename.concat directory "curl-config.log" in
+  let error_file = Filename.concat directory "curl-error.txt" in
+  let curl = Filename.concat directory "fake-curl" in
+  write curl {|#!/bin/sh
+out=
+config=
+: > "$CURL_ARGS_LOG"
+for arg in "$@"; do printf '%s\n' "$arg" >> "$CURL_ARGS_LOG"; done
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) out=$2; shift 2 ;;
+    --config) config=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$config" ]; then cp "$config" "$CURL_CONFIG_LOG"; fi
+case "${FAKE_CURL_MODE:-success}" in
+  fail) cat "$CURL_ERROR_FILE" >&2; exit 22 ;;
+  *) cp "$CURL_RESPONSE_FILE" "$out" ;;
+esac
+|};
+  Unix.chmod curl 0o755;
+  Unix.putenv "CURL" curl;
+  Unix.putenv "CURL_ARGS_LOG" args_log;
+  Unix.putenv "CURL_CONFIG_LOG" config_log;
+  Unix.putenv "CURL_RESPONSE_FILE" response;
+  Unix.putenv "CURL_ERROR_FILE" error_file;
+  Unix.putenv "FAKE_CURL_MODE" "success";
+  Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+  Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
+  response, args_log, config_log, error_file
+
+let test_curl_config_escaping () =
+  with_temp_dir (fun directory ->
+      let response, args_log, config_log, _ = configure_web_curl directory in
+      let key = "a\"b\\c\nd\re\t\011" in
+      Unix.putenv "MOJEEK_API_KEY" key;
+      write response "{\"response\":{\"results\":[]}}";
+      let _ = ok (Web.execute_provider_detailed ~provider:"mojeek" ~query:"q") in
+      let config = read config_log in
+      assert (contains config "api_key=a%22b%5Cc%0Ad%0De%09%0B");
+      assert (not (contains config key));
+      Unix.putenv "KAGI_API_KEY" key;
+      write response "{\"data\":{\"search\":[]}}";
+      let _ = ok (Web.execute_provider_detailed ~provider:"kagi" ~query:"q") in
+      let config = read config_log in
+      assert (contains config "Authorization: Bearer a\\\"b\\\\c\\nd\\re\\t\\v");
+      assert (not (contains (read args_log) key)))
+
+let test_status_error_bounds () =
+  with_temp_dir (fun directory ->
+      let _, _, _, error_file = configure_web_curl directory in
+      Unix.putenv "KAGI_API_KEY" "secret-key";
+      Unix.putenv "FAKE_CURL_MODE" "fail";
+      write error_file "secret-key detail";
+      (match Web.execute_provider_detailed ~provider:"kagi" ~query:"q" with
+       | Error error ->
+         assert (contains error "[redacted]");
+         assert (not (contains error "secret-key"))
+       | Ok _ -> failwith "Kagi failure was accepted");
+      write error_file (String.make 1_048_577 'x');
+      match Web.execute_provider_detailed ~provider:"kagi" ~query:"q" with
+      | Error error ->
+        assert (contains error "status 22");
+        assert (String.length error < 1024)
+      | Ok _ -> failwith "oversized Kagi error was accepted")
+
+let test_kagi_response_bound () =
+  with_temp_dir (fun directory ->
+      let response, _, _, _ = configure_web_curl directory in
+      Unix.putenv "KAGI_API_KEY" "secret-key";
+      write response (String.make 1_048_577 'x');
+      match Web.execute_provider_detailed ~provider:"kagi" ~query:"q" with
+      | Error error -> assert (contains error "exceeds 1 MiB")
+      | Ok _ -> failwith "oversized Kagi response was accepted")
+
+let test_searxng_endpoint_failure_recorded () =
+  with_temp_dir (fun directory ->
+      let stats = Filename.concat directory "stats.jsonl" in
+      Unix.putenv "SEARCH_STATS_PATH" stats;
+      Unix.putenv "OCAML_AGENT_SEARCH_URL" "";
+      Unix.putenv "SEARXNG_URL" "";
+      (match Web.execute_searxng_detailed ~domain_filter:None ~recency_filter:None
+               ~query:"q" with
+       | Error _ -> ()
+       | Ok _ -> failwith "missing SearXNG endpoint was accepted");
+      let records =
+        read stats |> String.split_on_char '\n'
+        |> List.filter (fun line -> line <> "")
+        |> List.map Yojson.Basic.from_string
+      in
+      let field name record =
+        match record with
+        | `Assoc fields -> List.assoc_opt name fields
+        | _ -> None
+      in
+      assert
+        (List.exists
+           (fun record ->
+             field "engine" record = Some (`String "searxng")
+             && field "outcome" record = Some (`String "fail"))
+           records);
+      assert
+        (List.exists
+           (fun record -> field "mode" record = Some (`String "provider"))
+           records))
+
+let test_result_limit_validation () =
+  List.iter
+    (fun result_limit ->
+      match Web.execute_with_limit ~result_limit ~query:"q" with
+      | Error error -> assert (contains error "between 1 and 20")
+      | Ok _ -> failwith "invalid result limit was accepted")
+    [0; -1; 21]
+
 (* Hermetic helper tests run first so they are exercised even where the
    network/reranker-dependent tests cannot run. *)
 let () =
@@ -1429,5 +1547,10 @@ let () =
       test_web_search_uses_rerank_endpoint;
       test_long_output;
       test_endpoint_join;
-      test_domain_filter ];
+      test_domain_filter;
+      test_curl_config_escaping;
+      test_status_error_bounds;
+      test_kagi_response_bound;
+      test_searxng_endpoint_failure_recorded;
+      test_result_limit_validation ];
   print_endline "test_web: ok"

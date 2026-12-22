@@ -39,12 +39,19 @@ let child_main session_dir id provider_model models_path ~profile ~thinking prom
     result_path error_path ~tools ~tool_capability ~max_turns ~child_depth
     ~child_lineage =
   let finish result =
-    match result with
-    | Ok reply ->
-      let _ = Util.write_text result_path reply in
-      exit 0
-    | Error error ->
-      let _ = Util.write_text error_path error in
+    let path, text, status =
+      match result with
+      | Ok reply -> result_path, reply, 0
+      | Error error -> error_path, error, 1
+    in
+    match Util.write_text path text with
+    | Ok () -> exit status
+    | Error write_error ->
+      let label = if status = 0 then "result" else "error" in
+      let message =
+        Printf.sprintf "subagent could not write child %s: %s" label write_error
+      in
+      let _ = Util.write_text error_path message in
       exit 1
   in
   try
@@ -73,21 +80,24 @@ let child_main session_dir id provider_model models_path ~profile ~thinking prom
             | Ok reply -> finish (Ok reply)
             | Error error -> finish (Error error))
           | _ :: _, Some tools_capability -> (
-            match
-              Agent_loop.run_tools_with_system_prompt_and_metadata ~system_prompt
-                ~metadata:(Some metadata) ~model:loaded.Model.capability ~store
-                ~tools:tools_capability ~provider_model ~models_path
-                ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ()) ~id ~prompt
-                ~max_turns
-            with
-            | Error error -> finish (Error error)
-            | Ok run -> (
-              match run.Agent_loop.error with
-              | Some error -> finish (Error error)
-              | None -> (
-                match run.Agent_loop.reply with
-                | Some reply -> finish (Ok reply)
-                | None -> finish (Error "subagent tool loop ended without a reply"))))
+            match max_turns with
+            | None -> finish (Error "subagent tool turn limit is missing")
+            | Some max_turns ->
+              match
+                Agent_loop.run_tools_with_system_prompt_and_metadata ~system_prompt
+                  ~metadata:(Some metadata) ~model:loaded.Model.capability ~store
+                  ~tools:tools_capability ~provider_model ~models_path
+                  ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ()) ~id ~prompt
+                  ~max_turns
+              with
+              | Error error -> finish (Error error)
+              | Ok run -> (
+                match run.Agent_loop.error with
+                | Some error -> finish (Error error)
+                | None -> (
+                  match run.Agent_loop.reply with
+                  | Some reply -> finish (Ok reply)
+                  | None -> finish (Error "subagent tool loop ended without a reply"))))
           | _ :: _, None -> finish (Error "subagent tools require a tool capability")))
   with exn -> finish (Error (Printexc.to_string exn))
 
@@ -336,7 +346,10 @@ let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_second
         Result.map (fun capability -> Some capability)
           (prepare_capability ~depth ~max_depth ~tools capability)
     in
-    let* max_turns = if tools = [] then Ok 20 else subagent_max_turns () in
+    let* max_turns =
+      if tools = [] then Ok None
+      else Result.map Option.some (subagent_max_turns ())
+    in
     let* results =
       run_batches session_dir parent_id provider_model models_path ~profile ~thinking ~tools
         ~tool_capability ~max_turns ~depth ~lineage timeout tasks []

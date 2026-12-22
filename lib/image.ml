@@ -191,7 +191,7 @@ let validate_content content =
   match content with
   | `String _ -> Ok 0
   | `List blocks -> validate_blocks 0 blocks
-  | _ -> Ok 0
+  | _ -> Error "message content must be a string or an array"
 
 let rec contains_image_value json =
   match json with
@@ -207,20 +207,28 @@ let has_nested_image_block block =
   | _ -> contains_image_value block
 
 let validate_message_content ~role content =
+  let* count = validate_content content in
   match content with
-  | `String _ -> Ok 0
-  | `List blocks -> (
-    match validate_content content with
+  | `List blocks ->
+    if role <> "user" && contains_image_value content then
+      Error "image content is only supported in user messages"
+    else if role = "user" && List.exists has_nested_image_block blocks then
+      Error "image content blocks must be top-level content blocks"
+    else Ok count
+  | _ -> Ok count
+
+let validate_custom_content content =
+  match content with
+  | `List _ -> (
+    match validate_message_content ~role:"user" content with
     | Error error -> Error error
     | Ok count ->
-      if role <> "user" && contains_image_value content then
-        Error "image content is only supported in user messages"
-      else if role = "user" && List.exists has_nested_image_block blocks then
-        Error "image content blocks must be top-level content blocks"
-      else Ok count)
-  | _ ->
-    if contains_image_value content then Error "image content must use a content array"
-    else Ok 0
+      if count > 0 || contains_image_value content then
+        Error "image content is not allowed in custom messages"
+      else Ok 0)
+  | _ when contains_image_value content ->
+    Error "image content must use a content array"
+  | _ -> Ok 0
 
 let validate_request ~supports_images messages =
   let rec loop total = function

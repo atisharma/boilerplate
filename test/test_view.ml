@@ -74,6 +74,29 @@ let test_render_compaction_and_custom_entries () =
   assert (contains markdown "> [custom_message entry]");
   assert (contains markdown "> [branch_summary entry]")
 
+let test_hidden_custom_message_does_not_leave_separator () =
+  let session =
+    parse
+      [ header "s";
+        message_entry "a" None "user" "hello";
+        value
+          (`Assoc
+            ["type", `String "custom_message"; "id", `String "hidden";
+             "parentId", `String "a"; "timestamp", `String "2026-01-01T00:00:00Z";
+             "display", `Bool false]);
+        message_entry "b" (Some "hidden") "assistant" "world" ]
+  in
+  let markdown = ok (View.render_markdown session) in
+  let expected =
+    String.concat ""
+      [ "# Session s\n\n";
+        "<!-- entry a parent null -->\n";
+        "## user\n\nhello\n\n";
+        "<!-- entry b parent hidden -->\n";
+        "## assistant\n\nworld\n" ]
+  in
+  assert (markdown = expected)
+
 let test_render_unknown_role_and_missing_message () =
   let session =
     parse
@@ -108,6 +131,7 @@ let test_render_context_uses_context_header () =
 let () =
   test_render_markdown_provenance_and_headings ();
   test_render_compaction_and_custom_entries ();
+  test_hidden_custom_message_does_not_leave_separator ();
   test_render_unknown_role_and_missing_message ();
   test_render_context_uses_context_header ();
   print_endline "test_view: ok"

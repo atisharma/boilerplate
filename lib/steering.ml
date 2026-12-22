@@ -79,6 +79,8 @@ let drain queue ~include_follow_up ~final_turn ~append () =
     in
     queue.steering <- !steering;
     queue.follow_up <- !follow_up;
+    (* An empty follow-up drain is the final empty drain before settlement;
+       closing here prevents a late message from being stranded. *)
     if include_follow_up && not had_messages then queue.accepting <- false;
     match result with
     | Error error -> Error error

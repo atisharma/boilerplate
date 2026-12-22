@@ -1,3 +1,11 @@
+"""Integration tests for RPC steering and follow-up delivery.
+
+The fake curl process saves each request as request-N.json and creates
+call-N.ready, then waits for a non-empty release-N file before writing its
+response. Tests use that ready/release handshake to pause model calls, inspect
+queued requests, and release turns deterministically.
+"""
+
 import base64
 import json
 import os

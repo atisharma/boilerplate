@@ -59,7 +59,7 @@ let read_bounded_file path =
         in
         loop ();
         Ok (finish_bounded accumulator))
-  with Sys_error message -> Error message | End_of_file -> Error "unexpected end of file"
+  with Sys_error message -> Error message
 
 let ( let* ) = Result.bind
 

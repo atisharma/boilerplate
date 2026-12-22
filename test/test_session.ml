@@ -288,6 +288,11 @@ let test_compaction_plan_keep_edges () =
       message_entry "c" (Some "b") "assistant" "three" ]
     1 "nothing to compact"
 
+let test_nothing_to_compact_contract () =
+  assert (Compaction.nothing_to_compact = "nothing to compact");
+  assert (Compaction.is_nothing_to_compact Compaction.nothing_to_compact);
+  assert (not (Compaction.is_nothing_to_compact "another error"))
+
 let test_compaction_plan_previous_summary_and_caps () =
   (* A previous compaction summary is carried into the new plan. *)
   let session =
@@ -951,6 +956,7 @@ let () =
   test_context_edit_error_edges ();
   test_context_edit_content_wrapping ();
   test_compaction_plan_keep_edges ();
+  test_nothing_to_compact_contract ();
   test_compaction_plan_previous_summary_and_caps ();
   test_session_constructors ();
   test_tool_message_constructors ();

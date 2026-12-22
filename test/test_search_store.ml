@@ -180,10 +180,53 @@ let test_prune_keeps_search_entries () =
       done;
       assert (ok (Search_store.load_search ~id:search_id) = "search body"))
 
+let test_prune_skips_symlinks_and_malformed_entries () =
+  with_temp_dir (fun directory ->
+      let cache = Filename.concat directory "cache" in
+      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" cache;
+      let _ = ok (Search_store.save_fetch ~url:"https://example.com/0" ~text:"x") in
+      let target = Filename.concat directory "target.json" in
+      let target_json = "{\"kind\":\"fetch\",\"text\":\"target\"}" in
+      let channel = open_out_bin target in
+      output_string channel target_json;
+      close_out channel;
+      Unix.utimes target 0.0 0.0;
+      let link = Filename.concat cache "link.json" in
+      Unix.symlink target link;
+      let broken = Filename.concat cache "broken.json" in
+      let channel = open_out_bin broken in
+      output_string channel "not json";
+      close_out channel;
+      for index = 1 to 63 do
+        let _ =
+          ok
+            (Search_store.save_fetch
+               ~url:("https://example.com/" ^ string_of_int index) ~text:"x")
+        in
+        ()
+      done;
+      let _ = ok (Search_store.save_fetch ~url:"https://example.com/new" ~text:"x") in
+      assert (Sys.file_exists link);
+      let channel = open_in_bin target in
+      let retained_target =
+        Fun.protect
+          ~finally:(fun () -> close_in channel)
+          (fun () -> really_input_string channel (in_channel_length channel))
+      in
+      assert (retained_target = target_json);
+      let names =
+        Sys.readdir cache |> Array.to_list
+        |> List.filter (fun name ->
+               Filename.check_suffix name ".json"
+               && name <> "broken.json" && name <> "link.json")
+      in
+      assert (List.length names = 64))
+
 let () =
   test_cache_round_trip_and_views ();
   test_fetch_retention_and_truncation ();
   test_load_validation ();
   test_slice_and_find_edges ();
   test_prune_keeps_search_entries ();
+  test_prune_skips_symlinks_and_malformed_entries ();
   print_endline "test_search_store: ok"

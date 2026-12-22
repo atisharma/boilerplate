@@ -33,8 +33,13 @@ def weights_present(destination):
     return has_weights and has_config and has_tokenizer
 
 
-def main():
-    destination = os.environ.get("OCAML_AGENT_RERANKER_MODEL", "") or DEFAULT_PATH
+def destination_path():
+    return os.environ.get("OCAML_AGENT_RERANKER_MODEL", "") or DEFAULT_PATH
+
+
+def main(destination=None):
+    if destination is None:
+        destination = destination_path()
     if weights_present(destination):
         print(f"weights already present at {destination}")
         return
@@ -43,9 +48,9 @@ def main():
 
 
 if __name__ == "__main__":
-    destination = os.environ.get("OCAML_AGENT_RERANKER_MODEL", "") or DEFAULT_PATH
+    destination = destination_path()
     try:
-        main()
+        main(destination)
     except Exception as error:  # noqa: BLE001 - report and exit nonzero
         print(
             f"failed to provision reranker weights at {destination}: {error}",

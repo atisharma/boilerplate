@@ -232,30 +232,32 @@ let set_pending name target state =
   | _ -> ()
 
 let apply_pending_queue state data =
-  (match field "pendingQueue" data with
-   | Some (`Int total) when total >= 0 -> state.pending_total <- Some total
-   | Some (`Assoc fields) ->
-     state.pending_total <-
-       (match List.assoc_opt "total" fields with
-        | Some (`Int total) when total >= 0 -> Some total
-        | _ -> None);
-     (match List.assoc_opt "steer" fields with
-      | Some (`Int value) when value >= 0 ->
-        state.pending_steer_accepted <- 0;
-        state.pending_steer <- value + state.pending_steer_unacked
-      | _ -> ());
-     (match List.assoc_opt "followUp" fields with
-      | Some (`Int value) when value >= 0 ->
-        state.pending_follow_up_accepted <- 0;
-        state.pending_follow_up <- value + state.pending_follow_up_unacked
-      | _ -> ());
-     (match List.assoc_opt "clearQueue" fields with
-      | Some (`Int value) when value >= 0 -> state.pending_clear <- value
-      | _ -> ())
-   | _ -> ());
+  (* Flat aliases are compatibility fallbacks. Nested pendingQueue fields win
+     when both shapes are present; an explicit nested total is authoritative. *)
   set_pending "pendingSteer" (fun value -> state.pending_steer <- value) data;
   set_pending "pendingFollowUp" (fun value -> state.pending_follow_up <- value) data;
-  set_pending "pendingClearQueue" (fun value -> state.pending_clear <- value) data
+  set_pending "pendingClearQueue" (fun value -> state.pending_clear <- value) data;
+  match field "pendingQueue" data with
+  | Some (`Int total) when total >= 0 -> state.pending_total <- Some total
+  | Some (`Assoc fields) ->
+    state.pending_total <-
+      (match List.assoc_opt "total" fields with
+       | Some (`Int total) when total >= 0 -> Some total
+       | _ -> None);
+    (match List.assoc_opt "steer" fields with
+     | Some (`Int value) when value >= 0 ->
+       state.pending_steer_accepted <- 0;
+       state.pending_steer <- value + state.pending_steer_unacked
+     | _ -> ());
+    (match List.assoc_opt "followUp" fields with
+     | Some (`Int value) when value >= 0 ->
+       state.pending_follow_up_accepted <- 0;
+       state.pending_follow_up <- value + state.pending_follow_up_unacked
+     | _ -> ());
+    (match List.assoc_opt "clearQueue" fields with
+     | Some (`Int value) when value >= 0 -> state.pending_clear <- value
+     | _ -> ())
+  | _ -> ()
 
 let apply_state state data =
   (match string_field "sessionId" data with Some id -> state.session_id <- id | None -> ());

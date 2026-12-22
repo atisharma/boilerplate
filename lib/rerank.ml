@@ -260,7 +260,7 @@ let endpoint_parts url =
 let resolve_endpoint url =
   let* host, port = endpoint_parts url in
   let* addresses = Net.resolve_addresses ~kind:"rerank endpoint" host in
-  if List.for_all Net.is_loopback_or_private addresses then
+  if List.for_all Net.is_loopback_or_rfc1918 addresses then
     Ok (host, port, addresses)
   else
     Error "rerank endpoint must resolve only to loopback or private-network addresses"

@@ -57,8 +57,14 @@ tested prototypes.
 
 **Tests:** Use the commands in `README.md`; do not maintain test-count indexes.
 
-**Environment:** OCaml opam switch `default`. All reviewed feature-branch
-merges are local to this feature branch; `main` is not updated or pushed.
+**Environment:** OCaml opam switch `default`. The 2026-12-22 quality-pass
+integration branch is the merge source for `main`; `main` itself has not been
+updated or pushed.
+
+**Quality pass (2026-12-22):** The four reviewed branches are merged with
+`--no-ff` on `feature/quality-integration-2026-12-22`. The full build, forced
+OCaml tests, sandbox tests, Python unit tests, strict SPEC EARS lint,
+shell/Python checks, and diff checks pass on the integration tip.
 
 ## Roadmap — planned, not implemented
 
@@ -473,7 +479,7 @@ changing behaviour, verifying each seam before the next.
 - **Constraint:** No hot reload, reconciliation, or plugin loading in this
   phase; output is a resolved configuration value consumed once at startup.
 
-## Phase 11: Remaining planned product increments (P3) — IN PROGRESS
+## Phase 11: Remaining planned product increments (P3) — COMPLETED ON THE QUALITY-INTEGRATION BRANCH
 
 - [x] Verify the CLI and RPC consumer paths expose incremental model deltas and
   preserve `agent_settled` state-reset guarantees.
@@ -482,20 +488,23 @@ changing behaviour, verifying each seam before the next.
     existing RPC settlement/message-update tests pass.
 - [x] Define and implement bounded streaming truncation for tool output,
   replacing the post-capture-only limit where appropriate.
-  - **Verified:** Commit `3902068`, freshly reviewed and merged into main;
-    full verification passes.
+  - **Verified:** Commit `3902068`; integrated with the 2026-12-22 quality pass
+    and covered by the full verification result above.
 - [x] Define the multi-item structured-output shape and extend
   `includeContent` search metadata for multi-query/provider-array cases.
   - **Verified:** Commit `ed6432f`, merged at `ecf1ff5`; per-query `fetches`
     metadata, legacy fallback pinning, portable tests, and docs added.
 - [x] Obtain fresh-eyes review and full verification for each increment.
-  - **Verified:** Fresh reviews approved after corrections; full verification
-    will be rerun on the merged main tip.
+  - **Verified on the integration branch:** Full build, forced OCaml tests,
+    sandbox tests, Python tests, strict SPEC EARS lint, shell/Python checks,
+    and `git diff --check` pass using the commands in `README.md`. The branch
+    is the merge source for `main`; `main` remains unchanged until merge.
 - [x] Add the optional operator-configured command-line search provider with
   JSON argv configuration, literal placeholders, bounded direct execution,
   JSON result parsing, and automatic, fan-out, and explicit routing.
-  - **Verified:** Full build, forced unit suite, sandbox tests, Python script
-    tests, strict SPEC lint, and diff checks pass.
+  - **Verified on the integration branch:** Full build, forced unit suite,
+    sandbox tests, Python script tests, strict SPEC lint, shell/Python checks,
+    and diff checks pass with the quality-pass integration.
 
 ## Phase 12: Migration and clients (P3) — COMPLETED
 

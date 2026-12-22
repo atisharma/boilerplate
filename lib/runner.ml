@@ -45,6 +45,11 @@ let max_turns () =
     | Some turns when turns > 0 -> Ok turns
     | _ -> Error "OCAML_AGENT_MAX_TURNS must be a positive integer")
 
+let agent_loop_tools (tools : Tools.capability) =
+  { Agent_loop.schemas = tools.Tools.schemas;
+    execute_detailed = tools.Tools.execute_detailed;
+    output_text = tools.Tools.output_text }
+
 let rec run_tools_with_capabilities_and_metadata ~metadata
     ~(model_capability : Model.capability) ~(tools : Tools.capability)
     ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt =
@@ -58,11 +63,7 @@ and run_tools_with_capabilities_and_system_prompt_and_metadata ~system_prompt ~m
   try
     let* max_turns = max_turns () in
     let store = Store.jsonl ~session_dir in
-    let tools =
-      { Agent_loop.schemas = tools.Tools.schemas;
-        execute_detailed = tools.Tools.execute_detailed;
-        output_text = tools.Tools.output_text }
-    in
+    let tools = agent_loop_tools tools in
     Agent_loop.run_tools_with_system_prompt_and_metadata ~system_prompt ~metadata
       ~model:model_capability ~store ~tools ~provider_model ~models_path ~on_text_delta
       ~on_tool_result ~id ~prompt ~max_turns
@@ -75,11 +76,7 @@ let run_tools_with_capabilities_and_system_prompt_and_metadata_and_compaction_ca
   try
     let* max_turns = max_turns () in
     let store = Store.jsonl ~session_dir in
-    let tools =
-      { Agent_loop.schemas = tools.Tools.schemas;
-        execute_detailed = tools.Tools.execute_detailed;
-        output_text = tools.Tools.output_text }
-    in
+    let tools = agent_loop_tools tools in
     Agent_loop.run_tools_with_system_prompt_and_metadata_and_compaction_callback
       ~system_prompt ~metadata ~model:model_capability ~store ~tools
       ~provider_model ~models_path ~on_text_delta ~on_tool_result
@@ -132,11 +129,7 @@ let run_tools_with_thinking_and_compaction_callbacks_and_system_prompt
       Model.load_selected ?profile ?thinking ~path:models_path ~provider_model ()
     in
     let store = Store.jsonl ~session_dir in
-    let tools =
-      { Agent_loop.schemas = Tools.default_capability.Tools.schemas;
-        execute_detailed = Tools.default_capability.Tools.execute_detailed;
-        output_text = Tools.default_capability.Tools.output_text }
-    in
+    let tools = agent_loop_tools Tools.default_capability in
     Agent_loop.run_tools_with_thinking_and_compaction_callbacks
       ~on_thinking_delta ~on_context_compacted ~system_prompt
       ~metadata:(Some loaded.Model.effective.metadata)
@@ -154,11 +147,7 @@ let run_tools_with_thinking_and_compaction_callbacks_and_system_prompt_content_a
       Model.load_selected ?profile ?thinking ~path:models_path ~provider_model ()
     in
     let store = Store.jsonl ~session_dir in
-    let tools =
-      { Agent_loop.schemas = Tools.default_capability.Tools.schemas;
-        execute_detailed = Tools.default_capability.Tools.execute_detailed;
-        output_text = Tools.default_capability.Tools.output_text }
-    in
+    let tools = agent_loop_tools Tools.default_capability in
     Agent_loop.run_tools_with_thinking_and_compaction_callbacks_content_and_queue_drain
       ~drain_queues ~on_thinking_delta ~on_context_compacted ~system_prompt
       ~metadata:(Some loaded.Model.effective.metadata)

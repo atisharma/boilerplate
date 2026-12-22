@@ -46,6 +46,8 @@ let rec collect_process_tree pid visited acc =
 let process_tree_leaf_first pid = List.rev (collect_process_tree pid [] [])
 
 let signal_pid pid signal =
+  (* ESRCH means the process is already gone; other signal errors are also
+     best-effort here because cancellation has no separate error channel. *)
   try Unix.kill pid signal with Unix.Unix_error _ -> ()
 
 let process_group pid =
