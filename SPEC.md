@@ -1240,9 +1240,12 @@ session recall are not repeated here.
 
 #### Deferred and optional work
 
-- [ ] Define memory retention and audit policies after the TTL design is settled,
-  including automated pruning, timestamps, confirmation, and dedicated
-  memory-maintenance audit records.
+- [ ] Port the pi judgement-based memory-maintenance prompt/skill and its
+  trigger later. Automated TTL or expiry-driven pruning and dedicated audit
+  records are not part of the design. Forgetting deletes memory entries
+  directly, with recovery from filesystem snapshots and Git history; optional
+  frontmatter expiry or review dates remain advisory if adopted, and the
+  scratchpad remains flat.
 - [ ] Skill resource restoration remains deferred; current skill reads are
   read-only and report missing companion resources.
 - [ ] Session tools remain separate; optional consolidation is not implemented.
@@ -1453,3 +1456,9 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
   reload mechanism; the pure modules remain tested design prototypes, and hot
   reload or plugins require a concrete requirement and the gated lifecycle and
   security contract.
+- 2026-12-23: Settled memory retention direction: forgetting means deleting the
+  memory entry, with recovery left to filesystem snapshots and Git history;
+  dedicated audit records and automated TTL/expiry pruning are intentionally not
+  added. The pi judgement-based memory-maintenance prompt and trigger will be
+  ported later; optional frontmatter dates remain advisory if adopted, and the
+  scratchpad remains a flat stable-ID queue.

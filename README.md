@@ -1003,8 +1003,7 @@ Deferred, decided, or skipped:
 - Web client beyond the CLI, terminal, and JSONL RPC client remains deferred
   until an individual specification requirement exists.
 - Wiring of the pure component, service-context, and profile-patch modules into the runtime, configuration reconciliation, and hot reload are deliberately not pursued: process restart is the reload mechanism, and the pure modules remain tested prototypes. Hot reload and untrusted plugins remain gated unless a concrete long-lived or plugin requirement appears. Named model/thinking profiles are implemented separately.
-- Memory retention and audit policies, including automated pruning and dedicated
-  audit records, remain deferred pending the TTL design.
+- Memory maintenance remains judgement-based: the pi memory-maintenance prompt and trigger will be ported later. Forgetting deletes entries directly, with recovery from filesystem snapshots and Git history; automated TTL/expiry pruning and dedicated audit records are not part of the design. Optional frontmatter dates remain advisory if adopted, and the scratchpad remains a flat queue.
 - Skill resource restoration remains deferred; current skill reads are read-only
   and report missing companion resources.
 - Session tools remain separate; optional consolidation is not implemented.

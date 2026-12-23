@@ -48,8 +48,11 @@ source-text prompt interface.
 
 **Known broken:** None.
 
-**Deferred:** Memory retention/audit policies remain pending the TTL design.
-Skill resource restoration remains deferred; current skill reads are read-only
+**Deferred:** Porting the pi judgement-based memory-maintenance prompt and
+trigger remains deferred. Forgetting deletes entries directly, with recovery
+from filesystem snapshots and Git history; automated TTL/expiry pruning and
+dedicated audit records are intentionally not part of the design. Skill
+resource restoration remains deferred; current skill reads are read-only
 and report missing companions. Session tools remain separate. The web client
 awaits an individual specification requirement. `@file` expansion and prompt
 templates are skipped. Line-terminal Markdown rendering is future/deferred and
@@ -100,9 +103,11 @@ no folder auto-scan parity with Pi core is claimed.
 
 ### Deferred and optional work
 
-- [ ] Define memory retention and audit policies after the TTL design is settled,
-  including automated pruning, timestamps, confirmation, and dedicated audit
-  records.
+- [ ] Port the pi judgement-based memory-maintenance prompt/skill and trigger
+  later. Forgetting deletes entries directly, relying on filesystem snapshots
+  and Git history for recovery; automated TTL or expiry-driven pruning and
+  dedicated audit records are not part of the design. Optional frontmatter
+  dates remain advisory if adopted, and the scratchpad remains flat.
 - [ ] Skill resource restoration remains deferred; current skill reads are
   read-only and report missing companion resources.
 - [ ] Session tools remain separate; optional consolidation is not implemented.
