@@ -10,6 +10,15 @@ let ok = function
   | Ok value -> value
   | Error error -> failwith error
 
+let substring_index text fragment =
+  let fragment_length = String.length fragment in
+  let rec loop index =
+    if index + fragment_length > String.length text then None
+    else if String.sub text index fragment_length = fragment then Some index
+    else loop (index + 1)
+  in
+  loop 0
+
 let rec remove_tree path =
   if (Unix.lstat path).Unix.st_kind = Unix.S_DIR then (
     Array.iter (fun name -> remove_tree (Filename.concat path name)) (Sys.readdir path);
@@ -433,6 +442,79 @@ let test_subagent_allowed_tools_metadata_and_isolation () =
       assert (request_names = allowed);
       assert (not (List.mem "web_search" request_names));
       assert (not (List.mem "subagent" request_names)))
+
+let test_subagent_validation_inheritance () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+      let config = write_config directory in
+      let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+      let validator = Filename.concat directory "validation-reject.sh" in
+      write validator
+        "#!/bin/sh\nif grep -q 'bad' \"$1\"; then printf 'blocked content\\n' >&2; exit 1; fi\nexit 0\n";
+      Unix.chmod validator 0o755;
+      let validation_json =
+        `Assoc
+          [ "reject",
+            `Assoc
+              [ "block", `Bool true;
+                "extensions", `List [ `String ".txt" ];
+                "command", `List [ `String validator; `String "{file}" ] ] ]
+        |> Yojson.Basic.to_string
+      in
+      let responses =
+        [ model_response ""
+            [ "write-old", "write_file",
+              `Assoc ["path", `String "edit.txt"; "content", `String "old"];
+              "write-bad", "write_file",
+              `Assoc ["path", `String "blocked.txt"; "content", `String "bad"];
+              "edit-bad", "edit_file",
+              `Assoc
+                ["path", `String "edit.txt"; "oldText", `String "old";
+                 "newText", `String "bad"] ];
+          model_response "child done" [] ]
+      in
+      let _ = write_sequence_curl directory responses in
+      use_fake_sandbox directory;
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+      Unix.putenv "BOILERPLATE_PROJECT_DIR" "";
+      Unix.putenv "BOILERPLATE_PROJECT_READ_ONLY" "";
+      let call =
+        { Model.id = "parent-call"; name = "subagent";
+          arguments =
+            `Assoc
+              ["tasks", `List [`String "work"];
+               "tools", `List [`String "write_file"; `String "edit_file"]] }
+      in
+      let output, details =
+        with_env "BOILERPLATE_VALIDATION" (Some validation_json) (fun () ->
+          ok
+            (Tools.execute_with_models_detailed
+               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~session_dir:directory ~id:"parent" ~call))
+      in
+      assert (contains output.Tool.stdout "child done");
+      let details =
+        match details with
+        | Some details -> details
+        | None -> failwith "subagent result details are missing"
+      in
+      let child =
+        match json_field "children" details with
+        | Some (`List [ child ]) -> child
+        | _ -> failwith "expected one subagent child"
+      in
+      let id =
+        match json_field "id" child with
+        | Some (`String id) -> id
+        | _ -> failwith "subagent child id is missing"
+      in
+      let workspace = Store.workspace_path directory id in
+      assert (read (Filename.concat workspace "edit.txt") = "old");
+      assert (not (Sys.file_exists (Filename.concat workspace "blocked.txt")));
+      let session = read (Store.session_path directory id) in
+      assert (contains session "validation reject failed"))
+  )
 
 let test_subagent_disallowed_call_is_returned_to_child () =
   with_temp_dir (fun directory ->
@@ -1788,6 +1870,10 @@ let test_subagent_control_validation_and_schema () =
        | _ -> failwith "action schema missing");
       assert (List.mem_assoc "id" properties);
       assert (List.mem_assoc "message" properties);
+      assert (List.mem_assoc "agent" properties);
+      expect_error "only valid for run and start"
+        (execute_control directory config
+           ["action", `String "status"; "agent", `String "reviewer"]);
       let summary_call =
         control_call
           ["action", `String "status"; "id", `String "child"]
@@ -1799,6 +1885,389 @@ let test_subagent_control_validation_and_schema () =
       assert
         (Agent_loop.tool_result_summary summary_call output
          = Some "subagent action=\"status\" id=\"child\" status=running (ok)"))
+
+let write_role_model_config directory =
+  let config = Filename.concat directory "role-models.json" in
+  write config
+    "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"nemochonk-nano\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"low\":\"low\",\"medium\":\"high\"}}]}}}";
+  config
+
+let require_details = function
+  | Some details -> details
+  | None -> failwith "subagent result details are missing"
+
+let child_details details =
+  match json_field "children" details with
+  | Some (`List [child]) -> child
+  | _ -> failwith "expected one subagent child"
+
+let request_tool_names request =
+  match json_field "tools" request with
+  | Some (`List tools) ->
+    List.filter_map
+      (fun schema ->
+        match json_field "function" schema with
+        | Some function_json -> (
+          match json_field "name" function_json with
+          | Some (`String name) -> Some name
+          | _ -> None)
+        | None -> None)
+      tools
+  | _ -> []
+
+let system_prompt_text request =
+  match json_field "messages" request with
+  | Some (`List messages) ->
+    let rec find = function
+      | [] -> failwith "system prompt message is missing"
+      | message :: rest ->
+        if json_field "role" message = Some (`String "system") then
+          match json_field "content" message with
+          | Some (`String content) -> content
+          | _ -> failwith "system prompt content is not a string"
+        else find rest
+    in
+    find messages
+  | _ -> failwith "model request messages are missing"
+
+let role_environment role_prompt =
+  `Assoc
+    ["reviewer",
+     `Assoc
+       ["profile", `String "routine"; "thinking", `String "medium";
+        "tools", `List [`String "read_file"];
+        "system_prompt_file", `String role_prompt]]
+  |> Yojson.Basic.to_string
+
+let role_profiles =
+  "{\"routine\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"low\"},\"other\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"medium\"}}"
+
+let test_subagent_named_role_defaults () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+        let config = write_role_model_config directory in
+        let base_prompt = Filename.concat directory "base.md" in
+        let role_prompt = Filename.concat directory "role.md" in
+        write base_prompt "base harness marker";
+        write role_prompt "---\nname: raw markdown\n---\nROLE_PROMPT_MARKER\n";
+        Unix.putenv "BOILERPLATE_PROFILES" role_profiles;
+        Unix.putenv "BOILERPLATE_SUBAGENTS" (role_environment role_prompt);
+        Unix.putenv "BOILERPLATE_PROFILE" "";
+        Unix.putenv "BOILERPLATE_SYSTEM_PROMPT_FILE" base_prompt;
+        Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+        Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+        let sequence_dir =
+          write_sequence_curl directory [model_response "role child" []]
+        in
+        use_fake_sandbox directory;
+        let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+        let call =
+          control_call
+            ["agent", `String "reviewer";
+             "tasks", `List [`String "work"]]
+        in
+        let output, details =
+          ok
+            (Tools.execute_with_models_detailed ~provider_model:"" ~models_path:config
+               ~session_dir:directory ~id:"parent" ~call)
+        in
+        let details = require_details details in
+        assert (json_field "agent" details = Some (`String "reviewer"));
+        let child = child_details details in
+        assert (json_field "agent" child = Some (`String "reviewer"));
+        assert (json_field "profile" child = Some (`String "routine"));
+        assert (json_field "thinking" child = Some (`String "medium"));
+        assert (json_field "capabilities" child =
+                  Some (`List [`String "read_file"]));
+        let request =
+          Yojson.Basic.from_string
+            (read (Filename.concat sequence_dir "request-1.json"))
+        in
+        let system_prompt = system_prompt_text request in
+        let base_index = substring_index system_prompt "base harness marker" in
+        let separator = "\n\n## Subagent role: reviewer\n\n" in
+        let separator_index = substring_index system_prompt separator in
+        let role_index = substring_index system_prompt "ROLE_PROMPT_MARKER" in
+        (match base_index, separator_index, role_index with
+         | Some base, Some separator, Some role ->
+           assert (base < separator && separator < role)
+         | _ -> failwith "role prompt separator or ordering is missing");
+        assert (contains system_prompt "name: raw markdown");
+        assert (request_tool_names request = ["read_file"]);
+        let summary = Agent_loop.tool_result_summary call output in
+        assert (summary <> None);
+        assert (contains (Option.get summary) "agent=reviewer");
+        let child_id = string_json_field "id" child in
+        let session = read (Store.session_path directory child_id) in
+        assert (contains session "\"type\":\"usage\"");
+        assert (contains session "\"profile\":\"routine\"");
+        assert (contains session "\"thinking\":\"medium\"")))
+
+let test_subagent_role_explicit_overrides () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+        let config = write_role_model_config directory in
+        let role_prompt = Filename.concat directory "role.md" in
+        write role_prompt "role override marker";
+        Unix.putenv "BOILERPLATE_PROFILES" role_profiles;
+        Unix.putenv "BOILERPLATE_SUBAGENTS" (role_environment role_prompt);
+        Unix.putenv "BOILERPLATE_PROFILE" "";
+        Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+        Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+        let sequence_dir =
+          write_sequence_curl directory [model_response "override child" []]
+        in
+        use_fake_sandbox directory;
+        let call =
+          control_call
+            ["agent", `String "reviewer"; "tools", `List [`String "shell"];
+             "profile", `String "other"; "thinking", `String "low";
+             "tasks", `List [`String "work"]]
+        in
+        let _, details =
+          ok
+            (Tools.execute_with_models_detailed ~provider_model:"" ~models_path:config
+               ~session_dir:directory ~id:"parent" ~call)
+        in
+        let child = child_details (require_details details) in
+        assert (json_field "profile" child = Some (`String "other"));
+        assert (json_field "thinking" child = Some (`String "low"));
+        assert (json_field "capabilities" child = Some (`List [`String "shell"]));
+        let request =
+          Yojson.Basic.from_string
+            (read (Filename.concat sequence_dir "request-1.json"))
+        in
+        assert (request_tool_names request = ["shell"]);
+        let child_id = string_json_field "id" child in
+        let session = read (Store.session_path directory child_id) in
+        assert (contains session "\"profile\":\"other\"");
+        assert (contains session "\"thinking\":\"low\"")))
+
+let test_subagent_role_empty_tools_override () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+        let config = write_role_model_config directory in
+        let role_prompt = Filename.concat directory "role.md" in
+        write role_prompt "empty tools role marker";
+        Unix.putenv "BOILERPLATE_PROFILES" role_profiles;
+        Unix.putenv "BOILERPLATE_SUBAGENTS" (role_environment role_prompt);
+        Unix.putenv "BOILERPLATE_PROFILE" "";
+        Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+        let sequence_dir =
+          write_sequence_curl directory [model_response "no tools child" []]
+        in
+        let call =
+          control_call
+            ["agent", `String "reviewer"; "tools", `List [];
+             "profile", `String "other"; "thinking", `String "low";
+             "tasks", `List [`String "work"]]
+        in
+        let _, details =
+          ok
+            (Tools.execute_with_models_detailed ~provider_model:"" ~models_path:config
+               ~session_dir:directory ~id:"parent" ~call)
+        in
+        let details = require_details details in
+        assert (json_field "allowed_tools" details = Some (`List []));
+        let child = child_details details in
+        assert (json_field "capabilities" child = Some (`List []));
+        assert (json_field "profile" child = Some (`String "other"));
+        assert (json_field "thinking" child = Some (`String "low"));
+        let request =
+          Yojson.Basic.from_string
+            (read (Filename.concat sequence_dir "request-1.json"))
+        in
+        assert (json_field "tools" request = None);
+        let child_id = string_json_field "id" child in
+        let session = read (Store.session_path directory child_id) in
+        assert (contains session "\"profile\":\"other\"");
+        assert (contains session "\"thinking\":\"low\"")))
+
+let test_subagent_role_partial_inheritance () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+        let config = write_role_model_config directory in
+        let role_prompt = Filename.concat directory "role.md" in
+        write role_prompt "partial inheritance marker";
+        Unix.putenv "BOILERPLATE_PROFILES" role_profiles;
+        Unix.putenv "BOILERPLATE_SUBAGENTS" (role_environment role_prompt);
+        Unix.putenv "BOILERPLATE_PROFILE" "";
+        Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+        Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+        let sequence_dir =
+          write_sequence_curl directory [model_response "partial child" []]
+        in
+        use_fake_sandbox directory;
+        let call =
+          control_call
+            ["agent", `String "reviewer"; "profile", `String "other";
+             "tasks", `List [`String "work"]]
+        in
+        let _, details =
+          ok
+            (Tools.execute_with_models_detailed ~provider_model:"" ~models_path:config
+               ~session_dir:directory ~id:"parent" ~call)
+        in
+        let child = child_details (require_details details) in
+        assert (json_field "profile" child = Some (`String "other"));
+        assert (json_field "thinking" child = Some (`String "medium"));
+        assert (json_field "capabilities" child =
+                  Some (`List [`String "read_file"]));
+        let request =
+          Yojson.Basic.from_string
+            (read (Filename.concat sequence_dir "request-1.json"))
+        in
+        assert (request_tool_names request = ["read_file"]);
+        let child_id = string_json_field "id" child in
+        let session = read (Store.session_path directory child_id) in
+        assert (contains session "\"profile\":\"other\"");
+        assert (contains session "\"thinking\":\"medium\"")))
+
+let test_subagent_role_profile_only () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+        let config = write_role_model_config directory in
+        let base_prompt = Filename.concat directory "base.md" in
+        write base_prompt "profile-only base marker";
+        Unix.putenv "BOILERPLATE_PROFILES" role_profiles;
+        Unix.putenv "BOILERPLATE_SUBAGENTS"
+          (Yojson.Basic.to_string
+             (`Assoc ["reviewer", `Assoc ["profile", `String "routine"]]));
+        Unix.putenv "BOILERPLATE_PROFILE" "";
+        Unix.putenv "BOILERPLATE_SYSTEM_PROMPT_FILE" base_prompt;
+        Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+        let sequence_dir =
+          write_sequence_curl directory [model_response "profile-only child" []]
+        in
+        let call =
+          control_call
+            ["agent", `String "reviewer"; "tasks", `List [`String "work"]]
+        in
+        let _, details =
+          ok
+            (Tools.execute_with_models_detailed ~provider_model:"" ~models_path:config
+               ~session_dir:directory ~id:"parent" ~call)
+        in
+        let details = require_details details in
+        assert (json_field "agent" details = Some (`String "reviewer"));
+        let child = child_details details in
+        assert (json_field "agent" child = Some (`String "reviewer"));
+        assert (json_field "profile" child = Some (`String "routine"));
+        assert (json_field "thinking" child = Some (`String "low"));
+        assert (json_field "capabilities" child = Some (`List []));
+        let request =
+          Yojson.Basic.from_string
+            (read (Filename.concat sequence_dir "request-1.json"))
+        in
+        assert (json_field "tools" request = None);
+        let system_prompt = system_prompt_text request in
+        assert (contains system_prompt "profile-only base marker");
+        assert (not (contains system_prompt "## Subagent role:"));
+        let child_id = string_json_field "id" child in
+        let session = read (Store.session_path directory child_id) in
+        assert (contains session "\"profile\":\"routine\"");
+        assert (contains session "\"thinking\":\"low\"")))
+
+let test_subagent_role_failures_precede_curl () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+        let config = write_role_model_config directory in
+        let invoked = Filename.concat directory "curl-invoked" in
+        let _ =
+          write_curl directory "role-validation-curl"
+            "#!/bin/sh\n: > \"$CURL_INVOKED\"\n"
+        in
+        Unix.putenv "CURL_INVOKED" invoked;
+        Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+        Unix.putenv "BOILERPLATE_PROFILES" role_profiles;
+        Unix.putenv "BOILERPLATE_PROFILE" "";
+        Unix.putenv "BOILERPLATE_SUBAGENTS" "{}";
+        expect_error "unknown subagent role"
+          (execute_control directory config
+             ["agent", `String "missing"; "tasks", `List [`String "work"]]);
+        expect_error "invalid subagent role name"
+          (execute_control directory config
+             ["agent", `String "Bad_Name"; "tasks", `List [`String "work"]]);
+        Unix.putenv "BOILERPLATE_SUBAGENTS" "not json";
+        expect_error "malformed JSON"
+          (execute_control directory config
+             ["agent", `String "reviewer"; "tasks", `List [`String "work"]]);
+        let missing = Filename.concat directory "missing-role.md" in
+        Unix.putenv "BOILERPLATE_SUBAGENTS"
+          (Yojson.Basic.to_string
+             (`Assoc
+                ["reviewer",
+                 `Assoc ["system_prompt_file", `String missing]]));
+        expect_error "missing"
+          (execute_control directory config
+             ["agent", `String "reviewer"; "tasks", `List [`String "work"]]);
+        Unix.putenv "BOILERPLATE_SUBAGENTS"
+          (Yojson.Basic.to_string
+             (`Assoc
+                ["reviewer", `Assoc ["profile", `String "missing-profile"]]));
+        Unix.putenv "BOILERPLATE_PROFILES" "";
+        expect_error "unknown model profile"
+          (Tools.execute_with_models_detailed ~provider_model:""
+             ~models_path:config ~session_dir:directory ~id:"parent"
+             ~call:
+               (control_call
+                  ["agent", `String "reviewer";
+                   "tasks", `List [`String "work"]]));
+        assert (not (Sys.file_exists invoked))))
+
+let test_subagent_role_background_details () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+        Fun.protect
+          ~finally:(fun () -> cleanup_control_children directory)
+          (fun () ->
+            let config = write_role_model_config directory in
+            let base_prompt = Filename.concat directory "base.md" in
+            let role_prompt = Filename.concat directory "role.md" in
+            write base_prompt "background base marker";
+            write role_prompt "background role marker";
+            Unix.putenv "BOILERPLATE_PROFILES" role_profiles;
+            Unix.putenv "BOILERPLATE_SUBAGENTS" (role_environment role_prompt);
+            Unix.putenv "BOILERPLATE_PROFILE" "";
+            Unix.putenv "BOILERPLATE_SYSTEM_PROMPT_FILE" base_prompt;
+            Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+            Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+            let sequence_dir =
+              write_sequence_curl directory [model_response "background role child" []]
+            in
+            use_fake_sandbox directory;
+            let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+            let call =
+              control_call
+                ["action", `String "start"; "agent", `String "reviewer";
+                 "tasks", `List [`String "work"]]
+            in
+            let _, details =
+              ok
+                (Tools.execute_with_models_detailed ~provider_model:""
+                   ~models_path:config ~session_dir:directory ~id:"parent" ~call)
+            in
+            let details = require_details details in
+            assert (json_field "agent" details = Some (`String "reviewer"));
+            let child = child_details details in
+            assert (json_field "agent" child = Some (`String "reviewer"));
+            let id = string_json_field "id" child in
+            let completed = wait_for_status directory config id "completed" in
+            assert (json_field "agent" completed = Some (`String "reviewer"));
+            let _, status_details = ok (status_control directory config ~id ()) in
+            assert (json_field "agent" status_details = Some (`String "reviewer"));
+            let request =
+              Yojson.Basic.from_string
+                (read (Filename.concat sequence_dir "request-1.json"))
+            in
+            let system_prompt = system_prompt_text request in
+            assert (contains system_prompt "background base marker");
+            assert (contains system_prompt "## Subagent role: reviewer");
+            assert (contains system_prompt "background role marker");
+            assert (request_tool_names request = ["read_file"]);
+            let session = read (Store.session_path directory id) in
+            assert (contains session "\"profile\":\"routine\"");
+            assert (contains session "\"thinking\":\"medium\""))))
 
 let run_standard_tests () =
   Test_support.run_tests
@@ -1817,6 +2286,7 @@ let run_standard_tests () =
       test_subagent_direct_provider_details_use_effective_off;
       test_subagent_default_has_no_tool_schemas;
       test_subagent_allowed_tools_metadata_and_isolation;
+      test_subagent_validation_inheritance;
       test_subagent_disallowed_call_is_returned_to_child;
       test_subagent_tool_turn_limit_and_validation;
       test_subagent_result_write_failure_is_observable;
@@ -1841,6 +2311,13 @@ let run_standard_tests () =
       test_subagent_background_failure;
       test_subagent_exit_cleans_background_child;
       test_subagent_history_is_bounded;
+      test_subagent_named_role_defaults;
+      test_subagent_role_partial_inheritance;
+      test_subagent_role_profile_only;
+      test_subagent_role_explicit_overrides;
+      test_subagent_role_empty_tools_override;
+      test_subagent_role_failures_precede_curl;
+      test_subagent_role_background_details;
       test_subagent_control_validation_and_schema ];
   print_endline "test_subagent: ok"
 

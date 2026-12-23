@@ -15,25 +15,33 @@
     environment. Tool-enabled children use [BOILERPLATE_SUBAGENT_MAX_TURNS],
     falling back to [BOILERPLATE_MAX_TURNS], with default 20 when both are
     absent; invalid values are errors. The result contains
-    [[Task N]]-labelled replies in task order. A child result-write failure is
-    returned as an error with a write diagnostic when the error channel is
-    writable. *)
+    [[Task N]]-labelled replies in task order. [role] and [role_prompt] are
+    optional metadata/heading inputs supplied by the caller. [role_prompt] is
+    caller-loaded raw Markdown; omitted means no role prompt. Subagent does
+    not resolve roles, merge role defaults, or load prompt files. The [tools],
+    [profile], and [thinking] arguments are the effective values supplied by
+    the caller. A child result-write failure is returned as an error with a
+    write diagnostic when the error channel is writable. *)
 val execute_detailed :
   ?tools:string list ->
   ?tool_capability:Agent_loop.tool_capability ->
   ?timeout_seconds:int ->
+  ?role:string ->
+  ?role_prompt:string ->
   session_dir:string -> parent_id:string -> provider_model:string -> models_path:string ->
   string list -> (Tool.output * Yojson.Basic.t, string) result
 
 (** As [execute_detailed], with explicit profile and thinking selection.
     Successful details include top-level depth, maximum depth, lineage, parent,
-    allowed tools, effective timeout, and a [children] array. Each child record
-    includes its ID, capabilities, profile, thinking, depth, full lineage,
-    parent, and effective timeout. *)
+    allowed tools, effective timeout, agent, and a [children] array. Each child
+    record includes its ID, capabilities, profile, thinking, agent, depth, full
+    lineage, parent, and effective timeout. *)
 val execute_detailed_with_options :
   ?tools:string list ->
   ?tool_capability:Agent_loop.tool_capability ->
   ?timeout_seconds:int ->
+  ?role:string ->
+  ?role_prompt:string ->
   profile:string option -> thinking:string option ->
   session_dir:string -> parent_id:string -> provider_model:string -> models_path:string ->
   string list -> (Tool.output * Yojson.Basic.t, string) result
@@ -53,15 +61,20 @@ val execute :
   ?tools:string list ->
   ?tool_capability:Agent_loop.tool_capability ->
   ?timeout_seconds:int ->
+  ?role:string ->
+  ?role_prompt:string ->
   session_dir:string -> parent_id:string -> provider_model:string -> models_path:string ->
   string list -> (Tool.output, string) result
 
 (** Start at most four independent background children without waiting for
-    their replies. The returned details contain bounded child handles. *)
+    their replies. The returned details contain bounded child handles and the
+    optional role name at top level and on each child. *)
 val start_detailed_with_options :
   ?tools:string list ->
   ?tool_capability:Agent_loop.tool_capability ->
   ?timeout_seconds:int ->
+  ?role:string ->
+  ?role_prompt:string ->
   profile:string option -> thinking:string option ->
   session_dir:string -> parent_id:string -> provider_model:string -> models_path:string ->
   string list -> (Tool.output * Yojson.Basic.t, string) result

@@ -23,19 +23,23 @@ They do not provide per-command help; use [CLI and sessions](cli.md) for command
 
 `boilerplate.example.toml` documents every supported key. Config values are applied
 to the process environment only when the corresponding environment variable is
-absent or empty, so explicit environment variables keep precedence. Unknown keys,
+absent or empty, so non-empty explicit environment variables keep precedence.
+An absent or empty environment value does not override a TOML mapping. Unknown keys,
 duplicate keys, invalid TOML, and invalid value types fail closed. See the file for
 `[agent]` (`session_dir`, `project_dir`, `project_read_only`, `max_turns`,
 `auto_compact`, `auto_compact_percent`, `auto_compact_keep_user_turns`,
 `system_prompt_file`, `append_system_prompt_file`, `context_dir`, `docs_dir`), `[models]` (`registry`, `default`,
 `profile`, timeout settings), named `[profiles.<name>]` (`provider`, `model`,
-`thinking`), `[sandbox]` (`wrapper`, `tool_timeout_seconds`, `network`,
+`thinking`), named `[validation.<name>]` (`stdin`, `block`,
+`timeout_seconds`, `extensions`, `command`), `[sandbox]` (`wrapper`,
+`tool_timeout_seconds`, `network`,
 `read_only_mounts`, `read_write_mounts`, `secrets_mounts`, `path_prepend`), `[search]` (`url`,
 `cache_dir`, `stats_path`, `command`, `command_timeout_seconds`, `kagi_api_key`,
 `mojeek_api_key`), `[rerank]` (`endpoint`, `endpoint_model`, `endpoint_api_key`,
 `format`, `timeout_seconds`), `[runtime]` (`curl`, `pager`),
-`[inputs]` (`skills`, `memory`), `[subagent]`, `[rpc]`, and
-`[terminal]` (`color`, `input_prompt`, `agent_prefix`, `show_thinking`) keys.
+`[inputs]` (`skills`, `memory`), `[subagent]`, named
+`[subagents.<name>]` (`profile`, `thinking`, `tools`, `system_prompt_file`),
+`[rpc]`, and `[terminal]` (`color`, `input_prompt`, `agent_prefix`, `show_thinking`) keys.
 
 `[subagent] max_depth` / `BOILERPLATE_SUBAGENT_MAX_DEPTH` is a positive
 integer and defaults to `1`. The root has depth `0`, and the internal
@@ -74,6 +78,88 @@ documentation roots, session/project/model/input paths, sandbox mounts,
 secrets mounts and `path_prepend`, search paths, and the search command
 executable. Environment overrides of path entries receive the same expansion. Relative paths remain
 relative to the process working directory unless a setting states otherwise.
+
+### Named subagent roles
+
+Named `[subagents.<name>]` tables configure reusable roles for the `subagent`
+tool's `run` and `start` actions. Role names use the same 1-64 character
+lowercase alphanumeric/hyphen rules as model profiles. Every field is optional,
+but a role must have at least one field; an empty table is rejected. The fields
+are `profile`, `thinking`, `tools`, and `system_prompt_file`. `profile` is a
+model-profile name resolved at runtime against `BOILERPLATE_PROFILES`, and
+`thinking` uses the standard thinking vocabulary. `tools` is an array of
+non-empty strings without NUL bytes and is checked by the existing subagent
+capability validation. `system_prompt_file` is a non-empty path; a leading `~/`
+expands using `HOME`, and a relative path resolves from the process working
+directory.
+
+Roles are normalized into the JSON object in `BOILERPLATE_SUBAGENTS`. Unknown
+fields, duplicate assignments, tables, or roles, wrong types, and invalid names
+or values fail closed without echoing invalid field values. `[subagents]`,
+wrong-shaped tables such as `[subagents.a.b]`, duplicate tables, and empty role
+tables are parse errors. An absent or empty environment value is not an
+override: the TOML mapping applies when present, and with no TOML mapping no
+roles are configured. A non-empty environment value overrides the TOML
+mapping. `Config.apply`
+validates both the current non-empty environment override and the prospective
+TOML assignment before mutating environment mappings, then validates the
+effective value again.
+
+For `run` and `start`, the optional `agent` argument selects a role. Explicit
+`tools`, `profile`, and `thinking` call fields override role defaults
+field by field. An omitted call field uses the role value; without a role the
+existing defaults remain unchanged. Presence matters for `tools`: an explicit
+`tools=[]` overrides a role allowlist and grants no tools, while an omitted
+field inherits the role allowlist. Unknown roles, malformed role environment
+JSON, unknown role profiles, and invalid prompt files fail before a child is
+spawned.
+
+The Tools dispatcher resolves the role and loads its optional prompt once,
+then passes the effective fields and loaded text to Subagent. Subagent does
+not resolve roles or load prompt files again. The prompt uses the same bounded
+file rules as other prompt files. The file is opened non-blocking, must be regular, and is
+limited to 1 MiB. Missing, empty, whitespace-only, non-regular, and oversized
+files are explicit errors; the loader does not modify or clean up the file.
+Prompt contents are raw Markdown instructions, not pi agent YAML frontmatter.
+After the child's normal `Prompt_runtime.load`, the role prompt is appended as
+`\n\n## Subagent role: <name>\n\n<role prompt>`, preserving the base harness,
+skills, documentation, and environment instructions.
+
+### Pre-write and pre-edit validation
+
+Named `[validation.<name>]` tables configure host-side validators for proposed
+`write_file` and `edit_file` content. Rule names use the same 1-64 character
+lowercase alphanumeric/hyphen rules as model profiles. Each table requires
+`extensions`, a non-empty array of filename suffixes, and `command`, a non-empty
+argv array with a non-empty executable. Every extension must start with `.` and
+must not contain a slash or NUL. Optional `stdin` defaults to `false`, `block`
+defaults to `true`, and `timeout_seconds` defaults to `30` and must be a positive
+integer. Unknown fields, duplicate assignments or rules, invalid names, wrong
+types, and invalid commands fail closed without echoing command values.
+
+With `stdin=false`, an argument after the executable must contain `{file}`.
+Every occurrence in arguments after argv[0] is replaced with the path of a
+temporary file containing the proposed content and using the matched rule extension.
+With `stdin=true`, that temporary file is connected to the validator's stdin
+instead of `/dev/null`. Commands run directly on the host without a shell under
+`/usr/bin/timeout --kill-after=5 TIMEOUT`. Stdout and stderr diagnostics are
+bounded to approximately 8 KiB each with UTF-8-safe truncation markers. A
+leading `~/` in the first command executable expands from `HOME` for both TOML
+and `BOILERPLATE_VALIDATION` environment JSON; missing `HOME` is an error.
+
+A matching blocking validator's ordinary nonzero exit rejects the tool call
+before the target changes. For every rule, timeout, launch/exec failure, and
+configuration error returns an error even when `block=false`. Only an ordinary
+nonzero exit from a non-blocking validator returns
+`validation warning NAME: DIAGNOSTIC` and permits the write. Rules run in
+deterministic name order, and rules whose extensions do not match the target are
+skipped. The normalized rule object is exposed as `BOILERPLATE_VALIDATION`. A
+non-empty environment value overrides the TOML mapping. The current non-empty
+environment override and prospective TOML validation assignment are validated
+before `Config.apply` mutates the process environment, and the effective value
+is parsed again whenever content is validated. An absent or empty environment
+value is not an override: the TOML mapping applies when present, and with no
+TOML mapping no rules are configured.
 
 System prompts are assembled after configuration by `Prompt_runtime`. The
 `[agent] system_prompt_file` / `BOILERPLATE_SYSTEM_PROMPT_FILE` setting replaces

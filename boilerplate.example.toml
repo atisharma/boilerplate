@@ -89,6 +89,32 @@ timeout_seconds = 300
 # model = "nemochonk-nano"
 # thinking = "high"
 
+# Optional host-side validators run on proposed write_file and edit_file
+# content before the target is changed. Each named table requires extensions
+# and command. Extensions must start with '.' and contain no slash or NUL.
+# With stdin=false (the default), an argument after the executable must contain
+# {file}; every occurrence is replaced with a temporary file path. With
+# stdin=true, the proposed content is connected to the validator's stdin.
+# block=true rejects an ordinary failing validator; block=false returns a
+# warning and permits the write. Timeout, launch, and configuration errors fail
+# closed even when block=false. timeout_seconds defaults to 30 and must be positive.
+# command is executed directly without a shell under /usr/bin/timeout. A
+# leading ~/ in the first executable expands from HOME for both TOML and
+# BOILERPLATE_VALIDATION environment JSON. The normalized rules are exposed as
+# BOILERPLATE_VALIDATION; a non-empty environment value overrides this TOML
+# mapping and is validated again at runtime.
+# [validation.syntax]
+# extensions = [".py"]
+# command = ["/path/to/syntax-validator", "{file}"]
+# stdin = false
+# block = true
+# timeout_seconds = 30
+# [validation.style]
+# extensions = [".md"]
+# command = ["/path/to/style-validator"]
+# stdin = true
+# block = false
+
 [sandbox]
 # Absolute or working-directory-relative wrapper executable.
 # wrapper = "./sandbox.sh"
@@ -175,6 +201,20 @@ max_depth = 1
 # Timeout and abort terminate the descendant tree with TERM then KILL and a
 # group fallback.
 timeout_seconds = 60
+
+# Optional named subagent roles. Each role needs at least one field and may
+# select a model profile, thinking level, tool allowlist, and raw Markdown
+# prompt file. Explicit subagent tool fields override role defaults field by
+# field; an explicit tools=[] grants no tools. BOILERPLATE_SUBAGENTS contains
+# the normalized JSON object and a non-empty environment value overrides TOML.
+# Prompt files are raw Markdown, not pi agent YAML frontmatter. They must be
+# regular, non-blocking, non-empty files of at most 1 MiB. A leading ~/ expands
+# from HOME; relative paths resolve from the process working directory.
+# [subagents.reviewer]
+# profile = "routine"
+# thinking = "medium"
+# tools = ["read_file"]
+# system_prompt_file = "./prompts/reviewer.md"
 
 [rpc]
 # binary = "./boilerplate"

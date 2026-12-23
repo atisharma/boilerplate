@@ -304,7 +304,11 @@ let subagent_schema =
         `Assoc
           ["type", `String "array"; "items", string_property;
            "description",
-           `String "Optional allowlist for run/start; omitted or empty means no tools"];
+           `String "Optional allowlist for run/start; omitted inherits an agent role when present, otherwise omitted or empty means no tools; explicit empty grants no tools"];
+        "agent",
+        described
+          "Optional named subagent role for run/start; explicit tools, profile, and thinking override role defaults"
+          string_property;
         "profile", string_property;
         "thinking",
         `Assoc
@@ -344,19 +348,21 @@ let subagent_tool_names =
   |> List.filter_map schema_name
   |> List.filter (fun name -> name <> "subagent")
 
-let parse_subagent_tools arguments =
+let parse_subagent_tools_values values =
+  let rec parse = function
+    | [] -> Ok []
+    | `String name :: rest -> (
+      match parse rest with
+      | Error error -> Error error
+      | Ok names -> Ok (name :: names))
+    | _ -> Error "subagent tools must be an array of strings"
+  in
+  parse values
+
+let parse_subagent_tools_option arguments =
   match Util.field "tools" arguments with
-  | None -> Ok []
-  | Some (`List values) ->
-    let rec parse = function
-      | [] -> Ok []
-      | `String name :: rest -> (
-        match parse rest with
-        | Error error -> Error error
-        | Ok names -> Ok (name :: names))
-      | _ -> Error "subagent tools must be an array of strings"
-    in
-    parse values
+  | None -> Ok None
+  | Some (`List values) -> Result.map Option.some (parse_subagent_tools_values values)
   | Some _ -> Error "subagent tools must be an array of strings"
 
 let validate_subagent_tools tools =
@@ -632,6 +638,20 @@ let execute_tool ~timeout_seconds ~session_dir ~id ~argv =
   | Some timeout_seconds ->
     Tool.execute_with_timeout ~session_dir ~id ~timeout_seconds ~argv
 
+let append_warning_lines text warnings =
+  List.fold_left
+    (fun text warning ->
+      let separator =
+        if text = "" || text.[String.length text - 1] = '\n' then "" else "\n"
+      in
+      text ^ separator ^ warning ^ "\n")
+    text warnings
+
+let append_output_warnings (output : Tool.output) warnings =
+  if output.exit_code = 0 then
+    { output with stdout = append_warning_lines output.stdout warnings }
+  else output
+
 let finish_edit ~session_dir ~id ~timeout_seconds ~lint confirmation =
   match lint with
   | None | Some "" ->
@@ -716,11 +736,14 @@ let execute_edit_file ~session_dir ~id arguments =
          count path)
   else
     let updated = replace_occurrences original old_text new_text in
+    let* warnings = Validation.validate_content ~path ~content:updated in
     let* () =
       write_atomic resolved_path (Filename.dirname resolved_path) mode updated
     in
-    finish_edit ~session_dir ~id ~timeout_seconds ~lint
-      (edit_confirmation original path count first)
+    let confirmation =
+      append_warning_lines (edit_confirmation original path count first) warnings
+    in
+    finish_edit ~session_dir ~id ~timeout_seconds ~lint confirmation
 
 let bound_tool_output text =
   if String.length text > Web.max_output_bytes then
@@ -1081,8 +1104,13 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
       optional_positive_int "timeout_seconds" call.Model.arguments
     in
     let* () = valid_relative_path path in
-    execute_tool ~timeout_seconds ~session_dir ~id
-      ~argv:["/bin/sh"; "-c"; "printf %s \"$1\" > \"$2\""; "sh"; content; path])
+    let* warnings = Validation.validate_content ~path ~content in
+    (match
+       execute_tool ~timeout_seconds ~session_dir ~id
+         ~argv:["/bin/sh"; "-c"; "printf %s \"$1\" > \"$2\""; "sh"; content; path]
+     with
+    | Error error -> Error error
+    | Ok output -> Ok (append_output_warnings output warnings)))
   | "edit_file" -> execute_edit_file ~session_dir ~id call.Model.arguments
   | "search_files" -> (
     let* pattern = required_string "pattern" call.Model.arguments in
@@ -1406,6 +1434,13 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
         Error "subagent action must be run|start|status|steer|cancel"
       | Some _ -> Error "subagent action must be a string"
     in
+    let* agent_name = optional_string "agent" call.Model.arguments in
+    let* () =
+      match action, agent_name with
+      | ("run" | "start"), _ -> Ok ()
+      | _, Some _ -> Error "subagent agent is only valid for run and start"
+      | _, None -> Ok ()
+    in
     let finish_control result =
       let* output, details = result in
       details_out := Some details;
@@ -1429,11 +1464,11 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
       let* depth = Subagent_depth.current_depth () in
       let* max_depth = Subagent_depth.max_depth () in
       let* () = Subagent_depth.validate_invocation ~depth ~max_depth in
-      let* profile = optional_string "profile" call.Model.arguments in
-      let* thinking = optional_string "thinking" call.Model.arguments in
+      let* call_profile = optional_string "profile" call.Model.arguments in
+      let* call_thinking = optional_string "thinking" call.Model.arguments in
       let* timeout_seconds = optional_positive_int "timeout_seconds" call.Model.arguments in
       let* () =
-        match thinking with
+        match call_thinking with
         | Some level when not (Model_profile.valid_thinking level) ->
           Error "subagent thinking must be off|minimal|low|medium|high|xhigh|max"
         | _ -> Ok ()
@@ -1456,7 +1491,37 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
           Error "subagent start accepts at most 4 tasks"
         else Ok ()
       in
-      let* tools = parse_subagent_tools call.Model.arguments in
+      let* call_tools = parse_subagent_tools_option call.Model.arguments in
+      let* role_config =
+        match agent_name with
+        | None -> Ok None
+        | Some name -> Result.map Option.some (Subagent_role.find ~name)
+      in
+      let* role_prompt =
+        match role_config with
+        | None -> Ok None
+        | Some role -> Subagent_role.load_prompt role
+      in
+      let profile =
+        match call_profile, role_config with
+        | Some _, _ -> call_profile
+        | None, Some role -> role.Subagent_role.profile
+        | None, None -> None
+      in
+      let thinking =
+        match call_thinking, role_config with
+        | Some _, _ -> call_thinking
+        | None, Some role -> role.Subagent_role.thinking
+        | None, None -> None
+      in
+      let tools =
+        match call_tools with
+        | Some tools -> tools
+        | None -> (
+          match role_config with
+          | Some role -> Option.value ~default:[] role.Subagent_role.tools
+          | None -> [])
+      in
       let* capability = subagent_capability ~tools in
       let configured_default =
         match Sys.getenv_opt "BOILERPLATE_PROFILE" with
@@ -1471,12 +1536,12 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
           "subagent requires a configured model default and registry (set [models] default/profile and [models] registry or BOILERPLATE_MODEL/BOILERPLATE_PROFILE and BOILERPLATE_MODELS)"
       else if action = "start" then
         finish_control
-          (Subagent.start_detailed_with_options ?timeout_seconds ~tools
+          (Subagent.start_detailed_with_options ?timeout_seconds ?role:agent_name ?role_prompt ~tools
              ~tool_capability:capability ~profile ~thinking ~session_dir
              ~parent_id:id ~provider_model ~models_path tasks)
       else
         finish_control
-          (Subagent.execute_detailed_with_options ?timeout_seconds ~tools
+          (Subagent.execute_detailed_with_options ?timeout_seconds ?role:agent_name ?role_prompt ~tools
              ~tool_capability:capability ~profile ~thinking ~session_dir
              ~parent_id:id ~provider_model ~models_path tasks))
     | _ -> Error "subagent action must be run|start|status|steer|cancel")

@@ -66,6 +66,7 @@ type progress = {
 
 type tracked_child = {
   child : child_process;
+  role : string option;
   session_dir : string;
   control_dir : string;
   started_at : float;
@@ -341,9 +342,15 @@ let empty_tool_capability =
         Error "subagent tool is not allowed");
     output_text = empty_output_text }
 
+let append_role_prompt role role_prompt system_prompt =
+  match role, role_prompt with
+  | Some name, Some prompt ->
+    system_prompt ^ "\n\n## Subagent role: " ^ name ^ "\n\n" ^ prompt
+  | _ -> system_prompt
+
 let background_child_main session_dir id provider_model models_path ~profile
-    ~thinking prompt result_path error_path ~tool_capability ~max_turns
-    ~child_depth ~child_lineage ~control_dir =
+    ~thinking ~role ~role_prompt prompt result_path error_path ~tool_capability
+    ~max_turns ~child_depth ~child_lineage ~control_dir =
   let progress = new_progress () in
   let text = ref "" in
   let text_full = ref false in
@@ -424,7 +431,8 @@ let background_child_main session_dir id provider_model models_path ~profile
       | Ok loaded -> (
         match Prompt_runtime.load ~session_dir () with
         | Error error -> finish (Error error)
-        | Ok system_prompt ->
+        | Ok base_system_prompt ->
+          let system_prompt = append_role_prompt role role_prompt base_system_prompt in
           let store = Store.jsonl ~session_dir in
           let metadata = loaded.Model.effective.metadata in
           let capability =
@@ -456,9 +464,9 @@ let background_child_main session_dir id provider_model models_path ~profile
                | None -> finish (Error "subagent tool loop ended without a reply"))))))
   with exn -> finish (Error (Printexc.to_string exn))
 
-let child_main session_dir id provider_model models_path ~profile ~thinking prompt
-    result_path error_path ~tools ~tool_capability ~max_turns ~child_depth
-    ~child_lineage =
+let child_main session_dir id provider_model models_path ~profile ~thinking ~role
+    ~role_prompt prompt result_path error_path ~tools ~tool_capability ~max_turns
+    ~child_depth ~child_lineage =
   let finish result =
     let path, text, status =
       match result with
@@ -489,7 +497,8 @@ let child_main session_dir id provider_model models_path ~profile ~thinking prom
       | Ok loaded -> (
         match Prompt_runtime.load ~session_dir () with
         | Error error -> finish (Error error)
-        | Ok system_prompt ->
+        | Ok base_system_prompt ->
+          let system_prompt = append_role_prompt role role_prompt base_system_prompt in
           let store = Store.jsonl ~session_dir in
           let metadata = loaded.Model.effective.metadata in
           match tools, tool_capability with
@@ -578,8 +587,8 @@ let rec prepare_background_child session_dir parent_id index ~depth ~lineage att
       | Ok (child_depth, child_lineage) ->
         Ok { id; parent_id; depth = child_depth; lineage = child_lineage }
 
-let spawn_child session_dir provider_model models_path ~profile ~thinking spec prompt
-    ~tools ~tool_capability ~max_turns ?control_dir () =
+let spawn_child session_dir provider_model models_path ~profile ~thinking ~role
+    ~role_prompt spec prompt ~tools ~tool_capability ~max_turns ?control_dir () =
   let result_path = ref None in
   let error_path = ref None in
   let in_child = ref false in
@@ -604,14 +613,14 @@ let spawn_child session_dir provider_model models_path ~profile ~thinking spec p
       match control_dir with
       | Some directory ->
         background_child_main session_dir spec.id provider_model models_path
-          ~profile ~thinking prompt (Option.get !result_path)
+          ~profile ~thinking ~role ~role_prompt prompt (Option.get !result_path)
           (Option.get !error_path) ~tool_capability
           ~max_turns:(Option.get max_turns) ~child_depth:spec.depth
           ~child_lineage:spec.lineage ~control_dir:directory
       | None ->
         child_main session_dir spec.id provider_model models_path ~profile ~thinking
-          prompt (Option.get !result_path) (Option.get !error_path) ~tools
-          ~tool_capability ~max_turns ~child_depth:spec.depth
+          ~role ~role_prompt prompt (Option.get !result_path) (Option.get !error_path)
+          ~tools ~tool_capability ~max_turns ~child_depth:spec.depth
           ~child_lineage:spec.lineage)
     else if pid < 0 then (
       remove (Option.get !result_path);
@@ -909,8 +918,8 @@ let cleanup_tracked_on_exit () =
   List.iter request_background_cancel children;
   with_registry (fun () -> tracked_children := [])
 
-let run_batch session_dir parent_id provider_model models_path ~profile ~thinking ~tools
-    ~tool_capability ~max_turns ~depth ~lineage tasks deadline =
+let run_batch session_dir parent_id provider_model models_path ~profile ~thinking
+    ~role ~role_prompt ~tools ~tool_capability ~max_turns ~depth ~lineage tasks deadline =
   let rec prepare acc = function
     | [] -> Ok (List.rev acc)
     | (index, prompt) :: rest -> (
@@ -927,8 +936,8 @@ let run_batch session_dir parent_id provider_model models_path ~profile ~thinkin
         Error Cancel.cancellation_message)
       else
       match
-        spawn_child session_dir provider_model models_path ~profile ~thinking spec prompt
-          ~tools ~tool_capability ~max_turns ()
+        spawn_child session_dir provider_model models_path ~profile ~thinking ~role
+          ~role_prompt spec prompt ~tools ~tool_capability ~max_turns ()
       with
       | Error error ->
         List.iter abort_child acc;
@@ -951,8 +960,9 @@ let run_batch session_dir parent_id provider_model models_path ~profile ~thinkin
   in
   collect [] children
 
-let rec run_batches session_dir parent_id provider_model models_path ~profile ~thinking ~tools
-    ~tool_capability ~max_turns ~depth ~lineage timeout tasks acc =
+let rec run_batches session_dir parent_id provider_model models_path ~profile ~thinking
+    ~role ~role_prompt ~tools ~tool_capability ~max_turns ~depth ~lineage timeout tasks
+    acc =
   if Cancel.cancel_requested () then Error Cancel.cancellation_message
   else
   match tasks with
@@ -972,11 +982,13 @@ let rec run_batches session_dir parent_id provider_model models_path ~profile ~t
     in
     let deadline = Unix.gettimeofday () +. float_of_int timeout in
     let* results =
-      run_batch session_dir parent_id provider_model models_path ~profile ~thinking ~tools
-        ~tool_capability ~max_turns ~depth ~lineage batch deadline
+      run_batch session_dir parent_id provider_model models_path ~profile ~thinking
+        ~role ~role_prompt ~tools ~tool_capability ~max_turns ~depth ~lineage batch
+        deadline
     in
-    run_batches session_dir parent_id provider_model models_path ~profile ~thinking ~tools
-      ~tool_capability ~max_turns ~depth ~lineage timeout rest (results :: acc)
+    run_batches session_dir parent_id provider_model models_path ~profile ~thinking
+      ~role ~role_prompt ~tools ~tool_capability ~max_turns ~depth ~lineage timeout rest
+      (results :: acc)
 
 let subagent_max_turns () =
   let env =
@@ -986,9 +998,12 @@ let subagent_max_turns () =
   in
   Util.timeout_seconds ~env ~default:20
 
-let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds
-    ~profile ~thinking ~session_dir ~parent_id ~provider_model ~models_path tasks =
+let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds ?role
+    ?role_prompt ~profile ~thinking ~session_dir ~parent_id ~provider_model ~models_path
+    tasks =
   if tasks = [] then Error "subagent requires at least one task"
+  else if role = None && role_prompt <> None then
+    Error "subagent role prompt requires a role name"
   else
     let* timeout =
       match timeout_seconds with
@@ -1030,8 +1045,9 @@ let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_second
       else Result.map Option.some (subagent_max_turns ())
     in
     let* results =
-      run_batches session_dir parent_id provider_model models_path ~profile ~thinking ~tools
-        ~tool_capability ~max_turns ~depth ~lineage timeout tasks []
+      run_batches session_dir parent_id provider_model models_path ~profile ~thinking
+        ~role ~role_prompt ~tools ~tool_capability ~max_turns ~depth ~lineage
+        timeout tasks []
     in
     let output =
       results
@@ -1069,6 +1085,7 @@ let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_second
                    "capabilities", `List (List.map (fun name -> `String name) tools);
                    "profile", profile_json;
                    "thinking", thinking_json;
+                   "agent", option_string role;
                    "depth", `Int spec.depth;
                    "lineage", lineage_json spec.lineage;
                    "parent", `String spec.parent_id;
@@ -1079,15 +1096,16 @@ let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_second
          "lineage", lineage_json lineage;
          "parent", `String parent_id;
          "allowed_tools", `List (List.map (fun name -> `String name) tools);
+         "agent", option_string role;
          "timeout_seconds", `Int timeout]
     in
     Ok
       ({ Tool.stdout = output; stderr = ""; exit_code = 0; truncated = false }, details)
 
-let execute_detailed ?tools ?tool_capability ?timeout_seconds ~session_dir ~parent_id
-    ~provider_model ~models_path tasks =
-  execute_detailed_with_options ?tools ?tool_capability ?timeout_seconds ~profile:None
-    ~thinking:None ~session_dir ~parent_id ~provider_model ~models_path tasks
+let execute_detailed ?tools ?tool_capability ?timeout_seconds ?role ?role_prompt
+    ~session_dir ~parent_id ~provider_model ~models_path tasks =
+  execute_detailed_with_options ?tools ?tool_capability ?timeout_seconds ?role ?role_prompt
+    ~profile:None ~thinking:None ~session_dir ~parent_id ~provider_model ~models_path tasks
 
 let execute_with_options ~profile ~thinking ~session_dir ~parent_id ~provider_model
     ~models_path ~tasks =
@@ -1095,11 +1113,11 @@ let execute_with_options ~profile ~thinking ~session_dir ~parent_id ~provider_mo
     (execute_detailed_with_options ~tools:[] ~profile ~thinking ~session_dir ~parent_id
        ~provider_model ~models_path tasks)
 
-let execute ?tools ?tool_capability ?timeout_seconds ~session_dir ~parent_id
-    ~provider_model ~models_path tasks =
+let execute ?tools ?tool_capability ?timeout_seconds ?role ?role_prompt ~session_dir
+    ~parent_id ~provider_model ~models_path tasks =
   Result.map fst
-    (execute_detailed ?tools ?tool_capability ?timeout_seconds ~session_dir ~parent_id
-       ~provider_model ~models_path tasks)
+    (execute_detailed ?tools ?tool_capability ?timeout_seconds ?role ?role_prompt
+       ~session_dir ~parent_id ~provider_model ~models_path tasks)
 
 let canonical_session_directory path =
   try
@@ -1142,6 +1160,7 @@ let tracked_entry tracked =
         (fields
          @ ["elapsedSeconds", `Int (elapsed_seconds tracked.started_at finish);
             "updatedAgeSeconds", `Int updated_age;
+            "agent", option_string tracked.role;
             "timeoutSeconds", `Int tracked.timeout_seconds;
             "timeout_seconds", `Int tracked.timeout_seconds])
     | json -> json
@@ -1161,7 +1180,21 @@ let tracked_entry tracked =
   in
   json, line
 
-let control_result ?(extra_fields = []) action parent_id entries =
+let control_agent entries =
+  let agents =
+    List.map
+      (fun (json, _) ->
+        match Util.field "agent" json with
+        | Some (`String name) -> Some name
+        | _ -> None)
+      entries
+  in
+  match agents with
+  | [] -> None
+  | first :: rest when List.for_all (fun agent -> agent = first) rest -> first
+  | _ -> None
+
+let control_result ~agent ?(extra_fields = []) action parent_id entries =
   let lines = List.map snd entries in
   let original =
     if lines = [] then "No tracked subagent children." else String.concat "\n" lines
@@ -1171,6 +1204,7 @@ let control_result ?(extra_fields = []) action parent_id entries =
   let details =
     `Assoc
       (["action", `String action;
+        "agent", option_string agent;
         "parent", `String (truncate_text ~max_bytes:256 parent_id);
         "children", `List (List.map fst entries);
         "processScope", `String "this-process";
@@ -1190,11 +1224,14 @@ let find_tracked ~session_dir ~parent_id ?id () =
       | Some id -> tracked.child.spec.id = id)
     !tracked_children
 
-let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds
-    ~profile ~thinking ~session_dir ~parent_id ~provider_model ~models_path tasks =
+let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds ?role
+    ?role_prompt ~profile ~thinking ~session_dir ~parent_id ~provider_model ~models_path
+    tasks =
   if tasks = [] then Error "subagent requires at least one task"
   else if List.length tasks > 4 then
     Error "subagent start accepts at most 4 tasks"
+  else if role = None && role_prompt <> None then
+    Error "subagent role prompt requires a role name"
   else
     let* timeout =
       match timeout_seconds with
@@ -1262,15 +1299,15 @@ let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds
                       let started_at = Unix.gettimeofday () in
                       match
                         spawn_child session_dir provider_model models_path ~profile
-                          ~thinking spec prompt ~tools ~tool_capability
-                          ~max_turns:(Some max_turns) ~control_dir ()
+                          ~thinking ~role ~role_prompt spec prompt ~tools
+                          ~tool_capability ~max_turns:(Some max_turns) ~control_dir ()
                       with
                       | Error error ->
                         remove_tree control_dir;
                         Error error
                       | Ok child ->
                         let tracked =
-                          { child; session_dir; control_dir; started_at;
+                          { child; role; session_dir; control_dir; started_at;
                             deadline = started_at +. float_of_int timeout;
                             timeout_seconds = timeout; watcher = None;
                             cancel_requested = false; ended_at = None;
@@ -1297,7 +1334,8 @@ let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds
             !started |> List.rev |> List.map (fun tracked -> tracked_entry tracked)
           in
           Ok
-            (control_result ~extra_fields:["timeout_seconds", `Int timeout]
+            (control_result ~agent:role
+               ~extra_fields:["timeout_seconds", `Int timeout]
                "start" parent_id entries))
 
 let status_detailed ~session_dir ~parent_id ?id () =
@@ -1318,7 +1356,7 @@ let status_detailed ~session_dir ~parent_id ?id () =
       | Some id, [] -> Error ("unknown subagent child: " ^ id)
       | _ ->
         let entries = List.map (fun tracked -> tracked_entry tracked) children in
-        Ok (control_result "status" parent_id entries))
+        Ok (control_result ~agent:(control_agent entries) "status" parent_id entries))
 
 let steer_detailed ~session_dir ~parent_id ~id ~message =
   if String.trim message = "" then Error "subagent steer message must be non-empty"
@@ -1356,7 +1394,8 @@ let steer_detailed ~session_dir ~parent_id ~id ~message =
                     let queued = pending_steer_count tracked.control_dir in
                     let entries = [tracked_entry tracked] in
                     Ok
-                      (control_result ~extra_fields:["steerQueued", `Int queued]
+                      (control_result ~agent:(control_agent entries)
+                         ~extra_fields:["steerQueued", `Int queued]
                          "steer" parent_id entries)))
 
 let cancel_detailed ~session_dir ~parent_id ~id =
@@ -1379,7 +1418,7 @@ let cancel_detailed ~session_dir ~parent_id ~id =
         else
           let entries = [tracked_entry tracked] in
           Ok
-            (control_result
+            (control_result ~agent:(control_agent entries)
                ~extra_fields:["alreadyFinished", `Bool already_finished]
                "cancel" parent_id entries))
 

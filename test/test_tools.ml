@@ -1919,6 +1919,130 @@ let test_state_secrets_and_mount_errors () =
                 assert (contains error "boilerplate-state-mount")
               | _ -> failwith "state has no mount error")))
 
+let validation_tool_env ~block validator f =
+  let json =
+    `Assoc
+      [ "reject",
+        `Assoc
+          [ "block", `Bool block;
+            "extensions", `List [ `String ".txt" ];
+            "command", `List [ `String validator; `String "{file}" ] ] ]
+    |> Yojson.Basic.to_string
+  in
+  with_env "BOILERPLATE_VALIDATION" (Some json) f
+
+let validation_reject_script directory =
+  let path = Filename.concat directory "validation-reject.sh" in
+  write path "#!/bin/sh\nprintf 'validation diagnostic\\n' >&2\nexit 9\n";
+  Unix.chmod path 0o755;
+  path
+
+let without_project f =
+  with_envs
+    [ ("BOILERPLATE_PROJECT_DIR", None);
+      ("BOILERPLATE_PROJECT_READ_ONLY", None) ]
+    f
+
+let test_validation_write_blocking () =
+  with_temp_dir (fun directory ->
+    let id = "validation-write-block" in
+    let workspace = make_workspace directory id in
+    with_fake_sandbox directory (fun () ->
+      without_project (fun () ->
+        let validator = validation_reject_script directory in
+        let target = Filename.concat workspace "note.txt" in
+        let result =
+          validation_tool_env ~block:true validator (fun () ->
+            Tools.execute ~session_dir:directory ~id
+              ~call:
+                (call "write_file"
+                   (`Assoc
+                      [ "path", `String "note.txt";
+                        "content", `String "rejected" ])))
+        in
+        (match result with
+         | Error error -> assert (contains error "validation reject failed")
+         | Ok _ -> failwith "blocking write validation was ignored");
+        assert (not (Sys.file_exists target))
+      )
+    )
+  )
+
+let test_validation_edit_blocking () =
+  with_temp_dir (fun directory ->
+    let id = "validation-edit-block" in
+    let workspace = make_workspace directory id in
+    let target = Filename.concat workspace "note.txt" in
+    write target "old";
+    without_project (fun () ->
+      let validator = validation_reject_script directory in
+      let result =
+        validation_tool_env ~block:true validator (fun () ->
+          edit ~session_dir:directory ~id
+            (`Assoc
+               [ "path", `String "note.txt"; "oldText", `String "old";
+                 "newText", `String "new" ]))
+      in
+      (match result with
+       | Error error -> assert (contains error "validation reject failed")
+       | Ok _ -> failwith "blocking edit validation was ignored");
+      assert (read target = "old")
+    )
+  )
+
+let test_validation_write_warning () =
+  with_temp_dir (fun directory ->
+    let id = "validation-write-warning" in
+    let workspace = make_workspace directory id in
+    with_fake_sandbox directory (fun () ->
+      without_project (fun () ->
+        let validator = validation_reject_script directory in
+        let result =
+          validation_tool_env ~block:false validator (fun () ->
+            Tools.execute ~session_dir:directory ~id
+              ~call:
+                (call "write_file"
+                   (`Assoc
+                      [ "path", `String "note.txt";
+                        "content", `String "accepted" ])))
+        in
+        let output = ok result in
+        assert (output.Tool.exit_code = 0);
+        assert
+          (contains output.Tool.stdout
+             "validation warning reject: validation diagnostic");
+        assert (read (Filename.concat workspace "note.txt") = "accepted")
+      )
+    )
+  )
+
+let test_validation_edit_warning_preserves_lint () =
+  with_temp_dir (fun directory ->
+    let id = "validation-edit-warning" in
+    let workspace = make_workspace directory id in
+    let target = Filename.concat workspace "note.txt" in
+    write target "old";
+    with_fake_sandbox directory (fun () ->
+      without_project (fun () ->
+        let validator = validation_reject_script directory in
+        let result =
+          validation_tool_env ~block:false validator (fun () ->
+            edit ~session_dir:directory ~id
+              (`Assoc
+                 [ "path", `String "note.txt"; "oldText", `String "old";
+                   "newText", `String "new"; "lint", `String "printf lint-output" ]))
+        in
+        let output = ok result in
+        assert (contains output.Tool.stdout "edited note.txt");
+        assert
+          (contains output.Tool.stdout
+             "validation warning reject: validation diagnostic");
+        assert (contains output.Tool.stdout "lint: lint-output");
+        assert (read target = "new")
+      )
+    )
+  )
+
 let () =
   test_state_tool ();
   test_state_secrets_and_mount_errors ();
@@ -1933,6 +2057,10 @@ let () =
   test_dot_path_components ();
   test_file_tools ();
   test_project_file_tools ();
+  test_validation_write_blocking ();
+  test_validation_edit_blocking ();
+  test_validation_write_warning ();
+  test_validation_edit_warning_preserves_lint ();
   test_edit_file_schema ();
   test_edit_file_unique_replace ();
   test_edit_file_rejects_ambiguous_replacement ();

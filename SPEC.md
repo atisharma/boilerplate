@@ -71,7 +71,11 @@ They do not provide per-command help.
 - `--config` and `--session-dir` may each be specified at most once; duplicates are usage errors. `--network MODE` and repeatable `--secrets-mount DIR` are global options. Global options are accepted before the command. Fixed-argument commands also accept trailing global options; for prompt-bearing commands, use the global-option-before-command form because words after the payload begins are not consumed as global options.
 - `PAGER` supports quoted and escaped words and is executed directly without a shell; malformed quoting and an empty value are errors. The `list` command prints only valid session ids.
 - Settings are loaded from an optional TOML file selected by `--config FILE`, `BOILERPLATE_CONFIG`, or the standard user path `$XDG_CONFIG_HOME/boilerplate/config.toml` (falling back to `$HOME/.config/boilerplate/config.toml`). An explicitly selected missing file is an error; an absent default file is allowed.
-- Supported tables are `[agent]` (`session_dir`, `project_dir`, `project_read_only`, `max_turns`, `auto_compact`, `auto_compact_percent`, `auto_compact_keep_user_turns`, `system_prompt_file`, `append_system_prompt_file`, `context_dir`, `docs_dir`), `[models]` (`registry`, `default`, `profile`, `connect_timeout_seconds`, `timeout_seconds`), named `[profiles.<name>]` (`provider`, `model`, `thinking`), `[sandbox]` (`wrapper`, `tool_timeout_seconds`, `network`, `read_only_mounts`, `read_write_mounts`, `secrets_mounts`, `path_prepend`), `[search]` (`url`, `cache_dir`, `stats_path`, `command`, `command_timeout_seconds`, `kagi_api_key`, `mojeek_api_key`), `[rerank]` (`endpoint`, `endpoint_model`, `endpoint_api_key`, `format`, `timeout_seconds`), `[runtime]` (`curl`, `pager`), `[inputs]` (`skills`, `memory`), `[subagent]` (`timeout_seconds`, `max_depth`), `[rpc]` (`binary`), and `[terminal]` (`color`, `input_prompt`, `agent_prefix`, `show_thinking`). Unknown keys, duplicate keys, malformed TOML, and wrong types or non-positive integers fail closed without echoing values.
+- Supported tables are `[agent]` (`session_dir`, `project_dir`, `project_read_only`, `max_turns`, `auto_compact`, `auto_compact_percent`, `auto_compact_keep_user_turns`, `system_prompt_file`, `append_system_prompt_file`, `context_dir`, `docs_dir`), `[models]` (`registry`, `default`, `profile`, `connect_timeout_seconds`, `timeout_seconds`), named `[profiles.<name>]` (`provider`, `model`, `thinking`), `[sandbox]` (`wrapper`, `tool_timeout_seconds`, `network`, `read_only_mounts`, `read_write_mounts`, `secrets_mounts`, `path_prepend`), `[search]` (`url`, `cache_dir`, `stats_path`, `command`, `command_timeout_seconds`, `kagi_api_key`, `mojeek_api_key`), `[rerank]` (`endpoint`, `endpoint_model`, `endpoint_api_key`, `format`, `timeout_seconds`), `[runtime]` (`curl`, `pager`), `[inputs]` (`skills`, `memory`), `[subagent]` (`timeout_seconds`, `max_depth`), `[rpc]` (`binary`), `[terminal]` (`color`, `input_prompt`, `agent_prefix`, `show_thinking`), named `[subagents.<name>]` (`profile`, `thinking`, `tools`, `system_prompt_file`), and named `[validation.<name>]` (`stdin`, `block`, `timeout_seconds`, `extensions`, `command`). Unknown keys, duplicate keys, malformed TOML, and wrong types or non-positive integers fail closed without echoing values.
+- Named `[validation.<name>]` tables configure host-side pre-write and pre-edit validators. Rule names use `Model_profile.valid_name`; each rule requires a non-empty `extensions` string array and `command` string array. Extensions start with `.` and contain no slash or NUL. The executable is non-empty, and `stdin=false` requires a `{file}` placeholder in an argument after argv[0]. Optional `stdin` defaults to `false`, `block` defaults to `true`, and `timeout_seconds` is a positive integer defaulting to `30`. Unknown fields, duplicate assignments or rule names, empty named tables, invalid names, wrong types, and missing placeholders fail closed without echoing command values. A leading `~/` in the first executable expands using `HOME` for both TOML and `BOILERPLATE_VALIDATION` environment JSON; missing `HOME` is an error.
+- Named `[subagents.<name>]` tables define reusable subagent roles. Role names use `Model_profile.valid_name`; every role requires at least one of the optional `profile`, `thinking`, `tools`, and `system_prompt_file` fields. Profiles resolve at runtime against `BOILERPLATE_PROFILES`, thinking uses `Model_profile.valid_thinking`, tools are non-empty strings without NUL and are checked by existing capability validation, and prompt paths expand a leading `~/` using `HOME` or remain relative to the process working directory. Unknown fields, duplicate assignments/tables/roles, wrong types, empty tables, and invalid values fail closed without echoing invalid values. Roles normalize into `BOILERPLATE_SUBAGENTS`; an absent or empty environment value is not an override, so a TOML mapping applies when present and no roles are configured when no mapping exists. A non-empty environment value overrides TOML.
+- The current non-empty environment override and prospective TOML validation assignment are validated before `Config.apply` mutates any environment mapping. Validation rules are normalized into the JSON object in `BOILERPLATE_VALIDATION`; the effective value is parsed strictly on every content-validation call. The current non-empty `BOILERPLATE_SUBAGENTS` override and prospective TOML role assignment are validated before the same mutation boundary, and both effective values are parsed again after apply. An absent or empty validation environment value is not an override: a TOML mapping applies when present, and no rules are configured when no mapping exists. Matching uses `Filename.check_suffix` and rules execute in deterministic name order. The proposed content is written to a cleaned temporary file using the matched rule extension, including compound suffixes and dotfiles. Every `{file}` occurrence after argv[0] is replaced with that path. With `stdin=true`, the file is connected to validator stdin; otherwise stdin is `/dev/null`. Execution uses direct argv under `/usr/bin/timeout --kill-after=5 TIMEOUT`, with approximately 8 KiB bounded stdout and stderr diagnostics and UTF-8-safe truncation markers.
+- A blocking validator failure returns `validation NAME failed: DIAGNOSTIC` and leaves the target untouched. For every rule, timeout, launch/exec failure (including timeout statuses 125, 126, and 127), and malformed configuration return an error even when `block=false`. Only an ordinary nonzero exit from a non-blocking validator returns `validation warning NAME: DIAGNOSTIC` and permits the write. Empty validator output includes the exit status. `write_file` validates before its existing sandbox write; `edit_file` validates the simulated update before `write_atomic`. Successful write output and edit confirmations retain their existing behaviour, with warnings appended and explicit lint unchanged. Subagent file tools inherit the same dispatcher behaviour.
 - `[terminal] color` maps to `BOILERPLATE_COLOR` and accepts `auto` (the default), `always`, and `never`; `true`/`on`/`yes` and `false`/`off`/`no` are accepted aliases. `always` enables ANSI styling, `never` disables it, and `auto` enables it only when stdout is a TTY, `TERM` is not `dumb`, and `NO_COLOR` is absent or empty. Non-TTY output remains plain in the default mode.
 - `[terminal] input_prompt` maps to `BOILERPLATE_INPUT_PROMPT` and defaults to `> `
   including the trailing space. `[terminal] agent_prefix` maps to
@@ -677,8 +681,12 @@ Requirement R33 [state]:
   and `start`; `run` retains blocking batches while `start` accepts one through
   four tasks and returns handles without waiting. The existing `tools`,
   `profile`, `thinking`, and `timeout_seconds` fields apply to execution actions.
-  If `tools` is omitted or empty, the public `Subagent.execute` compatibility
-  path retains its tool-less default. `timeout_seconds` is an optional positive
+  The optional `agent` string selects a named role for `run` and `start` and is
+  rejected for other actions. Explicit call `tools`, `profile`, and `thinking`
+  fields override role defaults field by field; an omitted field inherits the
+  role value, and an explicit `tools=[]` overrides the role allowlist to empty.
+  Without `agent`, the public `Subagent.execute` compatibility path retains its
+  tool-less default and existing model-selection behaviour. `timeout_seconds` is an optional positive
   integer set by the parent for this invocation. It overrides
   `[subagent] timeout_seconds` and `BOILERPLATE_SUBAGENT_TIMEOUT` for that call;
   when omitted, the configured or environment value is validated and defaults
@@ -729,14 +737,25 @@ Requirement R33 [state]:
   wrong-length positive-depth lineages, duplicate ids, non-leaf parents, and
   child re-entry are rejected before `Unix.fork`.
 - Profile and thinking selection uses the same validation as parent model
-  selection. Each child loads `Prompt_runtime`, including the stable skill
-  catalogue, and retains distinct sessions and workspaces.
+  selection, including effective role values, for parent metadata and child
+  request/usage metadata. Each child loads `Prompt_runtime`, including the
+  stable skill catalogue, and retains distinct sessions and workspaces. The
+  Tools dispatcher resolves each role and loads its optional prompt once, then
+  passes effective fields and caller-supplied prompt text to Subagent; Subagent
+  does not resolve roles, merge defaults, or load prompt files. The prompt is
+  raw Markdown from a regular non-blocking file of at most 1 MiB with
+  non-whitespace content, then appended after the loaded prompt as
+  `\n\n## Subagent role: <name>\n\n<role prompt>`; YAML frontmatter is not
+  parsed. Missing, empty, whitespace-only, non-regular, and oversized prompt
+  files fail before spawning.
 - A successful result preserves the existing `children` details array and adds
-  depth, full lineage, parent, allowed tools, maximum depth, and timeout
-  metadata. Top-level and each child `timeout_seconds` record the effective
-  value for that invocation. Tool-result summaries include bounded tool names,
-  current and maximum depth, and `timeout=Ns` when an explicit per-call value was
-  supplied; an invalid supplied value is shown as `timeout=invalid`.
+  depth, full lineage, parent, allowed tools, maximum depth, timeout, and
+  `agent` metadata. Top-level and each child `timeout_seconds` record the
+  effective value for that invocation, and top-level and each child `agent`
+  contain the role name or null. Tool-result summaries include bounded tool
+  names, current and maximum depth, `agent=<name>` for a valid supplied role,
+  and `timeout=Ns` when an explicit per-call value was supplied; an invalid
+  supplied value is shown as `timeout=invalid`.
 - A child that cannot write its result file exits with an error and writes a
   `subagent could not write child result` diagnostic to its error channel when
   possible. The parent propagates that failure instead of returning a successful
@@ -1386,6 +1405,188 @@ Requirement R116 [unwanted]:
     When the TUI renderer wraps the line.
     Expect the resulting row to fit the available width.
 
+Requirement R126 [event]:
+  When validation configuration is malformed, the configuration loader shall reject it before applying mappings.
+  Because invalid rules must not become active.
+
+  Verify validation-config-error:
+    Given a validation table with an unknown field.
+    When configuration mappings are constructed.
+    Expect an explicit configuration error.
+
+  Verify validation-config-atomicity:
+    Given a malformed non-empty validation environment override.
+    When Config.apply is called with another environment mapping.
+    Expect the environment to remain unchanged.
+
+Requirement R127 [event]:
+  When a file tool receives proposed content, the tool dispatcher shall validate matching rules before the existing write operation.
+  Because rejected content must not reach the target.
+
+  Verify validation-before-write:
+    Given a blocking rule matching the target extension.
+    When write_file receives rejected content.
+    Expect the target to remain absent.
+
+Requirement R128 [unwanted]:
+  If a matching blocking validator fails, then the file tool shall leave the target unchanged.
+  Because a rejected edit must not replace existing bytes.
+
+  Verify validation-edit-preservation:
+    Given an existing target with original content.
+    When edit_file proposes content rejected by a blocking rule.
+    Expect the original content to remain unchanged.
+
+Requirement R129 [event]:
+  When a matching non-blocking validator exits with an ordinary nonzero status, the validation runner shall return a warning.
+  Because advisory validators must report their diagnostics.
+
+  Verify validation-warning:
+    Given a non-blocking rule whose validator exits with an ordinary nonzero status.
+    When proposed content is validated.
+    Expect a warning naming the rule.
+
+Requirement R130 [event]:
+  When a non-blocking warning is returned, the file tool shall permit the write.
+  Because advisory validation must not block the target update.
+
+  Verify validation-warning-write:
+    Given a non-blocking warning for proposed content.
+    When write_file completes.
+    Expect the proposed content to be written with the warning in stdout.
+
+Requirement R131 [event]:
+  When a configured validator cannot be launched or returns a launch/exec status, the validation runner shall return an error even when the rule is non-blocking.
+  Because an unavailable validator cannot provide an advisory result.
+
+  Verify validation-launch-error:
+    Given a non-blocking rule with a missing executable.
+    When a matching path is validated.
+    Expect an explicit launch error.
+
+Requirement R132 [state]:
+  While multiple rules match a path, the validation runner shall execute them in deterministic rule-name order.
+  Because validator side effects and diagnostics must be reproducible.
+
+  Verify validation-rule-order:
+    Given two matching non-blocking rules supplied in reverse name order.
+    When proposed content is validated.
+    Expect validation in ascending rule-name order.
+
+Requirement R133 [event]:
+  When validator output exceeds the diagnostic bound, the validation runner shall truncate it at a UTF-8 character boundary with a marker.
+  Because diagnostics must remain bounded and readable.
+
+  Verify validation-diagnostic-bound:
+    Given a validator that emits output beyond the diagnostic bound.
+    When the validator fails.
+    Expect a bounded diagnostic containing the truncation marker.
+
+Requirement R134 [event]:
+  When a validator times out or returns a timeout status, the validation runner shall return an error even when the rule is non-blocking.
+  Because an incomplete validation cannot authorize a write.
+
+  Verify validation-timeout-error:
+    Given a non-blocking rule whose validator exceeds its timeout.
+    When proposed content is validated.
+    Expect an explicit timeout error.
+
+Requirement R135 [event]:
+  When a named subagent role table is parsed, the configuration loader shall normalize it into `BOILERPLATE_SUBAGENTS`.
+  Because roles need a runtime JSON representation.
+
+  Verify subagent-role-normalization:
+    Given a `[subagents.reviewer]` table with profile, thinking, tools, and prompt fields.
+    When configuration mappings are constructed.
+    Expect a `BOILERPLATE_SUBAGENTS` JSON mapping containing `reviewer`.
+
+Requirement R136 [unwanted]:
+  If a role table is empty or contains an unknown, duplicate, or invalid field, then the configuration loader shall reject it without echoing invalid values.
+  Because invalid roles must not become active or disclose field values.
+
+  Verify subagent-role-config-error:
+    Given a role with an invalid profile value.
+    When configuration mappings are constructed.
+    Expect an explicit error that does not contain the invalid value.
+
+Requirement R137 [event]:
+  When `Config.apply` receives a malformed non-empty `BOILERPLATE_SUBAGENTS` override and another environment mapping, the configuration loader shall reject it before mutating environment mappings.
+  Because invalid role configuration must not partially change process state.
+
+  Verify subagent-role-apply-atomicity:
+    Given a malformed role environment override and a valid agent mapping.
+    When `Config.apply` is called.
+    Expect the other environment mapping to remain unchanged.
+
+Requirement R138 [event]:
+  When the `subagent` tool receives `agent` for `run` or `start`, the tool dispatcher shall apply role defaults and explicit call fields field by field.
+  Because callers need reusable roles without losing per-call control.
+
+  Verify subagent-role-precedence:
+    Given a role with a tool allowlist and an explicit call with `tools=[]`, a different profile, and a different thinking level.
+    When the subagent tool parses the call.
+    Expect the explicit empty allowlist to be effective.
+    Expect the explicit profile to be effective.
+    Expect the explicit thinking level to be effective.
+
+Requirement R139 [unwanted]:
+  If role resolution or prompt loading fails, then the subagent dispatcher shall reject the call before spawning a child.
+  Because invalid role state must not start model execution.
+
+  Verify subagent-role-pre-spawn-error:
+    Given a role with a missing prompt file and a fake curl executable.
+    When the subagent tool is called with that role.
+    Expect the fake curl executable not to run.
+
+Requirement R140 [event]:
+  When a child uses a role with a prompt file, the child shall append the loaded raw Markdown after `Prompt_runtime.load` under the role heading.
+  Because the base harness and role instructions must both remain present.
+
+  Verify subagent-role-prompt-append:
+    Given a base system prompt and a raw Markdown role prompt.
+    When the child model request is constructed.
+    Expect the system message to contain the base prompt.
+    Expect the system message to contain the role heading.
+    Expect the system message to contain the raw role marker.
+
+Requirement R141 [state]:
+  While a role prompt file is missing, empty, whitespace-only, non-regular, or larger than 1 MiB, the role prompt loader shall return an explicit error.
+  Because prompt input must remain bounded and readable.
+
+  Verify subagent-role-prompt-bounds:
+    Given a regular role prompt file larger than the specified 1 MiB bound.
+    When the role prompt is loaded.
+    Expect an explicit oversized-file error.
+
+Requirement R142 [event]:
+  When a subagent result is produced for a valid role, the result details shall include the role name at top level and on each child.
+  Because callers need to identify the role used for execution.
+
+  Verify subagent-role-details:
+    Given a successful run with a named role.
+    When result details are produced.
+    Expect the top-level `agent` field to contain the role name.
+    Expect each per-child `agent` field to contain the role name.
+
+Requirement R143 [event]:
+  When a subagent result is produced for a valid role, the tool result summary shall include `agent=<name>`.
+  Because summaries need to identify role-based execution.
+
+  Verify subagent-role-summary:
+    Given a successful run with a valid role name.
+    When the tool result summary is constructed.
+    Expect a summary containing `agent=<name>`.
+
+Requirement R144 [event]:
+  When a role selects a profile or thinking level, `Model.load_selected` shall use the effective values for parent and child metadata.
+  Because role-based model selection must be visible in request and usage metadata.
+
+  Verify subagent-role-model-metadata:
+    Given a role selecting a profile and thinking level.
+    When the child completes a model turn.
+    Expect durable usage metadata to contain the effective profile.
+    Expect durable usage metadata to contain the effective thinking level.
+
 ### Errors
 
 Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, reranker failures, and sandbox failures are reported to the caller. A tool execution failure is instead persisted and returned to the model as a failed tool result so the agent can retry or recover; fatal store, model, usage-append, and tool-loop failures still abort with an explicit error. SIGINT cancellation uses the explicit error `generation cancelled`. No partial result is presented as complete.
@@ -1413,6 +1614,7 @@ Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, 
 - Fetching downloads bounded HTML from public IPv4 destinations and converts it to plain text with pandoc. IPv4-only resolution, public-address checks, IPv6-only rejection, curl pinning, and redirect rejection are covered; redirects are rejected in this checkpoint.
 - Search and fetch results are cached as JSON files under `BOILERPLATE_SEARCH_CACHE`. Cache writes are best-effort and parent directories are created recursively. `fetch_content` with `responseId` retrieves either retained kind and applies the same offset, limit, and find behaviour to stored search output or fetched text. The human-facing CLI retains the `get-search-results` and `get-search-content` compatibility commands. Find mode searches the whole retained text, honors offset and limit as match pagination, and supports `exact` and `case-insensitive` matching (the default), with ASCII case folding for case-insensitive mode. A limit of `0` means unlimited. Standalone search-attempt usage records include a UTC timestamp; aggregate search records retain their attempt details.
 - Sandbox commands cannot write outside the attached project or isolated workspace, read pi credentials, or inherit host environment variables. Project read-write and read-only binds, canonical `edit_file` confinement, current-invocation metadata on create/fork/import, session-directory overlap rejection, missing-workspace project edits, CLI precedence, and inherited subagent/RPC policy pass focused tests; the no-project default remains isolated.
+- Pre-write and pre-edit validation passes focused configuration, pre-mutation apply, strict JSON/environment, TOML/environment tilde expansion, real-process placeholder/stdin, matched-suffix and cleanup, UTF-8 truncation, empty-status, ordering, missing-executable, non-blocking timeout/launch-error, bounded-diagnostic, blocking, warning, tool integration, and subagent inheritance tests. Blocking writes leave targets absent or unchanged, ordinary non-blocking warnings preserve writes and explicit lint, and timeout/launch/configuration errors fail closed for every rule.
 
 - Model output streams incrementally: a delayed second SSE chunk is emitted as a `message_update` before the model process exits, and plain JSON responses remain accepted when the endpoint ignores the streaming request.
 - RPC and terminal SIGINT tests cancel model, sandbox-tool, and subagent child trees, assert one exact aborted settlement, verify dead descendants and a released run lock, and complete a normal prompt afterwards. A streamed thinking delta is delivered before cancellation without a final `message_end`. Idle server SIGINT and terminal survival are covered without leaking signal handlers.
@@ -1426,6 +1628,7 @@ Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, 
 - Prompt and skill configuration keys coexist with named profile keys. The assembled prompt and stable skill catalogue reach the model as one ephemeral system message without durable persistence.
 - CLI and RPC selected-profile runs carry the same prompt snapshot and catalogue as effective model/thinking metadata in durable usage records and state.
 - A subagent with an allowlist, selected profile/thinking, system prompt, skill catalogue, and per-call timeout uses only the granted schemas and records capability, usage, profile, thinking, and effective-timeout metadata; legacy tool-less subagent calls remain unchanged. Child result-write failure is propagated as an observable error.
+- Named subagent roles pass strict parser/environment tests, TOML and environment tilde expansion, apply atomicity and precedence, fake-curl foreground/background prompt and tool-allowlist tests, explicit field and empty-tools overrides, pre-spawn failure checks, bounded prompt-file tests, details and summary checks, and effective profile/thinking usage metadata tests.
 - Bounded nested delegation passes scripted root, child, and grandchild tests
   with Tools-level depth exhaustion, strict lineage validation, cycle rejection,
   real descendant timeout termination, custom capability guards, capability
@@ -1434,6 +1637,13 @@ Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, 
   return, partial progress, completion, durable child steering, targeted
   cancellation with sibling isolation, background timeout, validation, schema
   compatibility, bounded output, and process-exit cleanup.
+
+### Named subagent role acceptance checklist
+
+- [ ] Given valid named role tables, when mappings and environment JSON are normalized, then all fields round-trip and prompt paths expand correctly.
+- [ ] Given malformed role tables or environment JSON, when configuration is applied or a role is selected, then the operation fails without partial environment mutation or child execution.
+- [ ] Given explicit call fields and an explicit empty tool list, when a role is selected, then call fields override role defaults and omitted fields inherit them.
+- [ ] Given foreground and background role calls, when requests and result details are produced, then prompts, tools, model metadata, agent details, and summaries match the contract.
 
 ### Target architecture acceptance criteria (planned)
 
@@ -1526,6 +1736,10 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
 
 ## Changelog
 
+- 2026-12-23: Clarified single-owner role resolution, caller-supplied prompts, and absent/empty environment precedence after review.
+- 2026-12-23: Added named subagent roles with strict TOML/JSON configuration, atomic environment application, field-level call precedence, bounded raw Markdown prompts, foreground/background execution metadata, and focused tests.
+- 2026-12-23: Review corrections made timeout and launch/exec statuses fail closed for non-blocking rules, moved validation checks before environment mutation, shared tilde expansion with environment JSON, and pinned matched-suffix temporary files and subagent inheritance.
+- 2026-12-23: Added strict named pre-write and pre-edit validation rules, normalized `BOILERPLATE_VALIDATION` configuration, bounded host execution, and blocking/warning integration for file and subagent tools.
 - 2026-12-23: Added normalized sandbox network policy configuration and CLI
   metadata, opt-in read-only secrets mounts with security warnings, shared
   mount/network/reranker visibility in state, RPC, and prompts, and hermetic

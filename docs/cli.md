@@ -198,6 +198,24 @@ reported without rolling back the edit. Its one-line RPC/terminal summary
 includes the path, options, and replacement count when available, never the
 edited content.
 
+`write_file` and `edit_file` also evaluate configured `[validation.<name>]`
+rules before changing the target. Blocking failures leave the target absent or
+unchanged; ordinary non-blocking failures append warnings to successful output.
+Timeout, launch/exec, and configuration errors fail closed even for non-blocking
+rules. The
+rules and `BOILERPLATE_VALIDATION` JSON override are documented in
+[Configuration](configuration.md#pre-write-and-pre-edit-validation). Validation
+uses the host, while the existing sandboxed write and optional post-edit lint
+paths remain unchanged. Subagent file tools use the same dispatcher and rules.
+
+For `subagent` `run` and `start` calls, the optional `agent` argument selects a
+named role from `BOILERPLATE_SUBAGENTS`. Explicit `tools`, `profile`, and
+`thinking` fields override role defaults, including an explicit empty tool
+allowlist. Role prompts are appended to the normal child system prompt as raw
+Markdown. See [Tools](tools.md#subagent-control) and
+[Configuration](configuration.md#named-subagent-roles) for precedence, prompt
+bounds, result metadata, and failure behaviour.
+
 The read-only `skill_list` tool returns the sorted skill catalogue and
 invalid-skill diagnostics. `skill_read` accepts required `name` and optional
 `path`, defaulting to `SKILL.md`, and reads only confined regular resources.

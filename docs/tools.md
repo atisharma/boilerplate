@@ -1,5 +1,20 @@
 # Tools, images, and context
 
+## Pre-write and pre-edit validation
+
+The `write_file` and `edit_file` tools validate proposed content against named
+`[validation.<name>]` rules before writing. See
+[Configuration](configuration.md#pre-write-and-pre-edit-validation) for rule
+fields, `{file}` substitution, stdin behaviour, timeouts, and the
+`BOILERPLATE_VALIDATION` environment override.
+
+A blocking validation error leaves the target absent or unchanged. Ordinary
+non-blocking validation warnings are appended to write output or placed after
+the edit confirmation; timeout, launch/exec, and configuration errors fail closed
+even for non-blocking rules. The existing sandboxed write and explicit `lint`
+option continue to run. The same dispatcher supplies these rules to subagent
+file tools. Validation commands run on the host directly without a shell.
+
 ## Multimodal images
 
 A registry model entry MAY declare `input = ["text", "image"]`. Missing `input`
@@ -183,8 +198,30 @@ bounded output.
 The model-facing `subagent` tool accepts optional `action` values `run`, `start`,
 `status`, `steer`, and `cancel`; the default is `run`. `tasks` is required only
 for `run` and `start`. The existing `tools`, `profile`, `thinking`, and
-`timeout_seconds` arguments apply to those execution actions. A child allowlist
-may include `subagent` only when `current_depth + 1 < max_depth`.
+`timeout_seconds` arguments apply to those execution actions. The optional
+`agent` string selects a named role from `BOILERPLATE_SUBAGENTS` for `run` and
+`start`; supplying it for another action is an error. A child allowlist may
+include `subagent` only when `current_depth + 1 < max_depth`.
+
+A role supplies defaults for `tools`, `profile`, `thinking`, and an optional
+raw Markdown prompt file. Explicit call fields override those defaults field
+by field. In particular, an explicit `tools=[]` overrides the role allowlist
+to no tools, while an omitted `tools` field inherits it. Without `agent`, the
+legacy omitted/empty-tools and model-selection behaviour is unchanged. The
+Tools dispatcher resolves the role and loads its prompt once, then passes the
+effective fields and optional loaded text to Subagent; Subagent does not resolve
+roles or load prompt files again. Role and prompt validation happens before
+children are spawned.
+
+The child system prompt is the normal `Prompt_runtime.load` result followed by
+`\n\n## Subagent role: <name>\n\n<role prompt>`. Prompt files are raw Markdown,
+not YAML frontmatter, and are limited to 1 MiB regular non-blocking files with
+non-whitespace content. Subagent result details include top-level and
+per-child `agent` fields containing the role name or null. A valid role name
+also adds `agent=<name>` to the tool-result summary; calls without `agent`
+retain their existing summaries. See
+[Configuration](configuration.md#named-subagent-roles) for role fields,
+environment precedence, path expansion, and apply atomicity.
 
 `run` retains the blocking batch behavior and returns final replies in task
 order. `start` accepts one through four tasks and returns child handles without

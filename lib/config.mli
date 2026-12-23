@@ -39,7 +39,21 @@ val parse_file : string -> (document, string) result
     entries are collected into the JSON object in [BOILERPLATE_PROFILES].
     Profile names, fields, string types, and thinking vocabulary are validated;
     unknown keys are rejected and validation errors do not echo credential
-    values. [models.profile] maps to [BOILERPLATE_PROFILE]. The first
+    values. [models.profile] maps to [BOILERPLATE_PROFILE]. Named
+    [validation.NAME.FIELD] entries are collected into the normalized JSON
+    object in [BOILERPLATE_VALIDATION]. Validation rules require non-empty
+    extension and command arrays, valid rule names, and a [{file}] argument
+    placeholder when stdin is false; optional fields default to stdin=false,
+    block=true, and timeout_seconds=30. The first command executable expands
+    a leading [~/] using [HOME] for both TOML and [BOILERPLATE_VALIDATION]
+    environment JSON. Named [subagents.NAME.FIELD] entries are collected into
+    the normalized JSON object in [BOILERPLATE_SUBAGENTS]. Role fields are
+    [profile], [thinking], [tools], and [system_prompt_file]; at least one is
+    required. Prompt paths expand a leading [~/] using [HOME] for TOML and
+    environment JSON. The current non-empty environment override and prospective
+    TOML assignment for validation and subagent roles are validated before
+    [apply] mutates the environment, and both effective values are validated
+    again when configuration is applied. The first
     [search.command] executable must contain a non-whitespace character;
     command strings are validated but not trimmed or otherwise rewritten.
     [sandbox.network] is normalized through [Network_policy.parse];
@@ -62,5 +76,10 @@ val default_path : unit -> string option
     absent or empty. Empty mapped values are skipped except for an explicitly
     empty [agent] project_dir, which is an error. The effective network value is
     validated and normalized to [BOILERPLATE_SANDBOX_NETWORK], defaulting to
-    [off] when unset. *)
+    [off] when unset. Current and prospective [BOILERPLATE_VALIDATION] and
+    [BOILERPLATE_SUBAGENTS] values are parsed strictly before any environment
+    mapping is applied, and both effective values are parsed again before
+    [apply] returns. For validation and subagent roles, an absent or empty
+    environment value is not an override: a TOML mapping applies when present,
+    and no rules or roles are configured when no mapping exists. *)
 val apply : ?path:string -> unit -> (string option, string) result

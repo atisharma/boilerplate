@@ -1,5 +1,7 @@
 module Config = Boilerplate.Config
 module Model_profile = Boilerplate.Model_profile
+module Validation = Boilerplate.Validation
+module Subagent_role = Boilerplate.Subagent_role
 module Terminal_style = Boilerplate.Terminal_style
 module Subagent_depth = Boilerplate.Subagent_depth
 
@@ -26,6 +28,8 @@ let config_env_names =
     "BOILERPLATE_CONTEXT_DIR"; "BOILERPLATE_DOCS_DIR";
     "BOILERPLATE_MODELS"; "BOILERPLATE_MODEL"; "BOILERPLATE_PROFILE";
     "BOILERPLATE_PROFILES";
+    "BOILERPLATE_VALIDATION";
+    "BOILERPLATE_SUBAGENTS";
     "BOILERPLATE_MODEL_CONNECT_TIMEOUT"; "BOILERPLATE_MODEL_TIMEOUT";
     "BOILERPLATE_SANDBOX"; "BOILERPLATE_TOOL_TIMEOUT";
     "BOILERPLATE_SANDBOX_NETWORK";
@@ -680,6 +684,224 @@ let test_profile_apply () =
       assert (err = "");
       assert (contains out "BOILERPLATE_PROFILE=routine");
       assert (not (contains out "BOILERPLATE_PROFILE=default")))
+
+let validation_apply_config directory =
+  let path = Filename.concat directory "validation.toml" in
+  write path
+    "[agent]\nmax_turns=7\n[validation.toml-rule]\nextensions=[\".txt\"]\ncommand=[\"/bin/true\",\"{file}\"]\n";
+  path
+
+let validation_env_json name =
+  `Assoc
+    [ name,
+      `Assoc
+        [ "extensions", `List [ `String ".txt" ];
+          "command", `List [ `String "/bin/true"; `String "{file}" ] ] ]
+  |> Yojson.Basic.to_string
+
+let test_validation_apply_toml_and_absent () =
+  with_temp_dir (fun directory ->
+      let path = validation_apply_config directory in
+      let status, out, err = run_config_child path in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "BOILERPLATE_VALIDATION=");
+      assert (contains out "toml-rule");
+      assert (contains out "\"stdin\":false");
+      let empty_path = Filename.concat directory "empty.toml" in
+      write empty_path "[agent]\nmax_turns=3\n";
+      let status, out, err = run_config_child empty_path in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "BOILERPLATE_VALIDATION=<unset>"))
+
+let test_validation_apply_env_precedence () =
+  with_temp_dir (fun directory ->
+      let path = validation_apply_config directory in
+      let env =
+        Array.append (environment_without config_env_names)
+          [| "BOILERPLATE_VALIDATION=" ^ validation_env_json "env-rule" |]
+      in
+      let status, out, err = run_test_child [ "--config-child"; path ] env in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "env-rule");
+      assert (not (contains out "toml-rule")))
+
+let test_validation_apply_env_tilde () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          List.iter (fun name -> Unix.putenv name "") config_env_names;
+          let home = Filename.concat directory "home" in
+          Unix.mkdir home 0o755;
+          Unix.putenv "HOME" home;
+          let json =
+            `Assoc
+              [ "env-rule",
+                `Assoc
+                  [ "extensions", `List [ `String ".txt" ];
+                    "command", `List [ `String "~/bin/check"; `String "{file}" ] ] ]
+            |> Yojson.Basic.to_string
+          in
+          Unix.putenv "BOILERPLATE_VALIDATION" json;
+          let path = Filename.concat directory "empty.toml" in
+          write path "[agent]\nmax_turns=3\n";
+          ignore (ok (Config.apply ~path ()));
+          let rules = ok (Validation.env ()) in
+          assert
+            ((List.hd rules).Validation.command
+            = [ home ^ "/bin/check"; "{file}" ])))
+
+let test_validation_apply_empty () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "empty.toml" in
+      write path "[agent]\nmax_turns=3\n";
+      let env =
+        Array.append (environment_without config_env_names)
+          [| "BOILERPLATE_VALIDATION=" |]
+      in
+      let status, out, err = run_test_child [ "--config-child"; path ] env in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "BOILERPLATE_VALIDATION=\n");
+      assert (not (contains out "BOILERPLATE_VALIDATION=<unset>")))
+
+let test_validation_apply_rejects_malformed_env () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          List.iter (fun name -> Unix.putenv name "") config_env_names;
+          let path = Filename.concat directory "agent.toml" in
+          write path "[agent]\nmax_turns=7\n";
+          Unix.putenv "BOILERPLATE_VALIDATION" "not json";
+          (match Config.apply ~path () with
+           | Error error -> assert (contains error "malformed JSON")
+           | Ok _ -> failwith "malformed environment override was accepted");
+          assert (Sys.getenv_opt "BOILERPLATE_CONFIG" = Some "");
+          assert (Sys.getenv_opt "BOILERPLATE_MAX_TURNS" = Some "");
+          assert (Sys.getenv_opt "BOILERPLATE_VALIDATION" = Some "not json")))
+
+let test_validation_apply_rejects_malformed_toml () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          List.iter (fun name -> Unix.putenv name "") config_env_names;
+          let path = Filename.concat directory "invalid.toml" in
+          write path
+            "[agent]\nmax_turns=7\n[validation.bad]\nextensions=[\".txt\"]\ncommand=[\"/bin/true\",\"{file}\"]\nunknown=true\n";
+          (match Config.apply ~path () with
+           | Error error -> assert (contains error "unknown configuration key")
+           | Ok _ -> failwith "malformed TOML validation was accepted");
+          assert (Sys.getenv_opt "BOILERPLATE_CONFIG" = Some "");
+          assert (Sys.getenv_opt "BOILERPLATE_MAX_TURNS" = Some "");
+          assert (Sys.getenv_opt "BOILERPLATE_VALIDATION" = Some "")))
+
+let subagent_apply_config directory =
+  let path = Filename.concat directory "subagents.toml" in
+  write path
+    "[agent]\nmax_turns=7\n[subagents.toml-role]\nprofile=\"routine\"\nthinking=\"high\"\ntools=[\"read_file\"]\n";
+  path
+
+let subagent_env_json name =
+  `Assoc [name, `Assoc ["thinking", `String "low"]]
+  |> Yojson.Basic.to_string
+
+let test_subagent_apply_toml_and_absent () =
+  with_temp_dir (fun directory ->
+      let path = subagent_apply_config directory in
+      let status, out, err = run_config_child path in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "BOILERPLATE_SUBAGENTS=");
+      assert (contains out "toml-role");
+      assert (contains out "\"profile\":\"routine\"");
+      let empty_path = Filename.concat directory "empty.toml" in
+      write empty_path "[agent]\nmax_turns=3\n";
+      let status, out, err = run_config_child empty_path in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "BOILERPLATE_SUBAGENTS=<unset>"));
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "empty.toml" in
+      write path "[agent]\nmax_turns=3\n";
+      let env =
+        Array.append (environment_without config_env_names)
+          [| "BOILERPLATE_SUBAGENTS=" |]
+      in
+      let status, out, err = run_test_child [ "--config-child"; path ] env in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "BOILERPLATE_SUBAGENTS=\n");
+      assert (not (contains out "BOILERPLATE_SUBAGENTS=<unset>")))
+
+let test_subagent_apply_env_precedence () =
+  with_temp_dir (fun directory ->
+      let path = subagent_apply_config directory in
+      let env =
+        Array.append (environment_without config_env_names)
+          [| "BOILERPLATE_SUBAGENTS=" ^ subagent_env_json "env-role" |]
+      in
+      let status, out, err = run_test_child [ "--config-child"; path ] env in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "env-role");
+      assert (not (contains out "toml-role")))
+
+let test_subagent_apply_empty_env_uses_toml () =
+  with_temp_dir (fun directory ->
+      let path = subagent_apply_config directory in
+      let env =
+        Array.append (environment_without config_env_names)
+          [| "BOILERPLATE_SUBAGENTS=" |]
+      in
+      let status, out, err = run_test_child [ "--config-child"; path ] env in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "toml-role");
+      assert (contains out "\"profile\":\"routine\""))
+
+let test_subagent_apply_rejects_invalid_toml_with_valid_env () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          List.iter (fun name -> Unix.putenv name "") config_env_names;
+          let valid_env = subagent_env_json "env-role" in
+          Unix.putenv "BOILERPLATE_SUBAGENTS" valid_env;
+          let path = Filename.concat directory "invalid.toml" in
+          write path
+            "[agent]\nmax_turns=7\n[subagents.bad]\nprofile=\"Invalid_Value\"\n";
+          (match Config.apply ~path () with
+           | Error error -> assert (contains error "invalid profile")
+           | Ok _ -> failwith "invalid subagent TOML was accepted with valid env");
+          assert (Sys.getenv_opt "BOILERPLATE_CONFIG" = Some "");
+          assert (Sys.getenv_opt "BOILERPLATE_MAX_TURNS" = Some "");
+          assert (Sys.getenv_opt "BOILERPLATE_SUBAGENTS" = Some valid_env)))
+
+let test_subagent_apply_rejects_malformed_env () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          List.iter (fun name -> Unix.putenv name "") config_env_names;
+          let path = Filename.concat directory "agent.toml" in
+          write path
+            "[agent]\nmax_turns=7\n[subagents.toml-role]\nthinking=\"low\"\n";
+          Unix.putenv "BOILERPLATE_SUBAGENTS" "not json";
+          (match Config.apply ~path () with
+           | Error error -> assert (contains error "malformed JSON")
+           | Ok _ -> failwith "malformed subagent environment was accepted");
+          assert (Sys.getenv_opt "BOILERPLATE_CONFIG" = Some "");
+          assert (Sys.getenv_opt "BOILERPLATE_MAX_TURNS" = Some "");
+          assert (Sys.getenv_opt "BOILERPLATE_SUBAGENTS" = Some "not json")))
+
+let test_subagent_apply_rejects_malformed_toml () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          List.iter (fun name -> Unix.putenv name "") config_env_names;
+          let path = Filename.concat directory "invalid.toml" in
+          write path
+            "[agent]\nmax_turns=7\n[subagents.bad]\nprofile=\"Invalid_Value\"\n";
+          (match Config.apply ~path () with
+           | Error error -> assert (contains error "invalid profile")
+           | Ok _ -> failwith "malformed subagent TOML was accepted");
+          assert (Sys.getenv_opt "BOILERPLATE_CONFIG" = Some "");
+          assert (Sys.getenv_opt "BOILERPLATE_MAX_TURNS" = Some "");
+          assert (Sys.getenv_opt "BOILERPLATE_SUBAGENTS" = Some "")))
 
 let test_apply_and_cli () =
   (* The caller isolates this test because this OCaml runtime has no
@@ -1473,6 +1695,156 @@ let test_cli_list_filters_invalid_ids () =
       in
       assert (names = [ "good"; "good_2" ]))
 
+let test_validation_mappings () =
+  let document =
+    ok
+      (Config.parse
+         "[validation.lint]\nextensions=[\".txt\"]\ncommand=[\"/bin/true\",\"{file}\"]\n[validation.warn]\nstdin=true\nblock=false\ntimeout_seconds=4\nextensions=[\".md\"]\ncommand=[\"/bin/cat\"]\n")
+  in
+  let mappings = ok (Config.mappings document) in
+  let json = List.assoc "BOILERPLATE_VALIDATION" mappings in
+  let rules = ok (Validation.parse_json (Yojson.Basic.from_string json)) in
+  assert (List.length rules = 2);
+  let lint = List.find (fun rule -> rule.Validation.name = "lint") rules in
+  assert (not lint.Validation.stdin);
+  assert lint.Validation.block;
+  assert (lint.Validation.timeout_seconds = 30);
+  let warn = List.find (fun rule -> rule.Validation.name = "warn") rules in
+  assert warn.Validation.stdin;
+  assert (not warn.Validation.block);
+  assert (warn.Validation.timeout_seconds = 4);
+  with_temp_dir (fun directory ->
+      let home = Filename.concat directory "home" in
+      Unix.mkdir home 0o755;
+      with_env "HOME" home (fun () ->
+          let document =
+            ok
+              (Config.parse
+                 "[validation.lint]\nextensions=[\".txt\"]\ncommand=[\"~/bin/check\",\"{file}\"]\n")
+          in
+          let mappings = ok (Config.mappings document) in
+          let json = List.assoc "BOILERPLATE_VALIDATION" mappings in
+          let rules = ok (Validation.parse_json (Yojson.Basic.from_string json)) in
+          assert
+            ((List.hd rules).Validation.command
+            = [ home ^ "/bin/check"; "{file}" ])))
+
+let test_validation_config_errors () =
+  let expect_parse_error fragment text =
+    match Config.parse text with
+    | Error error -> assert (contains error fragment)
+    | Ok _ -> failwith ("expected parse error: " ^ fragment)
+  in
+  let expect_mapping_error fragment text =
+    match Config.parse text with
+    | Error error -> failwith ("unexpected parse error: " ^ error)
+    | Ok document -> (
+      match Config.mappings document with
+      | Error error -> assert (contains error fragment)
+      | Ok _ -> failwith ("expected mapping error: " ^ fragment))
+  in
+  expect_parse_error "validation table requires a name" "[validation]\n";
+  expect_parse_error "empty validation table" "[validation.lint]\n";
+  expect_parse_error "validation table must be"
+    "[validation.lint.extra]\nextensions=[\".txt\"]\n";
+  expect_parse_error "duplicate table"
+    "[validation.lint]\nextensions=[\".txt\"]\n[validation.lint]\ncommand=[\"/bin/true\"]\n";
+  expect_parse_error "duplicate key"
+    "[validation.lint]\nextensions=[\".txt\"]\nextensions=[\".md\"]\n";
+  expect_mapping_error "invalid validation rule name"
+    "[validation.Bad_Name]\nextensions=[\".txt\"]\ncommand=[\"/bin/true\",\"{file}\"]\n";
+  expect_mapping_error "unknown configuration key"
+    "[validation.lint]\nextensions=[\".txt\"]\ncommand=[\"/bin/true\",\"{file}\"]\nextra=true\n";
+  expect_mapping_error "must be a boolean"
+    "[validation.lint]\nstdin=\"yes\"\nextensions=[\".txt\"]\ncommand=[\"/bin/true\",\"{file}\"]\n";
+  expect_mapping_error "positive integer"
+    "[validation.lint]\ntimeout_seconds=0\nextensions=[\".txt\"]\ncommand=[\"/bin/true\",\"{file}\"]\n";
+  expect_mapping_error "extensions must not be empty"
+    "[validation.lint]\nextensions=[]\ncommand=[\"/bin/true\",\"{file}\"]\n";
+  expect_mapping_error "must start with '.'"
+    "[validation.lint]\nextensions=[\"txt\"]\ncommand=[\"/bin/true\",\"{file}\"]\n";
+  expect_mapping_error "command must not be empty"
+    "[validation.lint]\nextensions=[\".txt\"]\ncommand=[]\n";
+  expect_mapping_error "executable must not be empty"
+    "[validation.lint]\nextensions=[\".txt\"]\ncommand=[\"  \",\"{file}\"]\n";
+  expect_mapping_error "requires a {file} placeholder"
+    "[validation.lint]\nextensions=[\".txt\"]\ncommand=[\"/bin/true\"]\n";
+  expect_mapping_error "missing field extensions"
+    "[validation.lint]\ncommand=[\"/bin/true\",\"{file}\"]\n";
+  let secret = "secret-command-value" in
+  let text =
+    Printf.sprintf
+      "[validation.lint]\nextensions=[\".txt\"]\ncommand=[\"%s\"]\n" secret
+  in
+  match Config.parse text with
+  | Error error -> failwith ("unexpected parse error: " ^ error)
+  | Ok document -> (
+    match Config.mappings document with
+    | Error error ->
+      assert (contains error "requires a {file} placeholder");
+      assert (not (contains error secret))
+    | Ok _ -> failwith "command without a placeholder was accepted")
+
+let test_subagent_mappings_and_errors () =
+  let document =
+    ok
+      (Config.parse
+         "[subagents.reviewer]\nprofile=\"routine\"\nthinking=\"high\"\ntools=[\"read_file\"]\nsystem_prompt_file=\"prompts/reviewer.md\"\n[subagents.no-tools]\ntools=[]\n")
+  in
+  let mappings = ok (Config.mappings document) in
+  let json = List.assoc "BOILERPLATE_SUBAGENTS" mappings in
+  let roles = ok (Subagent_role.parse_env json) in
+  assert (List.length roles = 2);
+  let reviewer =
+    List.find (fun role -> role.Subagent_role.name = "reviewer") roles
+  in
+  assert (reviewer.Subagent_role.profile = Some "routine");
+  assert (reviewer.Subagent_role.thinking = Some "high");
+  assert (reviewer.Subagent_role.tools = Some ["read_file"]);
+  let no_tools =
+    List.find (fun role -> role.Subagent_role.name = "no-tools") roles
+  in
+  assert (no_tools.Subagent_role.tools = Some []);
+  let expect_mapping_error fragment text =
+    match Config.parse text with
+    | Error error -> failwith ("unexpected parse error: " ^ error)
+    | Ok document -> (
+      match Config.mappings document with
+      | Error error -> assert (contains error fragment)
+      | Ok _ -> failwith ("expected mapping error: " ^ fragment))
+  in
+  expect_parse_error "subagents table requires a name" "[subagents]\n";
+  expect_parse_error "empty subagent role table" "[subagents.reviewer]\n";
+  expect_parse_error "subagent role table must be"
+    "[subagents.reviewer.extra]\nprofile=\"routine\"\n";
+  expect_parse_error "duplicate table"
+    "[subagents.reviewer]\nprofile=\"routine\"\n[subagents.reviewer]\nthinking=\"low\"\n";
+  expect_parse_error "duplicate key"
+    "[subagents.reviewer]\nprofile=\"routine\"\nprofile=\"routine\"\n";
+  expect_mapping_error "invalid subagent role name"
+    "[subagents.Bad_Name]\nprofile=\"routine\"\n";
+  expect_mapping_error "unknown configuration key"
+    "[subagents.reviewer]\nprofile=\"routine\"\nextra=true\n";
+  expect_mapping_error "profile must be a string"
+    "[subagents.reviewer]\nprofile=1\n";
+  expect_mapping_error "thinking must be a string"
+    "[subagents.reviewer]\nthinking=true\n";
+  expect_mapping_error "tools must be an array"
+    "[subagents.reviewer]\ntools=\"read_file\"\n";
+  expect_mapping_error "tools entries must not be empty"
+    "[subagents.reviewer]\ntools=[\"\"]\n";
+  expect_mapping_error "system_prompt_file must not be empty"
+    "[subagents.reviewer]\nsystem_prompt_file=\"\"\n";
+  let secret = "Invalid_Value" in
+  match Config.parse ("[subagents.reviewer]\nprofile=\"" ^ secret ^ "\"\n") with
+  | Error error -> failwith ("unexpected parse error: " ^ error)
+  | Ok document -> (
+    match Config.mappings document with
+    | Error error ->
+      assert (contains error "invalid profile");
+      assert (not (contains error secret))
+    | Ok _ -> failwith "invalid role profile was accepted")
+
 let () =
   if Array.length Sys.argv = 3 && Sys.argv.(1) = "--config-child" then
     config_child Sys.argv.(2)
@@ -1495,7 +1867,22 @@ let () =
     test_default_profile_selection ();
     test_profile_validation ();
     test_profile_name_config_boundaries ();
+    test_validation_mappings ();
+    test_validation_config_errors ();
+    test_subagent_mappings_and_errors ();
     Test_support.run_isolated test_profile_apply;
+    test_validation_apply_toml_and_absent ();
+    test_validation_apply_env_precedence ();
+    test_validation_apply_env_tilde ();
+    test_validation_apply_empty ();
+    test_validation_apply_rejects_malformed_env ();
+    test_validation_apply_rejects_malformed_toml ();
+    test_subagent_apply_toml_and_absent ();
+    test_subagent_apply_empty_env_uses_toml ();
+    test_subagent_apply_env_precedence ();
+    test_subagent_apply_rejects_invalid_toml_with_valid_env ();
+    test_subagent_apply_rejects_malformed_env ();
+    test_subagent_apply_rejects_malformed_toml ();
     Test_support.run_isolated test_apply_and_cli;
     Test_support.run_isolated test_network_environment_precedence_and_default;
     Test_support.run_isolated test_runtime_visibility_cli;

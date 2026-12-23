@@ -6,6 +6,16 @@
  (libraries boilerplate yojson unix test_support))
 
 (test
+ (name test_validation)
+ (modules test_validation)
+ (libraries boilerplate yojson unix test_support))
+
+(test
+ (name test_subagent_role)
+ (modules test_subagent_role)
+ (libraries boilerplate yojson unix))
+
+(test
  (name test_project)
  (modules test_project)
  (libraries boilerplate unix))

@@ -289,6 +289,7 @@ let subagent_selection_summary arguments =
   in
   selection "profile" Model_profile.valid_name
   @ selection "thinking" Model_profile.valid_thinking
+  @ selection "agent" Model_profile.valid_name
 
 let subagent_timeout_summary arguments =
   match Util.field "timeout_seconds" arguments with

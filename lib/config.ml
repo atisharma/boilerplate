@@ -168,24 +168,37 @@ let parse_assignment line_no current_table line =
         let full_key = String.concat "." (current_table @ key_segments) in
         Ok (full_key, value)
 
-let empty_profile_table table seen =
-  match table with
-  | ["profiles"; name] ->
+let empty_named_table table seen =
+  let has_assignments kind name =
     not
       (List.exists
          (fun key ->
            match String.split_on_char '.' key with
-           | "profiles" :: profile :: _ -> profile = name
+           | candidate :: rule :: _ when candidate = kind -> rule = name
            | _ -> false)
          seen)
+  in
+  match table with
+  | ["profiles"; name] -> has_assignments "profiles" name
+  | ["validation"; name] -> has_assignments "validation" name
+  | ["subagents"; name] -> has_assignments "subagents" name
   | _ -> false
 
-let validate_profile_table line_no table =
+let validate_named_table line_no table =
   match table with
   | ["profiles"] ->
     Error (Printf.sprintf "line %d: profiles table requires a name" line_no)
   | "profiles" :: _ when List.length table <> 2 ->
     Error (Printf.sprintf "line %d: profile table must be [profiles.<name>]" line_no)
+  | ["validation"] ->
+    Error (Printf.sprintf "line %d: validation table requires a name" line_no)
+  | "validation" :: _ when List.length table <> 2 ->
+    Error (Printf.sprintf "line %d: validation table must be [validation.<name>]" line_no)
+  | ["subagents"] ->
+    Error (Printf.sprintf "line %d: subagents table requires a name" line_no)
+  | "subagents" :: _ when List.length table <> 2 ->
+    Error
+      (Printf.sprintf "line %d: subagent role table must be [subagents.<name>]" line_no)
   | _ -> Ok ()
 
 let parse text =
@@ -193,9 +206,14 @@ let parse text =
   let rec loop line_no current_table seen tables assignments = function
     | [] ->
       let* () =
-        if empty_profile_table current_table seen then
+        if empty_named_table current_table seen then
+          let kind =
+            if List.hd current_table = "profiles" then "profile"
+            else if List.hd current_table = "validation" then "validation"
+            else "subagent role"
+          in
           Error
-            (Printf.sprintf "line %d: empty profile table %s" line_no
+            (Printf.sprintf "line %d: empty %s table %s" line_no kind
                (String.concat "." current_table))
         else Ok ()
       in
@@ -207,11 +225,16 @@ let parse text =
         loop (line_no + 1) current_table seen tables assignments rest
       else if trimmed.[0] = '[' then
         let* table = parse_table line_no trimmed in
-        let* () = validate_profile_table line_no table in
+        let* () = validate_named_table line_no table in
         let* () =
-          if empty_profile_table current_table seen then
+          if empty_named_table current_table seen then
+            let kind =
+              if List.hd current_table = "profiles" then "profile"
+              else if List.hd current_table = "validation" then "validation"
+              else "subagent role"
+            in
             Error
-              (Printf.sprintf "line %d: empty profile table %s" line_no
+              (Printf.sprintf "line %d: empty %s table %s" line_no kind
                  (String.concat "." current_table))
           else Ok ()
         in
@@ -485,71 +508,178 @@ let profiles_json assignments =
   in
   loop [] assignments
 
+let validation_key key =
+  match String.split_on_char '.' key with
+  | ["validation"; name; field] -> Some (name, field)
+  | _ -> None
+
+let rec value_to_json = function
+  | String value -> `String value
+  | Integer value -> `Int value
+  | Boolean value -> `Bool value
+  | Array values -> `List (List.map value_to_json values)
+
+let add_validation_assignment groups (name, field, value) =
+  let fields = match List.assoc_opt name groups with Some fields -> fields | None -> [] in
+  if List.mem_assoc field fields then
+    Error (Printf.sprintf "duplicate configuration key validation.%s.%s" name field)
+  else
+    let fields = (field, value_to_json value) :: fields in
+    let groups = List.remove_assoc name groups in
+    Ok ((name, fields) :: groups)
+
+let validation_json assignments =
+  let rec loop groups = function
+    | [] ->
+      let groups = List.map (fun (name, fields) -> name, `Assoc fields) groups in
+      let* rules = Validation.parse_json (`Assoc groups) in
+      Result.map Yojson.Basic.to_string (Validation.encode rules)
+    | assignment :: rest -> (
+      match add_validation_assignment groups assignment with
+      | Error error -> Error error
+      | Ok groups -> loop groups rest)
+  in
+  loop [] assignments
+
+let profile_mappings profile_assignments assignments =
+  match profile_assignments with
+  | [] -> Ok []
+  | _ -> (
+    match profiles_json (List.rev profile_assignments) with
+    | Error error -> Error error
+    | Ok json ->
+      let has_default_profile =
+        List.exists
+          (fun (name, _, _) -> name = "default")
+          profile_assignments
+      in
+      let default_assignment =
+        if has_default_profile
+           && not (List.mem_assoc "BOILERPLATE_PROFILE" assignments)
+        then ["BOILERPLATE_PROFILE", "default"]
+        else []
+      in
+      Ok
+        (default_assignment
+        @ ["BOILERPLATE_PROFILES", Yojson.Basic.to_string json]))
+
+let validation_mappings validation_assignments =
+  match validation_assignments with
+  | [] -> Ok []
+  | _ -> (
+    match validation_json (List.rev validation_assignments) with
+    | Error error -> Error error
+    | Ok json -> Ok ["BOILERPLATE_VALIDATION", json])
+
+let subagent_key key =
+  match String.split_on_char '.' key with
+  | ["subagents"; name; field] -> Some (name, field)
+  | _ -> None
+
+let add_subagent_assignment groups (name, field, value) =
+  let fields = match List.assoc_opt name groups with Some fields -> fields | None -> [] in
+  if List.mem_assoc field fields then
+    Error (Printf.sprintf "duplicate configuration key subagents.%s.%s" name field)
+  else
+    let fields = (field, value_to_json value) :: fields in
+    let groups = List.remove_assoc name groups in
+    Ok ((name, fields) :: groups)
+
+let subagent_json assignments =
+  let rec loop groups = function
+    | [] ->
+      let groups = List.map (fun (name, fields) -> name, `Assoc fields) groups in
+      let* roles = Subagent_role.parse_json (`Assoc groups) in
+      Result.map Yojson.Basic.to_string (Subagent_role.encode roles)
+    | assignment :: rest -> (
+      match add_subagent_assignment groups assignment with
+      | Error error -> Error error
+      | Ok groups -> loop groups rest)
+  in
+  loop [] assignments
+
+let subagent_mappings subagent_assignments =
+  match subagent_assignments with
+  | [] -> Ok []
+  | _ -> (
+    match subagent_json (List.rev subagent_assignments) with
+    | Error error -> Error error
+    | Ok json -> Ok ["BOILERPLATE_SUBAGENTS", json])
+
 let mappings document =
-  let rec loop seen profile_assignments assignments = function
-    | [] -> (
-      match profile_assignments with
-      | [] -> Ok (List.rev assignments)
-      | _ -> (
-        match profiles_json (List.rev profile_assignments) with
-        | Error error -> Error error
-        | Ok json ->
-          let assignments =
-            let has_default_profile =
-              List.exists
-                (fun (name, _, _) -> name = "default")
-                profile_assignments
-            in
-            if
-              has_default_profile
-              && not (List.mem_assoc "BOILERPLATE_PROFILE" assignments)
-            then ("BOILERPLATE_PROFILE", "default") :: assignments
-            else assignments
-          in
-          Ok
-            (List.rev
-               (("BOILERPLATE_PROFILES", Yojson.Basic.to_string json) :: assignments))))
+  let rec loop seen profile_assignments validation_assignments subagent_assignments
+      assignments = function
+    | [] ->
+      let* profiles = profile_mappings profile_assignments assignments in
+      let* validations = validation_mappings validation_assignments in
+      let* subagents = subagent_mappings subagent_assignments in
+      Ok (List.rev assignments @ profiles @ validations @ subagents)
     | (key, value) :: rest -> (
       if List.mem key seen then
         Error (Printf.sprintf "duplicate configuration key %s" key)
       else
-        match profile_key key with
+        match subagent_key key with
         | Some (name, field) ->
-          if not (Model_profile.valid_name name) then
-            Error (Printf.sprintf "invalid profile name %s" name)
-          else if not (List.mem field ["provider"; "model"; "thinking"]) then
-            Error (Printf.sprintf "unknown configuration key %s" key)
+          if not (Model_profile.valid_name name) then Error "invalid subagent role name"
+          else if
+            not (List.mem field ["profile"; "thinking"; "tools"; "system_prompt_file"])
+          then Error (Printf.sprintf "unknown configuration key %s" key)
           else
-            let* value = string_value key value in
-            if value = "" then Error (key ^ " must not be empty") else
-            if field = "thinking" && not (Model_profile.valid_thinking value) then
-              Error (key ^ " has unsupported thinking level; expected off|minimal|low|medium|high|xhigh|max")
-            else
-              loop (key :: seen) ((name, field, value) :: profile_assignments)
-                assignments rest
+            loop (key :: seen) profile_assignments validation_assignments
+              ((name, field, value) :: subagent_assignments) assignments rest
         | None -> (
-          match lookup_schema key with
-          | None -> Error (Printf.sprintf "unknown configuration key %s" key)
-          | Some (_, env_name, kind) ->
-            let* mapped = mapping_value kind key value in
-            let* mapped = expand_mapped_value key mapped in
-            let* mapped =
-              if key = "sandbox.network" then
-                Result.map Network_policy.to_string (Network_policy.parse mapped)
-              else Ok mapped
-            in
-            let* () =
-              if key = "agent.project_dir" && String.trim mapped = "" then
-                Error "agent.project_dir must not be empty"
+          match profile_key key with
+          | Some (name, field) ->
+            if not (Model_profile.valid_name name) then
+              Error (Printf.sprintf "invalid profile name %s" name)
+            else if not (List.mem field ["provider"; "model"; "thinking"]) then
+              Error (Printf.sprintf "unknown configuration key %s" key)
+            else
+              let* value = string_value key value in
+              if value = "" then Error (key ^ " must not be empty") else
+              if field = "thinking" && not (Model_profile.valid_thinking value) then
+                Error (key ^ " has unsupported thinking level; expected off|minimal|low|medium|high|xhigh|max")
+              else
+                loop (key :: seen) ((name, field, value) :: profile_assignments)
+                  validation_assignments subagent_assignments assignments rest
+          | None -> (
+            match validation_key key with
+            | Some (name, field) ->
+              if not (Model_profile.valid_name name) then
+                Error (Printf.sprintf "invalid validation rule name %s" name)
               else if
-                key = "rerank.format"
-                && not (List.mem mapped ["auto"; "cohere"; "deepinfra"])
-              then Error "rerank.format must be auto, cohere, or deepinfra"
-              else Ok ()
-            in
-            loop (key :: seen) profile_assignments ((env_name, mapped) :: assignments) rest))
+                not
+                  (List.mem field
+                     ["stdin"; "block"; "timeout_seconds"; "extensions"; "command"])
+              then Error (Printf.sprintf "unknown configuration key %s" key)
+              else
+                loop (key :: seen) profile_assignments
+                  ((name, field, value) :: validation_assignments) subagent_assignments
+                  assignments rest
+            | None -> (
+              match lookup_schema key with
+              | None -> Error (Printf.sprintf "unknown configuration key %s" key)
+              | Some (_, env_name, kind) ->
+                let* mapped = mapping_value kind key value in
+                let* mapped = expand_mapped_value key mapped in
+                let* mapped =
+                  if key = "sandbox.network" then
+                    Result.map Network_policy.to_string (Network_policy.parse mapped)
+                  else Ok mapped
+                in
+                let* () =
+                  if key = "agent.project_dir" && String.trim mapped = "" then
+                    Error "agent.project_dir must not be empty"
+                  else if
+                    key = "rerank.format"
+                    && not (List.mem mapped ["auto"; "cohere"; "deepinfra"])
+                  then Error "rerank.format must be auto, cohere, or deepinfra"
+                  else Ok ()
+                in
+                loop (key :: seen) profile_assignments validation_assignments
+                  subagent_assignments ((env_name, mapped) :: assignments) rest))))
   in
-  loop [] [] [] document
+  loop [] [] [] [] [] document
 
 let default_path () =
   match Sys.getenv_opt "XDG_CONFIG_HOME" with
@@ -587,8 +717,38 @@ let load ?path () =
     in
     Ok (Some path, assignments)
 
+let validate_validation_configuration assignments =
+  let* () =
+    match Sys.getenv_opt "BOILERPLATE_VALIDATION" with
+    | Some value when value <> "" ->
+      let* _ = Validation.parse_env value in
+      Ok ()
+    | _ -> Ok ()
+  in
+  match List.assoc_opt "BOILERPLATE_VALIDATION" assignments with
+  | Some value when value <> "" ->
+    let* _ = Validation.parse_env value in
+    Ok ()
+  | _ -> Ok ()
+
+let validate_subagent_configuration assignments =
+  let* () =
+    match Sys.getenv_opt "BOILERPLATE_SUBAGENTS" with
+    | Some value when value <> "" ->
+      let* _ = Subagent_role.parse_env value in
+      Ok ()
+    | _ -> Ok ()
+  in
+  match List.assoc_opt "BOILERPLATE_SUBAGENTS" assignments with
+  | Some value when value <> "" ->
+    let* _ = Subagent_role.parse_env value in
+    Ok ()
+  | _ -> Ok ()
+
 let apply ?path () =
   let* path, assignments = load ?path () in
+  let* () = validate_validation_configuration assignments in
+  let* () = validate_subagent_configuration assignments in
   (match path with
   | Some path -> Unix.putenv "BOILERPLATE_CONFIG" path
   | None -> ());
@@ -600,6 +760,8 @@ let apply ?path () =
       | Some _ -> ())
     assignments;
   let* () = normalize_env_paths () in
+  let* _ = Validation.env () in
+  let* _ = Subagent_role.env () in
   let* policy = Network_policy.of_env () in
   Unix.putenv "BOILERPLATE_SANDBOX_NETWORK" (Network_policy.to_string policy);
   Ok path
