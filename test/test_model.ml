@@ -43,7 +43,7 @@ let contains text fragment =
 let config_path directory =
   let path = Filename.concat directory "models.json" in
   write path
-    "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"secret\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}";
+    "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"secret\",\"models\":[{\"id\":\"model-name\"}]}}}";
   path
 
 let test_usage_parsing_and_aggregation () =
@@ -110,7 +110,7 @@ let test_usage_cache_aliases_and_malformed_fields () =
 let test_load_requires_configured_model () =
   with_temp_dir (fun directory ->
       let path = config_path directory in
-      let config = ok (Model.load ~path ~provider_model:"ninfer-jupiter/nemochonk-nano") in
+      let config = ok (Model.load ~path ~provider_model:"local/model-name") in
       assert (config.Model.base_url = "http://127.0.0.1:9/v1");
       assert (config.Model.api_key = Some "secret");
       (* Any provider/model present in the configuration loads; there is no
@@ -132,7 +132,7 @@ let test_load_requires_configured_model () =
 let test_model_and_runner_use_local_curl_without_exposing_key () =
   with_temp_dir (fun directory ->
       let config_path = config_path directory in
-      let config = ok (Model.load ~path:config_path ~provider_model:"ninfer-jupiter/nemochonk-nano") in
+      let config = ok (Model.load ~path:config_path ~provider_model:"local/model-name") in
       let config = { config with Model.api_key = Some "!printf command-key" } in
       let curl = Filename.concat directory "fake-curl" in
       let args_log = Filename.concat directory "args.log" in
@@ -187,7 +187,7 @@ let test_model_and_runner_use_local_curl_without_exposing_key () =
       let args = read args_log in
       assert (not (contains args "secret"));
       let request = read request_log in
-      assert (contains request "nemochonk-nano");
+      assert (contains request "model-name");
       assert (contains request "hello");
       let header = read header_log in
       assert (contains header "Bearer command-key");
@@ -212,7 +212,7 @@ let test_model_and_runner_use_local_curl_without_exposing_key () =
       let reply =
         ok
           (Runner.run ~session_dir ~id:"demo"
-             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config_path
+             ~provider_model:"local/model-name" ~models_path:config_path
              ~prompt:"hello runner")
       in
       assert (reply = "fake reply");
@@ -235,7 +235,7 @@ let test_model_and_runner_use_local_curl_without_exposing_key () =
       let tool_reply =
         ok
           (Runner.run_tools ~session_dir:tools_dir ~id:"demo"
-             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config_path
+             ~provider_model:"local/model-name" ~models_path:config_path
              ~prompt:"use shell")
       in
       assert (tool_reply = "done");
@@ -255,7 +255,7 @@ let test_model_and_runner_use_local_curl_without_exposing_key () =
       Unix.putenv "CURL_FAIL" "1";
       (match
          Runner.run ~session_dir:failure_dir ~id:"demo"
-           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config_path
+           ~provider_model:"local/model-name" ~models_path:config_path
            ~prompt:"must not persist"
        with
        | Error _ -> assert (read failure_path = before)
@@ -265,7 +265,7 @@ let test_model_and_runner_use_local_curl_without_exposing_key () =
       let tools_before = read tools_failure_path in
       (match
          Runner.run_tools ~session_dir:tools_failure_dir ~id:"demo"
-           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config_path
+           ~provider_model:"local/model-name" ~models_path:config_path
            ~prompt:"must not persist tools"
        with
        | Error _ -> assert (read tools_failure_path = tools_before)
@@ -283,7 +283,7 @@ let test_model_and_runner_use_local_curl_without_exposing_key () =
       let reply =
         ok
           (Runner.run_tools ~session_dir:hard_dir ~id:"demo"
-             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config_path
+             ~provider_model:"local/model-name" ~models_path:config_path
              ~prompt:"trigger tool failure")
       in
       assert (reply = "done");
@@ -302,7 +302,7 @@ let test_model_and_runner_use_local_curl_without_exposing_key () =
 
 let test_base_url_validation () =
   ok (Model.validate_base_url "http://127.0.0.1:9/v1");
-  ok (Model.validate_base_url "http://jupiter.wg.letterbox.pw:7003/v1");
+  ok (Model.validate_base_url "http://localhost:7003/v1");
   ok (Model.validate_base_url "http://[::1]/v1");
   ok (Model.validate_base_url "https://93.184.216.34/v1");
   (match Model.validate_base_url "http://93.184.216.34/v1" with
@@ -327,7 +327,7 @@ let test_base_url_validation () =
 let test_credential_command_failures () =
   with_temp_dir (fun directory ->
       let path = config_path directory in
-      let config = ok (Model.load ~path ~provider_model:"ninfer-jupiter/nemochonk-nano") in
+      let config = ok (Model.load ~path ~provider_model:"local/model-name") in
       let failing = { config with Model.api_key = Some "!/bin/false" } in
       (match Model.complete failing ~messages:[] with
        | Error error -> assert (contains error "status 1")
@@ -346,8 +346,8 @@ let test_model_base_url_override () =
   with_temp_dir (fun directory ->
       let path = Filename.concat directory "models.json" in
       write path
-        "{\"providers\":{\"llamacpp-eos\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"qwen4-35b-a3b\",\"baseUrl\":\"http://127.0.0.1:10/v1\"}]}}}";
-      let config = ok (Model.load ~path ~provider_model:"llamacpp-eos/qwen4-35b-a3b") in
+        "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"model-name\",\"baseUrl\":\"http://127.0.0.1:10/v1\"}]}}}";
+      let config = ok (Model.load ~path ~provider_model:"local/model-name") in
       assert (config.Model.base_url = "http://127.0.0.1:10/v1"))
 
 let expect_load_error path provider_model fragment =
@@ -385,7 +385,7 @@ let test_credential_key_forms () =
   with_temp_dir (fun directory ->
       let config =
         ok (Model.load ~path:(config_path directory)
-              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+              ~provider_model:"local/model-name")
       in
       let header_log = Filename.concat directory "header.log" in
       let curl = Filename.concat directory "fake-curl" in
@@ -433,7 +433,7 @@ let test_complete_detailed_default_curl_and_file_modes () =
   with_temp_dir (fun directory ->
       let config = Filename.concat directory "models.json" in
       write config
-        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}";
+        "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"model-name\"}]}}}";
       let bindir = Filename.concat directory "bin" in
       Unix.mkdir bindir 0o755;
       let mode_log = Filename.concat directory "modes.log" in
@@ -469,7 +469,7 @@ let test_complete_detailed_default_curl_and_file_modes () =
       in
       let arguments =
         [| exe; "--session-dir"; directory; "run"; "default-curl";
-           "ninfer-jupiter/nemochonk-nano"; "hello" |]
+           "local/model-name"; "hello" |]
       in
       let server_out, server_in, server_err =
         Unix.open_process_args_full exe arguments env
@@ -508,7 +508,7 @@ let test_complete_detailed_timeouts_and_headers () =
   with_temp_dir (fun directory ->
       let config =
         ok (Model.load ~path:(config_path directory)
-              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+              ~provider_model:"local/model-name")
       in
       let args_log = Filename.concat directory "args.log" in
       let header_log = Filename.concat directory "header.log" in
@@ -568,9 +568,9 @@ let test_complete_detailed_timeouts_and_headers () =
           (* IPv6 hosts and addresses are bracketed in --resolve. *)
           let path = Filename.concat directory "models6.json" in
           write path
-            "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://[::1]:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}";
+            "{\"providers\":{\"local\":{\"baseUrl\":\"http://[::1]:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"model-name\"}]}}}";
           let ipv6_config =
-            ok (Model.load ~path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+            ok (Model.load ~path ~provider_model:"local/model-name")
           in
           assert (ok (Model.complete ipv6_config ~messages) = "ok");
           assert (contains (read args_log) "--resolve");
@@ -584,7 +584,7 @@ let test_complete_detailed_serializes_requests () =
   with_temp_dir (fun directory ->
       let config =
         ok (Model.load ~path:(config_path directory)
-              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+              ~provider_model:"local/model-name")
       in
       let request_log = Filename.concat directory "request.log" in
       let curl = Filename.concat directory "fake-curl" in
@@ -706,7 +706,7 @@ let test_complete_detailed_parses_responses () =
   with_temp_dir (fun directory ->
       let config =
         ok (Model.load ~path:(config_path directory)
-              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+              ~provider_model:"local/model-name")
       in
       let curl = Filename.concat directory "fake-curl" in
       write curl
@@ -794,7 +794,7 @@ let test_load_rejects_bad_provider_model () =
       List.iter
         (fun provider_model ->
           expect_load_error path provider_model "model must be written as provider/model")
-        [ "ninfer-jupiter"; "/model"; "provider/"; "" ]);
+        [ "local"; "/model"; "provider/"; "" ]);
   with_temp_dir (fun directory ->
       let path = Filename.concat directory "slash-model.json" in
       write path
@@ -810,10 +810,10 @@ let test_load_rejects_bad_config_shapes () =
       let path = Filename.concat directory "models.json" in
       let check text fragment =
         write path text;
-        expect_load_error path "ninfer-jupiter/nemochonk-nano" fragment
+        expect_load_error path "local/model-name" fragment
       in
       expect_load_error (Filename.concat directory "missing.json")
-        "ninfer-jupiter/nemochonk-nano" (Unix.error_message Unix.ENOENT);
+        "local/model-name" (Unix.error_message Unix.ENOENT);
       check "not json" "Invalid token";
       check "{}" "models.json has no providers object";
       check "{\"providers\":[]}" "models.json has no providers object";
@@ -821,16 +821,16 @@ let test_load_rejects_bad_config_shapes () =
         "{\"providers\":{\"other\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"x\"}]}}}"
         "model provider is not present in models.json";
       check
-        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\"}}}"
+        "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\"}}}"
         "model provider has no models array";
       check
-        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"other\"}]}}}"
+        "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"other\"}]}}}"
         "model is not present in the provider configuration";
       check
-        "{\"providers\":{\"ninfer-jupiter\":{\"models\":[{\"id\":\"nemochonk-nano\"}]}}}"
+        "{\"providers\":{\"local\":{\"models\":[{\"id\":\"model-name\"}]}}}"
         "missing string field baseUrl";
       check
-        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":42,\"models\":[{\"id\":\"nemochonk-nano\"}]}}}"
+        "{\"providers\":{\"local\":{\"baseUrl\":42,\"models\":[{\"id\":\"model-name\"}]}}}"
         "missing string field baseUrl")
 
 let test_validate_base_url_private_ranges () =
@@ -860,9 +860,9 @@ let test_load_default_ports () =
       let path = Filename.concat directory "models.json" in
       let load_with base_url =
         write path
-          ("{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"" ^ base_url
-           ^ "\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}");
-        ok (Model.load ~path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+          ("{\"providers\":{\"local\":{\"baseUrl\":\"" ^ base_url
+           ^ "\",\"apiKey\":\"local\",\"models\":[{\"id\":\"model-name\"}]}}}");
+        ok (Model.load ~path ~provider_model:"local/model-name")
       in
       assert ((load_with "http://127.0.0.1/v1").Model.port = 80);
       assert ((load_with "https://127.0.0.1/v1").Model.port = 443);
@@ -875,7 +875,7 @@ let complete_streaming_body body =
   with_temp_dir (fun directory ->
       let config =
         ok (Model.load ~path:(config_path directory)
-              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+              ~provider_model:"local/model-name")
       in
       let curl = Filename.concat directory "fake-curl" in
       write curl
@@ -912,7 +912,7 @@ let test_stream_handles_split_chunks () =
   with_temp_dir (fun directory ->
       let config =
         ok (Model.load ~path:(config_path directory)
-              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+              ~provider_model:"local/model-name")
       in
       let curl = Filename.concat directory "fake-curl" in
       let pieces =
@@ -950,7 +950,7 @@ let test_complete_detailed_parses_streaming_responses () =
   with_temp_dir (fun directory ->
       let config =
         ok (Model.load ~path:(config_path directory)
-              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+              ~provider_model:"local/model-name")
       in
       let curl = Filename.concat directory "fake-curl" in
       write curl
@@ -1045,7 +1045,7 @@ let test_stream_delivers_first_delta_before_process_exits () =
   with_temp_dir (fun directory ->
       let config =
         ok (Model.load ~path:(config_path directory)
-              ~provider_model:"ninfer-jupiter/nemochonk-nano")
+              ~provider_model:"local/model-name")
       in
       let curl = Filename.concat directory "fake-curl" in
       let finished = Filename.concat directory "curl-finished" in
@@ -1085,10 +1085,10 @@ let test_load_capability_preserves_config () =
   with_temp_dir (fun directory ->
       let path = config_path directory in
       let config =
-        ok (Model.load ~path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+        ok (Model.load ~path ~provider_model:"local/model-name")
       in
       let capability =
-        ok (Model.load_capability ~path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+        ok (Model.load_capability ~path ~provider_model:"local/model-name")
       in
       assert (capability.Model.config = config))
 
@@ -1107,10 +1107,10 @@ let test_capability_matches_direct_completion () =
   with_temp_dir (fun directory ->
       let path = config_path directory in
       let config =
-        ok (Model.load ~path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+        ok (Model.load ~path ~provider_model:"local/model-name")
       in
       let capability =
-        ok (Model.load_capability ~path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+        ok (Model.load_capability ~path ~provider_model:"local/model-name")
       in
       let curl = Filename.concat directory "fake-curl" in
       write curl
@@ -1189,7 +1189,7 @@ let test_runner_uses_injected_capability () =
       let config =
         ok
           (Model.load ~path:(config_path directory)
-             ~provider_model:"ninfer-jupiter/nemochonk-nano")
+             ~provider_model:"local/model-name")
       in
       let seen_messages = ref [] in
       let capability =
@@ -1223,7 +1223,7 @@ let test_runner_system_prompt_variant_reaches_model () =
       let config =
         ok
           (Model.load ~path:(config_path directory)
-             ~provider_model:"ninfer-jupiter/nemochonk-nano")
+             ~provider_model:"local/model-name")
       in
       let seen_messages = ref [] in
       let capability =
@@ -1264,7 +1264,7 @@ let test_runner_capability_error_does_not_persist_prompt () =
       let config =
         ok
           (Model.load ~path:(config_path directory)
-             ~provider_model:"ninfer-jupiter/nemochonk-nano")
+             ~provider_model:"local/model-name")
       in
       let capability =
         { Model.config = config;
@@ -1293,7 +1293,7 @@ let test_runner_tool_capability_settles_success () =
       let models_path = config_path directory in
       let config =
         ok
-          (Model.load ~path:models_path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+          (Model.load ~path:models_path ~provider_model:"local/model-name")
       in
       let seen_tools = ref None in
       let capability =
@@ -1321,7 +1321,7 @@ let test_runner_tool_capability_settles_success () =
              ~on_text_delta:(fun delta -> deltas := delta :: !deltas)
              ~on_tool_result:(fun result -> tool_results := result :: !tool_results)
              ~session_dir ~id:"demo"
-             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path
+             ~provider_model:"local/model-name" ~models_path
              ~prompt:"hello tools")
       in
       assert (run.Runner.reply = Some "injected reply");
@@ -1338,7 +1338,7 @@ let test_runner_tool_capability_error_settles_without_persisting () =
       let models_path = config_path directory in
       let config =
         ok
-          (Model.load ~path:models_path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+          (Model.load ~path:models_path ~provider_model:"local/model-name")
       in
       let capability =
         { Model.config = config;
@@ -1358,7 +1358,7 @@ let test_runner_tool_capability_error_settles_without_persisting () =
          Runner.run_tools_with_capability_and_callback ~capability
            ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
            ~session_dir ~id:"demo"
-           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path
+           ~provider_model:"local/model-name" ~models_path
            ~prompt:"no tool settlement"
        with
        | Ok run ->
@@ -1371,11 +1371,11 @@ let test_runner_tool_capability_error_settles_without_persisting () =
 let profile_registry directory =
   let path = Filename.concat directory "profile-models.json" in
   write path
-    "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"nemochonk-nano\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"minimal\":\"low\",\"low\":\"low\",\"medium\":\"high\",\"high\":\"high\",\"xhigh\":\"max\",\"max\":\"max\"}},{\"id\":\"plain\",\"reasoning\":false},{\"id\":\"limited\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":null,\"low\":\"low\",\"medium\":null}}]}}}";
+    "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"model-name\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"minimal\":\"low\",\"low\":\"low\",\"medium\":\"high\",\"high\":\"high\",\"xhigh\":\"max\",\"max\":\"max\"}},{\"id\":\"plain\",\"reasoning\":false},{\"id\":\"limited\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":null,\"low\":\"low\",\"medium\":null}}]}}}";
   path
 
 let profile_env =
-  "{\"routine\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"medium\"}}"
+  "{\"routine\":{\"provider\":\"local\",\"model\":\"model-name\",\"thinking\":\"medium\"}}"
 
 let test_profile_selection_and_request_mapping () =
   Test_support.run_isolated (fun () ->
@@ -1389,8 +1389,8 @@ let test_profile_selection_and_request_mapping () =
                  ~provider_model:"" ())
           in
           let metadata = loaded.Model.effective.metadata in
-          assert (metadata.Model_profile.provider = "ninfer-jupiter");
-          assert (metadata.model_id = "nemochonk-nano");
+          assert (metadata.Model_profile.provider = "local");
+          assert (metadata.model_id = "model-name");
           assert (metadata.profile = Some "routine");
           assert (metadata.thinking = "medium");
           let request_log = Filename.concat directory "request.log" in
@@ -1419,7 +1419,7 @@ let test_profile_selection_and_request_mapping () =
           let explicit =
             ok
               (Model.load_selected ~profile:"routine" ~path
-                 ~provider_model:"ninfer-jupiter/nemochonk-nano" ())
+                 ~provider_model:"local/model-name" ())
           in
           assert (explicit.Model.effective.metadata.Model_profile.profile = None)))
 
@@ -1438,27 +1438,27 @@ let test_profile_rejections () =
             (Model.load_selected ~profile:"missing" ~path ~provider_model:"" ());
           expect_error "unsupported thinking level"
             (Model.load_selected ~thinking:"HIGH" ~path
-               ~provider_model:"ninfer-jupiter/nemochonk-nano" ());
+               ~provider_model:"local/model-name" ());
           expect_error "thinking level medium is unsupported"
             (Model.load_selected ~thinking:"medium" ~path
-               ~provider_model:"ninfer-jupiter/limited" ());
+               ~provider_model:"local/limited" ());
           expect_error "does not support reasoning"
             (Model.load_selected ~thinking:"high" ~path
-               ~provider_model:"ninfer-jupiter/plain" ());
+               ~provider_model:"local/plain" ());
           Unix.putenv "BOILERPLATE_PROFILES"
             "{\"ambiguous\":{\"provider\":\"local/vendor\",\"model\":\"model\",\"thinking\":\"off\"}}";
           expect_error "must not contain a slash"
             (Model.load_selected ~profile:"ambiguous" ~path ~provider_model:"" ());
           Unix.putenv "BOILERPLATE_PROFILES" "not json";
           expect_error "invalid BOILERPLATE_PROFILES"
-            (Model.load_selected ~path ~provider_model:"ninfer-jupiter/nemochonk-nano" ())))
+            (Model.load_selected ~path ~provider_model:"local/model-name" ())))
 
 let test_chat_template_and_fallback_requests () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
           let path = Filename.concat directory "thinking-models.json" in
           write path
-            "{\"providers\":{\"vllm-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"compat\":{\"thinkingFormat\":\"chat-template\",\"chatTemplateKwargs\":{\"enable_thinking\":{\"$var\":\"thinking.enabled\"},\"preserve_thinking\":true,\"reasoning_effort\":{\"$var\":\"thinking.effort\"}}},\"models\":[{\"id\":\"qwen\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"medium\"}}]},\"generic\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"reasoning\",\"reasoning\":true}]}}}";
+            "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"compat\":{\"thinkingFormat\":\"chat-template\",\"chatTemplateKwargs\":{\"enable_thinking\":{\"$var\":\"thinking.enabled\"},\"preserve_thinking\":true,\"reasoning_effort\":{\"$var\":\"thinking.effort\"}}},\"models\":[{\"id\":\"model-name\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"medium\"}}]},\"generic\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"reasoning\",\"reasoning\":true}]}}}";
           let request_log = Filename.concat directory "request.log" in
           let curl = Filename.concat directory "fake-curl" in
           write curl
@@ -1470,7 +1470,7 @@ let test_chat_template_and_fallback_requests () =
           let chat =
             ok
               (Model.load_selected ~thinking:"medium" ~path
-                 ~provider_model:"vllm-jupiter/qwen" ())
+                 ~provider_model:"local/model-name" ())
           in
           let _ = ok (chat.Model.capability.Model.complete ~messages:[]) in
           assert
@@ -1522,8 +1522,8 @@ let test_run_selected_usage_metadata () =
             match Model_profile.metadata_of_json json with
             | None -> failwith "plain run model metadata is malformed"
             | Some metadata ->
-              assert (metadata.Model_profile.provider = "ninfer-jupiter");
-              assert (metadata.model_id = "nemochonk-nano");
+              assert (metadata.Model_profile.provider = "local");
+              assert (metadata.model_id = "model-name");
               assert (metadata.profile = Some "routine");
               assert (metadata.thinking = "medium"))))
 
@@ -1674,7 +1674,7 @@ let test_capability_system_prompt_variants_keep_usage_contract () =
   with_temp_dir (fun directory ->
       let path = config_path directory in
       let config =
-        ok (Model.load ~path ~provider_model:"ninfer-jupiter/nemochonk-nano")
+        ok (Model.load ~path ~provider_model:"local/model-name")
       in
       let received = ref [] in
       let capability : Model.capability =
@@ -1717,7 +1717,7 @@ let test_capability_system_prompt_variants_keep_usage_contract () =
              ~system_prompt:"capability tools system" ~model_capability:capability
              ~tools:Boilerplate.Tools.default_capability ~on_text_delta:(fun _ -> ())
              ~on_tool_result:(fun _ -> ()) ~session_dir:tools_dir ~id:"demo"
-             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:path
+             ~provider_model:"local/model-name" ~models_path:path
              ~prompt:"go")
       in
       assert (run.Runner.reply = Some "capability tools reply");

@@ -122,7 +122,7 @@ let test_rpc_process () =
   with_temp_dir (fun directory ->
       let config = Filename.concat directory "models.json" in
       write config
-        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}";
+        "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"model-name\"}]}}}";
       let curl = Filename.concat directory "fake-curl" in
       write curl
         "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"rpc reply\"}}]}' > \"$out\"\n";
@@ -150,7 +150,7 @@ let test_rpc_process () =
       in
       let arguments =
         [| main_exe; "rpc"; "--session-dir"; directory; "--id"; "rpc";
-           "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+           "--provider-model"; "local/model-name";
            "--models-path"; config |]
       in
       let server_out, server_in, server_err =
@@ -175,7 +175,7 @@ let test_rpc_process () =
       let client_output =
         ok
           (Rpc.client ~session_dir:directory ~id:"rpc"
-             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+             ~provider_model:"local/model-name" ~models_path:config
              ~prompt:"hello client")
       in
       assert (contains client_output "rpc reply");
@@ -183,7 +183,7 @@ let test_rpc_process () =
       let start_server id =
         let arguments =
           [| main_exe; "rpc"; "--session-dir"; directory; "--id"; id;
-             "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+             "--provider-model"; "local/model-name";
              "--models-path"; config |]
         in
         Unix.open_process_args_full main_exe arguments (Unix.environment ())
@@ -202,7 +202,7 @@ let test_rpc_process () =
       let client_output =
         ok
           (Rpc.client ~session_dir:directory ~id:"missing"
-             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+             ~provider_model:"local/model-name" ~models_path:config
              ~prompt:"hello")
       in
       assert (contains client_output "rpc reply");
@@ -256,7 +256,7 @@ let test_rpc_tool_prompt () =
   with_temp_dir (fun directory ->
       let config = Filename.concat directory "models.json" in
       write config
-        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}";
+        "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"model-name\"}]}}}";
       let curl = Filename.concat directory "fake-curl" in
       write curl
         "#!/bin/sh\nout=\nargs=\"$@\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$args\" in\n  *\"/search\"*)\n    printf '%s' '{\"results\":[{\"title\":\"Search result\",\"url\":\"https://example.com\",\"content\":\"search content\"}]}' > \"$out\"\n    ;;\n  *)\n    count=0\n    if [ -f \"$CURL_MODEL_COUNT\" ]; then count=$(cat \"$CURL_MODEL_COUNT\"); fi\n    count=$((count + 1))\n    printf '%s' \"$count\" > \"$CURL_MODEL_COUNT\"\n    if [ \"$count\" -eq 1 ]; then\n      if [ -n \"${CURL_TWO_CALLS:-}\" ]; then\n        printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call-1\",\"function\":{\"name\":\"web_search\",\"arguments\":{\"query\":\"test\",\"provider\":\"searxng\"}}},{\"id\":\"call-2\",\"function\":{\"name\":\"web_search\",\"arguments\":{\"query\":\"test\",\"provider\":\"searxng\"}}}]}}]}' > \"$out\"\n      else\n        printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call-1\",\"function\":{\"name\":\"web_search\",\"arguments\":{\"query\":\"test\",\"provider\":\"searxng\"}}}]}}]}' > \"$out\"\n      fi\n    else\n      printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"final reply\"}}]}' > \"$out\"\n    fi\n    ;;\nesac\n";
@@ -273,7 +273,7 @@ let test_rpc_tool_prompt () =
       in
       let arguments =
         [| main_exe; "rpc"; "--session-dir"; directory; "--id"; "rpc-tools";
-           "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+           "--provider-model"; "local/model-name";
            "--models-path"; config |]
       in
       let server_out, server_in, server_err =
@@ -302,7 +302,7 @@ let test_rpc_tool_prompt () =
       let _ = ok (Store.create ~session_dir:directory ~id:"rpc-tools-failure" ~cwd:"/tmp/work") in
       let arguments =
         [| main_exe; "rpc"; "--session-dir"; directory; "--id"; "rpc-tools-failure";
-           "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+           "--provider-model"; "local/model-name";
            "--models-path"; config |]
       in
       let server_out, server_in, server_err =
@@ -327,7 +327,7 @@ let test_rpc_tool_prompt () =
       let _ = ok (Store.create ~session_dir:directory ~id:"rpc-tools-multi" ~cwd:"/tmp/work") in
       let arguments =
         [| main_exe; "rpc"; "--session-dir"; directory; "--id"; "rpc-tools-multi";
-           "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+           "--provider-model"; "local/model-name";
            "--models-path"; config |]
       in
       let server_out, server_in, server_err =
@@ -519,10 +519,10 @@ let run_rpc_commands_with_provider ~provider_model ~id ~directory ~config ~comma
 
 let run_rpc_commands_with_env ~env ~id ~directory ~config ~commands =
   run_rpc_commands_with_provider_env ~env
-    ~provider_model:"ninfer-jupiter/nemochonk-nano" ~id ~directory ~config ~commands
+    ~provider_model:"local/model-name" ~id ~directory ~config ~commands
 
 let run_rpc_commands ~id ~directory ~config ~commands =
-  run_rpc_commands_with_provider ~provider_model:"ninfer-jupiter/nemochonk-nano"
+  run_rpc_commands_with_provider ~provider_model:"local/model-name"
     ~id ~directory ~config ~commands
 
 let run_rpc_commands_with_profile_env ~env ~profile ~id ~directory ~config ~commands =
@@ -542,7 +542,7 @@ let run_rpc_commands_with_profile_env ~env ~profile ~id ~directory ~config ~comm
 let write_models_config directory =
   let config = Filename.concat directory "models.json" in
   write config
-    "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}";
+    "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"model-name\"}]}}}";
   config
 
 let write_fake_curl directory response exit_code =
@@ -680,7 +680,7 @@ let test_rpc_prompt_snapshot_survives_file_changes () =
       let exe = main_exe () in
       let arguments =
         [| exe; "rpc"; "--session-dir"; directory; "--id"; id;
-           "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+           "--provider-model"; "local/model-name";
            "--models-path"; config |]
       in
       let server_out, server_in, server_err =
@@ -747,7 +747,7 @@ let test_rpc_serve_with_system_prompt_injection () =
         (match
            Rpc.serve_with_system_prompt ~system_prompt:"direct serve marker"
              ~session_dir:directory ~id
-             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+             ~provider_model:"local/model-name" ~models_path:config
          with
          | Ok () -> Unix._exit 0
          | Error _ -> Unix._exit 1)
@@ -1003,7 +1003,7 @@ let test_rpc_client_check_response () =
         with_fake_server server (fun () ->
             expected
               (Rpc.client ~session_dir:directory ~id:"client-check"
-                 ~provider_model:"ninfer-jupiter/nemochonk-nano"
+                 ~provider_model:"local/model-name"
                  ~models_path ~prompt:"hello"))
       in
       let expect_ok value = function
@@ -1060,7 +1060,7 @@ let test_rpc_client_delivers_lines_before_server_exit () =
               let lines = ref [] in
               match
                 Rpc.client_with_callback ~session_dir:directory ~id:"client-lines"
-                  ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path
+                  ~provider_model:"local/model-name" ~models_path
                   ~prompt:"hello"
                   ~on_line:(fun line ->
                     lines := line :: !lines;
@@ -1084,7 +1084,7 @@ let test_rpc_client_nonzero_exit () =
         with_fake_server server (fun () ->
             match
               Rpc.client ~session_dir:directory ~id:"client-exit"
-                ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path
+                ~provider_model:"local/model-name" ~models_path
                 ~prompt:"hello"
             with
             | Error error -> assert (error = expected)
@@ -1101,7 +1101,7 @@ let test_rpc_client_spawn_failure () =
       with_fake_server "/definitely/no-such-executable" (fun () ->
           match
             Rpc.client ~session_dir:directory ~id:"client-spawn"
-              ~provider_model:"ninfer-jupiter/nemochonk-nano"
+              ~provider_model:"local/model-name"
               ~models_path:(Filename.concat directory "models.json")
               ~prompt:"hello"
           with
@@ -1205,8 +1205,8 @@ let test_rpc_get_state_metadata () =
              ("\"sessionFile\":\"" ^ Store.session_path directory "meta" ^ "\""));
         assert (contains output expected)
       in
-      check "ninfer-jupiter/nemochonk-nano"
-        "\"provider\":\"ninfer-jupiter\",\"modelId\":\"nemochonk-nano\"";
+      check "local/model-name"
+        "\"provider\":\"local\",\"modelId\":\"model-name\"";
       (* An empty provider or model component reports unknown instead. *)
       check "/" "\"provider\":\"unknown\",\"modelId\":\"unknown\"";
       check "provider/" "\"provider\":\"unknown\",\"modelId\":\"unknown\"";
@@ -1217,7 +1217,7 @@ let test_rpc_session_name_command () =
       let config = write_models_config directory in
       let _ = ok (Store.create ~session_dir:directory ~id:"named-rpc" ~cwd:"/tmp/work") in
       let output, errors, status =
-        run_rpc_commands_with_provider ~provider_model:"ninfer-jupiter/nemochonk-nano"
+        run_rpc_commands_with_provider ~provider_model:"local/model-name"
           ~id:"named-rpc" ~directory ~config
           ~commands:
             [ "{\"id\":\"1\",\"type\":\"set_name\",\"name\":\"  My\\n  name  \"}";
@@ -1234,12 +1234,12 @@ let test_rpc_get_state_context_fields () =
   with_temp_dir (fun directory ->
       let config = Filename.concat directory "context-models.json" in
       write config
-        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\",\"contextWindow\":1000000}]}}}";
+        "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"model-name\",\"contextWindow\":1000000}]}}}";
       let _ = ok (Store.create ~session_dir:directory ~id:"ctx" ~cwd:"/tmp/work") in
       ignore (ok (Store.append_message ~session_dir:directory ~id:"ctx"
                     ~role:"user" ~text:"hello"));
       let output, errors, status =
-        run_rpc_commands_with_provider ~provider_model:"ninfer-jupiter/nemochonk-nano"
+        run_rpc_commands_with_provider ~provider_model:"local/model-name"
           ~id:"ctx" ~directory ~config
           ~commands:[ "{\"id\":\"1\",\"type\":\"get_state\"}" ]
       in
@@ -1579,7 +1579,7 @@ let test_rpc_client_rejects_missing_option_values () =
           let check option =
             let arguments =
               [| main_exe (); "--session-dir"; directory; "rpc-client"; "--id";
-                 "client"; "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+                 "client"; "--provider-model"; "local/model-name";
                  "--models-path"; config; option |]
             in
             let server_out, server_in, server_err =
@@ -1616,7 +1616,7 @@ let test_rpc_client_without_boilerplate_bin () =
       let arguments =
         [| main_exe (); "--session-dir"; directory; "rpc-client"; "--id";
            "client-fallback";
-           "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+           "--provider-model"; "local/model-name";
            "--models-path"; config; "hello" |]
       in
       let server_out, server_in, server_err =
@@ -1782,7 +1782,7 @@ let test_run_tools_loop_exhaustion_exits_one () =
           in
           let arguments =
             [| main_exe (); "--session-dir"; directory; "run-tools"; "cli-loop";
-               "ninfer-jupiter/nemochonk-nano"; "go" |]
+               "local/model-name"; "go" |]
           in
           let server_out, server_in, server_err =
             Unix.open_process_args_full (main_exe ()) arguments
@@ -1822,7 +1822,7 @@ let test_run_tools_detailed_result_ordering () =
           in
           match
             Runner.run_tools_detailed ~session_dir:directory ~id:"detailed"
-              ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+              ~provider_model:"local/model-name" ~models_path:config
               ~prompt:"go"
           with
           | Ok run ->
@@ -1852,7 +1852,7 @@ let test_run_tools_detailed_unknown_tool_allows_recovery () =
           in
           match
             Runner.run_tools_detailed ~session_dir:directory ~id:"detailed-bad"
-              ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+              ~provider_model:"local/model-name" ~models_path:config
               ~prompt:"go"
           with
           | Ok run ->
@@ -2202,7 +2202,7 @@ let test_rpc_live_event_failure_preserves_durable_history () =
            Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
            match
              Rpc.serve ~session_dir:directory ~id
-               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~provider_model:"local/model-name" ~models_path:config
            with
            | Ok () -> Unix._exit 0
            | Error _ -> Unix._exit 4
@@ -2420,7 +2420,7 @@ let test_run_tools_stream_prints_deltas_without_duplicate_reply () =
           let status, output, errors =
             run_main
               [ "--session-dir"; directory; "run-tools"; "--stream"; "cli-stream";
-                "ninfer-jupiter/nemochonk-nano"; "go" ]
+                "local/model-name"; "go" ]
           in
           assert_clean_exit status;
           assert (errors = "");
@@ -2441,7 +2441,7 @@ let test_run_tools_stream_prints_deltas_without_duplicate_reply () =
           let status, output, errors =
             run_main
               [ "--session-dir"; directory; "run-tools"; "--stream";
-                "cli-stream"; "ninfer-jupiter/nemochonk-nano" ]
+                "cli-stream"; "local/model-name" ]
           in
           assert (match status with Unix.WEXITED 1 -> true | _ -> false);
           assert (output = "");
@@ -2802,7 +2802,7 @@ let test_rpc_client_unconfigured_model_error () =
       let _ = ok (Store.create ~session_dir:directory ~id:"client-allow" ~cwd:"/tmp/work") in
       match
         Rpc.client ~session_dir:directory ~id:"client-allow"
-          ~provider_model:"ninfer-jupiter/unknown-model" ~models_path:config
+          ~provider_model:"local/unknown-model" ~models_path:config
           ~prompt:"hello"
       with
       | Error error ->
@@ -2817,7 +2817,7 @@ let test_rpc_client_missing_models_error () =
       in
       match
         Rpc.client ~session_dir:directory ~id:"client-missing"
-          ~provider_model:"ninfer-jupiter/nemochonk-nano"
+          ~provider_model:"local/model-name"
           ~models_path:(Filename.concat directory "missing-models.json")
           ~prompt:"hello"
       with
@@ -3094,7 +3094,7 @@ let test_rpc_persistent_connection_api () =
           let connection =
             ok
               (Rpc.open_connection ~session_dir:directory ~id:"persistent"
-                 ~provider_model:"ninfer-jupiter/nemochonk-nano"
+                 ~provider_model:"local/model-name"
                  ~models_path:(Filename.concat directory "models.json"))
           in
           ok (Rpc.send_request connection (`Assoc ["type", `String "get_state"]));
@@ -3118,7 +3118,7 @@ let test_rpc_persistent_connection_api () =
           let connection =
             ok
               (Rpc.open_connection ~session_dir:directory ~id:"eof"
-                 ~provider_model:"ninfer-jupiter/nemochonk-nano"
+                 ~provider_model:"local/model-name"
                  ~models_path:(Filename.concat directory "models.json"))
           in
           ok (Rpc.send_request connection (`Assoc ["type", `String "get_state"]));
@@ -3208,7 +3208,7 @@ let test_rpc_automatic_compaction_event () =
   with_temp_dir (fun directory ->
       let config = Filename.concat directory "auto-compact-models.json" in
       write config
-        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\",\"contextWindow\":100}]}}}";
+        "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"model-name\",\"contextWindow\":100}]}}}";
       let _ =
         write_fake_curl directory
           "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok reply\",\"reasoning_content\":\"rpc reasoning\"}}]}"
@@ -3293,7 +3293,7 @@ let test_terminal_creates_missing_session () =
       let status, output, errors =
         run_main_with_input "/state\n/quit\n"
           ["--session-dir"; session_dir; "terminal"; "--id"; "demo";
-           "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+           "--provider-model"; "local/model-name";
            "--models-path"; config]
       in
       assert_clean_exit status;
@@ -3301,7 +3301,7 @@ let test_terminal_creates_missing_session () =
       assert (contains output "session: demo");
       assert
         (contains output ("file: " ^ Store.session_path session_dir "demo"));
-      assert (contains output "model: ninfer-jupiter/nemochonk-nano");
+      assert (contains output "model: local/model-name");
       assert (contains output "prompt active: false");
       assert (contains output "token streaming: enabled");
       assert (contains output "prompt tokens: 0");
@@ -3350,7 +3350,7 @@ let test_terminal_repl_commands_and_delta_display () =
           let status, output, errors =
             run_main_with_input input
               ["--session-dir"; directory; "terminal"; "--id"; "terminal";
-               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--provider-model"; "local/model-name";
                "--models-path"; config]
           in
           assert_clean_exit status;
@@ -3383,7 +3383,7 @@ let test_terminal_readable_state_and_messages () =
           let status, output, errors =
             run_main_with_input "/state\n/messages\n/quit\n"
               ["--session-dir"; directory; "terminal"; "--id"; "terminal";
-               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--provider-model"; "local/model-name";
                "--models-path"; config]
           in
           assert_clean_exit status;
@@ -3428,7 +3428,7 @@ let test_terminal_malformed_data_pretty_fallback () =
           let status, output, errors =
             run_main_with_input "/state\n/messages\n/quit\n"
               ["--session-dir"; directory; "terminal"; "--id"; "terminal";
-               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--provider-model"; "local/model-name";
                "--models-path"; config]
           in
           assert_clean_exit status;
@@ -3449,7 +3449,7 @@ let test_terminal_streamed_prompt_spacing () =
           let status, output, errors =
             run_main_with_input "hello\n/quit\n"
               ["--session-dir"; directory; "terminal"; "--id"; "terminal";
-               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--provider-model"; "local/model-name";
                "--models-path"; config]
           in
           assert_clean_exit status;
@@ -3468,7 +3468,7 @@ let test_terminal_tool_result_spacing () =
           let status, output, errors =
             run_main_with_input "hello\n/quit\n"
               ["--session-dir"; directory; "terminal"; "--id"; "terminal";
-               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--provider-model"; "local/model-name";
                "--models-path"; config]
           in
           assert_clean_exit status;
@@ -3486,7 +3486,7 @@ let test_terminal_tool_result_notices () =
           let status, output, errors =
             run_main_with_input "hello\n/quit\n"
               ["--session-dir"; directory; "terminal"; "--id"; "terminal";
-               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--provider-model"; "local/model-name";
                "--models-path"; config]
           in
           assert_clean_exit status;
@@ -3511,7 +3511,7 @@ let run_terminal_color_script ?(extra_env=[]) color input script =
       in
       run_main_with_input ~env input
         ["--session-dir"; directory; "terminal"; "--id"; "terminal";
-         "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+         "--provider-model"; "local/model-name";
          "--models-path"; config])
 
 let run_terminal_color_fixture ?extra_env color =
@@ -3643,7 +3643,7 @@ let test_terminal_multiline_input () =
             run_main_with_input
               "first\\\nsecond\n\nthird\\\n\n/help\n/quit\n"
               ["--session-dir"; directory; "terminal"; "--id"; "terminal";
-               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--provider-model"; "local/model-name";
                "--models-path"; config]
           in
           assert_clean_exit status;
@@ -3677,7 +3677,7 @@ let test_terminal_multiline_eof () =
           let status, _output, errors =
             run_main_with_input "unfinished\\\n"
               ["--session-dir"; directory; "terminal"; "--id"; "terminal";
-               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--provider-model"; "local/model-name";
                "--models-path"; config]
           in
           assert (match status with Unix.WEXITED 0 -> false | _ -> true);
@@ -3696,7 +3696,7 @@ let test_terminal_empty_prompt_has_no_extra_spacing () =
           let status, output, errors =
             run_main_with_input "hello\n/quit\n"
               ["--session-dir"; directory; "terminal"; "--id"; "terminal";
-               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--provider-model"; "local/model-name";
                "--models-path"; config]
           in
           assert_clean_exit status;
@@ -3714,7 +3714,7 @@ let test_terminal_early_error_and_eof () =
           let status, output, errors =
             run_main_with_input "hello\n/state\n/quit\n"
               ["--session-dir"; directory; "terminal";
-               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--provider-model"; "local/model-name";
                "--models-path"; config]
           in
           assert_clean_exit status;
@@ -3729,7 +3729,7 @@ let test_terminal_early_error_and_eof () =
           let status, _output, errors =
             run_main_with_input "hello\n"
               ["--session-dir"; directory; "terminal";
-               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--provider-model"; "local/model-name";
                "--models-path"; config]
           in
           assert (match status with Unix.WEXITED code -> code <> 0 | _ -> true);
@@ -3739,7 +3739,7 @@ let test_rpc_profile_state_metadata () =
   with_temp_dir (fun directory ->
       let config = Filename.concat directory "profile-models.json" in
       write config
-        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"nemochonk-nano\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"high\"}}]}}}";
+        "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"model-name\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"high\"}}]}}}";
       let prompt = Filename.concat directory "rpc-profile-system.md" in
       write prompt "rpc profile system marker";
       let root = Filename.concat directory "rpc-profile-skills" in
@@ -3756,7 +3756,7 @@ let test_rpc_profile_state_metadata () =
       Unix.chmod curl 0o755;
       let _ = ok (Store.create ~session_dir:directory ~id:"profile-state" ~cwd:"/tmp/work") in
       let profiles =
-        "{\"routine\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"medium\"}}"
+        "{\"routine\":{\"provider\":\"local\",\"model\":\"model-name\",\"thinking\":\"medium\"}}"
       in
       let env =
         environment_with
@@ -3779,8 +3779,8 @@ let test_rpc_profile_state_metadata () =
       assert (contains output "\"profile\":\"routine\"");
       assert (contains output "\"thinking\":\"medium\"");
       assert (contains output "\"lastModel\":");
-      assert (contains output "\"modelId\":\"nemochonk-nano\"");
-      assert (contains output "\"provider\":\"ninfer-jupiter\"");
+      assert (contains output "\"modelId\":\"model-name\"");
+      assert (contains output "\"provider\":\"local\"");
       let request = read_file request_log in
       assert (contains request "rpc profile system marker");
       assert (contains request "- demo: Demo skill");
@@ -3794,7 +3794,7 @@ let test_main_cli_profile_prompt_skill_and_usage () =
   with_temp_dir (fun directory ->
       let config = Filename.concat directory "cli-profile-models.json" in
       write config
-        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"nemochonk-nano\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"high\"}}]}}}";
+        "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"model-name\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"high\"}}]}}}";
       let prompt = Filename.concat directory "cli-system.md" in
       write prompt "cli system marker";
       let root = Filename.concat directory "cli-skills" in
@@ -3814,7 +3814,7 @@ let test_main_cli_profile_prompt_skill_and_usage () =
       Unix.putenv "BOILERPLATE_MODEL" "";
       Unix.putenv "BOILERPLATE_PROFILE" "";
       Unix.putenv "BOILERPLATE_PROFILES"
-        "{\"routine\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"medium\"}}";
+        "{\"routine\":{\"provider\":\"local\",\"model\":\"model-name\",\"thinking\":\"medium\"}}";
       Unix.putenv "BOILERPLATE_SYSTEM_PROMPT_FILE" prompt;
       Unix.putenv "BOILERPLATE_SKILLS" root;
       let _ = ok (Store.create ~session_dir:directory ~id:"cli-demo" ~cwd:"/tmp/work") in
@@ -3869,7 +3869,7 @@ let test_rpc_sigint_cancels_and_continues () =
       let exe = main_exe () in
       let arguments =
         [| exe; "rpc"; "--session-dir"; directory; "--id"; id;
-           "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+           "--provider-model"; "local/model-name";
            "--models-path"; config |]
       in
       let server_out, server_in, server_err =
@@ -3968,7 +3968,7 @@ let test_rpc_sigint_cancels_tool_tree () =
       let exe = main_exe () in
       let arguments =
         [| exe; "rpc"; "--session-dir"; directory; "--id"; id;
-           "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+           "--provider-model"; "local/model-name";
            "--models-path"; config |]
       in
       let server_out, server_in, server_err =
@@ -4075,7 +4075,7 @@ let test_rpc_sigint_cancels_subagent_tree () =
       let exe = main_exe () in
       let arguments =
         [| exe; "rpc"; "--session-dir"; directory; "--id"; id;
-           "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+           "--provider-model"; "local/model-name";
            "--models-path"; config |]
       in
       let server_out, server_in, server_err =
@@ -4191,7 +4191,7 @@ let test_terminal_sigint_cancels_and_continues () =
           Unix.close error_write;
           let arguments =
             [| exe; "--session-dir"; directory; "terminal"; "--id"; id;
-               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--provider-model"; "local/model-name";
                "--models-path"; config |]
           in
           Unix.execve exe arguments env
@@ -4266,7 +4266,7 @@ let test_terminal_compact_and_context_event () =
             run_main_with_input
               "/compact 2\n/compact nope\n/compact -1\n/compact 1 2\nhello\n/quit\n"
               ["--session-dir"; directory; "terminal"; "--id"; "terminal-compact";
-               "--provider-model"; "ninfer-jupiter/nemochonk-nano";
+               "--provider-model"; "local/model-name";
                "--models-path"; config]
           in
           assert_clean_exit status;

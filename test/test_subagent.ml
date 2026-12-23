@@ -70,7 +70,7 @@ let test_parallel_subagents () =
   with_temp_dir (fun directory ->
       let config = Filename.concat directory "models.json" in
       write config
-        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}";
+        "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"model-name\"}]}}}";
       let curl = Filename.concat directory "fake-curl" in
       write curl
         "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"subagent reply\"}}]}' > \"$out\"\n";
@@ -81,7 +81,7 @@ let test_parallel_subagents () =
       let output =
         ok
           (Subagent.execute ~session_dir:directory ~parent_id:"parent"
-             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+             ~provider_model:"local/model-name" ~models_path:config
              ["one"; "two"; "three"; "four"; "five"])
       in
       for index = 1 to 5 do
@@ -100,19 +100,19 @@ let test_parallel_subagents () =
       Unix.putenv "CURL" failing_curl;
       (match
          Subagent.execute ~session_dir:directory ~parent_id:"parent"
-           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+           ~provider_model:"local/model-name" ~models_path:config
            ["fail"]
        with
        | Error error -> assert (contains error "simulated failure")
        | Ok _ -> failwith "failing subagent was accepted");
       Unix.putenv "CURL" curl;
       (match Subagent.execute ~session_dir:directory ~parent_id:"parent"
-               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config [] with
+               ~provider_model:"local/model-name" ~models_path:config [] with
        | Error _ -> ()
        | Ok _ -> failwith "empty subagent tasks were accepted");
       Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "0";
       match Subagent.execute ~session_dir:directory ~parent_id:"parent"
-              ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config ["x"]
+              ~provider_model:"local/model-name" ~models_path:config ["x"]
       with
       | Error _ -> ()
       | Ok _ -> failwith "invalid subagent timeout was accepted")
@@ -120,7 +120,7 @@ let test_parallel_subagents () =
 let write_config directory =
   let config = Filename.concat directory "models.json" in
   write config
-    "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}";
+    "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"model-name\"}]}}}";
   config
 
 let write_curl directory name script =
@@ -213,7 +213,7 @@ let test_subagent_timeout_kills_child () =
       Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "1";
       expect_error "subagent timed out"
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
-           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+           ~provider_model:"local/model-name" ~models_path:config
            [ "slow" ]))
 
 let test_subagent_signal_kill () =
@@ -229,7 +229,7 @@ let test_subagent_signal_kill () =
          this OCaml build), so pin the branch, not the number. *)
       expect_error "subagent killed by signal"
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
-           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+           ~provider_model:"local/model-name" ~models_path:config
            [ "doomed" ]))
 
 let test_subagent_invalid_timeout_values () =
@@ -244,7 +244,7 @@ let test_subagent_invalid_timeout_values () =
           Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" timeout;
           expect_error "BOILERPLATE_SUBAGENT_TIMEOUT must be a positive integer"
             (Subagent.execute ~session_dir:directory ~parent_id:"parent"
-               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~provider_model:"local/model-name" ~models_path:config
                [ "x" ]))
         [ "abc"; "-1"; "" ])
 
@@ -258,7 +258,7 @@ let test_subagent_first_error_aborts_later_batches () =
       Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       expect_error "failure for one"
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
-           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+           ~provider_model:"local/model-name" ~models_path:config
            [ "one"; "two"; "three"; "four"; "five" ]);
       let sessions =
         Sys.readdir directory
@@ -279,14 +279,14 @@ let test_subagent_child_create_failure () =
       write blocked "not a directory";
       expect_error (Unix.error_message Unix.ENOTDIR)
         (Subagent.execute ~session_dir:blocked ~parent_id:"parent"
-           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+           ~provider_model:"local/model-name" ~models_path:config
            [ "x" ]))
 
 let test_subagent_endpoint_load_failure_stays_in_child () =
   with_temp_dir (fun directory ->
       let config = Filename.concat directory "models.json" in
       write config
-        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"ftp://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\"}]}}}";
+        "{\"providers\":{\"local\":{\"baseUrl\":\"ftp://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"model-name\"}]}}}";
       let invoked = Filename.concat directory "curl-invoked" in
       let _ = write_curl directory "ok-curl" "#!/bin/sh\n: > \"$CURL_INVOKED\"\n" in
       Unix.putenv "CURL_INVOKED" invoked;
@@ -294,7 +294,7 @@ let test_subagent_endpoint_load_failure_stays_in_child () =
       expect_error
         "subagent exited with status 1: model baseUrl must use http or https"
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
-           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+           ~provider_model:"local/model-name" ~models_path:config
            [ "x" ]);
       assert (not (Sys.file_exists invoked)))
 
@@ -317,7 +317,7 @@ let test_subagent_child_model_load_failure () =
            [ "x" ]);
       expect_error ("subagent exited with status 1: " ^ Filename.concat directory "missing.json")
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
-           ~provider_model:"ninfer-jupiter/nemochonk-nano"
+           ~provider_model:"local/model-name"
            ~models_path:(Filename.concat directory "missing.json")
            [ "x" ]);
       assert (not (Sys.file_exists invoked)))
@@ -333,7 +333,7 @@ let test_subagent_default_has_no_tool_schemas () =
         with_env "BOILERPLATE_SUBAGENT_MAX_TURNS" (Some "invalid") (fun () ->
             ok
               (Subagent.execute ~session_dir:directory ~parent_id:"parent"
-                 ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                 ~provider_model:"local/model-name" ~models_path:config
                  ["work"]))
       in
       assert (output.Tool.stdout = "[Task 1]\ntool-less reply");
@@ -377,7 +377,7 @@ let test_subagent_allowed_tools_metadata_and_isolation () =
       let output, details =
         ok
           (Tools.execute_with_models_detailed
-             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+             ~provider_model:"local/model-name" ~models_path:config
              ~session_dir:directory ~id:"parent" ~call)
       in
       assert (output.Tool.stdout = "[Task 1]\nchild done");
@@ -490,7 +490,7 @@ let test_subagent_validation_inheritance () =
         with_env "BOILERPLATE_VALIDATION" (Some validation_json) (fun () ->
           ok
             (Tools.execute_with_models_detailed
-               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~provider_model:"local/model-name" ~models_path:config
                ~session_dir:directory ~id:"parent" ~call))
       in
       assert (contains output.Tool.stdout "child done");
@@ -539,7 +539,7 @@ let test_subagent_disallowed_call_is_returned_to_child () =
       let output, details =
         ok
           (Tools.execute_with_models_detailed
-             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+             ~provider_model:"local/model-name" ~models_path:config
              ~session_dir:directory ~id:"parent" ~call)
       in
       assert (output.Tool.stdout = "[Task 1]\nrecovered");
@@ -583,17 +583,17 @@ let test_subagent_tool_turn_limit_and_validation () =
       in
       expect_error "tool loop exceeded 1 model turns"
         (Tools.execute_with_models_detailed
-           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+           ~provider_model:"local/model-name" ~models_path:config
            ~session_dir:directory ~id:"parent" ~call);
       Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "0";
       expect_error "BOILERPLATE_SUBAGENT_MAX_TURNS must be a positive integer"
         (Tools.execute_with_models_detailed
-           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+           ~provider_model:"local/model-name" ~models_path:config
            ~session_dir:directory ~id:"parent" ~call);
       expect_error "nested subagent delegation is not allowed"
         (Subagent.execute ~tools:["subagent"] ~session_dir:directory
            ~parent_id:"parent"
-           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+           ~provider_model:"local/model-name" ~models_path:config
            ["x"]))
 
 let run_subagent_result_write_failure_case () =
@@ -626,7 +626,7 @@ let run_subagent_result_write_failure_case () =
           in
           let result =
             Tools.execute_with_models_detailed
-              ~provider_model:"ninfer-jupiter/nemochonk-nano"
+              ~provider_model:"local/model-name"
               ~models_path:config ~session_dir:directory ~id:"parent" ~call
           in
           expect_error "subagent could not write child result" result;
@@ -668,7 +668,7 @@ let test_subagent_child_uses_system_prompt () =
       let output =
         ok
           (Subagent.execute ~session_dir:directory ~parent_id:"parent"
-             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+             ~provider_model:"local/model-name" ~models_path:config
              ["one"])
       in
       assert (contains output.Tool.stdout "subagent reply");
@@ -688,7 +688,7 @@ let test_subagent_child_prompt_load_failure () =
       expect_error
         ("subagent exited with status 1: " ^ missing)
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
-           ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config ["x"]);
+           ~provider_model:"local/model-name" ~models_path:config ["x"]);
       assert (not (Sys.file_exists invoked)))
 
 let test_subagent_profile_selection () =
@@ -696,9 +696,9 @@ let test_subagent_profile_selection () =
       with_temp_dir (fun directory ->
           let config = Filename.concat directory "models.json" in
           write config
-            "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"nemochonk-nano\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"high\"}}]}}}";
+            "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"model-name\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"high\"}}]}}}";
           Unix.putenv "BOILERPLATE_PROFILES"
-            "{\"routine\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"medium\"}}";
+            "{\"routine\":{\"provider\":\"local\",\"model\":\"model-name\",\"thinking\":\"medium\"}}";
           Unix.putenv "BOILERPLATE_PROFILE" "";
           Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
           let request_log = Filename.concat directory "request.log" in
@@ -728,7 +728,7 @@ let test_subagent_profile_selection () =
           (match
              Subagent.execute_with_options ~profile:None ~thinking:(Some "HIGH")
                ~session_dir:directory ~parent_id:"parent"
-               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~provider_model:"local/model-name" ~models_path:config
                ~tasks:["bad thinking"]
            with
            | Error error -> assert (contains error "unsupported thinking level")
@@ -736,7 +736,7 @@ let test_subagent_profile_selection () =
           (match
              Subagent.execute_with_options ~profile:(Some "BAD!!") ~thinking:None
                ~session_dir:directory ~parent_id:"parent"
-               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~provider_model:"local/model-name" ~models_path:config
                ~tasks:["invalid profile"]
            with
            | Error error -> assert (contains error "invalid profile name")
@@ -744,7 +744,7 @@ let test_subagent_profile_selection () =
           (match
              Subagent.execute_with_options ~profile:(Some "missing") ~thinking:None
                ~session_dir:directory ~parent_id:"parent"
-               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~provider_model:"local/model-name" ~models_path:config
                ~tasks:["unknown profile"]
            with
            | Error error -> assert (contains error "unknown model profile")
@@ -753,7 +753,7 @@ let test_subagent_profile_selection () =
             ok
               (Subagent.execute_with_options ~profile:(Some "routine") ~thinking:None
                  ~session_dir:directory ~parent_id:"parent"
-                 ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                 ~provider_model:"local/model-name" ~models_path:config
                  ~tasks:["valid profile"])
           in
           assert (contains valid.Tool.stdout "profile child");
@@ -778,7 +778,7 @@ let test_subagent_allowlist_profile_prompt_and_skills () =
   with_temp_dir (fun directory ->
       let config = Filename.concat directory "combined-models.json" in
       write config
-        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"nemochonk-nano\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"high\"}}]}}}";
+        "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"model-name\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"high\"}}]}}}";
       let prompt = Filename.concat directory "combined-system.md" in
       write prompt "combined subagent system marker";
       let root = Filename.concat directory "combined-skills" in
@@ -788,7 +788,7 @@ let test_subagent_allowlist_profile_prompt_and_skills () =
       write (Filename.concat demo "SKILL.md")
         "---\nname: demo\ndescription: Demo skill\n---\nDemo instructions.\n";
       Unix.putenv "BOILERPLATE_PROFILES"
-        "{\"routine\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"medium\"}}";
+        "{\"routine\":{\"provider\":\"local\",\"model\":\"model-name\",\"thinking\":\"medium\"}}";
       Unix.putenv "BOILERPLATE_PROFILE" "";
       Unix.putenv "BOILERPLATE_SYSTEM_PROMPT_FILE" prompt;
       Unix.putenv "BOILERPLATE_SKILLS" root;
@@ -915,7 +915,7 @@ let test_subagent_direct_provider_details_use_effective_off () =
       let _, details =
         ok
           (Subagent.execute_detailed ~session_dir:directory ~parent_id:"parent"
-             ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+             ~provider_model:"local/model-name" ~models_path:config
              ["work"])
       in
       let children =
@@ -949,7 +949,7 @@ let test_subagent_default_depth_rejects_nested_allowlist () =
           in
           expect_error "nested subagent delegation is not allowed"
             (Tools.execute_with_models_detailed
-               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~provider_model:"local/model-name" ~models_path:config
                ~session_dir:directory ~id:"parent" ~call);
           assert (not (Sys.file_exists marker))))
 
@@ -970,7 +970,7 @@ let test_subagent_depth_exhaustion_rejects_before_spawn () =
               Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" lineage;
               expect_error "subagent depth limit reached"
                 (Subagent.execute ~session_dir:directory ~parent_id
-                   ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                   ~provider_model:"local/model-name" ~models_path:config
                    ["work"]);
               assert (not (Sys.file_exists marker)))
             [("1", "1", "parent,child", "child");
@@ -1054,7 +1054,7 @@ let test_subagent_nested_depth_lineage_and_metadata () =
           let output, details =
             ok
               (Tools.execute_with_models_detailed
-                 ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                 ~provider_model:"local/model-name" ~models_path:config
                  ~session_dir:directory ~id:"parent" ~call)
           in
           assert (output.Tool.stdout = "[Task 1]\nchild done");
@@ -1144,7 +1144,7 @@ let test_subagent_grandchild_depth_exhaustion_through_tools () =
           in
           expect_error "subagent depth limit reached"
             (Tools.execute_with_models_detailed
-               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~provider_model:"local/model-name" ~models_path:config
                ~session_dir:directory ~id:"grandchild" ~call);
           assert (not (Sys.file_exists marker))))
 
@@ -1194,7 +1194,7 @@ let test_subagent_custom_capability_preserves_nested_guard () =
             ok
               (Subagent.execute_detailed ~tools:["subagent"]
                  ~tool_capability:custom ~session_dir:directory ~parent_id:"parent"
-                 ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                 ~provider_model:"local/model-name" ~models_path:config
                  ["work"])
           in
           assert (contains output.Tool.stdout "custom guard recovered");
@@ -1254,7 +1254,7 @@ let test_subagent_per_call_timeout_metadata_and_environment () =
           let run ?timeout_seconds () =
             Subagent.execute_detailed_with_options ?timeout_seconds ~profile:None
               ~thinking:None ~session_dir:directory ~parent_id:"parent"
-              ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+              ~provider_model:"local/model-name" ~models_path:config
               ["work"]
           in
           let assert_details expected result =
@@ -1278,12 +1278,12 @@ let test_subagent_per_call_timeout_metadata_and_environment () =
           expect_error "timeout_seconds must be a positive integer"
             (Subagent.execute ~timeout_seconds:0 ~session_dir:directory
                ~parent_id:"parent"
-               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~provider_model:"local/model-name" ~models_path:config
                ["invalid"]);
           expect_error "timeout_seconds must be a positive integer"
             (Subagent.execute ~timeout_seconds:(-1) ~session_dir:directory
                ~parent_id:"parent"
-               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+               ~provider_model:"local/model-name" ~models_path:config
                ["invalid"])))
 
 let test_subagent_per_call_timeout_kills_before_global () =
@@ -1309,7 +1309,7 @@ let test_subagent_per_call_timeout_kills_before_global () =
               expect_error "subagent timed out"
                 (Subagent.execute ~timeout_seconds:1 ~session_dir:directory
                    ~parent_id:"parent"
-                   ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                   ~provider_model:"local/model-name" ~models_path:config
                    ["slow"]);
               assert (Sys.file_exists pid_path);
               let pid = read_pid pid_path in
@@ -1334,7 +1334,7 @@ let test_subagent_per_call_timeout_allows_longer_than_global () =
             ok
               (Subagent.execute ~timeout_seconds:5 ~session_dir:directory
                  ~parent_id:"parent"
-                 ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                 ~provider_model:"local/model-name" ~models_path:config
                  ["slow but allowed"])
           in
           assert (contains output.Tool.stdout "long enough");
@@ -1378,7 +1378,7 @@ let test_subagent_nested_timeout_kills_grandchild () =
               in
               expect_error "subagent timed out"
                 (Tools.execute_with_models_detailed
-                   ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                   ~provider_model:"local/model-name" ~models_path:config
                    ~session_dir:directory ~id:"parent" ~call);
               assert (Sys.file_exists curl_pid_path);
               assert (Sys.file_exists grandchild_pid_path);
@@ -1412,7 +1412,7 @@ let test_subagent_inherits_project_attachment () =
             let output =
               ok
                 (Subagent.execute ~session_dir:directory ~parent_id:"parent"
-                   ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+                   ~provider_model:"local/model-name" ~models_path:config
                    ["work"])
             in
             assert (contains output.Tool.stdout "project child");
@@ -1444,7 +1444,7 @@ let control_call fields =
 let execute_control directory config fields =
   match
     Tools.execute_with_models_detailed
-      ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+      ~provider_model:"local/model-name" ~models_path:config
       ~session_dir:directory ~id:"parent" ~call:(control_call fields)
   with
   | Error error -> Error error
@@ -1889,7 +1889,7 @@ let test_subagent_control_validation_and_schema () =
 let write_role_model_config directory =
   let config = Filename.concat directory "role-models.json" in
   write config
-    "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"nemochonk-nano\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"low\":\"low\",\"medium\":\"high\"}}]}}}";
+    "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"model-name\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"low\":\"low\",\"medium\":\"high\"}}]}}}";
   config
 
 let require_details = function
@@ -1940,7 +1940,7 @@ let role_environment role_prompt =
   |> Yojson.Basic.to_string
 
 let role_profiles =
-  "{\"routine\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"low\"},\"other\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"medium\"}}"
+  "{\"routine\":{\"provider\":\"local\",\"model\":\"model-name\",\"thinking\":\"low\"},\"other\":{\"provider\":\"local\",\"model\":\"model-name\",\"thinking\":\"medium\"}}"
 
 let test_subagent_named_role_defaults () =
   Test_support.run_isolated (fun () ->

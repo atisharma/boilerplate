@@ -1,4 +1,4 @@
-{"type":"session","version":3,"id":"dest-v1","timestamp":"2026-12-22T01:02:03.004Z","cwd":"/source/work","network":"off","parentSession":"/pi/source.jsonl"}
+{"type":"session","version":3,"id":"dest-v1","timestamp":"2026-12-22T01:02:03.004Z","cwd":"/source/work","network":"off","parentSession":"/source/session.jsonl"}
 {"type":"message","parentId":null,"timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"one","timestamp":1},"id":"imported-1"}
 {"type":"compaction","parentId":"imported-1","timestamp":"2026-01-01T00:00:00Z","summary":"sum","firstKeptEntryId":"target","id":"imported-2-2"}
 {"type":"message","parentId":"imported-2-2","timestamp":"2026-01-01T00:00:00Z","message":{"role":"assistant","content":"two","timestamp":2},"id":"imported-3-3"}

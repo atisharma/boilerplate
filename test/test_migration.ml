@@ -3,7 +3,7 @@ module Session = Boilerplate.Session
 module Pi_migration = Boilerplate.Pi_migration
 
 let fixed_timestamp = "2026-12-22T01:02:03.004Z"
-let parent_session = "/pi/source.jsonl"
+let parent_session = "/source/session.jsonl"
 let fallback_cwd = "/fallback/work"
 
 let read_text path =
@@ -167,14 +167,14 @@ let test_fixed_timestamp_and_header_fields () =
   let output = convert_fixture "v2_valid.jsonl" "dest-v2" in
   assert
     (first_line output
-     = "{\"type\":\"session\",\"version\":3,\"id\":\"dest-v2\",\"timestamp\":\"2026-12-22T01:02:03.004Z\",\"cwd\":\"/v2/work\",\"network\":\"off\",\"parentSession\":\"/pi/source.jsonl\"}\n");
+     = "{\"type\":\"session\",\"version\":3,\"id\":\"dest-v2\",\"timestamp\":\"2026-12-22T01:02:03.004Z\",\"cwd\":\"/v2/work\",\"network\":\"off\",\"parentSession\":\"/source/session.jsonl\"}\n");
   let header = List.hd (values_of_output output) in
   assert (field "extra" header.Jsonl.json = None);
   assert (field "ignored" header.Jsonl.json = None);
   let output = convert_fixture "v3_valid.jsonl" "dest-v3" in
   assert
     (first_line output
-     = "{\"type\":\"session\",\"version\":3,\"id\":\"dest-v3\",\"timestamp\":\"2026-12-22T01:02:03.004Z\",\"cwd\":\"/fallback/work\",\"network\":\"off\",\"parentSession\":\"/pi/source.jsonl\"}\n")
+     = "{\"type\":\"session\",\"version\":3,\"id\":\"dest-v3\",\"timestamp\":\"2026-12-22T01:02:03.004Z\",\"cwd\":\"/fallback/work\",\"network\":\"off\",\"parentSession\":\"/source/session.jsonl\"}\n")
 
 let test_project_header_uses_current_environment () =
   with_temp_dir (fun project ->

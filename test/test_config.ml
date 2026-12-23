@@ -230,8 +230,8 @@ input_prompt = "you> "
 agent_prefix = "agent> "
 show_thinking = true
 [profiles.routine]
-provider = "ninfer-jupiter"
-model = "nemochonk-nano"
+provider = "local"
+model = "model-name"
 thinking = "medium"
 |})
   in
@@ -260,8 +260,8 @@ thinking = "medium"
   assert (List.length profiles = 1);
   let profile = List.hd profiles in
   assert (profile.Model_profile.name = "routine");
-  assert (profile.Model_profile.provider = "ninfer-jupiter");
-  assert (profile.Model_profile.model = "nemochonk-nano");
+  assert (profile.Model_profile.provider = "local");
+  assert (profile.Model_profile.model = "model-name");
   assert (profile.Model_profile.thinking = "medium");
   check "BOILERPLATE_MODEL_CONNECT_TIMEOUT" "2";
   check "BOILERPLATE_MODEL_TIMEOUT" "20";
