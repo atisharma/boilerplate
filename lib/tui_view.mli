@@ -1,20 +1,21 @@
 (** Transcript, editor, selector, footer, and viewport layout for the TUI. *)
 
-(** [transcript_lines] renders role-labelled entries with blank separators and
-    an empty-state hint. When [spinner] is supplied during active generation,
-    it adds a compact streaming hint. *)
+(** [transcript_lines] renders compact entries with blank separators, explicit
+    thinking/error labels, and an empty-state hint. When [spinner] is supplied
+    during active generation, it adds a compact streaming hint. *)
 val transcript_lines :
   ?spinner:string -> Tui_state.t -> width:int -> Tui_markdown.line list
 
-(** [footer_lines] labels the queue total and staged image count. Narrow
-    terminals use a compact status; [separator] adds a divider row. *)
+(** [footer_lines] labels the queue total and staged image count, formats token
+    counts compactly in K from 1000 upward, and uses a compact status on narrow
+    terminals. [separator] adds a U+2500 box-drawing divider row. *)
 val footer_lines :
   ?separator:bool -> Tui_state.t -> image_count:int -> width:int ->
   Tui_markdown.line list
 
-(** [editor_lines] renders the prompt and editor. [framed] adds a divider when
-    at least two rows are available. The returned cursor coordinates include
-    that divider. *)
+(** [editor_lines] renders the prompt and editor. [framed] adds a U+2500
+    box-drawing divider when at least two rows are available. The returned
+    cursor coordinates include that divider. *)
 val editor_lines :
   ?framed:bool -> Tui_editor.t -> width:int -> height:int ->
   Tui_markdown.line list * (int * int) option

@@ -77,6 +77,66 @@ let test_markdown_blocks_and_inlines () =
   assert (List.exists (fun item -> item.Markdown.style.italic) spans);
   assert (List.exists (fun item -> item.Markdown.style.code) spans)
 
+let test_markdown_underscore_identifiers () =
+  let identifiers = "memory_delete memory_edit scratchpad_update" in
+  assert (plain (Markdown.render identifiers) = identifiers);
+  let all_italic source expected =
+    let rendered = Markdown.render source in
+    assert (plain rendered = expected);
+    assert
+      (List.for_all
+         (fun item -> item.Markdown.style.italic)
+         (List.concat rendered))
+  in
+  all_italic "_a_b_" "a_b";
+  all_italic "_a__b_" "a__b";
+  all_italic "_foo__bar_" "foo__bar";
+  all_italic "_\xC3\xA9_" "\xC3\xA9";
+  let guillemet_rendered = Markdown.render "\xC2\xAB_em_\xC2\xBB" in
+  assert (plain guillemet_rendered = "\xC2\xABem\xC2\xBB");
+  assert
+    (List.exists
+       (fun item ->
+         item.Markdown.style.italic && item.Markdown.text = "em")
+       (List.concat guillemet_rendered));
+  let dash_rendered = Markdown.render "_em_\xE2\x80\x94next" in
+  assert (plain dash_rendered = "em\xE2\x80\x94next");
+  assert
+    (List.exists
+       (fun item ->
+         item.Markdown.style.italic && item.Markdown.text = "em")
+       (List.concat dash_rendered));
+  let nbsp_rendered = Markdown.render "_em_\xC2\xA0next" in
+  assert (plain nbsp_rendered = "em\xC2\xA0next");
+  assert
+    (List.exists
+       (fun item ->
+         item.Markdown.style.italic && item.Markdown.text = "em")
+       (List.concat nbsp_rendered));
+  let rendered = Markdown.render "_em_ __strong__" in
+  assert (plain rendered = "em strong");
+  let spans = List.concat rendered in
+  assert (List.exists
+            (fun item ->
+              item.Markdown.style.italic && item.Markdown.text = "em")
+            spans);
+  assert (List.exists
+            (fun item ->
+              item.Markdown.style.bold && item.Markdown.text = "strong")
+            spans);
+  let unicode_identifiers =
+    "caf\xC3\xA9_bar_ \xCE\xB1_\xCE\xB2_ _a_\xC3\xA9"
+  in
+  let unicode_spans =
+    List.concat (Markdown.render unicode_identifiers)
+  in
+  assert (plain (Markdown.render unicode_identifiers) = unicode_identifiers);
+  assert
+    (List.for_all
+       (fun item ->
+         not item.Markdown.style.italic && not item.Markdown.style.bold)
+       (List.concat (Markdown.render identifiers) @ unicode_spans))
+
 let test_markdown_multiple_backtick_code_spans () =
   let rendered = Markdown.render "``$x$`` and `$y$` and ```$z$```" in
   assert (plain rendered = "$x$ and $y$ and $z$");
@@ -411,6 +471,16 @@ let test_view_layout () =
   assert (contains text "session:session");
   assert (contains text "pending queue total:0");
   assert (contains text "image count:2");
+  state.total_tokens <- Some 12345;
+  state.prompt_tokens <- Some 950;
+  state.completion_tokens <- Some 11395;
+  let token_footer = plain (View.footer_lines state ~image_count:0 ~width:120) in
+  assert (contains token_footer "tokens:12.3K");
+  assert (contains token_footer "prompt:950");
+  assert (contains token_footer "completion:11.4K");
+  state.total_tokens <- Some 1000;
+  let whole_k_footer = plain (View.footer_lines state ~image_count:0 ~width:120) in
+  assert (contains whole_k_footer "tokens:1K");
   let editor = Editor.create () in
   Editor.insert_text editor "draft";
   let lines, cursor = View.editor_lines editor ~width:20 ~height:3 in
@@ -1383,17 +1453,57 @@ let test_footer_streaming_survives_narrow_widths () =
     [ 39; 40; 41; 50; 60; 99 ]
 
 let test_tui_aesthetic_layout_helpers () =
-  let state = State.create ~session_id:"s" ~show_thinking:false in
+  let state = State.create ~session_id:"s" ~show_thinking:true in
   let empty = plain (View.transcript_lines state ~width:80) in
   assert (contains empty "No messages yet");
   assert (contains empty "/help");
   State.add_entry state State.User "hello";
   State.add_entry state State.Assistant "world";
+  State.add_entry state State.Tool_result "tool ok";
+  State.add_entry state State.Notice "notice text";
+  State.add_entry state State.Thinking "hmm";
+  State.add_entry state State.Error "boom";
   state.active <- true;
   let lines = View.transcript_lines ~spinner:"|" state ~width:80 in
   let text = plain lines in
-  assert (contains text "user: ");
-  assert (contains text "assistant: ");
+  assert (not (contains text "user: "));
+  assert (not (contains text "assistant: "));
+  assert (not (contains text "tool_result: "));
+  assert (not (contains text "notice: "));
+  assert (contains text "thinking: ");
+  assert (contains text "error: ");
+  let all_spans = List.concat lines in
+  assert
+    (List.exists
+       (fun item ->
+         item.Markdown.text = "thinking: "
+         && item.Markdown.style.tone = Markdown.Thinking
+         && not item.Markdown.style.bold)
+       all_spans);
+  assert
+    (List.exists
+       (fun item ->
+         item.Markdown.text = "error: "
+         && item.Markdown.style.tone = Markdown.Error
+         && item.Markdown.style.bold)
+       all_spans);
+  assert (contains text "hello");
+  assert (contains text "world");
+  assert (contains text "tool ok");
+  assert (contains text "notice text");
+  let has_tone tone fragment =
+    List.exists
+      (fun item ->
+        item.Markdown.style.tone = tone
+        && contains item.Markdown.text fragment)
+      all_spans
+  in
+  assert (has_tone Markdown.User "hello");
+  assert (has_tone Markdown.Assistant "world");
+  assert (has_tone Markdown.Tool "tool ok");
+  assert (has_tone Markdown.Tool "notice text");
+  assert (has_tone Markdown.Thinking "hmm");
+  assert (has_tone Markdown.Error "boom");
   assert (contains text "| streaming");
   assert (List.exists (fun line -> line = []) lines);
   let scrolled =
@@ -1410,8 +1520,22 @@ let test_tui_aesthetic_layout_helpers () =
   let framed, cursor = View.editor_lines ~framed:true editor ~width:2 ~height:2 in
   assert (List.length framed = 2);
   assert (cursor <> None);
+  let expected_divider = "\xE2\x94\x80\xE2\x94\x80" in
+  assert (plain [ List.hd framed ] = expected_divider);
+  assert (Markdown.display_width expected_divider = 2);
+  let one_cell_framed, _ =
+    View.editor_lines ~framed:true editor ~width:1 ~height:2
+  in
+  assert (plain [ List.hd one_cell_framed ] = "\xE2\x94\x80");
   let footer = View.footer_lines ~separator:true state ~image_count:0 ~width:2 in
   assert (List.length footer = 3);
+  assert (plain [ List.hd footer ] = expected_divider);
+  let one_cell_footer =
+    View.footer_lines ~separator:true state ~image_count:0 ~width:1
+  in
+  let one_cell_divider = plain [ List.hd one_cell_footer ] in
+  assert (one_cell_divider = "\xE2\x94\x80");
+  assert (Markdown.display_width one_cell_divider = 1);
   let narrow = plain (View.footer_lines state ~image_count:0 ~width:10) in
   assert (contains narrow "q:0");
   assert (contains narrow "i:0")
@@ -1420,6 +1544,7 @@ let () =
   Test_support.run_tests
     [ test_cancel_observes_clear_queue_before_settlement;
       test_markdown_blocks_and_inlines;
+      test_markdown_underscore_identifiers;
       test_markdown_multiple_backtick_code_spans;
       test_markdown_sanitises_controls_and_bad_utf8;
       test_markdown_wrap_and_clip;

@@ -135,6 +135,83 @@ let add_span spans text style =
 
 let add_parsed spans parsed = spans := List.rev_append parsed !spans
 
+let uchar_at text index =
+  if index < 0 || index >= String.length text then None
+  else
+    let decoded = String.get_utf_8_uchar text index in
+    if Uchar.utf_decode_is_valid decoded then
+      Some (Uchar.utf_decode_uchar decoded)
+    else None
+
+let uchar_before text index =
+  if index <= 0 then None
+  else
+    let rec start position =
+      if position <= 0 then 0
+      else if Char.code text.[position - 1] land 0xC0 = 0x80 then
+        start (position - 1)
+      else position - 1
+    in
+    uchar_at text (start index)
+
+let is_word_uchar uchar =
+  match Uucp.Gc.general_category uchar with
+  | `Ll | `Lm | `Lo | `Lt | `Lu | `Mc | `Me | `Mn | `Nd | `Nl | `No ->
+    true
+  | _ -> false
+
+let underscore_opens text index run =
+  let before_ok =
+    match uchar_before text index with
+    | None -> true
+    | Some uchar -> not (is_word_uchar uchar)
+  in
+  let after = index + run in
+  let after_ok =
+    match uchar_at text after with
+    | None -> false
+    | Some uchar -> not (Uucp.White.is_white_space uchar)
+  in
+  before_ok && after_ok
+
+let underscore_closes text index run =
+  let before_ok =
+    match uchar_before text index with
+    | None -> false
+    | Some uchar -> not (Uucp.White.is_white_space uchar)
+  in
+  let after = index + run in
+  let after_ok =
+    match uchar_at text after with
+    | None -> true
+    | Some uchar -> not (is_word_uchar uchar)
+  in
+  before_ok && after_ok
+
+let underscore_run_length text index =
+  let rec count position =
+    if position < String.length text && text.[position] = '_' then
+      count (position + 1)
+    else position - index
+  in
+  count index
+
+let find_closing_delimiter marker delimiter text content_start =
+  if marker <> '_' then find_sub text delimiter content_start
+  else
+    let run = String.length delimiter in
+    let rec loop index =
+      if index >= String.length text then None
+      else if text.[index] <> '_' then loop (index + 1)
+      else
+        let actual = underscore_run_length text index in
+        if actual = run && index > content_start
+           && underscore_closes text index run
+        then Some index
+        else loop (index + actual)
+    in
+    loop content_start
+
 let escapable character =
   match character with
   | '!' | '"' | '#' | '$' | '%' | '&' | '\'' | '(' | ')' | '*' | '+'
@@ -198,20 +275,30 @@ let rec parse_inline depth style text =
             if double then String.make 2 marker else delimiter
           in
           let content_start = index + String.length delimiter in
-          (match find_sub text delimiter content_start with
-           | Some ending when ending > content_start ->
-             let content =
-               String.sub text content_start (ending - content_start)
-             in
-             let nested =
-               if double then { style with bold = true }
-               else { style with italic = true }
-             in
-             add_parsed spans (parse_inline (depth + 1) nested content);
-             loop (ending + String.length delimiter)
-           | _ ->
-             Buffer.add_string buffer delimiter;
-             loop content_start)
+          let opens =
+            marker <> '_'
+            || underscore_opens text index (String.length delimiter)
+          in
+          if not opens then (
+            Buffer.add_string buffer delimiter;
+            loop content_start)
+          else
+            (match
+               find_closing_delimiter marker delimiter text content_start
+             with
+             | Some ending when ending > content_start ->
+               let content =
+                 String.sub text content_start (ending - content_start)
+               in
+               let nested =
+                 if double then { style with bold = true }
+                 else { style with italic = true }
+               in
+               add_parsed spans (parse_inline (depth + 1) nested content);
+               loop (ending + String.length delimiter)
+             | _ ->
+               Buffer.add_string buffer delimiter;
+               loop content_start)
         | '[' ->
           flush ();
           (match find_sub text "](" (index + 1) with

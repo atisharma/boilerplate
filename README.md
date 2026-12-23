@@ -257,20 +257,25 @@ does not gain Markdown rendering or full-screen behavior.
 
 The TUI uses notty for full-screen display and zed for the undoable multiline
 editor. Its transcript includes user and assistant messages, tool-result
-summaries, optional thinking, errors, and notices. Role labels and blank
-separators distinguish entries; headings retain their level markers, quotes and
-lists retain their markers, and fenced code is indented and styled. The editor
-has a prompt and divider, while the footer has a divider on taller terminals
-and a compact status on narrow ones. An empty transcript explains how to send a
-prompt. Active generation uses an ASCII spinner and steering hint, and a scrolled
-transcript reserves a row for a `^ more above` indicator. These cues remain
-available without colour, and resize redraws the layout within the available
-rows.
+summaries, optional thinking, errors, and notices. User, assistant, tool-result,
+and notice entries rely on tone colours and blank separators rather than header
+rows; thinking and error entries keep explicit labels. Headings retain their
+level markers, quotes and lists retain their markers, and fenced code is
+indented and styled. The editor has a prompt and U+2500 box-drawing divider,
+while the footer has the same divider on taller terminals and a compact status
+on narrow ones; footer token counts use compact `K` notation from 1000 upward.
+An empty transcript explains how to send a prompt. Active generation uses an
+ASCII spinner and steering hint, and a scrolled transcript reserves a row for a
+`^ more above` indicator. Explicit labels, markers, dividers, and status cues
+remain available without colour, and resize redraws the layout within the
+available rows.
 
 Markdown headings, emphasis, strong text, inline code, fenced code, lists,
-blockquotes, and readable links are rendered with restrained styling. Control
-characters and malformed UTF-8 are escaped or clipped rather than emitted to the
-terminal.
+blockquotes, and readable links are rendered with restrained styling.
+Intraword underscores remain literal, so identifiers such as `memory_delete` are
+not parsed as emphasis; underscore emphasis and strong delimiters apply only at
+word boundaries. Control characters and malformed UTF-8 are escaped or clipped
+rather than emitted to the terminal.
 
 The full-screen transcript also renders inline math `$...$` and `\(...\)` and
 display math `$$...$$` and `\[...\]`. The offline fallback covers common Greek

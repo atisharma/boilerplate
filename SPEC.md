@@ -932,12 +932,20 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   Ctrl-Q quits, Ctrl-T toggles thinking,
   F1 shows help, Ctrl-L redraws, and Ctrl-Z undoes an editor action. The footer
   labels the queue as `pending queue total` and attachments as `image count`.
-  Typing and slash commands request a redraw.
+  Footer token totals, prompt tokens, and completion tokens show exact values
+  below 1000 and compact `K` values rounded to one decimal with a trailing
+  `.0` omitted from 1000 upward; `/state` keeps exact integers. Typing and
+  slash commands request a redraw.
 - The transcript renders headings, emphasis, strong text, inline code, fenced
   code blocks, lists, blockquotes, and readable links with restrained notty
-  attributes. Role labels, blank entry separators, heading markers, indented
-  code, editor/footer dividers, an empty-state hint, an ASCII streaming hint,
-  and a scrolled-transcript indicator provide non-colour cues. Narrow footers
+  attributes. Intraword underscores remain literal, so identifiers such as
+  `memory_delete` are not emphasized; underscore emphasis and strong
+  delimiters apply only at word boundaries. User, assistant, tool-result, and
+  notice entries omit header rows and rely on tone colours and blank entry
+  separators; thinking and error entries keep explicit labels. Heading
+  markers, indented code, U+2500 box-drawing editor/footer dividers, an
+  empty-state hint, an ASCII streaming hint, and a scrolled-transcript
+  indicator provide non-colour cues. Narrow footers
   use compact status fields, and resize redraws within the available rows.
   Control characters, malformed UTF-8, and oversized glyphs are sanitised,
   clipped, or replaced before display. This Markdown behavior is specific to
@@ -1462,3 +1470,8 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
   added. The pi judgement-based memory-maintenance prompt and trigger will be
   ported later; optional frontmatter dates remain advisory if adopted, and the
   scratchpad remains a flat stable-ID queue.
+- 2026-12-23: Tightened TUI presentation with U+2500 box-drawing dividers,
+  compact user/assistant/tool-result/notice entries relying on tone and blank
+  separators, retained thinking/error labels, compact `K` footer token counts,
+  and literal intraword underscores so identifiers such as `memory_delete`
+  remain intact in Markdown.

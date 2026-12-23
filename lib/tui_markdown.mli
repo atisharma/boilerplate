@@ -32,7 +32,8 @@ val clip : offset:int -> width:int -> string -> string
 (** [render_with_style base text] parses the supported Markdown subset into
     styled lines, using [base] for ordinary text. Inline and display math use
     the distinct [Math] tone; display math is indented and delimiters are
-    removed. Malformed math remains source text. *)
+    removed. Malformed math remains source text. Intraword underscores stay
+    literal, so identifiers such as [memory_delete] are not emphasized. *)
 val render_with_style : style -> string -> line list
 
 (** [render] parses Markdown with [default_style]. *)

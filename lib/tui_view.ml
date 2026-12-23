@@ -6,38 +6,30 @@ let safe_text text =
 let span ?(style=Tui_markdown.default_style) text =
   { Tui_markdown.text = safe_text text; style }
 
-let header_style = function
-  | Tui_state.User -> { Tui_markdown.default_style with bold = true; tone = User }
-  | Assistant -> { Tui_markdown.default_style with bold = true; tone = Assistant }
-  | Tool_result -> { Tui_markdown.default_style with bold = true; tone = Tool }
-  | Thinking -> { Tui_markdown.default_style with tone = Thinking }
-  | Error -> { Tui_markdown.default_style with bold = true; tone = Error }
-  | Notice -> { Tui_markdown.default_style with tone = Tool }
-
 let content_style = function
   | Tui_state.User -> { Tui_markdown.default_style with tone = User }
   | Assistant -> { Tui_markdown.default_style with tone = Assistant }
   | Tool_result -> { Tui_markdown.default_style with tone = Tool }
   | Thinking -> { Tui_markdown.default_style with tone = Thinking }
   | Error -> { Tui_markdown.default_style with tone = Error }
-  | Notice -> Tui_markdown.default_style
+  | Notice -> { Tui_markdown.default_style with tone = Tool }
 
-let header_text = function
-  | Tui_state.User -> "user: "
-  | Assistant -> "assistant: "
-  | Tool_result -> "tool_result: "
-  | Thinking -> "thinking: "
-  | Error -> "error: "
-  | Notice -> "notice: "
+let header (kind : Tui_state.entry_kind) =
+  match kind with
+  | Thinking ->
+    Some ("thinking: ", { Tui_markdown.default_style with tone = Thinking })
+  | Error ->
+    Some ("error: ", { Tui_markdown.default_style with bold = true; tone = Error })
+  | User | Assistant | Tool_result | Notice -> None
 
 let transcript_lines ?spinner state ~width =
   let width = max 1 width in
   let entries = Tui_state.visible_entries state in
   let entry_lines entry =
-    let header = header_text entry.Tui_state.kind in
     let header_lines =
-      if header = "" then []
-      else [ [ span ~style:(header_style entry.kind) header ] ]
+      match header entry.Tui_state.kind with
+      | None -> []
+      | Some (text, style) -> [ [ span ~style text ] ]
     in
     header_lines
     @ Tui_markdown.render_with_style (content_style entry.kind) entry.Tui_state.text
@@ -63,11 +55,28 @@ let transcript_lines ?spinner state ~width =
   (empty @ join entries @ streaming) |> Tui_markdown.wrap_lines ~width
 
 let optional number = match number with Some value -> string_of_int value | None -> "?"
+
+let format_token_count = function
+  | None -> "?"
+  | Some value when value < 1000 && value > -1000 -> string_of_int value
+  | Some value ->
+    let sign, magnitude = if value < 0 then "-", -value else "", value in
+    let tenths = (magnitude + 50) / 100 in
+    let whole = tenths / 10 in
+    let fraction = tenths mod 10 in
+    if fraction = 0 then Printf.sprintf "%s%dK" sign whole
+    else Printf.sprintf "%s%d.%dK" sign whole fraction
+
 let profile state = Option.value state.Tui_state.profile ~default:"-"
 
+(* U+2500 BOX DRAWINGS LIGHT HORIZONTAL. *)
+let horizontal_rule = "\xE2\x94\x80"
+
 let divider width =
-  [ span ~style:{ Tui_markdown.default_style with tone = Tool }
-      (String.make (max 1 width) '-') ]
+  let text =
+    String.concat "" (List.init (max 1 width) (fun _ -> horizontal_rule))
+  in
+  [ span ~style:{ Tui_markdown.default_style with tone = Tool } text ]
 
 let footer_lines ?(separator=false) state ~image_count ~width =
   let width = max 1 width in
@@ -95,11 +104,11 @@ let footer_lines ?(separator=false) state ~image_count ~width =
   in
   let second_full =
     [ span "tokens:";
-      span (optional state.total_tokens);
+      span (format_token_count state.total_tokens);
       span "  prompt:";
-      span (optional state.prompt_tokens);
+      span (format_token_count state.prompt_tokens);
       span "  completion:";
-      span (optional state.completion_tokens);
+      span (format_token_count state.completion_tokens);
       span "  context:";
       span (optional state.context_messages);
       span "  pending queue total:";
@@ -121,7 +130,7 @@ let footer_lines ?(separator=false) state ~image_count ~width =
           span "  model:";
           span state.model ],
         [ span "tokens:";
-          span (optional state.total_tokens);
+          span (format_token_count state.total_tokens);
           span "  pending:";
           span (string_of_int queue);
           span "  images:";
