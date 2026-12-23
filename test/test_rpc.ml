@@ -3709,7 +3709,7 @@ let test_terminal_early_error_and_eof () =
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
       let server =
-        write_fake_server directory "#!/bin/sh\nexit 0\n"
+        write_fake_server directory "#!/bin/sh\nIFS= read -r line\nexit 0\n"
       in
       with_fake_server server (fun () ->
           let status, _output, errors =
