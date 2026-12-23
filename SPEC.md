@@ -114,11 +114,18 @@ They do not provide per-command help.
   after the payload begins are not consumed as global options. They override
   both configuration values. Thus `--project`
   explicitly selects read-write access even when configuration says read-only;
-  with neither option, the environment/config values apply.
+  with neither option, the environment/config values apply; if neither
+  `project_dir` nor a CLI project option is set, session commands default to the
+  invocation directory (`Sys.getcwd ()`) in the configured read-only mode
+  (read-write unless `project_read_only` / `OCAML_AGENT_PROJECT_READ_ONLY`
+  selects read-only).
 - CLI project paths are validated for every command. For session commands, the
-  canonical session directory must be outside the attached project: equality
-  and a project ancestor of the session directory are rejected, while project
-  descendants, including the session workspace itself, are allowed. Configured
+  canonical session directory must not equal the attached project. For explicit
+  or configured projects, a project ancestor of the session directory is
+  rejected, while project descendants, including the session workspace itself,
+  are allowed. The default invocation-directory attachment permits a nested
+  session directory: sandbox mounts mask that path with an empty tmpfs, and
+  host-side `edit_file` and `view_image` reject paths inside it. Configured
   project paths are validated for session commands; non-session commands such
   as `web-search` and `skills-list` do not fail solely because a configured
   project path is missing or invalid. This exemption covers path validation
@@ -134,26 +141,32 @@ They do not provide per-command help.
   environment, with an optional explicit attachment for callers that supply
   one. Header parsing ignores and preserves unknown fields, and headers created
   without a project retain their previous shape. Metadata is per invocation:
-  a later invocation without a project does not restore an attachment from an
-  older or source header. The header `cwd` remains the process working
-  directory; project attachment is separate metadata.
+  a later invocation uses its own resolved project (or invocation-directory
+  default) and does not restore an attachment from an older or source header.
+  The header `cwd` remains the process working directory; project attachment is
+  separate metadata.
 - When `OCAML_AGENT_PROJECT_DIR` is set, `sandbox.sh` validates and
   canonicalizes that directory and binds it at `/workspace` instead of the
-  session workspace. It applies the same session-directory overlap rule as the
-  CLI. Read-write mode uses `--bind` and `HOME=/workspace`; read-only mode uses
-  `--ro-bind` and `HOME=/tmp`. The command starts in `/workspace`, network and
-  host environment isolation remain unchanged, and no other host data tree is
-  mounted. Without a project, the existing session workspace bind and
-  `HOME=/workspace` behavior is unchanged. Project mode does not require the
-  canonical session workspace to exist.
+  session workspace. It applies the CLI session-directory rules; when the
+  default-project marker permits a nested session directory, it masks that path
+  inside `/workspace` with an empty tmpfs. Read-write mode uses `--bind` and
+  `HOME=/workspace`; read-only mode uses `--ro-bind` and `HOME=/tmp`. The
+  command starts in `/workspace`, network and host environment isolation remain
+  unchanged, and no other host data tree is mounted. Direct callers without a
+  project retain the session workspace bind and `HOME=/workspace` behavior.
+  Project mode does not require the canonical session workspace to exist.
 - Workspace `shell`, `read_file`, `write_file`, `search_files`, and post-edit
-  lint execution use the project bind. Host-side `edit_file` confinement uses
-  the same canonical project root, rejects traversal and symlink escapes, and
-  returns `project is read-only` before writing when read-only mode is active.
-  New session workspaces are still created, but project edits and other
-  project-mode tools do not require a missing workspace to be recreated.
-  Subagent children inherit the same project mount and read-only policy while
-  retaining distinct session workspaces.
+  lint execution use the project bind. These tools accept optional positive
+  `timeout_seconds` overriding `[sandbox] tool_timeout_seconds` /
+  `OCAML_AGENT_TOOL_TIMEOUT` for one call (schema default 30 seconds); the
+  `subagent` tool's optional `timeout_seconds` defaults to 60 seconds. Host-side
+  `edit_file` confinement uses the same canonical project root, rejects
+  traversal and symlink escapes, rejects paths inside a nested masked session
+  directory, and returns `project is read-only` before writing when read-only
+  mode is active. New session workspaces are still created, but project edits
+  and other project-mode tools do not require a missing workspace to be
+  recreated. Subagent children inherit the same project mount and read-only
+  policy while retaining distinct session workspaces.
 - Attaching system directories, home directories, or other sensitive trees is
   an explicit operator choice; only the filesystem root is rejected
   automatically. Canonicalization and subsequent bind or edit operations are
@@ -224,7 +237,7 @@ They do not provide per-command help.
 - `web_search` supports `includeContent: true` for single or multiple queries and single or multiple providers. It fetches selected result URLs through the existing fetcher and appends retained content, with per-query and per-provider errors.
 - The model-facing web surface contains exactly two web-related tools: `web_search` and `fetch_content`. Subagent allowlists derive from the remaining schemas and cannot grant removed retrieval tools.
 - `fetch_content` accepts URL input (`url` or `urls`, as an array of strings or a JSON array string) or an optional `responseId`; the retained-ID form cannot be combined with URL input. URL input also rejects simultaneous `url` and `urls`. A `responseId` resolves either retained cache kind across the shared unique ID namespace. With `responseId` and no `findText`, optional non-negative `offset` and `limit` values page through stored text. With `responseId` and `findText`, the whole retained text is searched for all non-empty occurrences in ascending 0-based Unicode scalar order, including overlapping matches; the result reports the matched source text (clipped to 200 bytes with an ellipsis when longer), its position, and bounded context of up to 200 preceding and 500 following bytes (UTF-8-aligned, control characters escaped, ellipses when clipped), and `offset`/`limit` page over matches rather than source text. `findMode` applies only with `findText`, requires it, and accepts `exact` or `case-insensitive` (the default, ASCII folding). A limit of `0` returns all remaining bytes without `findText` or requests all matches subject to page bounds with `findText`; a find page contains at most 50 matches and 65,536 bytes, and cap truncation appends `Output truncated after match B of T; use offset B to continue.` An empty `findText` matches nothing; no matches returns `Content not found.`; an offset past the match count returns `No matches in requested range (offset N, total M).`; match pages start with `Showing matches A-B of T.` followed by `[i] position P: <matched>` and `    context: <context>` blocks. Negative offsets or limits, unknown or invalid IDs, and absent `responseId` with these options return explicit errors. A JSON array string in `url` is also expanded. Multiple URLs are fetched sequentially and report errors per URL; an empty URL list is rejected. `Fetch.details` and `Fetch.details_for_results` expose pi-shaped response and per-URL metadata. `Fetch.combined_details_for_results` stores combined content and supplies a combined response ID. `Tools.combined_search_details` combines per-query results and errors with combined search and fetch IDs. `Tools.execute_with_models_detailed` aggregates metadata for multi-query and provider-array searches. Tool-result details are stored in session JSONL, included in RPC `get_messages`, and emitted as RPC `tool_result` events during prompts. Prompt execution converts exceptions into `agent_settled` errors, always resets prompt state, and emits at most one settlement event.
-- Shell and workspace file tools run in the attached project or isolated session workspace with no shared network or host environment. Read-only project mounts reject project writes; the isolated default remains unchanged.
+- Shell and workspace file tools run in the attached project or isolated session workspace with no shared network or host environment. Read-only project mounts reject project writes. CLI session commands default the project to the invocation directory; direct no-project callers retain the isolated workspace. Sandbox-backed tools accept optional positive `timeout_seconds` per call, overriding the configured 30-second default.
 - Web search and fetching use an explicit network exception for search and rerank payloads with no workspace data. The Python reranker uses only provisioned local weights and never downloads; an explicitly configured rerank endpoint instead receives the query and result documents over its validated loopback/private network connection. Explicit reranker weight provisioning through `scripts/fetch_rerank_model.py` is a separate manual setup operation and may download weights into the configured local directory. Fetching resolves IPv4 addresses only, requires every resolved IPv4 address to be public and rejects private, loopback, special-purpose, and other non-public ranges. It pins curl to those addresses, rejects IPv6-only hosts, and rejects redirects in this checkpoint.
 - The Python interpreter, reranker script, and weights directory are configurable and validated only when the Python fallback is invoked. The HTTP endpoint path requires curl but no Python environment or weights directory. Sandbox paths must be absolute and validated; the fallback reranker weights directory is validated for weights. Timeouts and output limits apply to both paths.
 - Malformed search entries are skipped with engine notes while raw JSONL is preserved.
@@ -1489,3 +1502,7 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
   Alt-Enter for newline insertion, rendered TUI tool-result entries as indented
   code blocks without Markdown interpretation, removed Ctrl-Q, and made `/state`
   display the same full readable state fields as the terminal client.
+- 2026-12-23: Made the invocation directory the CLI's default project, hiding
+  nested session directories from project sandboxes and host-side edit/image
+  paths; added optional per-call `timeout_seconds` to sandbox-backed tools and
+  documented the built-in defaults in their schemas.

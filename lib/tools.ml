@@ -28,13 +28,25 @@ let described description property =
   | `Assoc fields -> `Assoc (fields @ ["description", `String description])
   | property -> property
 
+let timeout_property =
+  described
+    "Optional positive timeout in seconds for this tool call; overrides [sandbox] tool_timeout_seconds / OCAML_AGENT_TOOL_TIMEOUT (default 30 seconds)"
+    (`Assoc ["type", `String "integer"; "minimum", `Int 1])
+
+let edit_timeout_property =
+  described
+    "Optional positive timeout in seconds for the post-edit lint command; overrides [sandbox] tool_timeout_seconds / OCAML_AGENT_TOOL_TIMEOUT (default 30 seconds)"
+    (`Assoc ["type", `String "integer"; "minimum", `Int 1])
+
 let shell_schema =
   function_schema "shell" "Run a shell command in the attached project or session workspace"
-    (`Assoc ["command", string_property]) [`String "command"]
+    (`Assoc ["command", string_property; "timeout_seconds", timeout_property])
+    [`String "command"]
 
 let read_schema =
   function_schema "read_file" "Read a file from the attached project or session workspace"
-    (`Assoc ["path", string_property]) [`String "path"]
+    (`Assoc ["path", string_property; "timeout_seconds", timeout_property])
+    [`String "path"]
 
 let view_image_schema =
   function_schema "view_image"
@@ -43,7 +55,9 @@ let view_image_schema =
 
 let write_schema =
   function_schema "write_file" "Write a file in the attached project or session workspace"
-    (`Assoc ["path", string_property; "content", string_property])
+    (`Assoc
+       ["path", string_property; "content", string_property;
+        "timeout_seconds", timeout_property])
     [`String "path"; `String "content"]
 
 let edit_schema =
@@ -55,12 +69,15 @@ let edit_schema =
         "newText", string_property;
         "replaceAll",
         `Assoc ["type", `String "boolean"; "default", `Bool false];
-        "lint", string_property])
+        "lint", string_property;
+        "timeout_seconds", edit_timeout_property])
     [`String "path"; `String "oldText"; `String "newText"]
 
 let search_schema =
   function_schema "search_files" "Search files in the attached project or session workspace"
-    (`Assoc ["pattern", string_property; "path", string_property])
+    (`Assoc
+       ["pattern", string_property; "path", string_property;
+        "timeout_seconds", timeout_property])
     [`String "pattern"]
 
 let web_search_schema =
@@ -269,7 +286,7 @@ let subagent_schema =
         `Assoc
           ["type", `String "integer"; "minimum", `Int 1;
            "description",
-           `String "Optional parent-set timeout in seconds for this subagent invocation; overrides [subagent] timeout_seconds and OCAML_AGENT_SUBAGENT_TIMEOUT for this call"]])
+           `String "Optional parent-set timeout in seconds for this subagent invocation; overrides [subagent] timeout_seconds and OCAML_AGENT_SUBAGENT_TIMEOUT for this call (default 60 seconds)"]])
     [`String "tasks"]
 
 let skill_list_schema =
@@ -566,12 +583,21 @@ let edit_confirmation text path count first =
   Printf.sprintf "edited %s: replaced %d occurrence(s); first at line %d\n"
     path count line
 
-let finish_edit ~session_dir ~id ~lint confirmation =
+let execute_tool ~timeout_seconds ~session_dir ~id ~argv =
+  match timeout_seconds with
+  | None -> Tool.execute ~session_dir ~id ~argv
+  | Some timeout_seconds ->
+    Tool.execute_with_timeout ~session_dir ~id ~timeout_seconds ~argv
+
+let finish_edit ~session_dir ~id ~timeout_seconds ~lint confirmation =
   match lint with
   | None | Some "" ->
     Ok { Tool.stdout = confirmation; stderr = ""; exit_code = 0; truncated = false }
   | Some command -> (
-    match Tool.execute ~session_dir ~id ~argv:["/bin/sh"; "-c"; command] with
+    match
+      execute_tool ~timeout_seconds ~session_dir ~id
+        ~argv:["/bin/sh"; "-c"; command]
+    with
     | Error error ->
       Ok
         { Tool.stdout = confirmation;
@@ -602,6 +628,7 @@ let execute_edit_file ~session_dir ~id arguments =
   let* new_text = required_aliased_string "newText" "new_string" arguments in
   let* replace_all = optional_replace_all arguments in
   let* lint = optional_string "lint" arguments in
+  let* timeout_seconds = optional_positive_int "timeout_seconds" arguments in
   let* () = valid_relative_path path in
   let* () =
     if old_text = "" then Error "oldText must be a non-empty string" else Ok ()
@@ -624,6 +651,14 @@ let execute_edit_file ~session_dir ~id arguments =
       Ok (session_dir, attachment.Project.directory, "project"))
   in
   let* resolved_path, mode = resolve_edit_path ~root ~root_label path in
+  let* () =
+    match project with
+    | Some attachment
+      when path_within attachment.Project.directory session_dir
+           && path_within session_dir resolved_path ->
+      Error "tool path is inside the session directory"
+    | _ -> Ok ()
+  in
   let* original =
     Util.read_text ~max_bytes:edit_max_bytes
       ~max_message:(Printf.sprintf "%s exceeds %d bytes" path edit_max_bytes)
@@ -641,7 +676,8 @@ let execute_edit_file ~session_dir ~id arguments =
     let* () =
       write_atomic resolved_path (Filename.dirname resolved_path) mode updated
     in
-    finish_edit ~session_dir ~id ~lint (edit_confirmation original path count first)
+    finish_edit ~session_dir ~id ~timeout_seconds ~lint
+      (edit_confirmation original path count first)
 
 let bound_tool_output text =
   if String.length text > Web.max_output_bytes then
@@ -974,19 +1010,29 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
   | "session_search" -> Recall.execute_session_search ~session_dir call.Model.arguments
   | "session_read" -> Recall.execute_session_read ~session_dir call.Model.arguments
   | "shell" -> (
-    match required_string "command" call.Model.arguments with
-    | Error error -> Error error
-    | Ok command -> Tool.execute ~session_dir ~id ~argv:["/bin/sh"; "-c"; command])
+    let* command = required_string "command" call.Model.arguments in
+    let* timeout_seconds =
+      optional_positive_int "timeout_seconds" call.Model.arguments
+    in
+    execute_tool ~timeout_seconds ~session_dir ~id
+      ~argv:["/bin/sh"; "-c"; command])
   | "read_file" -> (
     let* path = required_string "path" call.Model.arguments in
+    let* timeout_seconds =
+      optional_positive_int "timeout_seconds" call.Model.arguments
+    in
     let* () = valid_relative_path path in
-    Tool.execute ~session_dir ~id ~argv:["/bin/cat"; "--"; path])
+    execute_tool ~timeout_seconds ~session_dir ~id
+      ~argv:["/bin/cat"; "--"; path])
   | "view_image" -> Error "view_image requires agent-loop interception"
   | "write_file" -> (
     let* path = required_string "path" call.Model.arguments in
     let* content = required_string "content" call.Model.arguments in
+    let* timeout_seconds =
+      optional_positive_int "timeout_seconds" call.Model.arguments
+    in
     let* () = valid_relative_path path in
-    Tool.execute ~session_dir ~id
+    execute_tool ~timeout_seconds ~session_dir ~id
       ~argv:["/bin/sh"; "-c"; "printf %s \"$1\" > \"$2\""; "sh"; content; path])
   | "edit_file" -> execute_edit_file ~session_dir ~id call.Model.arguments
   | "search_files" -> (
@@ -996,8 +1042,11 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
       | Some (`String path) -> path
       | _ -> "."
     in
+    let* timeout_seconds =
+      optional_positive_int "timeout_seconds" call.Model.arguments
+    in
     let* () = valid_relative_path path in
-    Tool.execute ~session_dir ~id
+    execute_tool ~timeout_seconds ~session_dir ~id
       ~argv:["/usr/bin/rg"; "--fixed-strings"; "--line-number"; "--"; pattern; path])
   | "web_search" -> (
     let* () =

@@ -84,6 +84,19 @@ if OCAML_AGENT_PROJECT_DIR="$attached_project" \
     exit 1
 fi
 
+default_project="$workspace_root/default-project"
+default_sessions="$default_project/sessions"
+mkdir -p "$default_sessions"
+printf original > "$default_sessions/session.jsonl"
+OCAML_AGENT_PROJECT_DIR="$default_project" OCAML_AGENT_PROJECT_DEFAULT=true \
+    "$project_dir/sandbox.sh" "$default_sessions" "$workspace_root/unused.workspace" \
+    /bin/sh -c 'test ! -e sessions/session.jsonl; printf default > note.txt; printf changed > sessions/session.jsonl'
+test "$(cat "$default_project/note.txt")" = default
+test "$(cat "$default_sessions/session.jsonl")" = original
+OCAML_AGENT_PROJECT_DIR="$default_project" OCAML_AGENT_PROJECT_DEFAULT=true \
+    "$project_dir/sandbox.sh" "$default_sessions" "$workspace_root/unused.workspace" \
+    /bin/sh -c 'test ! -e sessions/session.jsonl && test "$(cat note.txt)" = default'
+
 if OCAML_AGENT_PROJECT_DIR="$workspace_root/missing" run_sandbox /bin/true >/dev/null 2>&1; then
     echo 'sandbox accepted a missing project directory' >&2
     exit 1

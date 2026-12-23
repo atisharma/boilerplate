@@ -359,7 +359,8 @@ let test_edit_file_schema () =
     assert (property_type "newText" = "string");
     assert (property_type "replaceAll" = "boolean");
     assert (property_type "lint" = "string");
-    assert (List.length properties = 5);
+    assert (property_type "timeout_seconds" = "integer");
+    assert (List.length properties = 6);
     assert (List.assoc_opt "old_string" properties = None);
     assert (List.assoc_opt "new_string" properties = None);
     assert (List.assoc_opt "replace_all" properties = None);
@@ -636,6 +637,30 @@ let test_edit_file_project_without_workspace () =
             assert (contains output.Tool.stdout project);
             assert (read path = "new")))))
 
+let test_edit_file_nested_session_guard () =
+  with_temp_dir (fun directory ->
+      let project = directory in
+      let sessions = Filename.concat project "sessions" in
+      Unix.mkdir sessions 0o755;
+      let secret = Filename.concat sessions "secret.txt" in
+      write secret "old";
+      let link = Filename.concat project "sessions-link" in
+      Unix.symlink sessions link;
+      with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
+        with_env "OCAML_AGENT_PROJECT_DEFAULT" (Some "true") (fun () ->
+          with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "false") (fun () ->
+            let run path =
+              edit ~session_dir:sessions ~id:"guard"
+                (`Assoc
+                   ["path", `String path; "oldText", `String "old";
+                    "newText", `String "new"])
+            in
+            expect_error_exact "tool path is inside the session directory"
+              (run "sessions/secret.txt");
+            expect_error_exact "tool path is inside the session directory"
+              (run "sessions-link/secret.txt");
+            assert (read secret = "old")))))
+
 let test_edit_file_project_read_only () =
   with_temp_dir (fun directory ->
       let id = "project-read-only" in
@@ -882,7 +907,22 @@ let test_web_search_schema () =
   assert (contains (Yojson.Basic.to_string Tools.web_search_schema) "domainFilter");
   assert (contains (Yojson.Basic.to_string Tools.web_search_schema) "recencyFilter");
   assert (contains schema "cannot be combined");
-  assert (contains fetch_schema "cannot be combined")
+  assert (contains fetch_schema "cannot be combined");
+  let schema_for name =
+    List.find
+      (fun schema ->
+        match json_field "function" schema with
+        | Some function_json ->
+          json_field "name" function_json = Some (`String name)
+        | None -> false)
+      Tools.schemas
+  in
+  List.iter
+    (fun name ->
+      let text = Yojson.Basic.to_string (schema_for name) in
+      assert (contains text "timeout_seconds");
+      assert (contains text "default 30 seconds"))
+    [ "shell"; "read_file"; "write_file"; "edit_file"; "search_files" ]
 
 let test_web_search_provider_validation () =
   with_temp_dir (fun directory ->
@@ -998,6 +1038,25 @@ let test_fetch_retained_content_errors () =
         (execute ["responseId", `String id; "findMode", `String "invalid"]);
       expect_error_exact "findMode requires findText"
         (execute ["responseId", `String id; "findMode", `String "exact"]))
+
+let test_tool_timeout_override () =
+  with_temp_dir (fun directory ->
+      let id = "timeout" in
+      ignore (make_workspace directory id);
+      with_env "OCAML_AGENT_PROJECT_DIR" None (fun () ->
+        with_env "OCAML_AGENT_TOOL_TIMEOUT" (Some "5") (fun () ->
+          with_fake_sandbox directory (fun () ->
+            let shell extra =
+              Tools.execute ~session_dir:directory ~id
+                ~call:
+                  (call "shell"
+                     (`Assoc (("command", `String "sleep 2") :: extra)))
+            in
+            expect_error_exact "timeout_seconds must be a positive integer"
+              (shell [ "timeout_seconds", `Int 0 ]);
+            match shell [ "timeout_seconds", `Int 1 ] with
+            | Ok output -> assert (output.Tool.exit_code = 124)
+            | Error error -> failwith error))))
 
 let test_memory_recall_schemas () =
   let names =
@@ -1745,6 +1804,7 @@ let () =
   test_edit_file_rejects_oversized_files ();
   test_edit_file_project_read_write ();
   test_edit_file_project_without_workspace ();
+  test_edit_file_nested_session_guard ();
   test_edit_file_project_read_only ();
   test_edit_file_project_rejects_unsafe_paths ();
   test_edit_file_lint_success ();
@@ -1755,6 +1815,7 @@ let () =
   test_web_search_input_conflicts ();
   test_fetch_retained_content ();
   test_fetch_retained_content_errors ();
+  test_tool_timeout_override ();
   test_subagent_schema_allowlist_and_summary ();
   test_memory_recall_schemas ();
   test_memory_recall_dispatch ();

@@ -15,3 +15,9 @@ val max_output_bytes : int
     validation and execution failures return [Error], while a nonzero command
     exit is represented by [output.exit_code]. *)
 val execute : session_dir:string -> id:string -> argv:string list -> (output, string) result
+
+(** Like [execute], with a positive [timeout_seconds] overriding the configured
+    sandbox timeout for this call. *)
+val execute_with_timeout :
+  session_dir:string -> id:string -> timeout_seconds:int -> argv:string list ->
+  (output, string) result

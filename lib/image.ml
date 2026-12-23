@@ -327,7 +327,7 @@ let read_regular_fd fd =
   in
   loop 0
 
-let load_path ~root ~relative_only path =
+let load_path ?exclude ~root ~relative_only path =
   let validated =
     if relative_only then validate_relative_path path
     else if path = "" || String.contains path '\000' then
@@ -344,9 +344,19 @@ let load_path ~root ~relative_only path =
              if Filename.is_relative path then Filename.concat root path else path
            in
            let resolved = Unix.realpath candidate in
-           if not (path_within root resolved) then Error "image path escapes its root"
-           else
-             let fd = Unix.openfile resolved [Unix.O_RDONLY] 0 in
+           let* () =
+             if not (path_within root resolved) then
+               Error "image path escapes its root"
+             else
+               match exclude with
+               | None -> Ok ()
+               | Some excluded ->
+                 let excluded = Unix.realpath excluded in
+                 if path_within excluded resolved then
+                   Error "image path is inside the session directory"
+                 else Ok ()
+           in
+           let fd = Unix.openfile resolved [Unix.O_RDONLY] 0 in
              Fun.protect
                ~finally:(fun () -> Unix.close fd)
                (fun () ->

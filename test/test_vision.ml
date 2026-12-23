@@ -36,6 +36,14 @@ let write path text =
   let channel = open_out_bin path in
   Fun.protect ~finally:(fun () -> close_out channel) (fun () -> output_string channel text)
 
+let with_env name value f =
+  let previous = Sys.getenv_opt name in
+  Unix.putenv name (match value with Some value -> value | None -> "");
+  Fun.protect
+    ~finally:(fun () ->
+      Unix.putenv name (match previous with Some value -> value | None -> ""))
+    f
+
 let read_file path =
   let channel = open_in_bin path in
   Fun.protect ~finally:(fun () -> close_in channel) (fun () ->
@@ -95,8 +103,8 @@ let tools_capability () =
         Error "view_image must not reach ordinary tool dispatch");
     output_text = Tools.output_text }
 
-let run_view_case ?(contents = png_raw) ?tools ?tool_call directory ~supports_images ~path =
-  let id = "vision" in
+let run_view_case ?(id = "vision") ?(contents = png_raw) ?tools ?tool_call
+    directory ~supports_images ~path =
   let store = Store.jsonl ~session_dir:directory in
   let _ = ok (store.create ~id ~cwd:directory) in
   let workspace = Store.workspace_path directory id in
@@ -203,6 +211,33 @@ let test_view_image_failures () =
       assert (contains invalid_raw "unsupported image format");
       assert (invalid_summaries = [Some "view_image path=\"pixel.png\" (exit 1)"]);
       assert (List.length (ok (Context.messages invalid_session)) = 4))
+
+let test_view_image_nested_session_guard () =
+  with_temp_dir (fun directory ->
+      let project = directory in
+      let sessions = Filename.concat project "sessions" in
+      Unix.mkdir sessions 0o755;
+      write (Filename.concat project "visible.png") png_raw;
+      write (Filename.concat sessions "secret.png") png_raw;
+      with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
+        with_env "OCAML_AGENT_PROJECT_DEFAULT" (Some "true") (fun () ->
+          with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "false") (fun () ->
+            let _, _, _, secret_summaries =
+              run_view_case ~id:"secret" sessions ~supports_images:true
+                ~path:"sessions/secret.png"
+            in
+            assert
+              (secret_summaries
+               = [Some "view_image path=\"sessions/secret.png\" (exit 1)"]);
+            let raw = read_file (Store.session_path sessions "secret") in
+            assert (contains raw "image path is inside the session directory");
+            let _, _, _, visible_summaries =
+              run_view_case ~id:"visible" sessions ~supports_images:true
+                ~path:"visible.png"
+            in
+            assert
+              (visible_summaries
+               = [Some "view_image path=\"visible.png\" (ok)"])))))
 
 let test_view_image_allowlist () =
   with_temp_dir (fun directory ->
@@ -636,6 +671,7 @@ let () =
   Test_support.run_tests
     [test_view_image_success;
      test_view_image_failures;
+     test_view_image_nested_session_guard;
      test_view_image_allowlist;
      test_compact_context_allowlist;
      test_text_only_history_rejected_before_compaction;

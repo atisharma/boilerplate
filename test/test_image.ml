@@ -137,6 +137,25 @@ let test_confined_file_loading () =
       let huge = Filename.concat root "huge.png" in
       write huge (png_raw ^ String.make Image.max_raw_bytes 'x');
       expect_error (Image.load_path ~root ~relative_only:true "huge.png") "exceeds";
+      let sessions = Filename.concat root "sessions" in
+      Unix.mkdir sessions 0o755;
+      write (Filename.concat sessions "secret.png") png_raw;
+      write (Filename.concat root "visible.png") png_raw;
+      Unix.symlink (Filename.concat sessions "secret.png")
+        (Filename.concat root "session-link.png");
+      expect_error
+        (Image.load_path ~exclude:sessions ~root ~relative_only:true
+           "sessions/secret.png")
+        "inside the session directory";
+      expect_error
+        (Image.load_path ~exclude:sessions ~root ~relative_only:true
+           "session-link.png")
+        "inside the session directory";
+      assert
+        (ok
+           (Image.load_path ~exclude:sessions ~root ~relative_only:true
+              "visible.png")
+         = loaded);
       ())
 
 let registry_with_input directory input =

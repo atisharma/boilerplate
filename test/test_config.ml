@@ -88,11 +88,6 @@ let assert_header_project session_dir id expected_directory expected_read_only =
   assert
     (List.assoc_opt "projectReadOnly" fields = Some (`Bool expected_read_only))
 
-let assert_header_project_absent session_dir id =
-  let fields = header_fields (Filename.concat session_dir (id ^ ".jsonl")) in
-  assert (List.assoc_opt "projectDir" fields = None);
-  assert (List.assoc_opt "projectReadOnly" fields = None)
-
 let session_entry_id path =
   let channel = open_in_bin path in
   let line =
@@ -865,6 +860,34 @@ let test_project_session_directory_overlap () =
       assert (status = Unix.WEXITED 0);
       assert (err = ""))
 
+let test_default_project_is_cwd () =
+  with_temp_dir (fun directory ->
+      let project = Filename.concat directory "project" in
+      Unix.mkdir project 0o755;
+      let previous = Sys.getcwd () in
+      Fun.protect
+        ~finally:(fun () -> Unix.chdir previous)
+        (fun () ->
+          Unix.chdir project;
+          let status, _out, err =
+            run_command [ "new"; "default" ] (environment_without config_env_names)
+          in
+          assert (status = Unix.WEXITED 0);
+          assert (err = "");
+          let sessions = Filename.concat project "sessions" in
+          assert_header_project sessions "default" (Unix.realpath project) false;
+          let read_only_env =
+            Array.append (environment_without config_env_names)
+              [| "OCAML_AGENT_PROJECT_READ_ONLY=true" |]
+          in
+          let status, _out, err =
+            run_command [ "new"; "default-read-only" ] read_only_env
+          in
+          assert (status = Unix.WEXITED 0);
+          assert (err = "");
+          assert_header_project sessions "default-read-only"
+            (Unix.realpath project) true))
+
 let test_project_fork_and_import_cli () =
   with_temp_dir (fun directory ->
       let sessions = Filename.concat directory "sessions" in
@@ -912,7 +935,7 @@ let test_project_fork_and_import_cli () =
       in
       assert (status = Unix.WEXITED 0);
       assert (err = "");
-      assert_header_project_absent sessions "fork-isolated";
+      assert_header_project sessions "fork-isolated" (Unix.realpath (Sys.getcwd ())) false;
       let status, _out, err =
         run_command
           ["--session-dir"; sessions; "--project"; read_write; "import-pi";
@@ -938,7 +961,7 @@ let test_project_fork_and_import_cli () =
       in
       assert (status = Unix.WEXITED 0);
       assert (err = "");
-      assert_header_project_absent sessions "imported-isolated")
+      assert_header_project sessions "imported-isolated" (Unix.realpath (Sys.getcwd ())) false)
 
 let test_project_rpc_server_inheritance () =
   with_temp_dir (fun directory ->
@@ -1180,6 +1203,7 @@ let () =
     test_project_cli_precedence ();
     test_project_validation_scope ();
     test_project_session_directory_overlap ();
+    test_default_project_is_cwd ();
     test_project_fork_and_import_cli ();
     test_project_rpc_server_inheritance ();
     test_terminal_style_color_decision ();

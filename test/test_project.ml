@@ -96,15 +96,19 @@ let test_validate_session_dir_rejects_equal_and_ancestor () =
       let project = Filename.concat directory "project" in
       Unix.mkdir sessions 0o755;
       Unix.mkdir project 0o755;
-      let ancestor = { Project.directory = directory; read_only = false } in
+      let ancestor = { Project.directory = directory; read_only = false; default = false } in
       expect_error "outside the attached project"
         (Project.validate_session_dir ancestor ~session_dir:sessions);
-      let equal = { Project.directory = sessions; read_only = false } in
+      let default_ancestor =
+        { Project.directory = directory; read_only = false; default = true }
+      in
+      assert (ok (Project.validate_session_dir default_ancestor ~session_dir:sessions) = ());
+      let equal = { Project.directory = sessions; read_only = false; default = false } in
       expect_error "outside the attached project"
         (Project.validate_session_dir equal ~session_dir:sessions);
       let descendant = Filename.concat sessions "attached" in
       Unix.mkdir descendant 0o755;
-      let child = { Project.directory = descendant; read_only = false } in
+      let child = { Project.directory = descendant; read_only = false; default = false } in
       assert (ok (Project.validate_session_dir child ~session_dir:sessions) = ()))
 
 let () =

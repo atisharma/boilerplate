@@ -58,10 +58,20 @@ else
         echo "sandbox.sh: project directory must not be the filesystem root" >&2
         exit 1
     fi
-    if [ "$project_dir" = "$session_dir" ] \
-        || [[ "$session_dir" == "$project_dir"/* ]]; then
+    if [ "$project_dir" = "$session_dir" ]; then
         echo "sandbox.sh: session directory must be outside the attached project" >&2
         exit 1
+    fi
+    if [[ "$session_dir" == "$project_dir"/* ]]; then
+        case "${OCAML_AGENT_PROJECT_DEFAULT:-false}" in
+            true|1)
+                session_relative="${session_dir#"$project_dir"/}"
+                ;;
+            *)
+                echo "sandbox.sh: session directory must be outside the attached project" >&2
+                exit 1
+                ;;
+        esac
     fi
     if [ "$project_read_only" = true ]; then
         home=/tmp
@@ -87,6 +97,9 @@ if [ -n "$project_dir" ]; then
         args+=(--ro-bind "$project_dir" /workspace)
     else
         args+=(--bind "$project_dir" /workspace)
+    fi
+    if [ -n "${session_relative:-}" ]; then
+        args+=(--tmpfs "/workspace/$session_relative")
     fi
 else
     args+=(--bind "$workspace" /workspace)

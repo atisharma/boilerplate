@@ -117,6 +117,31 @@ let test_execute_preserves_timeout_status () =
           let output = execute_shell directory "sleep 2" in
           assert (output.Tool.exit_code = 124)))
 
+let test_execute_timeout_override () =
+  with_fake_sandbox (fun directory ->
+      let previous = Sys.getenv_opt "OCAML_AGENT_TOOL_TIMEOUT" in
+      Unix.putenv "OCAML_AGENT_TOOL_TIMEOUT" "5";
+      Fun.protect
+        ~finally:(fun () ->
+          Unix.putenv "OCAML_AGENT_TOOL_TIMEOUT"
+            (match previous with Some value -> value | None -> ""))
+        (fun () ->
+          let output =
+            ok
+              (Tool.execute_with_timeout ~timeout_seconds:1
+                 ~session_dir:directory ~id:"demo"
+                 ~argv:["/bin/sh"; "-c"; "sleep 2"])
+          in
+          assert (output.Tool.exit_code = 124);
+          assert
+            (match
+               Tool.execute_with_timeout ~timeout_seconds:0
+                 ~session_dir:directory ~id:"demo" ~argv:["/bin/true"]
+             with
+             | Error error ->
+               error = "timeout_seconds must be a positive integer"
+             | Ok _ -> false)))
+
 let test_execute_utf8_boundary () =
   with_fake_sandbox (fun directory ->
       let marker = "\n[output truncated]" in
@@ -268,6 +293,7 @@ let () =
   test_execute_overflow_preserves_nonzero_status ();
   test_execute_preserves_signal_status ();
   test_execute_preserves_timeout_status ();
+  test_execute_timeout_override ();
   test_execute_utf8_boundary ();
   test_execute_drains_oversize_output ();
   test_sandbox_path_must_be_absolute ();

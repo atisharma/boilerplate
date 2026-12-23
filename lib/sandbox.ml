@@ -8,6 +8,9 @@ type output = {
 type capability = {
   execute :
     session_dir:string -> id:string -> argv:string list -> (output, string) result;
+  execute_with_timeout :
+    session_dir:string -> id:string -> timeout_seconds:int -> argv:string list ->
+    (output, string) result;
 }
 
 let max_output_bytes = 1_048_576
@@ -84,9 +87,15 @@ let canonical_workspace session_dir id =
 
 let validate_sandbox sandbox = Util.validate_executable ~label:sandbox sandbox
 
-let execute ~session_dir ~id ~argv =
+let run ~timeout_seconds ~session_dir ~id ~argv =
   if argv = [] then Error "no command supplied"
   else
+    let* timeout =
+      match timeout_seconds with
+      | Some seconds when seconds > 0 -> Ok seconds
+      | Some _ -> Error "timeout_seconds must be a positive integer"
+      | None -> Util.timeout_seconds ~env:"OCAML_AGENT_TOOL_TIMEOUT" ~default:30
+    in
     let* project = Project.of_env () in
     let* session_dir, workspace =
       match project with
@@ -100,9 +109,6 @@ let execute ~session_dir ~id ~argv =
       match Sys.getenv_opt "OCAML_AGENT_SANDBOX" with
       | Some sandbox -> validate_sandbox sandbox
       | None -> Error "OCAML_AGENT_SANDBOX is not set"
-    in
-    let* timeout =
-      Util.timeout_seconds ~env:"OCAML_AGENT_TOOL_TIMEOUT" ~default:30
     in
     let* timeout_command =
       Util.validate_executable ~label:"/usr/bin/timeout" "/usr/bin/timeout"
@@ -127,4 +133,10 @@ let execute ~session_dir ~id ~argv =
           { stdout; stderr; exit_code = status;
             truncated = stdout_truncated || stderr_truncated })
 
-let default_capability : capability = { execute }
+let execute ~session_dir ~id ~argv =
+  run ~timeout_seconds:None ~session_dir ~id ~argv
+
+let execute_with_timeout ~session_dir ~id ~timeout_seconds ~argv =
+  run ~timeout_seconds:(Some timeout_seconds) ~session_dir ~id ~argv
+
+let default_capability : capability = { execute; execute_with_timeout }

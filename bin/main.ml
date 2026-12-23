@@ -678,11 +678,20 @@ let terminal_continue_request connection ~entry_id request =
   | Ok () -> Terminal_continue
   | Error error -> Terminal_error error
 
-let terminal_image_root () =
+let terminal_image_root ~session_dir () =
   match Project.of_env () with
   | Error error -> Error error
-  | Ok (Some attachment) -> Ok attachment.Project.directory
-  | Ok None -> Ok (Sys.getcwd ())
+  | Ok (Some attachment) ->
+    let exclude =
+      try
+        let session_dir = Unix.realpath session_dir in
+        if Project.path_within attachment.Project.directory session_dir then
+          Some session_dir
+        else None
+      with Unix.Unix_error _ | Sys_error _ -> None
+    in
+    Ok (attachment.Project.directory, exclude)
+  | Ok None -> Ok (Sys.getcwd (), None)
 
 let terminal_list_images pending =
   if !pending = [] then print_endline "No pending images."
@@ -693,7 +702,7 @@ let terminal_list_images pending =
       !pending;
   flush stdout
 
-let terminal_image_command ~pending paths =
+let terminal_image_command ~session_dir ~pending paths =
   match paths with
   | [] ->
     terminal_list_images pending;
@@ -709,15 +718,15 @@ let terminal_image_command ~pending paths =
         (Printf.sprintf "a message exceeds %d images" Image.max_images_per_message);
       Terminal_continue)
     else
-      match terminal_image_root () with
+      match terminal_image_root ~session_dir () with
       | Error error ->
         terminal_print_error error;
         Terminal_continue
-      | Ok root -> (
+      | Ok (root, exclude) -> (
         let rec load acc = function
           | [] -> Ok (List.rev acc)
           | path :: rest -> (
-            match Image.load_path ~root ~relative_only:false path with
+            match Image.load_path ?exclude ~root ~relative_only:false path with
             | Error error -> Error error
             | Ok image -> load ((path, image) :: acc) rest)
         in
@@ -732,14 +741,14 @@ let terminal_image_command ~pending paths =
           flush stdout;
           Terminal_continue)
 
-let terminal_handle_slash connection ~pending line =
+let terminal_handle_slash ~session_dir connection ~pending line =
   match terminal_words line with
-  | ["/image"] -> terminal_image_command ~pending []
-  | ["/image"; "clear"] -> terminal_image_command ~pending ["clear"]
+  | ["/image"] -> terminal_image_command ~session_dir ~pending []
+  | ["/image"; "clear"] -> terminal_image_command ~session_dir ~pending ["clear"]
   | "/image" :: "clear" :: _ ->
     terminal_print_error "invalid arguments for /image";
     Terminal_continue
-  | "/image" :: paths -> terminal_image_command ~pending paths
+  | "/image" :: paths -> terminal_image_command ~session_dir ~pending paths
   | ["/quit"] -> Terminal_quit
   | ["/help"] ->
     terminal_help ();
@@ -850,7 +859,7 @@ let run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinkin
       | Ok (Some line)
         when not (String.contains line '\n') && String.length line > 0
              && line.[0] = '/' -> (
-        match terminal_handle_slash connection ~pending line with
+        match terminal_handle_slash ~session_dir connection ~pending line with
         | Terminal_quit -> Rpc.close_connection connection
         | Terminal_continue -> loop ()
         | Terminal_error error -> Error error)
@@ -1225,7 +1234,9 @@ let configure_project ~session_dir ~command selection =
   match selection with
   | Some selection -> (
     let* directory = Project.canonical_directory selection.directory in
-    let attachment = { Project.directory = directory; read_only = selection.read_only } in
+    let attachment =
+      { Project.directory = directory; read_only = selection.read_only; default = false }
+    in
     let* () = validate attachment in
     Project.set_env attachment;
     Ok ())
@@ -1234,12 +1245,21 @@ let configure_project ~session_dir ~command selection =
     if not is_session then Ok ()
     else
       let* project = Project.of_env () in
-      match project with
-      | None -> Ok ()
-      | Some attachment -> (
-        let* () = validate attachment in
-        Project.set_env attachment;
-        Ok ()))
+      let* attachment =
+        match project with
+        | Some attachment -> Ok { attachment with Project.default = false }
+        | None ->
+          let* directory = Project.canonical_directory (Sys.getcwd ()) in
+          let* read_only =
+            match Sys.getenv_opt "OCAML_AGENT_PROJECT_READ_ONLY" with
+            | None | Some "" -> Ok false
+            | Some value -> Project.parse_read_only value
+          in
+          Ok { Project.directory; read_only; default = true }
+      in
+      let* () = validate attachment in
+      Project.set_env attachment;
+      Ok ())
 
 let rec parse_terminal_thinking_options selected = function
   | [] -> Ok (selected, [])

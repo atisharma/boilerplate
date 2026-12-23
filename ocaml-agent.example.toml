@@ -18,12 +18,17 @@
 [agent]
 session_dir = "./sessions"
 # Optional project attachment. The directory must exist and is canonicalized
-# for session commands. The session directory must be outside the project;
-# equal paths and project ancestors are rejected. OCAML_AGENT_PROJECT_DIR and
+# for session commands. Without project_dir or a CLI project option, session
+# commands default to the invocation directory (`PWD`), read-write unless
+# project_read_only selects read-only;
+# a nested session directory is masked from sandbox access. Explicit/config
+# projects require the session directory to be outside the project (equal paths
+# and project ancestors are rejected). OCAML_AGENT_PROJECT_DIR and
 # OCAML_AGENT_PROJECT_READ_ONLY are the environment equivalents. CLI --project
 # selects read-write access; --project-read-only selects read-only access and
 # overrides both configuration values. Each CLI option may be given at most
-# once. With no project, tools use the isolated per-session workspace.
+# once. Direct library or sandbox callers with no project use the isolated
+# per-session workspace.
 # project_dir = "./project"
 # project_read_only = false
 max_turns = 20

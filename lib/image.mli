@@ -52,4 +52,5 @@ val safe_content : Yojson.Basic.t -> Yojson.Basic.t
     [relative_only] is true; absolute paths are otherwise accepted only when
     their canonical target remains below [root]. Symlink targets must remain
     inside [root]. *)
-val load_path : root:string -> relative_only:bool -> string -> (t, string) result
+val load_path :
+  ?exclude:string -> root:string -> relative_only:bool -> string -> (t, string) result

@@ -847,7 +847,15 @@ let view_image_root store id =
     let* () =
       Project.validate_session_dir attachment ~session_dir:store.Store.session_dir
     in
-    Ok attachment.Project.directory
+    let exclude =
+      try
+        let session_dir = Unix.realpath store.Store.session_dir in
+        if Project.path_within attachment.Project.directory session_dir then
+          Some session_dir
+        else None
+      with Unix.Unix_error _ | Sys_error _ -> None
+    in
+    Ok (attachment.Project.directory, exclude)
   | None -> (
     try
       let session_dir = Unix.realpath store.Store.session_dir in
@@ -855,7 +863,7 @@ let view_image_root store id =
       if Filename.dirname workspace <> session_dir
          || Filename.basename workspace <> id ^ ".workspace" then
         Error "workspace escapes the session directory"
-      else Ok workspace
+      else Ok (workspace, None)
     with
     | Unix.Unix_error (error, operation, argument) ->
       Error
@@ -876,8 +884,8 @@ let view_image_intercept ~store ~model ~id call =
     else
       match view_image_root store id with
       | Error error -> view_image_failure error
-      | Ok root -> (
-        match Image.load_path ~root ~relative_only:true path with
+      | Ok (root, exclude) -> (
+        match Image.load_path ?exclude ~root ~relative_only:true path with
         | Error error -> view_image_failure error
         | Ok image ->
           let output =

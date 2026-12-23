@@ -1,6 +1,7 @@
 type attachment = {
   directory : string;
   read_only : bool;
+  default : bool;
 }
 
 let ( let* ) = Result.bind
@@ -37,8 +38,11 @@ let path_within root path =
 let validate_session_dir attachment ~session_dir =
   let* project_dir = canonical_directory attachment.directory in
   let* session_dir = canonical_session_directory session_dir in
-  if path_within project_dir session_dir then
+  if project_dir = session_dir then
     Error "session directory must be outside the attached project"
+  else if path_within project_dir session_dir then
+    if attachment.default then Ok ()
+    else Error "session directory must be outside the attached project"
   else Ok ()
 
 let parse_read_only value =
@@ -58,9 +62,17 @@ let of_env () =
   | None | Some "" -> Ok None
   | Some path ->
     let* directory = canonical_directory path in
-    Ok (Some { directory; read_only })
+    let default =
+      match Sys.getenv_opt "OCAML_AGENT_PROJECT_DEFAULT" with
+      | Some value ->
+        value = "true" || value = "1"
+      | None -> false
+    in
+    Ok (Some { directory; read_only; default })
 
 let set_env attachment =
   Unix.putenv "OCAML_AGENT_PROJECT_DIR" attachment.directory;
   Unix.putenv "OCAML_AGENT_PROJECT_READ_ONLY"
-    (if attachment.read_only then "true" else "false")
+    (if attachment.read_only then "true" else "false");
+  Unix.putenv "OCAML_AGENT_PROJECT_DEFAULT"
+    (if attachment.default then "true" else "false")

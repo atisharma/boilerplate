@@ -40,7 +40,7 @@ uses notty 0.2.3 and zed 3.2.3 from the same switch.
 ```text
 SESSION_DIR/
   ID.jsonl             authoritative session entries
-  ID.workspace/        isolated workspace used when no project is attached
+  ID.workspace/        isolated workspace for direct no-project callers (CLI session commands default to invocation directory)
   ID.jsonl.lock        mutation lock
 ```
 
@@ -602,7 +602,10 @@ once; duplicate same-mode options are rejected. Fixed-argument commands also
 accept trailing global options. For prompt-bearing commands, use the
 global-option-before-command form; words after the payload begins are not
 consumed as global options. They override `[agent] project_dir` and
-`project_read_only`, including a configured read-only value. Without either CLI option, the environment/config values apply.
+`project_read_only`, including a configured read-only value. Without a CLI
+project option, `OCAML_AGENT_PROJECT_DIR` / `[agent] project_dir` applies; if
+neither is set, CLI session commands attach the invocation directory (`PWD`) as
+the default project; it is read-write unless `project_read_only` / `OCAML_AGENT_PROJECT_READ_ONLY` selects read-only.
 `OCAML_AGENT_PROJECT_DIR` selects the directory. `OCAML_AGENT_PROJECT_READ_ONLY`
 accepts `true`/`false` or `1`/`0`, case-insensitively and with surrounding
 whitespace; unset or empty values default to read-write. The normalized
@@ -612,10 +615,13 @@ explicit CLI project option replaces them.
 
 The project directory must exist, be a directory, and is canonicalized with
 `realpath`. The filesystem root is rejected. CLI project paths are validated
-for every command. For session commands, the canonical session directory must
-be outside the attached project: equality and a project that is an ancestor of
-the session directory are rejected, while project descendants, including the
-session workspace itself, are allowed. Configured project paths are validated
+for every command. For session commands, the canonical session directory cannot
+equal the attached project. For explicit or configured projects, a project that
+is an ancestor of the session directory is rejected, while project descendants,
+including the session workspace itself, are allowed. The default invocation-
+directory project is the exception: its nested session directory is allowed and
+is masked inside the sandbox with an empty tmpfs and rejected by host-side
+`edit_file` and `view_image` path checks. Configured project paths are validated
 for session commands; non-session commands such as `web-search` and `skills-list`
 do not fail solely because a configured project path is missing or invalid.
 This exemption covers path validation only. Malformed TOML, wrong value types,
@@ -624,20 +630,23 @@ configuration errors.
 
 Project metadata is per invocation. `Store.create`, fork, and import record the
 current `Project.of_env` attachment as `projectDir` and `projectReadOnly`; they
-do not restore an attachment from a source header. A later invocation without a
-project uses the isolated workspace even when an older header contains project
-fields.
+do not restore an attachment from a source header. A later CLI invocation
+without an explicit project uses its own invocation directory even when an
+older header contains project fields. Direct library or `sandbox.sh` callers
+with no attachment still use the isolated `<session_dir>/<id>.workspace`.
 
 When attached, `sandbox.sh` binds the canonical project at `/workspace` instead
 of the session workspace. Read-write mode uses a writable bind and
 `HOME=/workspace`; read-only mode uses `--ro-bind` and `HOME=/tmp`. Commands
 start in `/workspace`, network and host environment isolation remain in force,
-and no additional host data tree is mounted. New session workspaces are still
-created, but project file, shell, search, lint, and `edit_file` operations do not
-require the canonical session workspace to exist. The host-side `edit_file`
-confinement uses the same canonical root and rejects `project is read-only`
-before writing. Subagent children and spawned RPC or terminal servers inherit
-the project environment and policy.
+and no additional host data tree is mounted. A nested session directory in the
+default project is masked with an empty tmpfs so session files are not visible
+or writable inside the sandbox. New session workspaces are still created, but
+project file, shell, search, lint, and `edit_file` operations do not require the
+canonical session workspace to exist. The host-side `edit_file` confinement uses
+the same canonical root and rejects `project is read-only` before writing.
+Subagent children and spawned RPC or terminal servers inherit the project
+environment and policy.
 
 Attaching system directories, home directories, or other sensitive trees is an
 explicit operator choice; only the filesystem root is rejected automatically.
@@ -645,8 +654,11 @@ Canonicalization and subsequent bind or edit operations are separate steps, so
 path replacement between them remains a TOCTOU residual. Bubblewrap is
 filesystem containment, not a hard security boundary.
 
-Without a project attachment, the existing isolated per-session workspace
-behavior is unchanged.
+The `shell`, `read_file`, `write_file`, `edit_file` (post-edit lint), and
+`search_files` tools accept an optional positive `timeout_seconds` argument to
+override `[sandbox] tool_timeout_seconds` / `OCAML_AGENT_TOOL_TIMEOUT` for that
+call; the tool schemas state the built-in 30-second default. The `subagent`
+tool similarly exposes optional `timeout_seconds` (default 60 seconds).
 
 The `read_file`, `write_file`, `edit_file`, and `search_files` tools accept `.`
 path components such as `./note.txt` and `a/./b`. They remain relative and are
@@ -971,9 +983,10 @@ Implemented:
 - File-backed search and fetch caches with `fetch_content` `responseId`
   retrieval, paging, and find-text behaviour, plus human-facing CLI compatibility
   commands.
-- Optional explicit project attachment with read-write/read-only sandbox binds,
-  canonical host-side `edit_file` confinement, session-header metadata, and
-  inherited CLI/RPC/subagent policy, while preserving the isolated default.
+- Invocation-directory default project attachment with read-write/read-only
+  sandbox binds, explicit/config overrides, canonical host-side `edit_file`
+  confinement, session-header metadata, and inherited CLI/RPC/subagent policy;
+  direct library/sandbox use without an attachment retains the isolated workspace.
 - A session-scoped bubblewrap wrapper with no shared network or host environment, plus
   captured shell execution with timeout and output limits.
 - Parallel model subagents with bounded task execution, result aggregation,
