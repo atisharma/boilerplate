@@ -64,6 +64,10 @@ let test_base_prompt () =
   assert (prompt = base_with_environment);
   assert (contains prompt "boilerplate");
   assert (contains prompt "/workspace");
+  assert
+    (contains prompt
+       "with host-environment isolation and the configured network policy");
+  assert (not (contains prompt "with network and host-environment isolation"));
   assert (contains prompt "skill_read");
   assert (contains prompt "memory tools");
   assert (contains prompt "truthful");
