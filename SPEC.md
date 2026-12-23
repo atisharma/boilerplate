@@ -935,9 +935,35 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   Typing and slash commands request a redraw.
 - The transcript renders headings, emphasis, strong text, inline code, fenced
   code blocks, lists, blockquotes, and readable links with restrained notty
-  attributes. Control characters, malformed UTF-8, and oversized glyphs are
-  sanitised or clipped before display. This Markdown behavior is specific to
+  attributes. Role labels, blank entry separators, heading markers, indented
+  code, editor/footer dividers, an empty-state hint, an ASCII streaming hint,
+  and a scrolled-transcript indicator provide non-colour cues. Narrow footers
+  use compact status fields, and resize redraws within the available rows.
+  Control characters, malformed UTF-8, and oversized glyphs are sanitised,
+  clipped, or replaced before display. This Markdown behavior is specific to
   `tui`; it is not added to the line `terminal` command.
+- Inline math uses `$...$` or `\(...\)` and display math uses `$$...$$` or
+  `\[...\]`. The pure offline renderer translates common Greek letters,
+  operators, relations, arrows, sets, logic, fractions, roots, safe Unicode
+  scripts, accents, delimiters, spacing commands, and simple matrix/array rows.
+  Display math is indented and its delimiters are removed. Unknown commands
+  remain visible; malformed or mismatched input remains source text. Fenced
+  code, inline code, and escaped `\$` are excluded from math recognition.
+  Single-dollar math requires a non-empty single-line body with non-whitespace
+  boundaries and at least one letter, command, or operator, so purely numeric
+  dollar pairs such as `$5$` remain source text. Unicode font coverage is a
+  terminal limitation; unsafe scripts use `^{...}` or `_{...}` notation. The
+  Nested group parsing is capped at 64 levels and deeper input remains source
+  text. Direct callers of the pure LaTeX API MUST sanitise terminal controls
+  and malformed UTF-8 before use; the TUI sanitises before rendering. The line
+  `terminal` remains source text without Markdown or math rendering.
+- The TUI uses the existing `[terminal] color` / `OCAML_AGENT_COLOR` policy.
+  In `auto`, non-empty `NO_COLOR` suppresses colour and text-style attributes;
+  `never` also suppresses them and `always` retains the explicit override.
+  Invalid values are rejected by the `tui` command with the same error as
+  `terminal`. Direct embedders of `Tui.create_runtime` must validate the
+  variable themselves; that low-level constructor defaults invalid values to
+  `auto`. Plain mode keeps all labels, markers, dividers, and status cues.
 - `/new` creates a fresh session id and reconnects a new single-session RPC
   server child. `/resume` opens a keyboard selector of existing session ids and
   readable metadata; Up/Down chooses, PageUp/PageDown scrolls, Enter reconnects,
@@ -1049,6 +1075,72 @@ Requirement R109 [event]:
     Expect session ids are listed.
     Expect readable metadata is shown.
     Expect keyboard navigation is available.
+
+Requirement R110 [state]:
+  While generation is active, the TUI client shall display a streaming indicator.
+  Because active generation needs a visible state without relying on colour.
+
+  Verify tui-streaming-indicator:
+    Given an active TUI generation.
+    When the transcript is rendered with a spinner frame.
+    Expect a streaming indicator.
+    Expect a steering hint.
+
+Requirement R111 [event]:
+  When the event loop polls while generation is active, the TUI client shall request a redraw.
+  Because the streaming indicator must advance without terminal input.
+
+  Verify tui-streaming-redraw:
+    Given an active generation and no terminal input.
+    When the event loop completes a poll.
+    Expect a redraw request.
+
+Requirement R112 [unwanted]:
+  If math delimiters occur in fenced or inline code, then the TUI renderer shall preserve them as code.
+  Because code spans must remain literal.
+
+  Verify tui-math-code-boundary:
+    Given inline code and a fenced block containing math delimiters.
+    When the TUI renderer processes the Markdown.
+    Expect the code contents to remain unchanged.
+
+Requirement R113 [ubiquitous]:
+  The TUI math renderer shall translate recognised LaTeX into readable Unicode or ASCII fallback text.
+  Because transcripts need offline math without a TeX engine.
+
+  Verify tui-math-translation:
+    Given inline and display math containing common commands and a matrix.
+    When the TUI renderer processes the text.
+    Expect readable symbols.
+    Expect fraction notation.
+    Expect matrix rows.
+
+Requirement R114 [unwanted]:
+  If math input is malformed or mismatched, then the TUI renderer shall preserve the original source text.
+  Because invalid input must not disappear or crash the client.
+
+  Verify tui-math-malformed:
+    Given unclosed, unbalanced, or mismatched math delimiters and braces.
+    When the TUI renderer processes the text.
+    Expect the original source text.
+
+Requirement R115 [state]:
+  While the transcript is scrolled away from the bottom, the TUI client shall display a scroll indicator.
+  Because the viewport position must be visible without colour.
+
+  Verify tui-scroll-indicator:
+    Given a transcript with more rows above the viewport.
+    When the viewport is rendered with a scroll offset.
+    Expect a non-colour scroll indicator.
+
+Requirement R116 [unwanted]:
+  If a glyph is wider than the available terminal width, then the TUI renderer shall replace or clip it within that width.
+  Because tiny terminals must retain safe layout.
+
+  Verify tui-tiny-glyph:
+    Given a wide glyph and a one-column wrapping width.
+    When the TUI renderer wraps the line.
+    Expect the resulting row to fit the available width.
 
 ### Errors
 
@@ -1183,6 +1275,14 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
 
 ## Changelog
 
+- 2026-12-22: Fresh-eyes revisions preserved exact-length backtick code spans,
+  retained STREAMING in compact footers, factored pure spinner/viewport steps,
+  capped LaTeX group nesting at 64 levels, documented caller sanitisation, and
+  aligned TUI colour validation with the line terminal.
+- 2026-12-22: Added the full-screen TUI visual hierarchy and offline LaTeX
+  fallback contract, including conservative currency detection, code-boundary
+  protection, malformed-source fallback, Unicode script fallbacks, plain-mode
+  cues, and tiny-terminal clipping. The line terminal contract is unchanged.
 - 2026-12-22: Integrated the four reviewed quality branches on
   `feature/quality-integration-2026-12-22` with `--no-ff`. Tightened regular
   message content and custom-message image validation, preserved hidden-entry

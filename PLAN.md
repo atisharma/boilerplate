@@ -40,7 +40,11 @@ capabilities, RPC and terminal prompt images, safe projections, and the confined
 
 The persistent RPC server now supports bounded steering and follow-up queues,
 active-run request handling, durable queued text/image delivery, queue clearing,
-and cancellation cleanup. The line terminal remains a simple prompt interface.
+and cancellation cleanup. The full-screen TUI adds restrained role/layout
+cues, an empty-state hint, streaming and scroll indicators, compact narrow
+status, and pure offline LaTeX-to-Unicode fallback with source-preserving
+malformed and code-boundary handling. The line terminal remains a simple
+source-text prompt interface.
 
 **Known broken:** None.
 
@@ -78,8 +82,8 @@ no folder auto-scan parity with Pi core is claimed.
 
 ### Clients
 
-- [ ] Line-terminal Markdown rendering remains deferred; the separate TUI renders
-  Markdown.
+- [ ] Line-terminal Markdown and math rendering remain deferred; the separate
+  TUI renders both.
 - [ ] Native Readline is not built in; external `rlwrap` remains optional.
 - [ ] Add a web client only after an individual requirement is recorded in
   `SPEC.md`.
@@ -147,6 +151,9 @@ no folder auto-scan parity with Pi core is claimed.
 - [x] Add safe Markdown/layout, a zed editor, asynchronous RPC reads, steering
   and follow-up requests, cancellation, bounded image staging, and session
   switching through `/new`, `/resume`, and `/compact`.
+- [x] Add restrained transcript/editor/footer aesthetics, streaming and scroll
+  cues, tiny-terminal clipping, and offline LaTeX rendering with documented
+  currency and Unicode fallbacks.
 - **Verified:** `dune build @all`, the full OCaml test suite including pure TUI,
   fake-RPC, and real-server integration tests, sandbox tests, Python unit tests,
   strict SPEC EARS lint, and `git diff --check` pass. The RPC server implements

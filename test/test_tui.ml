@@ -8,6 +8,7 @@ module View = Ocaml_agent.Tui_view
 module Rpc = Ocaml_agent.Rpc
 module Tui = Ocaml_agent.Tui
 module Store = Ocaml_agent.Store
+module Latex = Ocaml_agent.Tui_latex
 
 let ok = function Ok value -> value | Error error -> failwith error
 let contains text fragment =
@@ -76,6 +77,25 @@ let test_markdown_blocks_and_inlines () =
   assert (List.exists (fun item -> item.Markdown.style.italic) spans);
   assert (List.exists (fun item -> item.Markdown.style.code) spans)
 
+let test_markdown_multiple_backtick_code_spans () =
+  let rendered = Markdown.render "``$x$`` and `$y$` and ```$z$```" in
+  assert (plain rendered = "$x$ and $y$ and $z$");
+  assert (plain (Markdown.render "``a ` b``") = "a ` b");
+  let spans = List.concat rendered in
+  assert (List.exists
+            (fun item -> item.Markdown.style.code && contains item.text "$x$")
+            spans);
+  assert (not (List.exists
+                 (fun item -> item.Markdown.style.tone = Markdown.Math) spans));
+  let mixed = Markdown.render "``$x$`` and $$y$$" in
+  assert (contains (plain mixed) "$x$");
+  assert (not (List.exists
+                 (fun item ->
+                   item.Markdown.style.tone = Markdown.Math
+                   && contains item.text "x")
+                 (List.concat mixed)));
+  assert (Latex.render "``$x$`` and $y$" = "``$x$`` and y")
+
 let test_markdown_sanitises_controls_and_bad_utf8 () =
   let rendered = Markdown.render "\027[31mred\027[0m \255" in
   let text = plain rendered in
@@ -90,7 +110,10 @@ let test_markdown_wrap_and_clip () =
   let wide = Markdown.wrap ~width:3 (span "界界") in
   assert (List.length wide = 2);
   assert (Markdown.clip ~offset:1 ~width:2 "abcde" = "bc");
-  assert (Markdown.clip ~offset:0 ~width:1 "界" = " ")
+  assert (Markdown.clip ~offset:0 ~width:1 "界" = " ");
+  let tiny = Markdown.wrap ~width:1 (span "界") in
+  assert (List.length tiny = 1);
+  assert (Markdown.display_width (Markdown.plain (List.hd tiny)) <= 1)
 
 let find_entry kind state =
   List.find (fun entry -> entry.State.kind = kind) (State.entries state)
@@ -1195,10 +1218,209 @@ let test_switch_clears_cancel_restore_state () =
               assert (Editor.text (Tui.editor runtime) = "");
               assert (Tui.images runtime = []))))
 
+let unicode code =
+  Zed_char.to_utf8 (Zed_char.unsafe_of_uChar (Uchar.of_int code))
+
+let test_latex_symbols_fractions_and_scripts () =
+  let rendered =
+    Latex.render_inline "\\alpha+\\beta\\leq\\gamma\\to\\infty"
+  in
+  assert
+    (rendered =
+     unicode 0x03B1 ^ "+" ^ unicode 0x03B2 ^ unicode 0x2264
+     ^ unicode 0x03B3 ^ unicode 0x2192 ^ unicode 0x221E);
+  assert (Latex.render_inline "\\frac{a}{b}" = "(a)/(b)");
+  assert (Latex.render_inline "\\sqrt{x}" = "sqrt(x)");
+  assert
+    (Latex.render_inline "x^{10}_i"
+     = "x" ^ unicode 0x00B9 ^ unicode 0x2070 ^ unicode 0x1D62);
+  assert
+    (Latex.render_inline "\\frac{x^{2}}{\\sqrt{y}}"
+     = "(x" ^ unicode 0x00B2 ^ ")/(sqrt(y))");
+  assert (Latex.render_inline "\\frac{{a+b}}{c}" = "(a+b)/(c)");
+  assert (Latex.render_inline "x^{a+b}" = "x^{a+b}");
+  assert (Latex.render_inline "\\unknown{x}" = "\\unknown{x}");
+  assert (Latex.render_inline "\\left[x\\right]" = "[x]");
+  assert (Latex.render_inline "x[0]" = "x[0]");
+  assert
+    (Latex.render_inline "\\hat{x}+\\bar{y}+\\vec{z}+\\tilde{w}"
+     = "x" ^ unicode 0x0302 ^ "+y" ^ unicode 0x0304 ^ "+z"
+       ^ unicode 0x20D7 ^ "+w" ^ unicode 0x0303);
+  assert (Latex.render_inline "\\text{hello world}" = "hello world")
+
+let test_latex_operator_table () =
+  let cases =
+    [ "\\pm", 0x00B1; "\\times", 0x00D7; "\\cdot", 0x22C5;
+      "\\le", 0x2264; "\\ge", 0x2265; "\\neq", 0x2260;
+      "\\approx", 0x2248; "\\equiv", 0x2261; "\\Rightarrow", 0x21D2;
+      "\\leftrightarrow", 0x2194; "\\in", 0x2208; "\\notin", 0x2209;
+      "\\subset", 0x2282; "\\subseteq", 0x2286; "\\cup", 0x222A;
+      "\\cap", 0x2229; "\\forall", 0x2200; "\\exists", 0x2203;
+      "\\partial", 0x2202; "\\nabla", 0x2207; "\\sum", 0x2211;
+      "\\prod", 0x220F; "\\int", 0x222B; "\\oint", 0x222E ]
+  in
+  List.iter
+    (fun (source, code) -> assert (Latex.render_inline source = unicode code))
+    cases;
+  List.iter
+    (fun command ->
+      assert (Latex.render_inline ("\\" ^ command ^ "{R}") = "R"))
+    [ "text"; "mathrm"; "mathbf"; "mathbb" ]
+
+let test_latex_nesting_depth_fallback () =
+  let rec nest count text =
+    if count = 0 then text else nest (count - 1) ("{" ^ text ^ "}")
+  in
+  assert (Latex.render_inline (nest 64 "x") = "x");
+  let source = nest 65 "x" in
+  assert (Latex.render_inline source = source)
+
+let test_latex_malformed_input_is_preserved () =
+  assert (Latex.render_inline "\\frac{a}{b" = "\\frac{a}{b");
+  assert (Latex.render_inline "\\alpha}" = "\\alpha}");
+  assert (Latex.render "\\(x" = "\\(x");
+  assert (Latex.render "$$x" = "$$x");
+  assert (Latex.render_inline "\\left(x\\right]" = "\\left(x\\right]");
+  assert (Latex.render_inline "\\begin{pmatrix}a&b" = "\\begin{pmatrix}a&b")
+
+let test_latex_currency_and_code_boundaries () =
+  let source = "Cost $5 and $10$; `$x$` and \\$y$ and $z$" in
+  let rendered = Latex.render source in
+  assert (contains rendered "Cost $5 and $10$");
+  assert (contains rendered "`$x$`");
+  assert (contains rendered "\\$y$");
+  assert (Latex.render "\\$$x$$" = "\\$$x$$");
+  assert (Latex.render "\\\\(x\\)" = "\\\\(x\\)");
+  assert (not (contains rendered "$z$"));
+  assert (contains rendered "and z")
+
+let test_latex_display_and_matrices () =
+  let source =
+    "before\n$$\\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}$$\nafter"
+  in
+  let rendered = Latex.render source in
+  assert (contains rendered "[ a  b ; c  d ]");
+  assert (not (contains rendered "$$"));
+  assert (not (contains rendered "\\begin"));
+  assert (Latex.render "\\[x\\]" = "x");
+  assert (Latex.render "\\(x+1\\)" = "x+1");
+  assert (Latex.render_display "a\\\\b" = "a\nb");
+  assert
+    (Latex.render_inline "\\begin{array}{cc}a&b\\\\c&d\\end{array}"
+     = "[ a  b ; c  d ]")
+
+let test_markdown_math_styles_and_wrapping () =
+  let inline = Markdown.render "E=$\\alpha$ and `$x$`" in
+  let spans = List.concat inline in
+  assert (List.exists (fun item -> item.Markdown.style.tone = Markdown.Math) spans);
+  assert (contains (plain inline) "$x$");
+  assert (contains (plain (Markdown.render "```\n$$x$$\n```")) "$$x$$");
+  assert (contains (plain (Markdown.render "`$$x$$`")) "$$x$$");
+  let display = Markdown.render "$$\n\\alpha\n$$" in
+  assert (not (contains (plain display) "$$"));
+  assert (String.starts_with ~prefix:"  " (Markdown.plain (List.hd display)));
+  assert (List.exists
+            (fun line ->
+              List.exists
+                (fun item -> item.Markdown.style.tone = Markdown.Math) line)
+            display);
+  let equation = Markdown.render "E = $x^{10}+\\alpha+\\beta+\\gamma+\\delta$" in
+  let wrapped = Markdown.wrap_lines ~width:8 equation in
+  assert (List.length wrapped > 1);
+  assert
+    (List.for_all
+       (fun line -> Markdown.display_width (Markdown.plain line) <= 8)
+       wrapped)
+
+let test_spinner_step_active_frames () =
+  let frame, redraw = Tui.spinner_step ~active:true ~frame:0 in
+  assert (frame = 1);
+  assert redraw;
+  let frame, redraw = Tui.spinner_step ~active:true ~frame:3 in
+  assert (frame = 0);
+  assert redraw
+
+let test_spinner_step_inactive_reset () =
+  let frame, redraw = Tui.spinner_step ~active:false ~frame:2 in
+  assert (frame = 0);
+  assert (not redraw)
+
+let test_viewport_plan_reserves_indicator_row () =
+  let plan =
+    View.plan_viewport ~total_lines:10 ~height:4 ~offset:2
+      ~indicator:(Some "^ more above")
+  in
+  assert (plan.View.offset = 2);
+  assert (plan.View.content_height = 3);
+  assert (plan.View.top = 5);
+  let lines = List.init 10 (fun index -> span (string_of_int index)) in
+  let visible =
+    View.viewport ?indicator:plan.View.indicator ~top:plan.View.top ~height:4 lines
+  in
+  assert (List.length visible = 4);
+  assert (contains (plain visible) "^ more above")
+
+let test_viewport_plan_hides_indicator_at_bottom () =
+  let plan =
+    View.plan_viewport ~total_lines:10 ~height:4 ~offset:0
+      ~indicator:(Some "^ more above")
+  in
+  assert (plan.View.indicator = None);
+  assert (plan.View.content_height = 4);
+  assert (plan.View.top = 6)
+
+let test_footer_streaming_survives_narrow_widths () =
+  let state =
+    State.create ~session_id:"a-very-long-session-identifier"
+      ~show_thinking:false
+  in
+  state.model <- "provider/very-long-model-name";
+  state.active <- true;
+  List.iter
+    (fun width ->
+      let text = plain (View.footer_lines state ~image_count:0 ~width) in
+      assert (contains text "STREAMING"))
+    [ 39; 40; 41; 50; 60; 99 ]
+
+let test_tui_aesthetic_layout_helpers () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  let empty = plain (View.transcript_lines state ~width:80) in
+  assert (contains empty "No messages yet");
+  assert (contains empty "/help");
+  State.add_entry state State.User "hello";
+  State.add_entry state State.Assistant "world";
+  state.active <- true;
+  let lines = View.transcript_lines ~spinner:"|" state ~width:80 in
+  let text = plain lines in
+  assert (contains text "user: ");
+  assert (contains text "assistant: ");
+  assert (contains text "| streaming");
+  assert (List.exists (fun line -> line = []) lines);
+  let scrolled =
+    View.viewport ~indicator:"^ more above" ~top:0 ~height:2
+      [ span "one"; span "two"; span "three" ]
+  in
+  assert (List.length scrolled = 2);
+  assert (contains (plain scrolled) "^ more above");
+  assert (not (contains (plain scrolled) "two"));
+  let editor = Editor.create () in
+  Editor.insert_text editor "draft";
+  let tiny, _ = View.editor_lines ~framed:true editor ~width:1 ~height:1 in
+  assert (List.length tiny = 1);
+  let framed, cursor = View.editor_lines ~framed:true editor ~width:2 ~height:2 in
+  assert (List.length framed = 2);
+  assert (cursor <> None);
+  let footer = View.footer_lines ~separator:true state ~image_count:0 ~width:2 in
+  assert (List.length footer = 3);
+  let narrow = plain (View.footer_lines state ~image_count:0 ~width:10) in
+  assert (contains narrow "q:0");
+  assert (contains narrow "i:0")
+
 let () =
   Test_support.run_tests
     [ test_cancel_observes_clear_queue_before_settlement;
       test_markdown_blocks_and_inlines;
+      test_markdown_multiple_backtick_code_spans;
       test_markdown_sanitises_controls_and_bad_utf8;
       test_markdown_wrap_and_clip;
       test_state_streaming_thinking_and_errors;
@@ -1237,5 +1459,18 @@ let () =
       test_clear_queue_prepends_to_editor_text;
       test_cancel_clear_queue_preserves_typed_text;
       test_switch_clears_staged_images;
-      test_switch_clears_cancel_restore_state ];
+      test_switch_clears_cancel_restore_state;
+      test_latex_symbols_fractions_and_scripts;
+      test_latex_operator_table;
+      test_latex_nesting_depth_fallback;
+      test_latex_malformed_input_is_preserved;
+      test_latex_currency_and_code_boundaries;
+      test_latex_display_and_matrices;
+      test_markdown_math_styles_and_wrapping;
+      test_footer_streaming_survives_narrow_widths;
+      test_spinner_step_active_frames;
+      test_spinner_step_inactive_reset;
+      test_viewport_plan_reserves_indicator_row;
+      test_viewport_plan_hides_indicator_at_bottom;
+      test_tui_aesthetic_layout_helpers ];
   print_endline "test_tui: ok"

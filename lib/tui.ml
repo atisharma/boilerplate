@@ -38,6 +38,8 @@ type runtime = {
   mutable quit_after_settlement : bool;
   mutable transcript_height : int;
   mutable needs_draw : bool;
+  color : bool;
+  mutable spinner_frame : int;
 }
 
 let help_text =
@@ -54,6 +56,20 @@ let help_text =
    /state /messages /compact [N] /thinking on|off /image [PATH...|clear]\n\
    /new /resume /help /quit"
 
+let terminal_color () =
+  let mode =
+    match Sys.getenv_opt "OCAML_AGENT_COLOR" with
+    | Some value -> (
+      match String.lowercase_ascii (String.trim value) with
+      | "always" | "true" | "on" | "yes" -> Terminal_style.Always
+      | "never" | "false" | "off" | "no" -> Terminal_style.Never
+      | _ -> Terminal_style.Auto)
+    | None -> Terminal_style.Auto
+  in
+  let stdout_isatty = try Unix.isatty Unix.stdout with _ -> false in
+  Terminal_style.color_enabled ~mode ~stdout_isatty
+    ~term:(Sys.getenv_opt "TERM") ~no_color:(Sys.getenv_opt "NO_COLOR")
+
 let create_runtime (options : options) (connection : Rpc.connection) =
   let state = Tui_state.create ~session_id:options.id ~show_thinking:options.show_thinking in
   { options; connection; state; editor = Tui_editor.create (); images = Tui_images.empty;
@@ -62,7 +78,7 @@ let create_runtime (options : options) (connection : Rpc.connection) =
     pending_switch = None; selector = None; paste = false; last_submission = "";
     submissions = Hashtbl.create 16; cancel_requested = false;
     quit_after_settlement = false; transcript_height = 0;
-    needs_draw = true }
+    needs_draw = true; color = terminal_color (); spinner_frame = 0 }
 
 let state runtime = runtime.state
 let editor runtime = runtime.editor
@@ -494,11 +510,19 @@ let handle_event runtime term event =
   let action = Tui_keys.of_event event in
   handle_action runtime (fun () -> Notty_unix.Term.refresh term) action
 
+let normalize_spinner_frame frame = ((frame mod 4) + 4) mod 4
+
+let spinner_marker frame =
+  [| "|"; "/"; "-"; "\\" |].(normalize_spinner_frame frame)
+
+let spinner_step ~active ~frame =
+  if active then normalize_spinner_frame (frame + 1), true else 0, false
+
 let draw runtime term =
   let width, height = Notty_unix.Term.size term in
   let width = max 1 width in
   let height = max 1 height in
-  let footer_height = if height >= 5 then 2 else 0 in
+  let footer_height = if height < 5 then 0 else if height >= 6 then 3 else 2 in
   let input_height =
     if height >= 3 then min 3 (max 1 (height - footer_height - 1)) else height
   in
@@ -514,31 +538,42 @@ let draw runtime term =
     match runtime.selector with
     | Some selector ->
       Tui_view.selector_lines selector ~current_id:runtime.state.session_id ~width
-    | None -> Tui_view.transcript_lines runtime.state ~width
+    | None ->
+      let spinner =
+        if runtime.state.active then Some (spinner_marker runtime.spinner_frame)
+        else None
+      in
+      Tui_view.transcript_lines ?spinner runtime.state ~width
   in
   let total_lines = List.length source_lines in
-  let offset =
-    if runtime.follow_bottom then 0
-    else Tui_view.scroll_offset ~total_lines ~height:transcript_height ~offset:runtime.scroll
+  let requested_offset = if runtime.follow_bottom then 0 else runtime.scroll in
+  let plan =
+    Tui_view.plan_viewport ~total_lines ~height:transcript_height
+      ~offset:requested_offset
+      ~indicator:(if runtime.selector = None then Some "  ^ more above" else None)
   in
-  if not runtime.follow_bottom then runtime.scroll <- offset;
-  let top = max 0 (total_lines - transcript_height - offset) in
-  let visible = Tui_view.viewport ~top ~height:transcript_height source_lines in
+  if not runtime.follow_bottom then runtime.scroll <- plan.offset;
+  let visible =
+    Tui_view.viewport ?indicator:plan.indicator ~top:plan.top
+      ~height:transcript_height source_lines
+  in
   let input_lines, cursor =
     match runtime.selector with
     | Some _ ->
       ([[ { Tui_markdown.text = "Enter: reconnect  Esc: cancel"; style = Tui_markdown.default_style } ]], None)
-    | None -> Tui_view.editor_lines runtime.editor ~width ~height:input_height
+    | None -> Tui_view.editor_lines ~framed:true runtime.editor ~width ~height:input_height
   in
   let footer =
     if footer_height = 0 then []
-    else Tui_view.footer_lines runtime.state ~image_count:(Tui_images.count runtime.images) ~width
+    else
+      Tui_view.footer_lines ~separator:(footer_height = 3) runtime.state
+        ~image_count:(Tui_images.count runtime.images) ~width
   in
   let image_width = width in
   let image =
-    Tui_view.lines_image ~width visible
+    Tui_view.lines_image ~color:runtime.color ~width visible
     |> fun transcript ->
-    Notty.I.(transcript <-> Tui_view.lines_image ~width:image_width input_lines <-> Tui_view.lines_image ~width:image_width footer)
+    Notty.I.(transcript <-> Tui_view.lines_image ~color:runtime.color ~width:image_width input_lines <-> Tui_view.lines_image ~color:runtime.color ~width:image_width footer)
   in
   let image =
     let missing = max 0 (height - Notty.I.height image) in
@@ -595,6 +630,11 @@ let event_loop runtime term stop_requested =
             runtime.quit <- true
           | (`Key _ | `Mouse _ | `Paste _) as event ->
             handle_event runtime term event);
+        let next_frame, redraw =
+          spinner_step ~active:runtime.state.active ~frame:runtime.spinner_frame
+        in
+        runtime.spinner_frame <- next_frame;
+        if redraw then runtime.needs_draw <- true;
         loop ()))
   in
   loop ()

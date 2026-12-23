@@ -1343,6 +1343,7 @@ let execute session_dir = function
 
   | "tui" :: arguments ->
     let* () = Tui.require_tty () in
+    let* _ = configured_terminal_color_mode () in
     (match parse_terminal_thinking_options None arguments with
     | Error error -> Error error
     | Ok (selected_show_thinking, arguments) -> (

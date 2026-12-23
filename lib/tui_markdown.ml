@@ -8,6 +8,7 @@ type tone =
   | Thinking
   | User
   | Assistant
+  | Math
 
 type style = {
   bold : bool;
@@ -101,6 +102,24 @@ let find_char text character start =
   in
   loop start
 
+let backtick_run text index =
+  let rec count position =
+    if position < String.length text && text.[position] = '`' then
+      count (position + 1)
+    else position
+  in
+  count index - index
+
+let find_backtick_run text start run =
+  let rec loop position =
+    if position >= String.length text || text.[position] = '\n' then None
+    else if text.[position] <> '`' then loop (position + 1)
+    else
+      let actual = backtick_run text position in
+      if actual = run then Some position else loop (position + actual)
+  in
+  loop start
+
 let find_sub text needle start =
   let needle_length = String.length needle in
   let text_length = String.length text in
@@ -137,7 +156,21 @@ let rec parse_inline depth style text =
     let rec loop index =
       if index >= length then flush ()
       else
-        match text.[index] with
+        match Tui_latex.segment_at text index with
+        | Some (Tui_latex.Math math, consumed) ->
+          flush ();
+          let rendered =
+            if math.display then String.map (fun c -> if c = '\n' then ' ' else c) math.rendered
+            else math.rendered
+          in
+          add_span spans rendered { style with tone = Math };
+          loop (index + consumed)
+        | Some (Tui_latex.Text source, consumed) ->
+          flush ();
+          add_span spans source style;
+          loop (index + consumed)
+        | None ->
+          match text.[index] with
         | '\\' when index + 1 < length && escapable text.[index + 1] ->
           flush ();
           Buffer.add_char buffer text.[index + 1];
@@ -147,15 +180,16 @@ let rec parse_inline depth style text =
           loop (index + 1)
         | '`' ->
           flush ();
-          (match find_char text '`' (index + 1) with
-           | Some ending when ending > index + 1 ->
+          let run = backtick_run text index in
+          (match find_backtick_run text (index + run) run with
+           | Some ending when ending > index + run ->
              let code_style = { style with code = true } in
              add_span spans
-               (String.sub text (index + 1) (ending - index - 1)) code_style;
-             loop (ending + 1)
+               (String.sub text (index + run) (ending - index - run)) code_style;
+             loop (ending + run)
            | _ ->
-             Buffer.add_char buffer '`';
-             loop (index + 1))
+             Buffer.add_string buffer (String.make run '`');
+             loop (index + run))
         | ('*' | '_') as marker ->
           flush ();
           let delimiter = String.make 1 marker in
@@ -252,7 +286,7 @@ let heading line =
   in
   let count = count 0 in
   if count > 0 && count <= 6 && count < length && trimmed.[count] = ' ' then
-    Some (String.sub trimmed (count + 1) (length - count - 1))
+    Some (count, String.sub trimmed (count + 1) (length - count - 1))
   else None
 
 let quote line =
@@ -296,8 +330,9 @@ let list_item line =
 
 let render_line style line =
   match heading line with
-  | Some content ->
-    [ parse_inline 0 { style with bold = true; tone = Heading } content ]
+  | Some (level, content) ->
+    let prefix = { text = String.make level '#' ^ " "; style = { style with bold = true; tone = Heading } } in
+    [ prefix :: parse_inline 0 { style with bold = true; tone = Heading } content ]
   | None -> (
     match quote line with
     | Some (prefix, content) ->
@@ -313,26 +348,85 @@ let render_line style line =
         [ { text = prefix; style } :: parse_inline 0 style content ]
       | None -> [ parse_inline 0 style line ]))
 
-let rec collect_fence (marker, minimum) lines acc =
+let rec collect_fence style (marker, minimum) lines acc =
   match lines with
   | [] -> List.rev acc, []
   | line :: rest when closing_fence (marker, minimum) line ->
     List.rev acc, rest
   | line :: rest ->
-    collect_fence (marker, minimum) rest
-      ([ { text = line; style = { default_style with code = true } } ] :: acc)
+    let code_style = { style with code = true } in
+    let code_line =
+      [ { text = "  "; style = code_style }; { text = line; style = code_style } ]
+    in
+    collect_fence style (marker, minimum) rest (code_line :: acc)
 
-let render text =
+let render_blocks style text =
   let rec blocks acc = function
     | [] -> List.rev acc
     | line :: rest -> (
       match fence line with
       | Some marker ->
-        let code, remaining = collect_fence marker rest [] in
+        let code, remaining = collect_fence style marker rest [] in
         blocks (List.rev_append code acc) remaining
-      | None -> blocks (List.rev_append (render_line default_style line) acc) rest)
+      | None -> blocks (List.rev_append (render_line style line) acc) rest)
   in
-  blocks [] (String.split_on_char '\n' (sanitize text))
+  blocks [] (String.split_on_char '\n' text)
+
+let display_lines style rendered =
+  let style = { style with tone = Math } in
+  String.split_on_char '\n' rendered
+  |> List.map (fun text ->
+       [ { text = "  "; style }; { text; style } ])
+
+let separate acc =
+  match List.rev acc with
+  | [] -> acc
+  | last :: _ when last = [] -> acc
+  | _ -> acc @ [ [] ]
+
+let render_with_style style text =
+  let sanitized = sanitize text in
+  let segments = Tui_latex.segments sanitized in
+  let has_display =
+    List.exists
+      (function Tui_latex.Math math -> math.display | Tui_latex.Text _ -> false)
+      segments
+  in
+  if not has_display then render_blocks style sanitized
+  else
+    let rec loop segments acc buffer after_display =
+      match segments with
+      | [] ->
+        let remaining =
+          if Buffer.length buffer = 0 then []
+          else render_blocks style (Buffer.contents buffer)
+        in
+        let acc =
+          if after_display && remaining <> []
+             && (match remaining with first :: _ -> first <> [] | [] -> false)
+          then separate acc
+          else acc
+        in
+        acc @ remaining
+      | Tui_latex.Text source :: rest ->
+        Buffer.add_string buffer source;
+        loop rest acc buffer after_display
+      | Tui_latex.Math math :: rest when not math.display ->
+        Buffer.add_string buffer math.source;
+        loop rest acc buffer after_display
+      | Tui_latex.Math math :: rest ->
+        let before =
+          if Buffer.length buffer = 0 then []
+          else render_blocks style (Buffer.contents buffer)
+        in
+        Buffer.clear buffer;
+        let acc = acc @ before in
+        let acc = if acc = [] then acc else separate acc in
+        loop rest (acc @ display_lines style math.rendered) buffer true
+    in
+    loop segments [] (Buffer.create (String.length sanitized)) false
+
+let render text = render_with_style default_style text
 
 let plain line =
   List.fold_left (fun text span -> text ^ span.text) "" line
@@ -378,6 +472,11 @@ let wrap_one width line =
       List.rev acc
     | cell :: rest ->
       let cell_width = max 0 (Zed_char.width cell.glyph) in
+      let cell, cell_width =
+        if cell_width > width then
+          ({ cell with glyph = Zed_char.unsafe_of_uChar (Uchar.of_char ' ') }, 1)
+        else cell, cell_width
+      in
       if current <> [] && current_width + cell_width > width then (
         let acc = cells_to_line (List.rev current) :: acc in
         wrap_cells rest [ cell ] cell_width acc)

@@ -257,12 +257,45 @@ does not gain Markdown rendering or full-screen behavior.
 
 The TUI uses notty for full-screen display and zed for the undoable multiline
 editor. Its transcript includes user and assistant messages, tool-result
-summaries, optional thinking, errors, and notices. The footer shows the session,
-model, profile, thinking level, streaming state, token/context metrics, a
-pending queue total, and an image count. Markdown headings, emphasis, strong
-text, inline code, fenced code, lists, blockquotes, and readable links are
-rendered with restrained styling. Control characters and malformed UTF-8 are
-escaped or clipped rather than emitted to the terminal.
+summaries, optional thinking, errors, and notices. Role labels and blank
+separators distinguish entries; headings retain their level markers, quotes and
+lists retain their markers, and fenced code is indented and styled. The editor
+has a prompt and divider, while the footer has a divider on taller terminals
+and a compact status on narrow ones. An empty transcript explains how to send a
+prompt. Active generation uses an ASCII spinner and steering hint, and a scrolled
+transcript reserves a row for a `^ more above` indicator. These cues remain
+available without colour, and resize redraws the layout within the available
+rows.
+
+Markdown headings, emphasis, strong text, inline code, fenced code, lists,
+blockquotes, and readable links are rendered with restrained styling. Control
+characters and malformed UTF-8 are escaped or clipped rather than emitted to the
+terminal.
+
+The full-screen transcript also renders inline math `$...$` and `\(...\)` and
+display math `$$...$$` and `\[...\]`. The offline fallback covers common Greek
+letters, operators, relations, arrows, sets, logic, fractions, roots, Unicode
+superscripts and subscripts where safe, accents, delimiters, spacing commands,
+and simple matrix/array rows. Display math is indented and its delimiters are
+removed. Unknown commands remain visible, and malformed or mismatched input is
+returned as source text. Fenced code, inline code, and escaped `\$` are not
+interpreted as math. Single-dollar math requires a non-empty single-line body
+with non-whitespace boundaries and at least one letter, command, or operator;
+purely numeric dollar pairs such as `$5$` remain source text to avoid treating
+currency prose as equations. Unicode output depends on the terminal font;
+unsupported scripts use readable `^{...}` or `_{...}` notation. Nested group
+parsing is capped at 64 levels and deeper input remains source text. Direct
+callers of the pure LaTeX API must sanitise terminal controls and malformed
+UTF-8 before use; the TUI sanitises before rendering. The line `terminal`
+command remains source text and does not render Markdown or math.
+
+The TUI follows the existing `[terminal] color` / `OCAML_AGENT_COLOR` policy.
+In `auto`, a non-empty `NO_COLOR` suppresses colour and text-style attributes;
+`never` suppresses them as well, while `always` retains the existing explicit
+override. Invalid values are rejected by the `tui` command with the same error
+as `terminal`. Direct embedders of `Tui.create_runtime` must validate the
+variable themselves; that low-level constructor defaults invalid values to
+`auto`. Layout, labels, markers, and other non-colour cues remain in plain mode.
 
 Keybindings:
 

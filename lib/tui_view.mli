@@ -1,21 +1,50 @@
 (** Transcript, editor, selector, footer, and viewport layout for the TUI. *)
 
-val transcript_lines : Tui_state.t -> width:int -> Tui_markdown.line list
+(** [transcript_lines] renders role-labelled entries with blank separators and
+    an empty-state hint. When [spinner] is supplied during active generation,
+    it adds a compact streaming hint. *)
+val transcript_lines :
+  ?spinner:string -> Tui_state.t -> width:int -> Tui_markdown.line list
 
-(** [footer_lines] labels the queue total and staged image count. *)
+(** [footer_lines] labels the queue total and staged image count. Narrow
+    terminals use a compact status; [separator] adds a divider row. *)
 val footer_lines :
-  Tui_state.t -> image_count:int -> width:int -> Tui_markdown.line list
+  ?separator:bool -> Tui_state.t -> image_count:int -> width:int ->
+  Tui_markdown.line list
+
+(** [editor_lines] renders the prompt and editor. [framed] adds a divider when
+    at least two rows are available. The returned cursor coordinates include
+    that divider. *)
 val editor_lines :
-  Tui_editor.t -> width:int -> height:int ->
+  ?framed:bool -> Tui_editor.t -> width:int -> height:int ->
   Tui_markdown.line list * (int * int) option
 
 (** [selector_lines] includes PageUp/PageDown navigation in its heading. *)
 val selector_lines :
   Tui_sessions.selector -> current_id:string -> width:int -> Tui_markdown.line list
 
-(** [viewport] clips and pads source lines to the requested height. *)
+(** [viewport] clips and pads source lines to the requested height. When
+    [indicator] is supplied, one row is reserved for a non-colour scroll cue. *)
 val viewport :
-  top:int -> height:int -> Tui_markdown.line list -> Tui_markdown.line list
+  ?indicator:string -> top:int -> height:int -> Tui_markdown.line list ->
+  Tui_markdown.line list
 val scroll_offset : total_lines:int -> height:int -> offset:int -> int
-val lines_image : width:int -> Tui_markdown.line list -> Notty.image
-val line_image : width:int -> Tui_markdown.line -> Notty.image
+
+type viewport_plan = {
+  offset : int;
+  top : int;
+  content_height : int;
+  indicator : string option;
+}
+
+(** [plan_viewport] computes the clamped offset, source top, content height,
+    and optional indicator for a transcript viewport. The requested indicator
+    is retained only while the offset is away from the bottom. *)
+val plan_viewport :
+  total_lines:int -> height:int -> offset:int -> indicator:string option ->
+  viewport_plan
+
+(** Image rendering is pure. [color:false] suppresses ANSI style attributes
+    while retaining the same text and layout. *)
+val lines_image : ?color:bool -> width:int -> Tui_markdown.line list -> Notty.image
+val line_image : ?color:bool -> width:int -> Tui_markdown.line -> Notty.image

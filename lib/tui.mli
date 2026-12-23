@@ -12,7 +12,9 @@ type options = {
 
 type runtime
 
-(** Embeddable client steps used by the event loop and deterministic drivers. *)
+(** Embeddable client steps used by the event loop and deterministic drivers.
+    Direct callers of [create_runtime] must validate [OCAML_AGENT_COLOR]
+    themselves; the CLI validates it before startup. *)
 val create_runtime : options -> Rpc.connection -> runtime
 val state : runtime -> Tui_state.t
 val editor : runtime -> Tui_editor.t
@@ -38,6 +40,10 @@ val read_rpc : runtime -> unit
 val read_errors : runtime -> unit
 
 val help_text : string
+
+(** [spinner_step] returns the next frame and whether an active generation
+    requires a redraw. Inactive generations reset to frame zero. *)
+val spinner_step : active:bool -> frame:int -> int * bool
 
 (** [require_tty ()] checks both terminal input and output. *)
 val require_tty : unit -> (unit, string) result

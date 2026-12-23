@@ -12,6 +12,14 @@ let header_style = function
   | Tool_result -> { Tui_markdown.default_style with bold = true; tone = Tool }
   | Thinking -> { Tui_markdown.default_style with tone = Thinking }
   | Error -> { Tui_markdown.default_style with bold = true; tone = Error }
+  | Notice -> { Tui_markdown.default_style with tone = Tool }
+
+let content_style = function
+  | Tui_state.User -> { Tui_markdown.default_style with tone = User }
+  | Assistant -> { Tui_markdown.default_style with tone = Assistant }
+  | Tool_result -> { Tui_markdown.default_style with tone = Tool }
+  | Thinking -> { Tui_markdown.default_style with tone = Thinking }
+  | Error -> { Tui_markdown.default_style with tone = Error }
   | Notice -> Tui_markdown.default_style
 
 let header_text = function
@@ -20,33 +28,63 @@ let header_text = function
   | Tool_result -> "tool_result: "
   | Thinking -> "thinking: "
   | Error -> "error: "
-  | Notice -> ""
+  | Notice -> "notice: "
 
-let transcript_lines state ~width =
+let transcript_lines ?spinner state ~width =
   let width = max 1 width in
-  List.concat_map
-    (fun entry ->
-      let header = header_text entry.Tui_state.kind in
-      let header_lines =
-        if header = "" then []
-        else [ [ span ~style:(header_style entry.kind) header ] ]
-      in
-      header_lines @ Tui_markdown.render entry.Tui_state.text)
-    (Tui_state.visible_entries state)
-  |> Tui_markdown.wrap_lines ~width
+  let entries = Tui_state.visible_entries state in
+  let entry_lines entry =
+    let header = header_text entry.Tui_state.kind in
+    let header_lines =
+      if header = "" then []
+      else [ [ span ~style:(header_style entry.kind) header ] ]
+    in
+    header_lines
+    @ Tui_markdown.render_with_style (content_style entry.kind) entry.Tui_state.text
+  in
+  let rec join = function
+    | [] -> []
+    | [ entry ] -> entry_lines entry
+    | entry :: rest -> entry_lines entry @ [ [] ] @ join rest
+  in
+  let empty =
+    if entries = [] then
+      [ [ span "No messages yet. Type a prompt and press Enter; /help lists commands." ] ]
+    else []
+  in
+  let streaming =
+    match spinner with
+    | Some marker when state.Tui_state.active ->
+      [ [ span ~style:{ Tui_markdown.default_style with bold = true; tone = Assistant }
+            (marker ^ " streaming");
+          span "  Enter: steer  Ctrl-F: follow up" ] ]
+    | _ -> []
+  in
+  (empty @ join entries @ streaming) |> Tui_markdown.wrap_lines ~width
 
 let optional number = match number with Some value -> string_of_int value | None -> "?"
 let profile state = Option.value state.Tui_state.profile ~default:"-"
 
-let footer_lines state ~image_count ~width =
+let divider width =
+  [ span ~style:{ Tui_markdown.default_style with tone = Tool }
+      (String.make (max 1 width) '-') ]
+
+let footer_lines ?(separator=false) state ~image_count ~width =
   let width = max 1 width in
   let queue =
     match state.Tui_state.pending_total with
     | Some total -> total
     | None -> state.pending_steer + state.pending_follow_up + state.pending_clear
   in
-  let first =
-    [ span ~style:{ Tui_markdown.default_style with bold = true } "session:";
+  let streaming =
+    if state.active then
+      [ span ~style:{ Tui_markdown.default_style with bold = true; tone = Error }
+          "STREAMING";
+        span "  " ]
+    else []
+  in
+  let first_full =
+    streaming @ [ span ~style:{ Tui_markdown.default_style with bold = true } "session:";
       span state.session_id;
       span "  model:";
       span state.model;
@@ -54,13 +92,8 @@ let footer_lines state ~image_count ~width =
       span (profile state);
       span "  thinking:";
       span state.thinking ]
-    @ (if state.active then
-         [ span "  ";
-           span ~style:{ Tui_markdown.default_style with bold = true; tone = Error }
-             "STREAMING" ]
-       else [])
   in
-  let second =
+  let second_full =
     [ span "tokens:";
       span (optional state.total_tokens);
       span "  prompt:";
@@ -74,9 +107,34 @@ let footer_lines state ~image_count ~width =
       span "  image count:";
       span (string_of_int image_count) ]
   in
-  List.map
-    (fun line -> Tui_markdown.wrap ~width line |> List.hd)
-    [ first; second ]
+  let first, second =
+    if width < 40 then
+      ( streaming @ [ span ~style:{ Tui_markdown.default_style with bold = true } "s:";
+          span state.session_id ],
+        [ span "q:";
+          span (string_of_int queue);
+          span "  i:";
+          span (string_of_int image_count) ] )
+    else if width < 100 then
+      ( streaming @ [ span ~style:{ Tui_markdown.default_style with bold = true } "session:";
+          span state.session_id;
+          span "  model:";
+          span state.model ],
+        [ span "tokens:";
+          span (optional state.total_tokens);
+          span "  pending:";
+          span (string_of_int queue);
+          span "  images:";
+          span (string_of_int image_count) ] )
+    else first_full, second_full
+  in
+  let fit line =
+    match Tui_markdown.wrap ~width line with
+    | [] -> []
+    | first :: _ -> first
+  in
+  let status = List.map fit [ first; second ] in
+  if separator then divider width :: status else status
 
 let take_lines height lines =
   let rec take remaining acc = function
@@ -93,25 +151,68 @@ let drop_lines count lines =
   in
   drop (max 0 count) lines
 
-let viewport ~top ~height lines =
+let viewport ?indicator ~top ~height lines =
   let height = max 0 height in
-  let visible = take_lines height (drop_lines top lines) in
-  let padding = List.init (height - List.length visible) (fun _ -> []) in
-  visible @ padding
+  let indicator =
+    match indicator with Some text when text <> "" -> Some text | _ -> None
+  in
+  let reserved = if indicator <> None && height > 0 then 1 else 0 in
+  let content_height = height - reserved in
+  let visible = take_lines content_height (drop_lines top lines) in
+  let padding = List.init (content_height - List.length visible) (fun _ -> []) in
+  let lines = visible @ padding in
+  match indicator with
+  | None -> lines
+  | Some text ->
+    if reserved = 0 then lines
+    else lines @ [ [ span ~style:{ Tui_markdown.default_style with tone = Tool } text ] ]
 
 let scroll_offset ~total_lines ~height ~offset =
   let maximum = max 0 (total_lines - max 0 height) in
   max 0 (min maximum offset)
 
-let editor_lines editor ~width ~height =
+type viewport_plan = {
+  offset : int;
+  top : int;
+  content_height : int;
+  indicator : string option;
+}
+
+let plan_viewport ~total_lines ~height ~offset ~indicator =
+  let total_lines = max 0 total_lines in
+  let height = max 0 height in
+  let requested_offset = max 0 offset in
+  let initial_offset =
+    scroll_offset ~total_lines ~height ~offset:requested_offset
+  in
+  let requested_indicator =
+    match indicator with Some text when text <> "" -> Some text | _ -> None
+  in
+  let indicator =
+    if requested_indicator <> None && initial_offset > 0 && height > 0 then
+      requested_indicator
+    else None
+  in
+  let content_height = height - if indicator <> None then 1 else 0 in
+  let offset =
+    scroll_offset ~total_lines ~height:content_height ~offset:requested_offset
+  in
+  let indicator = if offset > 0 && height > 0 then indicator else None in
+  let content_height = height - if indicator <> None then 1 else 0 in
+  let top = max 0 (total_lines - content_height - offset) in
+  { offset; top; content_height; indicator }
+
+let editor_lines ?(framed=false) editor ~width ~height =
   let width = max 1 width in
   let height = max 1 height in
+  let framed = framed && height > 1 in
+  let content_height = if framed then height - 1 else height in
   let source = Tui_editor.lines editor in
   let cursor_line, cursor_column = Tui_editor.cursor_coordinates editor in
   let cursor_line = max 0 (min (List.length source - 1) cursor_line) in
   let cursor_column = max 0 cursor_column in
-  let top = if cursor_line < height then 0 else cursor_line - height + 1 in
-  let visible = take_lines height (drop_lines top source) in
+  let top = if cursor_line < content_height then 0 else cursor_line - content_height + 1 in
+  let visible = take_lines content_height (drop_lines top source) in
   let rec build source_index row acc cursor = function
     | [] -> List.rev acc, cursor
     | line :: rest ->
@@ -129,14 +230,17 @@ let editor_lines editor ~width ~height =
       in
       let cursor =
         if source_index = cursor_line then
-          Some (min (width - 1) (prefix_width + cursor_column - offset), row)
+          Some (max 0 (min (width - 1) (prefix_width + cursor_column - offset)), row)
         else cursor
       in
       build (source_index + 1) (row + 1) (output :: acc) cursor rest
   in
   let lines, cursor = build top 0 [] None visible in
-  let padding = List.init (height - List.length lines) (fun _ -> []) in
-  lines @ padding, cursor
+  let padding = List.init (content_height - List.length lines) (fun _ -> []) in
+  let lines = lines @ padding in
+  let lines = if framed then divider width :: lines else lines in
+  let cursor = Option.map (fun (x, y) -> x, y + if framed then 1 else 0) cursor in
+  lines, cursor
 
 let selector_lines selector ~current_id ~width =
   let width = max 1 width in
@@ -166,33 +270,37 @@ let selector_lines selector ~current_id ~width =
   in
   ([ title ] @ rows) |> Tui_markdown.wrap_lines ~width
 
-let attribute style =
-  let open Notty.A in
-  let color =
-    match style.Tui_markdown.tone with
-    | Default -> empty
-    | Heading -> fg lightcyan
-    | Quote -> fg lightblack
-    | Link -> fg lightblue
-    | Error -> fg lightred
-    | Tool -> fg cyan
-    | Thinking -> fg lightmagenta
-    | User -> fg lightgreen
-    | Assistant -> fg lightwhite
-  in
-  let color = if style.code then fg yellow else color in
-  let color = if style.bold then st bold ++ color else color in
-  if style.italic then st italic ++ color else color
+let attribute ?(color=true) style =
+  if not color then Notty.A.empty
+  else
+    let open Notty.A in
+    let color =
+      match style.Tui_markdown.tone with
+      | Default -> empty
+      | Heading -> fg lightcyan
+      | Quote -> fg lightblack
+      | Link -> fg lightblue
+      | Error -> fg lightred
+      | Tool -> fg cyan
+      | Thinking -> fg lightmagenta
+      | User -> fg lightgreen
+      | Assistant -> fg lightwhite
+      | Math -> fg lightmagenta
+    in
+    let color = if style.code then fg yellow else color in
+    let color = if style.bold then st bold ++ color else color in
+    if style.italic then st italic ++ color else color
 
-let line_image ~width line =
+let line_image ?(color=true) ~width line =
   let width = max 1 width in
   if line = [] then I.void width 1
   else
     List.map
       (fun (span : Tui_markdown.span) ->
-        try I.string (attribute span.style) (safe_text span.text)
+        try I.string (attribute ~color span.style) (safe_text span.text)
         with _ -> I.string Notty.A.empty "[invalid text]")
       line
     |> I.hcat |> I.hsnap ~align:`Left width
 
-let lines_image ~width lines = List.map (line_image ~width) lines |> I.vcat
+let lines_image ?(color=true) ~width lines =
+  List.map (line_image ~color ~width) lines |> I.vcat
