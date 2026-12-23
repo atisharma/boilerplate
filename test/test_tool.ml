@@ -1,4 +1,4 @@
-module Tool = Ocaml_agent.Tool
+module Tool = Boilerplate.Tool
 
 let ok = function
   | Ok value -> value
@@ -13,7 +13,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-tool" "" in
+  let path = Filename.temp_file "boilerplate-tool" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -30,7 +30,7 @@ let with_fake_sandbox f =
       let sandbox = Filename.concat directory "fake-sandbox" in
       write sandbox "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\nexec \"$@\"\n";
       Unix.chmod sandbox 0o755;
-      Unix.putenv "OCAML_AGENT_SANDBOX" sandbox;
+      Unix.putenv "BOILERPLATE_SANDBOX" sandbox;
       f directory)
 
 let execute_shell directory command =
@@ -45,7 +45,7 @@ let test_execute_captures_output_and_status () =
       let sandbox = Filename.concat directory "fake-sandbox" in
       write sandbox "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\nexec \"$@\"\n";
       Unix.chmod sandbox 0o755;
-      Unix.putenv "OCAML_AGENT_SANDBOX" sandbox;
+      Unix.putenv "BOILERPLATE_SANDBOX" sandbox;
       let output = ok (Tool.execute ~session_dir:directory ~id:"demo" ~argv:["/bin/sh"; "-c"; "printf hello"]) in
       assert (output.Tool.stdout = "hello");
       assert (output.Tool.exit_code = 0);
@@ -110,20 +110,20 @@ let test_execute_preserves_signal_status () =
 
 let test_execute_preserves_timeout_status () =
   with_fake_sandbox (fun directory ->
-      Unix.putenv "OCAML_AGENT_TOOL_TIMEOUT" "1";
+      Unix.putenv "BOILERPLATE_TOOL_TIMEOUT" "1";
       Fun.protect
-        ~finally:(fun () -> Unix.putenv "OCAML_AGENT_TOOL_TIMEOUT" "10")
+        ~finally:(fun () -> Unix.putenv "BOILERPLATE_TOOL_TIMEOUT" "10")
         (fun () ->
           let output = execute_shell directory "sleep 2" in
           assert (output.Tool.exit_code = 124)))
 
 let test_execute_timeout_override () =
   with_fake_sandbox (fun directory ->
-      let previous = Sys.getenv_opt "OCAML_AGENT_TOOL_TIMEOUT" in
-      Unix.putenv "OCAML_AGENT_TOOL_TIMEOUT" "5";
+      let previous = Sys.getenv_opt "BOILERPLATE_TOOL_TIMEOUT" in
+      Unix.putenv "BOILERPLATE_TOOL_TIMEOUT" "5";
       Fun.protect
         ~finally:(fun () ->
-          Unix.putenv "OCAML_AGENT_TOOL_TIMEOUT"
+          Unix.putenv "BOILERPLATE_TOOL_TIMEOUT"
             (match previous with Some value -> value | None -> ""))
         (fun () ->
           let output =
@@ -175,7 +175,7 @@ let test_sandbox_path_must_be_absolute () =
   with_temp_dir (fun directory ->
       let workspace = Filename.concat directory "demo.workspace" in
       Unix.mkdir workspace 0o755;
-      Unix.putenv "OCAML_AGENT_SANDBOX" "sandbox.sh";
+      Unix.putenv "BOILERPLATE_SANDBOX" "sandbox.sh";
       match Tool.execute ~session_dir:directory ~id:"demo" ~argv:["/bin/true"] with
       | Error _ -> ()
       | Ok _ -> failwith "relative sandbox path was accepted")
@@ -199,7 +199,7 @@ let test_execute_validation () =
       let sandbox = Filename.concat directory "fake-sandbox" in
       write sandbox "#!/bin/sh\nshift 2\nexec \"$@\"\n";
       Unix.chmod sandbox 0o755;
-      Unix.putenv "OCAML_AGENT_SANDBOX" sandbox;
+      Unix.putenv "BOILERPLATE_SANDBOX" sandbox;
       expect_error "no command supplied"
         (Tool.execute ~session_dir:directory ~id:"demo" ~argv:[]);
       expect_error (Unix.error_message Unix.ENOENT)
@@ -209,13 +209,13 @@ let test_execute_validation () =
         (let plain = Filename.concat directory "plain" in
          write plain "#!/bin/sh\nexec \"$@\"\n";
          Unix.chmod plain 0o644;
-         Unix.putenv "OCAML_AGENT_SANDBOX" plain;
+         Unix.putenv "BOILERPLATE_SANDBOX" plain;
          Tool.execute ~session_dir:directory ~id:"demo" ~argv:["/bin/true"]);
       expect_error "must resolve to a regular executable file"
-        (Unix.putenv "OCAML_AGENT_SANDBOX" workspace;
+        (Unix.putenv "BOILERPLATE_SANDBOX" workspace;
          Tool.execute ~session_dir:directory ~id:"demo" ~argv:["/bin/true"]);
       expect_error "workspace escapes the session directory"
-        (Unix.putenv "OCAML_AGENT_SANDBOX" sandbox;
+        (Unix.putenv "BOILERPLATE_SANDBOX" sandbox;
          Unix.rmdir workspace;
          Unix.symlink "/" workspace;
          Tool.execute ~session_dir:directory ~id:"demo" ~argv:["/bin/true"]);
@@ -228,24 +228,24 @@ let test_execute_timeout_validation () =
       let sandbox = Filename.concat directory "fake-sandbox" in
       write sandbox "#!/bin/sh\nshift 2\nexec \"$@\"\n";
       Unix.chmod sandbox 0o755;
-      Unix.putenv "OCAML_AGENT_SANDBOX" sandbox;
+      Unix.putenv "BOILERPLATE_SANDBOX" sandbox;
       List.iter
         (fun value ->
-          Unix.putenv "OCAML_AGENT_TOOL_TIMEOUT" value;
-          expect_error "OCAML_AGENT_TOOL_TIMEOUT must be a positive integer"
+          Unix.putenv "BOILERPLATE_TOOL_TIMEOUT" value;
+          expect_error "BOILERPLATE_TOOL_TIMEOUT must be a positive integer"
             (Tool.execute ~session_dir:directory ~id:"demo" ~argv:["/bin/true"]))
         ["abc"; "0"; "-1"];
-      Unix.putenv "OCAML_AGENT_TOOL_TIMEOUT" "10")
+      Unix.putenv "BOILERPLATE_TOOL_TIMEOUT" "10")
 
 let test_execute_sandbox_unset_via_child () =
-  (* Tool.execute reads OCAML_AGENT_SANDBOX from the process environment;
+  (* Tool.execute reads BOILERPLATE_SANDBOX from the process environment;
      run main.exe shell with the variable filtered out of the child env. *)
   with_temp_dir (fun directory ->
       let workspace = Filename.concat directory "demo.workspace" in
       Unix.mkdir workspace 0o755;
       let env =
         List.filter
-          (fun entry -> not (String.starts_with ~prefix:"OCAML_AGENT_SANDBOX=" entry))
+          (fun entry -> not (String.starts_with ~prefix:"BOILERPLATE_SANDBOX=" entry))
           (Array.to_list (Unix.environment ()))
         |> Array.of_list
       in
@@ -278,7 +278,7 @@ let test_execute_sandbox_unset_via_child () =
       let status = Unix.close_process_full (server_out, server_in, server_err) in
       assert (match status with Unix.WEXITED 1 -> true | _ -> false);
       assert
-        (let fragment = "OCAML_AGENT_SANDBOX is not set" in
+        (let fragment = "BOILERPLATE_SANDBOX is not set" in
          let rec loop index =
            index + String.length fragment <= String.length errors
            && (String.sub errors index (String.length fragment) = fragment

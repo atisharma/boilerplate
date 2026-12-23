@@ -30,12 +30,12 @@ let described description property =
 
 let timeout_property =
   described
-    "Optional positive timeout in seconds for this tool call; overrides [sandbox] tool_timeout_seconds / OCAML_AGENT_TOOL_TIMEOUT (default 30 seconds)"
+    "Optional positive timeout in seconds for this tool call; overrides [sandbox] tool_timeout_seconds / BOILERPLATE_TOOL_TIMEOUT (default 30 seconds)"
     (`Assoc ["type", `String "integer"; "minimum", `Int 1])
 
 let edit_timeout_property =
   described
-    "Optional positive timeout in seconds for the post-edit lint command; overrides [sandbox] tool_timeout_seconds / OCAML_AGENT_TOOL_TIMEOUT (default 30 seconds)"
+    "Optional positive timeout in seconds for the post-edit lint command; overrides [sandbox] tool_timeout_seconds / BOILERPLATE_TOOL_TIMEOUT (default 30 seconds)"
     (`Assoc ["type", `String "integer"; "minimum", `Int 1])
 
 let shell_schema =
@@ -44,7 +44,8 @@ let shell_schema =
     [`String "command"]
 
 let read_schema =
-  function_schema "read_file" "Read a file from the attached project or session workspace"
+  function_schema "read_file"
+    "Read a file from the attached project or session workspace, or from the read-only .boilerplate-docs documentation path"
     (`Assoc ["path", string_property; "timeout_seconds", timeout_property])
     [`String "path"]
 
@@ -74,7 +75,8 @@ let edit_schema =
     [`String "path"; `String "oldText"; `String "newText"]
 
 let search_schema =
-  function_schema "search_files" "Search files in the attached project or session workspace"
+  function_schema "search_files"
+    "Search files in the attached project or session workspace, or in the read-only .boilerplate-docs documentation path"
     (`Assoc
        ["pattern", string_property; "path", string_property;
         "timeout_seconds", timeout_property])
@@ -260,6 +262,11 @@ let session_read_schema =
         "limit", bounded_int_property ~default:(Some 20) ~minimum:1 ~maximum:50])
     [`String "id"]
 
+let state_schema =
+  function_schema "state"
+    "Return bounded read-only state for the active session and run (model, sandbox network and mounts, reranker status, counters, compaction)"
+    (`Assoc []) []
+
 let compact_context_schema =
   function_schema "compact_context"
     "Compact older conversation context at an opportune time; optionally keep recent user turns"
@@ -269,14 +276,35 @@ let compact_context_schema =
     []
 
 let subagent_schema =
-  function_schema "subagent" "Run independent tasks in parallel subagents"
+  function_schema "subagent"
+    "Run blocking tasks or start, inspect, steer, and cancel process-scoped child subagents"
     (`Assoc
-       ["tasks", `Assoc ["type", `String "array"; "items", string_property];
+       ["action",
+        `Assoc
+          ["type", `String "string";
+           "enum", `List (List.map (fun action -> `String action)
+                              ["run"; "start"; "status"; "steer"; "cancel"]);
+           "default", `String "run";
+           "description",
+           `String "run blocks and returns replies (default); start returns running handles without waiting; status inspects tracked children; steer queues a message for one running child; cancel terminates one child"];
+        "tasks",
+        `Assoc
+          ["type", `String "array"; "items", string_property; "minItems", `Int 1;
+           "description",
+           `String "Required for run and start; run accepts batches of four, start accepts at most four tasks"];
+        "id",
+        described
+          "Optional filter for status; required for steer and cancel; identifies a child id or sessionId"
+          string_property;
+        "message",
+        described
+          "Required non-empty steering text for steer; at most 4096 bytes; queued only for the selected running child"
+          (`Assoc ["type", `String "string"; "maxLength", `Int 4096]);
         "tools",
         `Assoc
           ["type", `String "array"; "items", string_property;
            "description",
-           `String "Optional allowlist for this invocation; omitted or empty means no tools"];
+           `String "Optional allowlist for run/start; omitted or empty means no tools"];
         "profile", string_property;
         "thinking",
         `Assoc
@@ -286,8 +314,8 @@ let subagent_schema =
         `Assoc
           ["type", `String "integer"; "minimum", `Int 1;
            "description",
-           `String "Optional parent-set timeout in seconds for this subagent invocation; overrides [subagent] timeout_seconds and OCAML_AGENT_SUBAGENT_TIMEOUT for this call (default 60 seconds)"]])
-    [`String "tasks"]
+           `String "Optional parent-set timeout in seconds for this subagent invocation; overrides [subagent] timeout_seconds and BOILERPLATE_SUBAGENT_TIMEOUT for this call (default 60 seconds)"]])
+    []
 
 let skill_list_schema =
   function_schema "skill_list" "List validated read-only skills and diagnostics"
@@ -303,7 +331,8 @@ let schemas =
    web_search_schema; fetch_content_schema; subagent_schema; skill_list_schema; skill_read_schema;
    memory_read_schema; memory_write_schema; memory_edit_schema; memory_forget_schema;
    memory_delete_schema; scratchpad_schema; memory_search_schema;
-   session_list_schema; session_search_schema; session_read_schema; compact_context_schema]
+   session_list_schema; session_search_schema; session_read_schema; state_schema;
+   compact_context_schema]
 
 let schema_name schema =
   match Util.field "function" schema with
@@ -376,6 +405,20 @@ let valid_relative_path path =
       | _ :: rest -> check rest
     in
     check (String.split_on_char '/' path)
+
+let tool_path path =
+  if path = Docs.mount_name then Docs.sandbox_mount
+  else if String.starts_with ~prefix:(Docs.mount_name ^ "/") path then
+    Docs.sandbox_mount
+    ^ String.sub path (String.length Docs.mount_name)
+        (String.length path - String.length Docs.mount_name)
+  else path
+
+let docs_tool_path path =
+  match Docs.resolve () with
+  | Error error -> Error error
+  | Ok None -> Ok path
+  | Ok (Some _) -> Ok (tool_path path)
 
 let optional_int name arguments =
   match Util.field name arguments with
@@ -1009,6 +1052,11 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
   | "session_list" -> Recall.execute_session_list ~session_dir call.Model.arguments
   | "session_search" -> Recall.execute_session_search ~session_dir call.Model.arguments
   | "session_read" -> Recall.execute_session_read ~session_dir call.Model.arguments
+  | "state" ->
+    let* json = State_snapshot.project ~session_dir ~id () in
+    Ok
+      { Tool.stdout = Yojson.Basic.pretty_to_string json;
+        stderr = ""; exit_code = 0; truncated = false }
   | "shell" -> (
     let* command = required_string "command" call.Model.arguments in
     let* timeout_seconds =
@@ -1022,6 +1070,7 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
       optional_positive_int "timeout_seconds" call.Model.arguments
     in
     let* () = valid_relative_path path in
+    let* path = docs_tool_path path in
     execute_tool ~timeout_seconds ~session_dir ~id
       ~argv:["/bin/cat"; "--"; path])
   | "view_image" -> Error "view_image requires agent-loop interception"
@@ -1046,6 +1095,7 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
       optional_positive_int "timeout_seconds" call.Model.arguments
     in
     let* () = valid_relative_path path in
+    let* path = docs_tool_path path in
     execute_tool ~timeout_seconds ~session_dir ~id
       ~argv:["/usr/bin/rg"; "--fixed-strings"; "--line-number"; "--"; pattern; path])
   | "web_search" -> (
@@ -1346,52 +1396,90 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
       { Tool.stdout = Skills.render_read_result result;
         stderr = ""; exit_code = 0; truncated = false })
   | "subagent" -> (
-    let* depth = Subagent_depth.current_depth () in
-    let* max_depth = Subagent_depth.max_depth () in
-    let* () = Subagent_depth.validate_invocation ~depth ~max_depth in
-    let* profile = optional_string "profile" call.Model.arguments in
-    let* thinking = optional_string "thinking" call.Model.arguments in
-    let* timeout_seconds = optional_positive_int "timeout_seconds" call.Model.arguments in
-    let* () =
-      match thinking with
-      | Some level when not (Model_profile.valid_thinking level) ->
-        Error "subagent thinking must be off|minimal|low|medium|high|xhigh|max"
-      | _ -> Ok ()
+    let* action =
+      match Util.field "action" call.Model.arguments with
+      | None -> Ok "run"
+      | Some (`String action)
+        when List.mem action ["run"; "start"; "status"; "steer"; "cancel"] ->
+        Ok action
+      | Some (`String _) ->
+        Error "subagent action must be run|start|status|steer|cancel"
+      | Some _ -> Error "subagent action must be a string"
     in
-    let rec parse_tasks = function
-      | [] -> Ok []
-      | `String prompt :: rest -> (
-        match parse_tasks rest with
-        | Error error -> Error error
-        | Ok prompts -> Ok (prompt :: prompts))
-      | _ -> Error "subagent tasks must be strings"
-    in
-    let* tasks =
-      match Util.field "tasks" call.Model.arguments with
-      | Some (`List tasks) -> parse_tasks tasks
-      | _ -> Error "subagent requires a tasks array"
-    in
-    let* tools = parse_subagent_tools call.Model.arguments in
-    let* capability = subagent_capability ~tools in
-    let configured_default =
-      match Sys.getenv_opt "OCAML_AGENT_PROFILE" with
-      | Some name when name <> "" -> true
-      | _ -> false
-    in
-    if models_path = ""
-       || (provider_model = "" && profile = None && thinking = None
-           && not configured_default)
-    then
-      Error
-        "subagent requires a configured model default and registry (set [models] default/profile and [models] registry or OCAML_AGENT_MODEL/OCAML_AGENT_PROFILE and OCAML_AGENT_MODELS)"
-    else
-      let* output, details =
-        Subagent.execute_detailed_with_options ?timeout_seconds ~tools
-          ~tool_capability:capability ~profile ~thinking ~session_dir ~parent_id:id
-          ~provider_model ~models_path tasks
-      in
+    let finish_control result =
+      let* output, details = result in
       details_out := Some details;
-      Ok output)
+      Ok output
+    in
+    match action with
+    | "status" -> (
+      let* child_id = optional_string "id" call.Model.arguments in
+      finish_control
+        (Subagent.status_detailed ~session_dir ~parent_id:id ?id:child_id ()))
+    | "steer" -> (
+      let* child_id = required_string "id" call.Model.arguments in
+      let* message = required_string "message" call.Model.arguments in
+      finish_control
+        (Subagent.steer_detailed ~session_dir ~parent_id:id ~id:child_id ~message))
+    | "cancel" -> (
+      let* child_id = required_string "id" call.Model.arguments in
+      finish_control
+        (Subagent.cancel_detailed ~session_dir ~parent_id:id ~id:child_id))
+    | "run" | "start" -> (
+      let* depth = Subagent_depth.current_depth () in
+      let* max_depth = Subagent_depth.max_depth () in
+      let* () = Subagent_depth.validate_invocation ~depth ~max_depth in
+      let* profile = optional_string "profile" call.Model.arguments in
+      let* thinking = optional_string "thinking" call.Model.arguments in
+      let* timeout_seconds = optional_positive_int "timeout_seconds" call.Model.arguments in
+      let* () =
+        match thinking with
+        | Some level when not (Model_profile.valid_thinking level) ->
+          Error "subagent thinking must be off|minimal|low|medium|high|xhigh|max"
+        | _ -> Ok ()
+      in
+      let rec parse_tasks = function
+        | [] -> Ok []
+        | `String prompt :: rest -> (
+          match parse_tasks rest with
+          | Error error -> Error error
+          | Ok prompts -> Ok (prompt :: prompts))
+        | _ -> Error "subagent tasks must be strings"
+      in
+      let* tasks =
+        match Util.field "tasks" call.Model.arguments with
+        | Some (`List tasks) -> parse_tasks tasks
+        | _ -> Error "subagent requires a tasks array"
+      in
+      let* () =
+        if action = "start" && List.length tasks > 4 then
+          Error "subagent start accepts at most 4 tasks"
+        else Ok ()
+      in
+      let* tools = parse_subagent_tools call.Model.arguments in
+      let* capability = subagent_capability ~tools in
+      let configured_default =
+        match Sys.getenv_opt "BOILERPLATE_PROFILE" with
+        | Some name when name <> "" -> true
+        | _ -> false
+      in
+      if models_path = ""
+         || (provider_model = "" && profile = None && thinking = None
+             && not configured_default)
+      then
+        Error
+          "subagent requires a configured model default and registry (set [models] default/profile and [models] registry or BOILERPLATE_MODEL/BOILERPLATE_PROFILE and BOILERPLATE_MODELS)"
+      else if action = "start" then
+        finish_control
+          (Subagent.start_detailed_with_options ?timeout_seconds ~tools
+             ~tool_capability:capability ~profile ~thinking ~session_dir
+             ~parent_id:id ~provider_model ~models_path tasks)
+      else
+        finish_control
+          (Subagent.execute_detailed_with_options ?timeout_seconds ~tools
+             ~tool_capability:capability ~profile ~thinking ~session_dir
+             ~parent_id:id ~provider_model ~models_path tasks))
+    | _ -> Error "subagent action must be run|start|status|steer|cancel")
   | name -> Error ("unsupported tool: " ^ name)
 
 and execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~call =
@@ -1455,19 +1543,19 @@ let execute_with_models ~provider_model ~models_path ~session_dir ~id ~call =
 
 let execute ~session_dir ~id ~call =
   let default_profile =
-    match Sys.getenv_opt "OCAML_AGENT_PROFILE" with
+    match Sys.getenv_opt "BOILERPLATE_PROFILE" with
     | Some profile when profile <> "" -> true
     | _ -> false
   in
   let provider_model =
     if default_profile then ""
     else
-      match Sys.getenv_opt "OCAML_AGENT_MODEL" with
+      match Sys.getenv_opt "BOILERPLATE_MODEL" with
       | Some model when model <> "" -> model
       | _ -> ""
   in
   let models_path =
-    match Sys.getenv_opt "OCAML_AGENT_MODELS" with
+    match Sys.getenv_opt "BOILERPLATE_MODELS" with
     | Some path when path <> "" -> path
     | _ -> ""
   in

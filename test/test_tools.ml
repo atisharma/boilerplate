@@ -1,11 +1,11 @@
-module Tools = Ocaml_agent.Tools
-module Model = Ocaml_agent.Model
-module Tool = Ocaml_agent.Tool
-module Fetch = Ocaml_agent.Fetch
-module Web = Ocaml_agent.Web
-module Rerank = Ocaml_agent.Rerank
-module Agent_loop = Ocaml_agent.Agent_loop
-module Search_store = Ocaml_agent.Search_store
+module Tools = Boilerplate.Tools
+module Model = Boilerplate.Model
+module Tool = Boilerplate.Tool
+module Fetch = Boilerplate.Fetch
+module Web = Boilerplate.Web
+module Rerank = Boilerplate.Rerank
+module Agent_loop = Boilerplate.Agent_loop
+module Search_store = Boilerplate.Search_store
 
 let ok = function
   | Ok value -> value
@@ -18,7 +18,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-tools" "" in
+  let path = Filename.temp_file "boilerplate-tools" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -34,6 +34,20 @@ let with_env name value f =
       | Some value -> Unix.putenv name value
       | None -> Unix.putenv name "")
     (fun () -> f ())
+
+let with_envs assignments f =
+  let previous = List.map (fun (name, _) -> name, Sys.getenv_opt name) assignments in
+  List.iter
+    (fun (name, value) ->
+      Unix.putenv name (match value with Some value -> value | None -> ""))
+    assignments;
+  Fun.protect
+    ~finally:(fun () ->
+      List.iter
+        (fun (name, value) ->
+          Unix.putenv name (match value with Some value -> value | None -> ""))
+        previous)
+    f
 
 let write path text =
   let channel = open_out_bin path in
@@ -67,18 +81,18 @@ let make_workspace session_dir id =
 let use_fake_sandbox session_dir =
   let sandbox = Filename.concat session_dir "fake-sandbox" in
   write sandbox
-    "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\nif [ -n \"${OCAML_AGENT_PROJECT_DIR:-}\" ]; then\n  workspace=$OCAML_AGENT_PROJECT_DIR\nfi\ncd \"$workspace\"\nexec \"$@\"\n";
+    "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\nif [ -n \"${BOILERPLATE_PROJECT_DIR:-}\" ]; then\n  workspace=$BOILERPLATE_PROJECT_DIR\nfi\ncd \"$workspace\"\nexec \"$@\"\n";
   Unix.chmod sandbox 0o755;
-  Unix.putenv "OCAML_AGENT_SANDBOX" sandbox
+  Unix.putenv "BOILERPLATE_SANDBOX" sandbox
 
 let with_fake_sandbox session_dir f =
-  let previous = Sys.getenv_opt "OCAML_AGENT_SANDBOX" in
+  let previous = Sys.getenv_opt "BOILERPLATE_SANDBOX" in
   use_fake_sandbox session_dir;
   Fun.protect
     ~finally:(fun () ->
       match previous with
-      | Some value -> Unix.putenv "OCAML_AGENT_SANDBOX" value
-      | None -> Unix.putenv "OCAML_AGENT_SANDBOX" "")
+      | Some value -> Unix.putenv "BOILERPLATE_SANDBOX" value
+      | None -> Unix.putenv "BOILERPLATE_SANDBOX" "")
     f
 
 let expect_error fragment result =
@@ -130,7 +144,7 @@ let test_fetch_failure url error = { Fetch.url = url; output = Error error }
 
 let test_combined_search_details_grouping () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
       let first_url = "https://93.184.216.34/first" in
       let other_first_url = "https://93.184.216.35/other-first" in
@@ -172,7 +186,7 @@ let test_combined_search_details_grouping () =
 
 let test_combined_search_details_fetch_attribution () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
       let first_url = "https://93.184.216.34/first" in
       let second_url = "https://93.184.216.36/second" in
@@ -225,7 +239,7 @@ let test_file_tools () =
       let sandbox = Filename.concat directory "fake-sandbox" in
       write sandbox "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\ncd \"$workspace\"\nexec \"$@\"\n";
       Unix.chmod sandbox 0o755;
-      Unix.putenv "OCAML_AGENT_SANDBOX" sandbox;
+      Unix.putenv "BOILERPLATE_SANDBOX" sandbox;
       let write_result =
         Tools.execute ~session_dir:directory ~id:"demo"
           ~call:(call "write_file"
@@ -260,8 +274,8 @@ let test_project_file_tools () =
       let project = Filename.concat directory "project" in
       Unix.mkdir project 0o755;
       with_fake_sandbox directory (fun () ->
-        with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
-          with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "false") (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" (Some project) (fun () ->
+          with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "false") (fun () ->
             let write_result =
               ok
                 (Tools.execute ~session_dir:directory ~id
@@ -361,7 +375,7 @@ let test_edit_file_unique_replace () =
       let workspace = make_workspace directory id in
       let path = Filename.concat workspace "note.txt" in
       write path "first\nold second\nlast\n";
-      Unix.putenv "OCAML_AGENT_SANDBOX" "";
+      Unix.putenv "BOILERPLATE_SANDBOX" "";
       let output =
         ok
           (edit ~session_dir:directory ~id
@@ -581,8 +595,8 @@ let test_edit_file_project_read_write () =
       write project_path "old";
       write workspace_path "workspace old";
       with_fake_sandbox directory (fun () ->
-        with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
-          with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "0") (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" (Some project) (fun () ->
+          with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "0") (fun () ->
             let output =
               ok
                 (edit ~session_dir:directory ~id
@@ -606,8 +620,8 @@ let test_edit_file_project_without_workspace () =
       let path = Filename.concat project "note.txt" in
       write path "old";
       with_fake_sandbox directory (fun () ->
-        with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
-          with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "false") (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" (Some project) (fun () ->
+          with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "false") (fun () ->
             let output =
               ok
                 (edit ~session_dir:directory ~id
@@ -629,9 +643,9 @@ let test_edit_file_nested_session_guard () =
       write secret "old";
       let link = Filename.concat project "sessions-link" in
       Unix.symlink sessions link;
-      with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
-        with_env "OCAML_AGENT_PROJECT_DEFAULT" (Some "true") (fun () ->
-          with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "false") (fun () ->
+      with_env "BOILERPLATE_PROJECT_DIR" (Some project) (fun () ->
+        with_env "BOILERPLATE_PROJECT_DEFAULT" (Some "true") (fun () ->
+          with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "false") (fun () ->
             let run path =
               edit ~session_dir:sessions ~id:"guard"
                 (`Assoc
@@ -652,8 +666,8 @@ let test_edit_file_project_read_only () =
       Unix.mkdir project 0o755;
       let path = Filename.concat project "note.txt" in
       write path "old";
-      with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
-        with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "true") (fun () ->
+      with_env "BOILERPLATE_PROJECT_DIR" (Some project) (fun () ->
+        with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "true") (fun () ->
           expect_error_exact "project is read-only"
             (edit ~session_dir:directory ~id
                (`Assoc
@@ -673,8 +687,8 @@ let test_edit_file_project_rejects_unsafe_paths () =
       write outside_file "old";
       Unix.symlink outside (Filename.concat project "escape");
       Unix.symlink outside_file (Filename.concat project "link.txt");
-      with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
-        with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "false") (fun () ->
+      with_env "BOILERPLATE_PROJECT_DIR" (Some project) (fun () ->
+        with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "false") (fun () ->
           let run path =
             edit ~session_dir:directory ~id
               (`Assoc
@@ -737,7 +751,7 @@ let test_edit_file_lint_execution_error_keeps_edit () =
       let path = Filename.concat workspace "note.txt" in
       write path "old";
       let missing_sandbox = Filename.concat directory "missing-sandbox" in
-      Unix.putenv "OCAML_AGENT_SANDBOX" missing_sandbox;
+      Unix.putenv "BOILERPLATE_SANDBOX" missing_sandbox;
       let output =
         ok
           (edit ~session_dir:directory ~id
@@ -790,7 +804,7 @@ let test_path_and_array_validation () =
       let sandbox = Filename.concat directory "fake-sandbox" in
       write sandbox "#!/bin/sh\nshift 2\nexec \"$@\"\n";
       Unix.chmod sandbox 0o755;
-      Unix.putenv "OCAML_AGENT_SANDBOX" sandbox;
+      Unix.putenv "BOILERPLATE_SANDBOX" sandbox;
       let expect_error fragment result =
         match result with
         | Error error -> assert (contains error fragment)
@@ -819,6 +833,51 @@ let test_path_and_array_validation () =
         (Tools.execute ~session_dir:directory ~id:"demo"
            ~call:(call "fetch_content" (`Assoc ["urls", `String "not json"]))))
 
+let test_docs_path_alias () =
+  with_temp_dir (fun directory ->
+      let workspace = Filename.concat directory "demo.workspace" in
+      Unix.mkdir workspace 0o755;
+      let sandbox = Filename.concat directory "fake-sandbox" in
+      write sandbox "#!/bin/sh\nshift 2\nprintf '%s\\n' \"$@\"\n";
+      Unix.chmod sandbox 0o755;
+      Unix.putenv "BOILERPLATE_SANDBOX" sandbox;
+      with_temp_dir (fun docs_parent ->
+          let docs = Filename.concat docs_parent "docs" in
+          Unix.mkdir docs 0o755;
+          write (Filename.concat docs "index.md") "# Docs\n";
+          with_env "BOILERPLATE_DOCS_DIR" (Some docs) (fun () ->
+              let read =
+                ok
+                  (Tools.execute ~session_dir:directory ~id:"demo"
+                     ~call:
+                       (call "read_file"
+                          (`Assoc
+                             ["path", `String ".boilerplate-docs/index.md"])))
+              in
+              assert
+                (contains read.Tool.stdout "/opt/boilerplate-docs/index.md");
+              let search =
+                ok
+                  (Tools.execute ~session_dir:directory ~id:"demo"
+                     ~call:
+                       (call "search_files"
+                          (`Assoc
+                             ["pattern", `String "docs";
+                              "path", `String ".boilerplate-docs"])))
+              in
+              assert (contains search.Tool.stdout "/opt/boilerplate-docs"));
+          with_env "BOILERPLATE_DOCS_DIR" None (fun () ->
+              let read =
+                ok
+                  (Tools.execute ~session_dir:directory ~id:"demo"
+                     ~call:
+                       (call "read_file"
+                          (`Assoc
+                             ["path", `String ".boilerplate-docs/index.md"])))
+              in
+              assert (contains read.Tool.stdout ".boilerplate-docs/index.md");
+              assert (not (contains read.Tool.stdout "/opt/boilerplate-docs")))))
+
 let test_dot_path_components () =
   with_temp_dir (fun directory ->
       let id = "dot-paths" in
@@ -827,7 +886,7 @@ let test_dot_path_components () =
       Unix.mkdir (Filename.concat workspace "sub") 0o755;
       write (Filename.concat workspace "sub/note.txt") "nested hello";
       with_fake_sandbox directory (fun () ->
-        with_env "OCAML_AGENT_PROJECT_DIR" None (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
           let read_file path =
             Tools.execute ~session_dir:directory ~id
               ~call:(call "read_file" (`Assoc ["path", `String path]))
@@ -909,7 +968,7 @@ let test_web_search_schema () =
 
 let test_web_search_provider_validation () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" "";
+      Unix.putenv "BOILERPLATE_SEARCH_COMMAND" "";
       let execute provider =
         Tools.execute ~session_dir:directory ~id:"demo"
           ~call:
@@ -922,7 +981,7 @@ let test_web_search_provider_validation () =
         (execute (`List [`String "command"; `String "bogus"])))
 let test_web_search_input_conflicts () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" "";
+      Unix.putenv "BOILERPLATE_SEARCH_COMMAND" "";
       let execute fields =
         Tools.execute ~session_dir:directory ~id:"demo"
           ~call:(call "web_search" (`Assoc fields))
@@ -932,7 +991,7 @@ let test_web_search_input_conflicts () =
 
 let test_fetch_retained_content () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       let search_text = "Search result\nalpha beta gamma" in
       let fetch_text = "alpha beta gamma" in
       let search_id = ok (Search_store.save_search ~query:"q" ~text:search_text) in
@@ -983,7 +1042,7 @@ let test_fetch_retained_content () =
 
 let test_fetch_retained_content_errors () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       let id = ok (Search_store.save_fetch ~url:"https://example.com" ~text:"body") in
       let execute fields =
         Tools.execute ~session_dir:directory ~id:"demo"
@@ -1026,8 +1085,8 @@ let test_tool_timeout_override () =
   with_temp_dir (fun directory ->
       let id = "timeout" in
       ignore (make_workspace directory id);
-      with_env "OCAML_AGENT_PROJECT_DIR" None (fun () ->
-        with_env "OCAML_AGENT_TOOL_TIMEOUT" (Some "5") (fun () ->
+      with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+        with_env "BOILERPLATE_TOOL_TIMEOUT" (Some "5") (fun () ->
           with_fake_sandbox directory (fun () ->
             let shell extra =
               Tools.execute ~session_dir:directory ~id
@@ -1131,7 +1190,7 @@ let test_memory_recall_schemas () =
 let test_memory_recall_dispatch () =
   with_temp_dir (fun directory ->
       let root = Filename.concat directory "memory" in
-      Unix.putenv "OCAML_AGENT_MEMORY" root;
+      Unix.putenv "BOILERPLATE_MEMORY" root;
       let written =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
@@ -1234,7 +1293,7 @@ let test_default_capability () =
       let sandbox = Filename.concat directory "fake-sandbox" in
       write sandbox "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\ncd \"$workspace\"\nexec \"$@\"\n";
       Unix.chmod sandbox 0o755;
-      Unix.putenv "OCAML_AGENT_SANDBOX" sandbox;
+      Unix.putenv "BOILERPLATE_SANDBOX" sandbox;
       let shell_call =
         call "shell" (`Assoc ["command", `String "printf capability"])
       in
@@ -1284,7 +1343,7 @@ let test_default_capability () =
 
 let test_combined_search_details_legacy_duplicate_url () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
       let shared_url = "https://93.184.216.34/shared" in
       let first =
@@ -1337,15 +1396,15 @@ let test_combined_search_details_legacy_duplicate_url () =
 
 let test_single_search_details_shape () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
-      Unix.putenv "OCAML_AGENT_RERANK_URL" "";
+      Unix.putenv "BOILERPLATE_RERANK_URL" "";
       let curl = Filename.concat directory "fake-curl" in
       write curl
         "#!/bin/sh\nout=\nargs=\"$@\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$args\" in\n  *\"/search\"*)\n    printf '%s' '{\"results\":[{\"title\":\"Single\",\"url\":\"https://93.184.216.34\",\"content\":\"Single content\"}]}' > \"$out\" ;;\n  *)\n    printf '%s' '<html><body><p>Single fetch</p></body></html>' > \"$out\" ;;\nesac\n";
       Unix.chmod curl 0o755;
       Unix.putenv "CURL" curl;
-      Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search";
+      Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9/search";
       let _output, metadata =
         ok
           (Tools.execute_with_models_detailed ~provider_model:"test" ~models_path:"test"
@@ -1432,10 +1491,10 @@ let test_subagent_schema_allowlist_and_summary () =
        in
        assert (contains description "Optional parent-set timeout");
        assert (contains description "[subagent] timeout_seconds");
-       assert (contains description "OCAML_AGENT_SUBAGENT_TIMEOUT");
+       assert (contains description "BOILERPLATE_SUBAGENT_TIMEOUT");
        assert (contains description "this call"))
      | _ -> failwith "subagent timeout_seconds property is missing");
-    assert (json_list_field "required" parameters = [`String "tasks"]);
+    assert (json_list_field "required" parameters = []);
     let capability =
       ok (Tools.subagent_capability ~tools:["shell"; "read_file"])
     in
@@ -1547,12 +1606,12 @@ let test_subagent_timeout_argument_validation () =
             "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}' > \"$out\"\n";
           Unix.chmod curl 0o755;
           Unix.putenv "CURL" curl;
-          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "1";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
-          Unix.putenv "OCAML_AGENT_PROFILE" "";
-          Unix.putenv "OCAML_AGENT_PROFILES" "";
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "1";
+          Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "0";
+          Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "";
+          Unix.putenv "BOILERPLATE_PROFILE" "";
+          Unix.putenv "BOILERPLATE_PROFILES" "";
           let execute timeout =
             let fields = ["tasks", `List [`String "task"]] in
             let fields =
@@ -1580,7 +1639,7 @@ let test_subagent_timeout_argument_validation () =
               expect_error_exact "timeout_seconds must be a positive integer"
                 (execute (Some value)))
             [`Int 0; `Int (-1); `Float 5.0; `String "5"; `Bool true; `Null];
-          assert (Sys.getenv_opt "OCAML_AGENT_SUBAGENT_TIMEOUT" = Some "10")))
+          assert (Sys.getenv_opt "BOILERPLATE_SUBAGENT_TIMEOUT" = Some "10")))
 
 let test_subagent_profile_validation () =
   Test_support.run_isolated (fun () ->
@@ -1588,10 +1647,10 @@ let test_subagent_profile_validation () =
           let config = Filename.concat directory "models.json" in
           write config
             "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"model\"}]}}}";
-          Unix.putenv "OCAML_AGENT_PROFILE" "";
-          Unix.putenv "OCAML_AGENT_PROFILES"
+          Unix.putenv "BOILERPLATE_PROFILE" "";
+          Unix.putenv "BOILERPLATE_PROFILES"
             "{\"routine\":{\"provider\":\"local\",\"model\":\"model\",\"thinking\":\"off\"}}";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
           let curl = Filename.concat directory "fake-curl" in
           write curl
             "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}' > \"$out\"\n";
@@ -1648,7 +1707,8 @@ let test_skill_schemas () =
         "web_search"; "fetch_content"; "subagent"; "skill_list"; "skill_read";
         "memory_read"; "memory_write"; "memory_edit"; "memory_forget";
         "memory_delete"; "scratchpad"; "memory_search";
-        "session_list"; "session_search"; "session_read"; "compact_context"]);
+        "session_list"; "session_search"; "session_read"; "state";
+        "compact_context"]);
   let parameters schema =
     match json_field "function" schema with
     | Some function_json -> (
@@ -1676,7 +1736,7 @@ let test_skill_tools () =
       Unix.mkdir invalid 0o755;
       write (Filename.concat invalid "SKILL.md")
         "---\nname: Invalid\ndescription: Invalid skill\n---\n";
-      with_env "OCAML_AGENT_SKILLS" (Some root) (fun () ->
+      with_env "BOILERPLATE_SKILLS" (Some root) (fun () ->
           let list_output =
             ok
               (Tools.execute ~session_dir:directory ~id:"skills"
@@ -1718,7 +1778,7 @@ let test_skill_resource_warnings () =
       Unix.mkdir demo 0o755;
       write (Filename.concat demo "SKILL.md")
         "---\nname: demo\ndescription: Demo skill\n---\nThe companion WRITING.md and SHARED.md are missing. See [missing-link](missing-link.md#section) and `missing-code.txt`.\n";
-      with_env "OCAML_AGENT_SKILLS" (Some root) (fun () ->
+      with_env "BOILERPLATE_SKILLS" (Some root) (fun () ->
           let read_skill () =
             ok
               (Tools.execute ~session_dir:directory ~id:"skills"
@@ -1736,7 +1796,132 @@ let test_skill_resource_warnings () =
           let restored = (read_skill ()).Tool.stdout in
           assert (not (contains restored "Incomplete skill resources:"))))
 
+let test_state_tool () =
+  with_temp_dir (fun directory ->
+      ignore
+        (ok
+           (Boilerplate.Store.create ~session_dir:directory ~id:"state-demo"
+              ~cwd:"/tmp/work"));
+      ignore
+        (ok
+           (Boilerplate.Store.append_message ~session_dir:directory
+              ~id:"state-demo" ~role:"user" ~text:"Inspect state"));
+      let output =
+        ok
+          (Tools.execute ~session_dir:directory ~id:"state-demo"
+             ~call:(call "state" (`Assoc [])))
+      in
+      let json = Yojson.Basic.from_string output.Tool.stdout in
+      assert (json_string_field "sessionId" json = "state-demo");
+      assert (json_string_field "sessionName" json = "Inspect state");
+      assert (json_field "contextMessages" json = Some (`Int 1));
+      assert (json_field "contextCompacted" json = Some (`Bool false));
+      assert (json_field "credentialsGranted" json = Some (`Bool false));
+      assert
+        (match json_field "network" json with
+         | Some network -> json_string_field "mode" network <> ""
+         | None -> false);
+      assert
+        (match json_field "mounts" json with
+         | Some (`List mounts) ->
+           List.exists
+             (fun mount -> json_string_field "path" mount = "/workspace")
+             mounts
+         | _ -> false);
+      assert
+        (match json_field "rerank" json with
+         | Some rerank -> json_string_field "validity" rerank <> ""
+         | None -> false);
+      let metadata =
+        { Boilerplate.Model_profile.provider = "local"; model_id = "model";
+          profile = Some "routine"; thinking = "high" }
+      in
+      let usage =
+        { Boilerplate.Model.prompt_tokens = Some 10;
+          completion_tokens = Some 5; total_tokens = Some 15;
+          cached_prompt_tokens = Some 1; cache_creation_tokens = Some 0 }
+      in
+      let projected =
+        ok
+          (Boilerplate.State_snapshot.project ~metadata ~usage ~model_calls:2
+             ~session_dir:directory ~id:"state-demo" ())
+      in
+      assert
+        (match json_field "model" projected with
+         | Some model ->
+           json_string_field "provider" model = "local"
+           && json_string_field "modelId" model = "model"
+         | None -> false);
+      assert (json_string_field "profile" projected = "routine");
+      assert (json_string_field "thinking" projected = "high");
+      assert (json_field "modelCalls" projected = Some (`Int 2));
+      assert
+        (match json_field "usage" projected with
+         | Some usage -> json_field "totalTokens" usage = Some (`Int 15)
+         | None -> false))
+
+let test_state_secrets_and_mount_errors () =
+  with_temp_dir (fun directory ->
+      ignore
+        (ok
+           (Boilerplate.Store.create ~session_dir:directory ~id:"state-runtime"
+              ~cwd:"/tmp/work"));
+      let secret = Test_support.project_file "dune-project" in
+      let secrets =
+        Yojson.Basic.to_string (`List [`String secret])
+      in
+      with_envs
+        [ ("BOILERPLATE_PROJECT_DIR", None);
+          ("BOILERPLATE_PROJECT_READ_ONLY", None);
+          ("BOILERPLATE_PROJECT_DEFAULT", None);
+          ("BOILERPLATE_SANDBOX_NETWORK", Some "lan");
+          ("BOILERPLATE_SANDBOX_SECRETS_MOUNTS", Some secrets);
+          ("BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS", Some "[]");
+          ("BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS", Some "[]");
+          ("BOILERPLATE_SANDBOX_PATH_PREPEND", Some "[]");
+          ("BOILERPLATE_DOCS_DIR", None) ]
+        (fun () ->
+          let projected =
+            ok
+              (Boilerplate.State_snapshot.project ~session_dir:directory
+                 ~id:"state-runtime" ())
+          in
+          assert (json_field "valid" projected = Some (`Bool true));
+          let mounts =
+            match json_field "mounts" projected with
+            | Some (`List mounts) -> mounts
+            | _ -> failwith "state has no mounts array"
+          in
+          let entry =
+            match
+              List.find_opt
+                (fun mount -> json_string_field "path" mount = Unix.realpath secret)
+                mounts
+            with
+            | Some entry -> entry
+            | None -> failwith "secrets mount is missing from state"
+          in
+          assert (json_string_field "kind" entry = "secrets");
+          assert (json_string_field "source" entry = "secrets");
+          assert (json_string_field "access" entry = "read-only");
+          assert (json_field "readOnly" entry = Some (`Bool true));
+          with_env "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS"
+            (Some "[\"/definitely/missing/boilerplate-state-mount\"]")
+            (fun () ->
+              let invalid =
+                ok
+                  (Boilerplate.State_snapshot.project ~session_dir:directory
+                     ~id:"state-runtime" ())
+              in
+              assert (json_field "valid" invalid = Some (`Bool false));
+              match json_field "error" invalid with
+              | Some (`String error) ->
+                assert (contains error "boilerplate-state-mount")
+              | _ -> failwith "state has no mount error")))
+
 let () =
+  test_state_tool ();
+  test_state_secrets_and_mount_errors ();
   test_skill_schemas ();
   test_skill_tools ();
   test_skill_resource_warnings ();
@@ -1744,6 +1929,7 @@ let () =
   test_subagent_profile_validation ();
   test_output_text ();
   test_path_and_array_validation ();
+  test_docs_path_alias ();
   test_dot_path_components ();
   test_file_tools ();
   test_project_file_tools ();

@@ -7,11 +7,12 @@ let run_isolated f =
   match Unix.fork () with
   | 0 ->
     (try
-       Unix.putenv "OCAML_AGENT_CONFIG" "";
+       Unix.putenv "BOILERPLATE_CONFIG" "";
        List.iter
          (fun name -> Unix.putenv name "")
-         [ "OCAML_AGENT_SYSTEM_PROMPT_FILE";
-           "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE"; "OCAML_AGENT_CONTEXT_DIR" ];
+         [ "BOILERPLATE_SYSTEM_PROMPT_FILE";
+           "BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE"; "BOILERPLATE_CONTEXT_DIR";
+           "BOILERPLATE_DOCS_DIR" ];
        f ();
        exit 0
      with exn ->

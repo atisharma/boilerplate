@@ -9,15 +9,28 @@ type result = {
   position : int;
 }
 
-(** Rank deduplicated results. A non-empty [OCAML_AGENT_RERANK_URL] selects
+(** Rank deduplicated results. A non-empty [BOILERPLATE_RERANK_URL] selects
     the HTTP endpoint; an unset or empty endpoint preserves input order without
     reranking. Cohere/vLLM and DeepInfra request/response shapes are selected by
-    [OCAML_AGENT_RERANK_FORMAT] ([auto], [cohere], or [deepinfra]); [auto]
+    [BOILERPLATE_RERANK_FORMAT] ([auto], [cohere], or [deepinfra]); [auto]
     uses DeepInfra for [deepinfra.com] hosts or [/v1/inference/] paths and
     Cohere otherwise. Endpoint failures are returned explicitly.
 
-    [OCAML_AGENT_RERANK_MODEL] / [rerank] endpoint_model supplies the optional
+    [BOILERPLATE_RERANK_MODEL] / [rerank] endpoint_model supplies the optional
     requested Cohere/vLLM model. CURL is trusted operator configuration,
     validated as an absolute existing executable, and is not sandboxed by this
     module. *)
 val rank : query:string -> result list -> (result list, string) Stdlib.result
+
+(** Report reranker configuration without making an HTTP request or exposing
+    the API key. [enabled] means a non-empty endpoint is configured.
+    [validity] is [disabled] when the endpoint is unset or empty, [valid]
+    when endpoint/format/model/timeout configuration passes the same local
+    checks used by [rank], and [invalid] otherwise. Endpoint is omitted when no
+    endpoint is configured or when validation fails, so invalid URLs cannot
+    expose userinfo or credential-bearing components. [configuredFormat] and
+    [effectiveFormat] distinguish the requested format from the selected wire
+    format; [apiKeyConfigured] is a Boolean and [error] is null unless
+    diagnostics are available, including disabled-endpoint timeout/model/key
+    validation errors. *)
+val status_json : unit -> Yojson.Basic.t

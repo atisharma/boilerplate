@@ -5,8 +5,8 @@ set -euo pipefail
 session_dir="${1:?usage: sandbox.sh <session_dir> <workspace> [command...]}"
 workspace="${2:?usage: sandbox.sh <session_dir> <workspace> [command...]}"
 shift 2
-project_dir="${OCAML_AGENT_PROJECT_DIR:-}"
-project_read_only="${OCAML_AGENT_PROJECT_READ_ONLY:-false}"
+project_dir="${BOILERPLATE_PROJECT_DIR:-}"
+project_read_only="${BOILERPLATE_PROJECT_READ_ONLY:-false}"
 project_read_only=$(
     printf '%s' "$project_read_only" \
         | tr '[:upper:]' '[:lower:]' \
@@ -20,10 +20,59 @@ case "$project_read_only" in
         project_read_only=false
         ;;
     *)
-        echo "sandbox.sh: OCAML_AGENT_PROJECT_READ_ONLY must be true, false, 1, or 0" >&2
+        echo "sandbox.sh: BOILERPLATE_PROJECT_READ_ONLY must be true, false, 1, or 0" >&2
         exit 1
         ;;
 esac
+network_mode=${BOILERPLATE_SANDBOX_NETWORK:-}
+network_mode=$(
+    printf '%s' "$network_mode" \
+        | tr '[:upper:]' '[:lower:]' \
+        | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+)
+filtered=false
+case "$network_mode" in
+    ""|off|false|0|no)
+        network_mode=off
+        ;;
+    on|true|1|yes|all)
+        network_mode=all
+        ;;
+    loopback|loop)
+        network_mode=loopback
+        filtered=true
+        ;;
+    lan|private)
+        network_mode=lan
+        filtered=true
+        ;;
+    public|internet)
+        network_mode=public
+        filtered=true
+        ;;
+    *)
+        printf 'sandbox.sh: invalid network policy "%s": expected off, loopback, lan, public, or all\n' \
+            "$network_mode" >&2
+        exit 1
+        ;;
+esac
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+helper="$script_dir/sandbox-network.sh"
+if [ "$filtered" = true ]; then
+    if ! command -v pasta >/dev/null 2>&1; then
+        printf 'sandbox.sh: network policy %s requires pasta\n' "$network_mode" >&2
+        exit 1
+    fi
+    if ! command -v nft >/dev/null 2>&1; then
+        printf 'sandbox.sh: network policy %s requires nft\n' "$network_mode" >&2
+        exit 1
+    fi
+    if [ ! -x "$helper" ]; then
+        printf 'sandbox.sh: network policy %s requires executable %s\n' \
+            "$network_mode" "$helper" >&2
+        exit 1
+    fi
+fi
 if [ ! -d "$session_dir" ]; then
     echo "sandbox.sh: session directory or workspace does not exist" >&2
     exit 1
@@ -63,7 +112,7 @@ else
         exit 1
     fi
     if [[ "$session_dir" == "$project_dir"/* ]]; then
-        case "${OCAML_AGENT_PROJECT_DEFAULT:-false}" in
+        case "${BOILERPLATE_PROJECT_DEFAULT:-false}" in
             true|1)
                 session_relative="${session_dir#"$project_dir"/}"
                 ;;
@@ -78,7 +127,16 @@ else
     fi
 fi
 
-args=(bwrap --die-with-parent --unshare-all --unshare-net --clearenv)
+args=(bwrap --die-with-parent --unshare-all)
+case "$network_mode" in
+    off)
+        args+=(--unshare-net)
+        ;;
+    all|loopback|lan|public)
+        args+=(--share-net)
+        ;;
+esac
+args+=(--clearenv)
 mount_paths=""
 append_mounts() {
     local mode="$1"
@@ -163,15 +221,27 @@ if [ -n "$project_dir" ]; then
 else
     args+=(--bind "$workspace" /workspace)
 fi
-append_mounts ro "${OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS:-}"
-append_mounts rw "${OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS:-}"
+if [ -n "${BOILERPLATE_DOCS_DIR:-}" ]; then
+    if [ ! -d "$BOILERPLATE_DOCS_DIR" ]; then
+        echo "sandbox.sh: documentation directory does not exist: $BOILERPLATE_DOCS_DIR" >&2
+        exit 1
+    fi
+    docs_dir=$(realpath "$BOILERPLATE_DOCS_DIR") || exit 1
+    if [ ! -f "$docs_dir/index.md" ]; then
+        echo "sandbox.sh: documentation directory is missing index.md: $BOILERPLATE_DOCS_DIR" >&2
+        exit 1
+    fi
+    args+=(--ro-bind "$docs_dir" /opt/boilerplate-docs)
+fi
+append_mounts ro "${BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS:-}"
+append_mounts rw "${BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS:-}"
 sandbox_path=/usr/bin:/bin
 prepended=
-if [ -n "${OCAML_AGENT_SANDBOX_PATH_PREPEND:-}" ]; then
+if [ -n "${BOILERPLATE_SANDBOX_PATH_PREPEND:-}" ]; then
     while IFS= read -r prepend; do
         [ -n "$prepend" ] || continue
         prepended="${prepended}${prepended:+:}$prepend"
-    done <<< "$OCAML_AGENT_SANDBOX_PATH_PREPEND"
+    done <<< "$BOILERPLATE_SANDBOX_PATH_PREPEND"
 fi
 if [ -n "$prepended" ]; then
     sandbox_path="$prepended:$sandbox_path"
@@ -181,4 +251,12 @@ args+=(--setenv HOME "$home")
 args+=(--setenv PATH "$sandbox_path")
 args+=(--setenv LANG C.UTF-8)
 args+=(-- "$@")
-exec "${args[@]}"
+case "$network_mode" in
+    loopback|lan|public)
+        exec pasta --config-net --no-map-gw -t none -u none -4 -- \
+            "$helper" "$network_mode" -- "${args[@]}"
+        ;;
+    *)
+        exec "${args[@]}"
+        ;;
+esac

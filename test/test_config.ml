@@ -1,7 +1,7 @@
-module Config = Ocaml_agent.Config
-module Model_profile = Ocaml_agent.Model_profile
-module Terminal_style = Ocaml_agent.Terminal_style
-module Subagent_depth = Ocaml_agent.Subagent_depth
+module Config = Boilerplate.Config
+module Model_profile = Boilerplate.Model_profile
+module Terminal_style = Boilerplate.Terminal_style
+module Subagent_depth = Boilerplate.Subagent_depth
 
 let ok = function
   | Ok value -> value
@@ -16,33 +16,35 @@ let contains text fragment =
   loop 0
 
 let config_env_names =
-  [ "OCAML_AGENT_CONFIG"; "OCAML_AGENT_SESSION_DIR";
-    "OCAML_AGENT_PROJECT_DIR"; "OCAML_AGENT_PROJECT_READ_ONLY";
-    "OCAML_AGENT_PROJECT_DEFAULT";
-    "OCAML_AGENT_MAX_TURNS";
-    "OCAML_AGENT_AUTO_COMPACT"; "OCAML_AGENT_AUTO_COMPACT_PERCENT";
-    "OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS";
-    "OCAML_AGENT_SYSTEM_PROMPT_FILE"; "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE";
-    "OCAML_AGENT_CONTEXT_DIR";
-    "OCAML_AGENT_MODELS"; "OCAML_AGENT_MODEL"; "OCAML_AGENT_PROFILE";
-    "OCAML_AGENT_PROFILES";
-    "OCAML_AGENT_MODEL_CONNECT_TIMEOUT"; "OCAML_AGENT_MODEL_TIMEOUT";
-    "OCAML_AGENT_SANDBOX"; "OCAML_AGENT_TOOL_TIMEOUT";
-    "OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS";
-    "OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS";
-    "OCAML_AGENT_SANDBOX_PATH_PREPEND";
-    "OCAML_AGENT_SEARCH_URL"; "OCAML_AGENT_SEARCH_CACHE"; "SEARCH_STATS_PATH";
-    "OCAML_AGENT_SEARCH_COMMAND"; "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT";
+  [ "BOILERPLATE_CONFIG"; "BOILERPLATE_SESSION_DIR";
+    "BOILERPLATE_PROJECT_DIR"; "BOILERPLATE_PROJECT_READ_ONLY";
+    "BOILERPLATE_PROJECT_DEFAULT";
+    "BOILERPLATE_MAX_TURNS";
+    "BOILERPLATE_AUTO_COMPACT"; "BOILERPLATE_AUTO_COMPACT_PERCENT";
+    "BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS";
+    "BOILERPLATE_SYSTEM_PROMPT_FILE"; "BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE";
+    "BOILERPLATE_CONTEXT_DIR"; "BOILERPLATE_DOCS_DIR";
+    "BOILERPLATE_MODELS"; "BOILERPLATE_MODEL"; "BOILERPLATE_PROFILE";
+    "BOILERPLATE_PROFILES";
+    "BOILERPLATE_MODEL_CONNECT_TIMEOUT"; "BOILERPLATE_MODEL_TIMEOUT";
+    "BOILERPLATE_SANDBOX"; "BOILERPLATE_TOOL_TIMEOUT";
+    "BOILERPLATE_SANDBOX_NETWORK";
+    "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS";
+    "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS";
+    "BOILERPLATE_SANDBOX_SECRETS_MOUNTS";
+    "BOILERPLATE_SANDBOX_PATH_PREPEND";
+    "BOILERPLATE_SEARCH_URL"; "BOILERPLATE_SEARCH_CACHE"; "SEARCH_STATS_PATH";
+    "BOILERPLATE_SEARCH_COMMAND"; "BOILERPLATE_SEARCH_COMMAND_TIMEOUT";
     "KAGI_API_KEY"; "MOJEEK_API_KEY";
-    "OCAML_AGENT_RERANK_URL"; "OCAML_AGENT_RERANK_MODEL";
-    "OCAML_AGENT_RERANK_API_KEY"; "OCAML_AGENT_RERANK_FORMAT";
-    "OCAML_AGENT_RERANK_TIMEOUT"; "CURL";
-    "PAGER"; "OCAML_AGENT_SKILLS"; "OCAML_AGENT_MEMORY";
-    "OCAML_AGENT_SUBAGENT_TIMEOUT"; "OCAML_AGENT_SUBAGENT_MAX_DEPTH";
-    "OCAML_AGENT_SUBAGENT_DEPTH"; "OCAML_AGENT_SUBAGENT_LINEAGE";
-    "OCAML_AGENT_BIN"; "OCAML_AGENT_COLOR";
-    "OCAML_AGENT_INPUT_PROMPT"; "OCAML_AGENT_AGENT_PREFIX";
-    "OCAML_AGENT_SHOW_THINKING" ]
+    "BOILERPLATE_RERANK_URL"; "BOILERPLATE_RERANK_MODEL";
+    "BOILERPLATE_RERANK_API_KEY"; "BOILERPLATE_RERANK_FORMAT";
+    "BOILERPLATE_RERANK_TIMEOUT"; "CURL";
+    "PAGER"; "BOILERPLATE_SKILLS"; "BOILERPLATE_MEMORY";
+    "BOILERPLATE_SUBAGENT_TIMEOUT"; "BOILERPLATE_SUBAGENT_MAX_DEPTH";
+    "BOILERPLATE_SUBAGENT_DEPTH"; "BOILERPLATE_SUBAGENT_LINEAGE";
+    "BOILERPLATE_BIN"; "BOILERPLATE_COLOR";
+    "BOILERPLATE_INPUT_PROMPT"; "BOILERPLATE_AGENT_PREFIX";
+    "BOILERPLATE_SHOW_THINKING" ]
 
 let environment_without names =
   let prefixes = List.map (fun name -> name ^ "=") names in
@@ -58,7 +60,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-config-test" "" in
+  let path = Filename.temp_file "boilerplate-config-test" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -67,6 +69,16 @@ let write path text =
   let channel = open_out_bin path in
   output_string channel text;
   close_out channel
+
+let with_env name value f =
+  let previous = Sys.getenv_opt name in
+  Unix.putenv name value;
+  Fun.protect
+    ~finally:(fun () ->
+      match previous with
+      | Some value when value <> "" -> Unix.putenv name value
+      | _ -> Unix.putenv name "")
+    f
 
 let read_text path =
   let channel = open_in_bin path in
@@ -168,6 +180,7 @@ max_turns = 5
 system_prompt_file = "./prompts/system.md"
 append_system_prompt_file = "./prompts/append.md"
 context_dir = "./prompts/context"
+docs_dir = "./docs"
 [models]
 registry = "./models.json"
 default = "provider/model"
@@ -177,8 +190,10 @@ timeout_seconds = 20
 [sandbox]
 wrapper = "./sandbox.sh"
 tool_timeout_seconds = 10
+network = "LAN"
 read_only_mounts = ["/tmp/ro"]
 read_write_mounts = ["/tmp/rw"]
+secrets_mounts = ["/tmp/secrets"]
 path_prepend = ["/tmp/ro"]
 [search]
 url = "http://127.0.0.1:9/search"
@@ -204,7 +219,7 @@ memory = "./memory"
 timeout_seconds = 8
 max_depth = 2
 [rpc]
-binary = "./ocaml-agent"
+binary = "./boilerplate"
 [terminal]
 color = "always"
 input_prompt = "you> "
@@ -220,20 +235,21 @@ thinking = "medium"
   let check name expected =
     assert (List.assoc_opt name mappings = Some expected)
   in
-  check "OCAML_AGENT_SESSION_DIR" "./sessions";
-  check "OCAML_AGENT_PROJECT_DIR" "/tmp/project";
-  check "OCAML_AGENT_PROJECT_READ_ONLY" "true";
-  check "OCAML_AGENT_MAX_TURNS" "5";
-  check "OCAML_AGENT_SYSTEM_PROMPT_FILE" "./prompts/system.md";
-  check "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE" "./prompts/append.md";
-  check "OCAML_AGENT_INPUT_PROMPT" "you> ";
-  check "OCAML_AGENT_AGENT_PREFIX" "agent> ";
-  check "OCAML_AGENT_SHOW_THINKING" "true";
-  check "OCAML_AGENT_CONTEXT_DIR" "./prompts/context";
-  check "OCAML_AGENT_MODELS" "./models.json";
-  check "OCAML_AGENT_MODEL" "provider/model";
-  check "OCAML_AGENT_PROFILE" "routine";
-  let profiles_json = List.assoc "OCAML_AGENT_PROFILES" mappings in
+  check "BOILERPLATE_SESSION_DIR" "./sessions";
+  check "BOILERPLATE_PROJECT_DIR" "/tmp/project";
+  check "BOILERPLATE_PROJECT_READ_ONLY" "true";
+  check "BOILERPLATE_MAX_TURNS" "5";
+  check "BOILERPLATE_SYSTEM_PROMPT_FILE" "./prompts/system.md";
+  check "BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE" "./prompts/append.md";
+  check "BOILERPLATE_INPUT_PROMPT" "you> ";
+  check "BOILERPLATE_AGENT_PREFIX" "agent> ";
+  check "BOILERPLATE_SHOW_THINKING" "true";
+  check "BOILERPLATE_CONTEXT_DIR" "./prompts/context";
+  check "BOILERPLATE_DOCS_DIR" "./docs";
+  check "BOILERPLATE_MODELS" "./models.json";
+  check "BOILERPLATE_MODEL" "provider/model";
+  check "BOILERPLATE_PROFILE" "routine";
+  let profiles_json = List.assoc "BOILERPLATE_PROFILES" mappings in
   let profiles =
     ok (Model_profile.parse_json (Yojson.Basic.from_string profiles_json))
   in
@@ -243,41 +259,43 @@ thinking = "medium"
   assert (profile.Model_profile.provider = "ninfer-jupiter");
   assert (profile.Model_profile.model = "nemochonk-nano");
   assert (profile.Model_profile.thinking = "medium");
-  check "OCAML_AGENT_MODEL_CONNECT_TIMEOUT" "2";
-  check "OCAML_AGENT_MODEL_TIMEOUT" "20";
-  check "OCAML_AGENT_SANDBOX" "./sandbox.sh";
-  check "OCAML_AGENT_TOOL_TIMEOUT" "10";
-  check "OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS" "[\"/tmp/ro\"]";
-  check "OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS" "[\"/tmp/rw\"]";
-  check "OCAML_AGENT_SANDBOX_PATH_PREPEND" "[\"/tmp/ro\"]";
-  check "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search";
-  check "OCAML_AGENT_SEARCH_CACHE" "./cache";
+  check "BOILERPLATE_MODEL_CONNECT_TIMEOUT" "2";
+  check "BOILERPLATE_MODEL_TIMEOUT" "20";
+  check "BOILERPLATE_SANDBOX" "./sandbox.sh";
+  check "BOILERPLATE_TOOL_TIMEOUT" "10";
+  check "BOILERPLATE_SANDBOX_NETWORK" "lan";
+  check "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS" "[\"/tmp/ro\"]";
+  check "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS" "[\"/tmp/rw\"]";
+  check "BOILERPLATE_SANDBOX_SECRETS_MOUNTS" "[\"/tmp/secrets\"]";
+  check "BOILERPLATE_SANDBOX_PATH_PREPEND" "[\"/tmp/ro\"]";
+  check "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9/search";
+  check "BOILERPLATE_SEARCH_CACHE" "./cache";
   check "SEARCH_STATS_PATH" "./stats.jsonl";
-  check "OCAML_AGENT_SEARCH_COMMAND"
+  check "BOILERPLATE_SEARCH_COMMAND"
     "[\"generic-search\",\"--json\",\"{limit}\",\"{query}\"]";
-  check "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" "4";
+  check "BOILERPLATE_SEARCH_COMMAND_TIMEOUT" "4";
   check "KAGI_API_KEY" "kagi";
   check "MOJEEK_API_KEY" "mojeek";
-  check "OCAML_AGENT_RERANK_URL" "http://127.0.0.1:9/rerank";
-  check "OCAML_AGENT_RERANK_MODEL" "local-reranker";
-  check "OCAML_AGENT_RERANK_API_KEY" "rerank-secret";
-  check "OCAML_AGENT_RERANK_FORMAT" "deepinfra";
-  check "OCAML_AGENT_RERANK_TIMEOUT" "6";
+  check "BOILERPLATE_RERANK_URL" "http://127.0.0.1:9/rerank";
+  check "BOILERPLATE_RERANK_MODEL" "local-reranker";
+  check "BOILERPLATE_RERANK_API_KEY" "rerank-secret";
+  check "BOILERPLATE_RERANK_FORMAT" "deepinfra";
+  check "BOILERPLATE_RERANK_TIMEOUT" "6";
   check "CURL" "./curl";
   check "PAGER" "./pager";
-  check "OCAML_AGENT_SKILLS" "./skills";
-  check "OCAML_AGENT_MEMORY" "./memory";
-  check "OCAML_AGENT_SUBAGENT_TIMEOUT" "8";
-  check "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
-  check "OCAML_AGENT_BIN" "./ocaml-agent";
-  check "OCAML_AGENT_COLOR" "always";
+  check "BOILERPLATE_SKILLS" "./skills";
+  check "BOILERPLATE_MEMORY" "./memory";
+  check "BOILERPLATE_SUBAGENT_TIMEOUT" "8";
+  check "BOILERPLATE_SUBAGENT_MAX_DEPTH" "2";
+  check "BOILERPLATE_BIN" "./boilerplate";
+  check "BOILERPLATE_COLOR" "always";
   assert
     (match Config.mappings [ ("unknown.key", Config.String "x") ] with
     | Error error -> contains error "unknown configuration key unknown.key"
     | Ok _ -> false);
   assert
     (match Config.mappings [ ("agent.project_read_only", Config.Boolean false) ] with
-    | Ok mappings -> List.assoc_opt "OCAML_AGENT_PROJECT_READ_ONLY" mappings = Some "false"
+    | Ok mappings -> List.assoc_opt "BOILERPLATE_PROJECT_READ_ONLY" mappings = Some "false"
     | Error _ -> false);
   assert
     (match Config.mappings [ ("agent.project_read_only", Config.String "true") ] with
@@ -321,11 +339,22 @@ thinking = "medium"
     | Ok _ -> false);
   assert
     (match Config.mappings [ ("terminal.color", Config.String "off") ] with
-    | Ok mappings -> List.assoc_opt "OCAML_AGENT_COLOR" mappings = Some "never"
+    | Ok mappings -> List.assoc_opt "BOILERPLATE_COLOR" mappings = Some "never"
     | Error _ -> false);
   assert
     (match Config.mappings [ ("rerank.format", Config.String "invalid") ] with
     | Error error -> contains error "rerank.format must be"
+    | Ok _ -> false);
+  assert
+    (match Config.mappings [ ("sandbox.network", Config.String "invalid") ] with
+    | Error error -> contains error "invalid network policy"
+    | Ok _ -> false);
+  assert
+    (match
+       Config.mappings
+         [ ("sandbox.secrets_mounts", Config.Array [ Config.Integer 1 ]) ]
+     with
+    | Error error -> contains error "sandbox.secrets_mounts must be an array of strings"
     | Ok _ -> false);
   assert
     (match
@@ -334,7 +363,7 @@ thinking = "medium"
             Config.Array [ Config.String "/tmp/extra" ]) ]
      with
      | Ok mappings ->
-       List.assoc_opt "OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS" mappings
+       List.assoc_opt "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS" mappings
        = Some "[\"/tmp/extra\"]"
      | Error _ -> false);
   assert
@@ -348,6 +377,107 @@ thinking = "medium"
     assert (not (contains error secret))
   | Ok _ -> failwith "credential value with wrong type was accepted"
 
+let test_tilde_path_mappings () =
+  with_temp_dir (fun directory ->
+      let home = Filename.concat directory "home" in
+      Unix.mkdir home 0o755;
+      with_env "HOME" home (fun () ->
+          let document =
+            ok
+              (Config.parse
+                 {|
+[agent]
+session_dir = "~/sessions"
+project_dir = "~/project"
+system_prompt_file = "~/prompts/system.md"
+append_system_prompt_file = "~/prompts/append.md"
+context_dir = "~/context"
+docs_dir = "~/docs"
+[models]
+registry = "~/models.json"
+[sandbox]
+wrapper = "~/bin/sandbox"
+read_only_mounts = ["~/ro", "/abs"]
+read_write_mounts = ["~/rw"]
+secrets_mounts = ["~/secrets"]
+path_prepend = ["~/bin"]
+[search]
+cache_dir = "~/cache"
+stats_path = "~/stats.jsonl"
+command = ["~/bin/search", "--config", "~/keep"]
+[inputs]
+skills = "~/skills"
+memory = "~/memory"
+[rpc]
+binary = "~/bin/boilerplate"
+|})
+          in
+          let mappings = ok (Config.mappings document) in
+          let check name expected =
+            assert (List.assoc_opt name mappings = Some expected)
+          in
+          check "BOILERPLATE_SESSION_DIR" (home ^ "/sessions");
+          check "BOILERPLATE_PROJECT_DIR" (home ^ "/project");
+          check "BOILERPLATE_SYSTEM_PROMPT_FILE"
+            (home ^ "/prompts/system.md");
+          check "BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE"
+            (home ^ "/prompts/append.md");
+          check "BOILERPLATE_CONTEXT_DIR" (home ^ "/context");
+          check "BOILERPLATE_DOCS_DIR" (home ^ "/docs");
+          check "BOILERPLATE_MODELS" (home ^ "/models.json");
+          check "BOILERPLATE_SANDBOX" (home ^ "/bin/sandbox");
+          check "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS"
+            (Printf.sprintf "[\"%s/ro\",\"/abs\"]" home);
+          check "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS"
+            (Printf.sprintf "[\"%s/rw\"]" home);
+          check "BOILERPLATE_SANDBOX_SECRETS_MOUNTS"
+            (Printf.sprintf "[\"%s/secrets\"]" home);
+          check "BOILERPLATE_SANDBOX_PATH_PREPEND"
+            (Printf.sprintf "[\"%s/bin\"]" home);
+          check "BOILERPLATE_SEARCH_CACHE" (home ^ "/cache");
+          check "SEARCH_STATS_PATH" (home ^ "/stats.jsonl");
+          check "BOILERPLATE_SEARCH_COMMAND"
+            (Printf.sprintf "[\"%s/bin/search\",\"--config\",\"~/keep\"]" home);
+          check "BOILERPLATE_SKILLS" (home ^ "/skills");
+          check "BOILERPLATE_MEMORY" (home ^ "/memory");
+          check "BOILERPLATE_BIN" (home ^ "/bin/boilerplate");
+          let relative =
+            ok
+              (Config.mappings
+                 [ ("agent.system_prompt_file",
+                    Config.String "./prompts/system.md") ])
+          in
+          assert
+            (List.assoc_opt "BOILERPLATE_SYSTEM_PROMPT_FILE" relative
+            = Some "./prompts/system.md");
+          with_env "HOME" "" (fun () ->
+              match
+                Config.mappings
+                  [ ("agent.system_prompt_file",
+                     Config.String "~/prompts/system.md") ]
+              with
+              | Error error -> assert (contains error "~ requires HOME")
+              | Ok _ -> failwith "tilde path was accepted without HOME");
+          let config_path = Filename.concat directory "override.toml" in
+          write config_path "[agent]\nmax_turns = 3\n";
+          with_env "HOME" home (fun () ->
+              let previous =
+                Sys.getenv_opt "BOILERPLATE_SYSTEM_PROMPT_FILE"
+              in
+              Fun.protect
+                ~finally:(fun () ->
+                  match previous with
+                  | Some value when value <> "" ->
+                    Unix.putenv "BOILERPLATE_SYSTEM_PROMPT_FILE" value
+                  | _ -> Unix.putenv "BOILERPLATE_SYSTEM_PROMPT_FILE" "")
+                (fun () ->
+                  Unix.putenv "BOILERPLATE_SYSTEM_PROMPT_FILE"
+                    "~/override.md";
+                  ignore (ok (Config.apply ~path:config_path ()));
+                  assert
+                    (Sys.getenv_opt "BOILERPLATE_SYSTEM_PROMPT_FILE"
+                    = Some (home ^ "/override.md"))))))
+
 let test_auto_compact_mappings () =
   let document =
     ok
@@ -355,10 +485,10 @@ let test_auto_compact_mappings () =
          "[agent]\nauto_compact = false\nauto_compact_percent = 72\nauto_compact_keep_user_turns = 0\n")
   in
   let mappings = ok (Config.mappings document) in
-  assert (List.assoc_opt "OCAML_AGENT_AUTO_COMPACT" mappings = Some "false");
-  assert (List.assoc_opt "OCAML_AGENT_AUTO_COMPACT_PERCENT" mappings = Some "72");
+  assert (List.assoc_opt "BOILERPLATE_AUTO_COMPACT" mappings = Some "false");
+  assert (List.assoc_opt "BOILERPLATE_AUTO_COMPACT_PERCENT" mappings = Some "72");
   assert
-    (List.assoc_opt "OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS" mappings = Some "0");
+    (List.assoc_opt "BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS" mappings = Some "0");
   let expect_error key value fragment =
     match Config.mappings [key, value] with
     | Error error -> assert (contains error fragment)
@@ -375,6 +505,41 @@ let test_auto_compact_mappings () =
     "non-negative integer";
   expect_error "agent.auto_compact_keep_user_turns" (Config.Boolean true)
     "must be an integer"
+
+let test_default_profile_selection () =
+  let mappings_of text =
+    let document = ok (Config.parse text) in
+    ok (Config.mappings document)
+  in
+  let profile value =
+    Printf.sprintf
+      "[profiles.default]\nprovider='p'\nmodel='m'\nthinking='%s'\n"
+      value
+  in
+  let mappings = mappings_of (profile "high") in
+  assert (List.assoc_opt "BOILERPLATE_PROFILE" mappings = Some "default");
+  let mappings =
+    mappings_of
+      ("[models]\nprofile='routine'\n"
+       ^ profile "high"
+       ^ "[profiles.routine]\nprovider='p'\nmodel='m'\nthinking='low'\n")
+  in
+  assert (List.assoc_opt "BOILERPLATE_PROFILE" mappings = Some "routine");
+  let document =
+    ok
+      (Config.parse
+         "[profiles.default]\nprovider='p'\nmodel='m'\nthinking='high'\n[profiles.routine]\nprovider='p'\nmodel='m'\nthinking='low'\n")
+  in
+  let mappings = ok (Config.mappings document) in
+  assert (List.assoc_opt "BOILERPLATE_PROFILE" mappings = Some "default");
+  let profiles_json = List.assoc "BOILERPLATE_PROFILES" mappings in
+  let profiles = ok (Model_profile.parse_json (Yojson.Basic.from_string profiles_json)) in
+  assert (List.length profiles = 2);
+  let mappings =
+    mappings_of
+      "[profiles.routine]\nprovider='p'\nmodel='m'\nthinking='low'\n"
+  in
+  assert (List.assoc_opt "BOILERPLATE_PROFILE" mappings = None)
 
 let test_profile_validation () =
   let expect_error fragment text =
@@ -420,7 +585,7 @@ let test_profile_name_config_boundaries () =
   let name = String.make 64 'a' in
   let document = ok (Config.parse (profile_document name)) in
   let mappings = ok (Config.mappings document) in
-  let profiles_json = List.assoc "OCAML_AGENT_PROFILES" mappings in
+  let profiles_json = List.assoc "BOILERPLATE_PROFILES" mappings in
   let profiles =
     ok (Model_profile.parse_json (Yojson.Basic.from_string profiles_json))
   in
@@ -493,9 +658,28 @@ let test_profile_apply () =
       let status, out, err = run_config_child path in
       assert (status = Unix.WEXITED 0);
       assert (err = "");
-      assert (contains out "OCAML_AGENT_PROFILE=routine");
-      assert (contains out "OCAML_AGENT_PROFILES=");
-      assert (contains out "\"routine\""))
+      assert (contains out "BOILERPLATE_PROFILE=routine");
+      assert (contains out "BOILERPLATE_PROFILES=");
+      assert (contains out "\"routine\"");
+      let default_path = Filename.concat directory "default-profile.toml" in
+      write default_path
+        "[profiles.default]\nprovider='p'\nmodel='m'\nthinking='high'\n";
+      let status, out, err = run_config_child default_path in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "BOILERPLATE_PROFILE=default");
+      assert (contains out "\"default\"");
+      let env =
+        Array.append (environment_without config_env_names)
+          [| "BOILERPLATE_PROFILE=routine" |]
+      in
+      let status, out, err =
+        run_test_child [ "--config-child"; default_path ] env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "BOILERPLATE_PROFILE=routine");
+      assert (not (contains out "BOILERPLATE_PROFILE=default")))
 
 let test_apply_and_cli () =
   (* The caller isolates this test because this OCaml runtime has no
@@ -525,17 +709,17 @@ let test_apply_and_cli () =
             saved)
         (fun () ->
           List.iter (fun name -> Unix.putenv name "") config_env_names;
-          Unix.putenv "OCAML_AGENT_MAX_TURNS" "99";
-          Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" "[\"env\",\"{query}\"]";
+          Unix.putenv "BOILERPLATE_MAX_TURNS" "99";
+          Unix.putenv "BOILERPLATE_SEARCH_COMMAND" "[\"env\",\"{query}\"]";
           ignore (ok (Config.apply ~path:config_path ()));
-          assert (Sys.getenv_opt "OCAML_AGENT_CONFIG" = Some config_path);
-          assert (Sys.getenv_opt "OCAML_AGENT_SESSION_DIR" = Some sessions);
-          assert (Sys.getenv_opt "OCAML_AGENT_MAX_TURNS" = Some "99");
+          assert (Sys.getenv_opt "BOILERPLATE_CONFIG" = Some config_path);
+          assert (Sys.getenv_opt "BOILERPLATE_SESSION_DIR" = Some sessions);
+          assert (Sys.getenv_opt "BOILERPLATE_MAX_TURNS" = Some "99");
           assert
-            (Sys.getenv_opt "OCAML_AGENT_SEARCH_COMMAND"
+            (Sys.getenv_opt "BOILERPLATE_SEARCH_COMMAND"
             = Some "[\"env\",\"{query}\"]");
           assert
-            (Sys.getenv_opt "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" = Some "9");
+            (Sys.getenv_opt "BOILERPLATE_SEARCH_COMMAND_TIMEOUT" = Some "9");
           let clean_env = environment_without config_env_names in
           let status, out, err =
             run_command [ "--config"; config_path; "skills-list" ] clean_env
@@ -564,8 +748,8 @@ let test_empty_mapped_values () =
       let status, out, err = run_config_child path in
       assert (status = Unix.WEXITED 0);
       assert (err = "");
-      assert (contains out "OCAML_AGENT_SANDBOX=<unset>");
-      assert (contains out "OCAML_AGENT_BIN=<unset>"))
+      assert (contains out "BOILERPLATE_SANDBOX=<unset>");
+      assert (contains out "BOILERPLATE_BIN=<unset>"))
 
 let test_prompt_settings_apply () =
   with_temp_dir (fun directory ->
@@ -581,15 +765,15 @@ let test_prompt_settings_apply () =
       assert (err = "");
       assert
         (contains out
-           ("OCAML_AGENT_SYSTEM_PROMPT_FILE="
+           ("BOILERPLATE_SYSTEM_PROMPT_FILE="
            ^ Filename.concat directory "system.md"));
       assert
         (contains out
-           ("OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE="
+           ("BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE="
            ^ Filename.concat directory "append.md"));
       assert
         (contains out
-           ("OCAML_AGENT_CONTEXT_DIR=" ^ Filename.concat directory "context")))
+           ("BOILERPLATE_CONTEXT_DIR=" ^ Filename.concat directory "context")))
 
 let test_prompt_env_overrides_toml () =
   with_temp_dir (fun directory ->
@@ -599,16 +783,16 @@ let test_prompt_env_overrides_toml () =
       let env =
         Array.append (environment_without config_env_names)
           (Array.of_list
-             [ "OCAML_AGENT_SYSTEM_PROMPT_FILE=env-system.md";
-               "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE=env-append.md";
-               "OCAML_AGENT_CONTEXT_DIR=env-context" ])
+             [ "BOILERPLATE_SYSTEM_PROMPT_FILE=env-system.md";
+               "BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE=env-append.md";
+               "BOILERPLATE_CONTEXT_DIR=env-context" ])
       in
       let status, out, err = run_test_child ["--config-child"; path] env in
       assert (status = Unix.WEXITED 0);
       assert (err = "");
-      assert (contains out "OCAML_AGENT_SYSTEM_PROMPT_FILE=env-system.md");
-      assert (contains out "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE=env-append.md");
-      assert (contains out "OCAML_AGENT_CONTEXT_DIR=env-context");
+      assert (contains out "BOILERPLATE_SYSTEM_PROMPT_FILE=env-system.md");
+      assert (contains out "BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE=env-append.md");
+      assert (contains out "BOILERPLATE_CONTEXT_DIR=env-context");
       assert (not (contains out "toml-system.md"));
       assert (not (contains out "toml-append.md"));
       assert (not (contains out "toml-context")))
@@ -619,7 +803,7 @@ let test_config_path_selection () =
       let home = Filename.concat directory "home" in
       Unix.mkdir xdg 0o755;
       Unix.mkdir home 0o755;
-      let config_dir = Filename.concat xdg "ocaml-agent" in
+      let config_dir = Filename.concat xdg "boilerplate" in
       Unix.mkdir config_dir 0o755;
       write (Filename.concat config_dir "config.toml") "[agent\n";
       let base =
@@ -629,7 +813,7 @@ let test_config_path_selection () =
       let status, _out, err =
         run_env_child
           (env
-             [ "OCAML_AGENT_CONFIG=";
+             [ "BOILERPLATE_CONFIG=";
                "XDG_CONFIG_HOME=" ^ xdg; "HOME=" ^ home ])
       in
       assert (status = Unix.WEXITED 0);
@@ -637,7 +821,7 @@ let test_config_path_selection () =
       let status, _out, err =
         run_env_child
           (env
-             [ "OCAML_AGENT_CONFIG=   ";
+             [ "BOILERPLATE_CONFIG=   ";
                "XDG_CONFIG_HOME=" ^ xdg; "HOME=" ^ home ])
       in
       assert (status <> Unix.WEXITED 0);
@@ -663,11 +847,11 @@ let test_default_path_precedence () =
       Unix.putenv "HOME" home;
       assert
         (Config.default_path ()
-        = Some (Filename.concat (Filename.concat xdg "ocaml-agent") "config.toml"));
+        = Some (Filename.concat (Filename.concat xdg "boilerplate") "config.toml"));
       Unix.putenv "XDG_CONFIG_HOME" "";
       assert
         (Config.default_path ()
-        = Some (Filename.concat (Filename.concat home ".config/ocaml-agent") "config.toml")))
+        = Some (Filename.concat (Filename.concat home ".config/boilerplate") "config.toml")))
 
 let test_subagent_depth_defaults () =
   let env = environment_without config_env_names in
@@ -677,18 +861,18 @@ let test_subagent_depth_defaults () =
   assert (contains out "max_depth=1 depth=0")
 
 let test_example_subagent_defaults () =
-  let path = Test_support.project_file "ocaml-agent.example.toml" in
+  let path = Test_support.project_file "boilerplate.example.toml" in
   let document = ok (Config.parse_file path) in
   let mappings = ok (Config.mappings document) in
-  assert (List.assoc_opt "OCAML_AGENT_SUBAGENT_MAX_DEPTH" mappings = Some "1");
-  assert (List.assoc_opt "OCAML_AGENT_SUBAGENT_TIMEOUT" mappings = Some "60")
+  assert (List.assoc_opt "BOILERPLATE_SUBAGENT_MAX_DEPTH" mappings = Some "1");
+  assert (List.assoc_opt "BOILERPLATE_SUBAGENT_TIMEOUT" mappings = Some "60")
 
 let test_example_terminal_color () =
-  let path = Test_support.project_file "ocaml-agent.example.toml" in
+  let path = Test_support.project_file "boilerplate.example.toml" in
   let document = ok (Config.parse_file path) in
   let mappings = ok (Config.mappings document) in
-  assert (List.assoc_opt "OCAML_AGENT_COLOR" mappings = Some "auto");
-  assert (List.assoc_opt "OCAML_AGENT_SHOW_THINKING" mappings = Some "false")
+  assert (List.assoc_opt "BOILERPLATE_COLOR" mappings = Some "auto");
+  assert (List.assoc_opt "BOILERPLATE_SHOW_THINKING" mappings = Some "false")
 
 let test_terminal_presentation_settings_apply () =
   with_temp_dir (fun directory ->
@@ -698,11 +882,11 @@ let test_terminal_presentation_settings_apply () =
       let status, out, err = run_config_child path in
       assert (status = Unix.WEXITED 0);
       assert (err = "");
-      assert (contains out "OCAML_AGENT_INPUT_PROMPT=you> ");
-      assert (contains out "OCAML_AGENT_AGENT_PREFIX=agent> "))
+      assert (contains out "BOILERPLATE_INPUT_PROMPT=you> ");
+      assert (contains out "BOILERPLATE_AGENT_PREFIX=agent> "))
 
 let test_example_prompt_settings_are_commented () =
-  let path = Test_support.project_file "ocaml-agent.example.toml" in
+  let path = Test_support.project_file "boilerplate.example.toml" in
   let channel = open_in_bin path in
   let text =
     Fun.protect
@@ -718,6 +902,110 @@ let test_example_prompt_settings_are_commented () =
   assert (contains text "# endpoint =");
   assert (contains text "# endpoint_model =");
   assert (contains text "# endpoint_api_key =")
+
+let test_network_environment_precedence_and_default () =
+  with_temp_dir (fun directory ->
+      let config = Filename.concat directory "network.toml" in
+      write config
+        "[sandbox]\nnetwork = \"lan\"\nsecrets_mounts = [\"/tmp/config-secret\"]\n";
+      let env =
+        Array.append (environment_without config_env_names)
+          [| "BOILERPLATE_CONFIG=" ^ config;
+             "BOILERPLATE_SANDBOX_NETWORK=PUBLIC";
+             "BOILERPLATE_SANDBOX_SECRETS_MOUNTS=[\"/tmp/env-secret\"]" |]
+      in
+      let status, out, err = run_env_child env in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "BOILERPLATE_SANDBOX_NETWORK=public");
+      assert
+        (contains out
+           "BOILERPLATE_SANDBOX_SECRETS_MOUNTS=[\"/tmp/env-secret\"]");
+      assert (not (contains out "/tmp/config-secret"));
+      let empty = Filename.concat directory "empty-network.toml" in
+      write empty "[sandbox]\n";
+      let status, out, err = run_config_child empty in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "BOILERPLATE_SANDBOX_NETWORK=off");
+      assert (contains out "BOILERPLATE_SANDBOX_SECRETS_MOUNTS=<unset>"))
+
+let test_runtime_visibility_cli () =
+  with_temp_dir (fun directory ->
+      let project = Filename.concat directory "project" in
+      let sessions = Filename.concat directory "sessions" in
+      Unix.mkdir project 0o755;
+      Unix.mkdir sessions 0o755;
+      let config_secret = Test_support.project_file "README.md" in
+      let cli_secret_one = Test_support.project_file "LICENSE" in
+      let cli_secret_two = Test_support.project_file "dune-project" in
+      let wrapper = Filename.concat directory "fake-sandbox" in
+      write wrapper
+        "#!/bin/sh\nprintf '%s\\n' \"$BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS\" > \"$VISIBILITY_LOG_DIR/ro.log\"\nprintf '%s\\n' \"$BOILERPLATE_SANDBOX_SECRETS_MOUNTS\" > \"$VISIBILITY_LOG_DIR/secrets.log\"\nprintf '%s\\n' \"$BOILERPLATE_SANDBOX_NETWORK\" > \"$VISIBILITY_LOG_DIR/network.log\"\nexit 0\n";
+      Unix.chmod wrapper 0o755;
+      let config = Filename.concat directory "visibility.toml" in
+      write config
+        (Printf.sprintf
+           "[sandbox]\nwrapper = %S\nnetwork = \"lan\"\nsecrets_mounts = [%S]\n"
+           wrapper config_secret);
+      let env =
+        Array.append (environment_without config_env_names)
+          [| "VISIBILITY_LOG_DIR=" ^ directory |]
+      in
+      let status, out, err =
+        run_command
+          [ "--config"; config; "--project"; project; "--session-dir"; sessions;
+            "new"; "demo"; "--network"; "PUBLIC"; "--secrets-mount";
+            cli_secret_one; "--secrets-mount"; cli_secret_two ]
+          env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (out <> "");
+      assert (err = "");
+      let fields =
+        header_fields (Filename.concat sessions "demo.jsonl")
+      in
+      assert (List.assoc_opt "network" fields = Some (`String "public"));
+      let status, _out, err =
+        run_command
+          [ "--config"; config; "--project"; project; "--session-dir"; sessions;
+            "--network"; "loop"; "--secrets-mount"; cli_secret_one;
+            "--secrets-mount"; cli_secret_two; "shell"; "demo"; "true" ]
+          env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      let read_log name =
+        let channel = open_in_bin (Filename.concat directory name) in
+        Fun.protect
+          ~finally:(fun () -> close_in channel)
+          (fun () -> really_input_string channel (in_channel_length channel))
+      in
+      let ro_log = read_log "ro.log" in
+      assert (contains ro_log (Unix.realpath cli_secret_one));
+      assert (contains ro_log (Unix.realpath cli_secret_two));
+      assert (not (contains ro_log (Unix.realpath config_secret)));
+      let secrets_log = read_log "secrets.log" in
+      assert (contains secrets_log (Unix.realpath cli_secret_one));
+      assert (contains secrets_log (Unix.realpath cli_secret_two));
+      assert (not (contains secrets_log (Unix.realpath config_secret)));
+      assert (read_log "network.log" = "loopback\n"))
+
+let test_network_cli_validation_precedes_session () =
+  with_temp_dir (fun directory ->
+      let sessions = Filename.concat directory "sessions" in
+      let env =
+        Array.append (environment_without config_env_names)
+          [| "BOILERPLATE_CONFIG=" |]
+      in
+      let status, _out, err =
+        run_command
+          [ "--session-dir"; sessions; "--network"; "invalid"; "new"; "bad" ]
+          env
+      in
+      assert (status = Unix.WEXITED 2);
+      assert (contains err "invalid network policy");
+      assert (not (Sys.file_exists sessions)))
 
 let test_project_cli_precedence () =
   with_temp_dir (fun directory ->
@@ -762,8 +1050,8 @@ let test_project_cli_precedence () =
       let env =
         Array.append clean_env
           (Array.of_list
-             [ "OCAML_AGENT_PROJECT_DIR=" ^ env_project;
-               "OCAML_AGENT_PROJECT_READ_ONLY=0" ])
+             [ "BOILERPLATE_PROJECT_DIR=" ^ env_project;
+               "BOILERPLATE_PROJECT_READ_ONLY=0" ])
       in
       let status, _out, err = run_command ["--config"; config_path; "new"; "env-rw"] env in
       assert (status = Unix.WEXITED 0);
@@ -830,26 +1118,26 @@ let test_project_validation_scope () =
       let env =
         Array.append clean_env
           (Array.of_list
-             [ "OCAML_AGENT_PROJECT_DIR=" ^ project;
-               "OCAML_AGENT_PROJECT_READ_ONLY=invalid" ])
+             [ "BOILERPLATE_PROJECT_DIR=" ^ project;
+               "BOILERPLATE_PROJECT_READ_ONLY=invalid" ])
       in
       let status, _out, err = run_command ["new"; "invalid-mode"] env in
       assert (status = Unix.WEXITED 1);
-      assert (contains err "OCAML_AGENT_PROJECT_READ_ONLY");
+      assert (contains err "BOILERPLATE_PROJECT_READ_ONLY");
       let env_without_project =
         Array.append clean_env
-          (Array.of_list ["OCAML_AGENT_PROJECT_READ_ONLY=invalid"])
+          (Array.of_list ["BOILERPLATE_PROJECT_READ_ONLY=invalid"])
       in
       let status, _out, err =
         run_command ["new"; "invalid-mode-no-project"] env_without_project
       in
       assert (status = Unix.WEXITED 1);
-      assert (contains err "OCAML_AGENT_PROJECT_READ_ONLY");
+      assert (contains err "BOILERPLATE_PROJECT_READ_ONLY");
       let status, _out, err =
         run_command ["--config"; config_path; "skills-list"] env_without_project
       in
       assert (status = Unix.WEXITED 1);
-      assert (contains err "OCAML_AGENT_PROJECT_READ_ONLY"))
+      assert (contains err "BOILERPLATE_PROJECT_READ_ONLY"))
 
 let test_project_session_directory_overlap () =
   with_temp_dir (fun directory ->
@@ -895,7 +1183,7 @@ let test_default_project_is_cwd () =
           assert_header_project sessions "default" (Unix.realpath project) false;
           let read_only_env =
             Array.append (environment_without config_env_names)
-              [| "OCAML_AGENT_PROJECT_READ_ONLY=true" |]
+              [| "BOILERPLATE_PROJECT_READ_ONLY=true" |]
           in
           let status, _out, err =
             run_command [ "new"; "default-read-only" ] read_only_env
@@ -988,12 +1276,12 @@ let test_project_rpc_server_inheritance () =
       let fake_bin = Filename.concat directory "fake-rpc-bin" in
       Unix.mkdir project 0o755;
       write fake_bin
-        "#!/bin/sh\nprintf '%s\\n' \"$OCAML_AGENT_PROJECT_DIR\" \"$OCAML_AGENT_PROJECT_READ_ONLY\" > \"$PROJECT_ENV_LOG\"\n";
+        "#!/bin/sh\nprintf '%s\\n' \"$BOILERPLATE_PROJECT_DIR\" \"$BOILERPLATE_PROJECT_READ_ONLY\" > \"$PROJECT_ENV_LOG\"\n";
       Unix.chmod fake_bin 0o755;
       let env =
         Array.append (environment_without config_env_names)
           (Array.of_list
-             [ "OCAML_AGENT_BIN=" ^ fake_bin; "PROJECT_ENV_LOG=" ^ log ])
+             [ "BOILERPLATE_BIN=" ^ fake_bin; "PROJECT_ENV_LOG=" ^ log ])
       in
       let status, _out, err =
         run_command
@@ -1046,7 +1334,7 @@ let test_cli_help () =
       assert (status = Unix.WEXITED 0);
       assert (err = "");
       assert (contains out "usage:");
-      assert (contains out "README.md");
+      assert (contains out "docs/cli.md");
       assert (contains out "--provider-model");
       assert (contains out "pre-command");
       assert (contains out "Per-command help is not provided"))
@@ -1085,7 +1373,7 @@ let test_cli_global_options_stop_at_prompt_words () =
       let env =
         Array.append clean_env
           (Array.of_list
-             [ "OCAML_AGENT_BIN=" ^ fake_server; "RPC_REQUEST_LOG=" ^ request_log ])
+             [ "BOILERPLATE_BIN=" ^ fake_server; "RPC_REQUEST_LOG=" ^ request_log ])
       in
       let status, _out, err =
         run_command
@@ -1125,14 +1413,14 @@ let test_cli_duplicate_global_options () =
 let test_cli_value_alias_errors () =
   let clean_env = environment_without config_env_names in
   let color_env =
-    Array.append clean_env (Array.of_list [ "OCAML_AGENT_COLOR=sometimes" ])
+    Array.append clean_env (Array.of_list [ "BOILERPLATE_COLOR=sometimes" ])
   in
   let status, _out, err = run_command [ "terminal" ] color_env in
   assert (status = Unix.WEXITED 1);
   assert (contains err "true/on/yes");
   assert (contains err "false/off/no");
   let thinking_env =
-    Array.append clean_env (Array.of_list [ "OCAML_AGENT_SHOW_THINKING=perhaps" ])
+    Array.append clean_env (Array.of_list [ "BOILERPLATE_SHOW_THINKING=perhaps" ])
   in
   let status, _out, err = run_command [ "terminal" ] thinking_env in
   assert (status = Unix.WEXITED 1);
@@ -1202,11 +1490,16 @@ let () =
     test_parse_valid ();
     test_parse_errors ();
     test_mappings ();
+    test_tilde_path_mappings ();
     test_auto_compact_mappings ();
+    test_default_profile_selection ();
     test_profile_validation ();
     test_profile_name_config_boundaries ();
     Test_support.run_isolated test_profile_apply;
     Test_support.run_isolated test_apply_and_cli;
+    Test_support.run_isolated test_network_environment_precedence_and_default;
+    Test_support.run_isolated test_runtime_visibility_cli;
+    Test_support.run_isolated test_network_cli_validation_precedes_session;
     test_empty_mapped_values ();
     Test_support.run_isolated test_prompt_settings_apply;
     Test_support.run_isolated test_prompt_env_overrides_toml;

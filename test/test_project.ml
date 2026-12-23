@@ -1,4 +1,4 @@
-module Project = Ocaml_agent.Project
+module Project = Boilerplate.Project
 
 let ok = function
   | Ok value -> value
@@ -11,7 +11,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-project-test" "" in
+  let path = Filename.temp_file "boilerplate-project-test" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -86,9 +86,9 @@ let test_parse_read_only_trims_and_folds_case () =
     (Project.parse_read_only "invalid")
 
 let test_invalid_read_only_without_project_is_an_error () =
-  with_env "OCAML_AGENT_PROJECT_DIR" None (fun () ->
-    with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "invalid") (fun () ->
-      expect_error "OCAML_AGENT_PROJECT_READ_ONLY" (Project.of_env ())))
+  with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+    with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "invalid") (fun () ->
+      expect_error "BOILERPLATE_PROJECT_READ_ONLY" (Project.of_env ())))
 
 let test_validate_session_dir_rejects_equal_and_ancestor () =
   with_temp_dir (fun directory ->

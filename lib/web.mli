@@ -30,7 +30,7 @@ val truncate : string -> int -> string
     Invalid_argument when the handles alone cannot fit in that budget. *)
 val ensure_search_handle : original:string -> string -> string * bool
 
-(** Resolve OCAML_AGENT_SEARCH_URL, then SEARXNG_URL, to an HTTP(S) search
+(** Resolve BOILERPLATE_SEARCH_URL, then SEARXNG_URL, to an HTTP(S) search
     endpoint. Query strings, fragments, userinfo, and invalid ports are
     rejected; a missing /search suffix is appended. *)
 val endpoint : unit -> (string, string) result

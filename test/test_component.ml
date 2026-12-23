@@ -1,4 +1,4 @@
-module Component = Ocaml_agent.Component
+module Component = Boilerplate.Component
 open Component
 
 let all_states =

@@ -1,8 +1,8 @@
-module Fetch = Ocaml_agent.Fetch
-module Tools = Ocaml_agent.Tools
-module Model = Ocaml_agent.Model
-module Tool = Ocaml_agent.Tool
-module Search_store = Ocaml_agent.Search_store
+module Fetch = Boilerplate.Fetch
+module Tools = Boilerplate.Tools
+module Model = Boilerplate.Model
+module Tool = Boilerplate.Tool
+module Search_store = Boilerplate.Search_store
 
 let ok = function
   | Ok value -> value
@@ -15,7 +15,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-fetch-test" "" in
+  let path = Filename.temp_file "boilerplate-fetch-test" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -41,7 +41,7 @@ let contains text fragment =
 
 let test_fetch_content () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       let response = Filename.concat directory "response.html" in
       write response "<html><body><h1>Example</h1><p>Hello world</p></body></html>";
       let curl = Filename.concat directory "fake-curl" in
@@ -219,7 +219,7 @@ let test_fetch_content () =
       write response "<html><body><h1>Example</h1><p>Hello world</p></body></html>";
       let cache_file = Filename.concat directory "not-a-directory" in
       write cache_file "x";
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" cache_file;
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" cache_file;
       let output = ok (Fetch.execute ~url:"https://93.184.216.34") in
       assert (not (contains output.Tool.stdout "Response ID:")))
 
@@ -235,7 +235,7 @@ let test_fetch_url_validation () =
       Unix.putenv "CURL" curl;
       Unix.putenv "CURL_RESPONSE_FILE" response;
       Unix.putenv "CURL_INVOKED" invoked;
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       let expect_error url fragment =
         match Fetch.execute ~url with
         | Error error ->

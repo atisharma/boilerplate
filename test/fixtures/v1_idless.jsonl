@@ -7,6 +7,6 @@
 {"type":"message","id":"imported-3","parentId":"imported-2","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"four","timestamp":4}}
 {"type":"message","id":"imported-3-2","parentId":"imported-3","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"five","timestamp":5}}
 {"type":"message","id":"target","parentId":"imported-3-2","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"six","timestamp":6}}
-{"type":"custom","parentId":"ignored","timestamp":"2026-01-01T00:00:00Z","customType":"ocaml-agent.rollback","data":{"targetId":"target","note":"keep"}}
+{"type":"custom","parentId":"ignored","timestamp":"2026-01-01T00:00:00Z","customType":"boilerplate.rollback","data":{"targetId":"target","note":"keep"}}
 {"type":"context_edit","parentId":"ignored","timestamp":"2026-01-01T00:00:00Z","targetId":"target","replacement":{"content":"edited"}}
 {"type":"compaction","parentId":"ignored","timestamp":"2026-01-01T00:00:00Z","summary":"empty","firstKeptEntryId":""}

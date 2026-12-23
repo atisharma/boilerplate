@@ -1,10 +1,10 @@
-module Agent_loop = Ocaml_agent.Agent_loop
-module Store = Ocaml_agent.Store
-module Context = Ocaml_agent.Context
-module Model = Ocaml_agent.Model
-module Tool = Ocaml_agent.Tool
-module Tools = Ocaml_agent.Tools
-module Session = Ocaml_agent.Session
+module Agent_loop = Boilerplate.Agent_loop
+module Store = Boilerplate.Store
+module Context = Boilerplate.Context
+module Model = Boilerplate.Model
+module Tool = Boilerplate.Tool
+module Tools = Boilerplate.Tools
+module Session = Boilerplate.Session
 
 let ok = function
   | Ok value -> value
@@ -17,7 +17,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-loop-test" "" in
+  let path = Filename.temp_file "boilerplate-loop-test" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -46,9 +46,9 @@ let with_env name value f =
     f
 
 let with_auto_compact_env enabled percent keep f =
-  with_env "OCAML_AGENT_AUTO_COMPACT" (Some enabled) (fun () ->
-    with_env "OCAML_AGENT_AUTO_COMPACT_PERCENT" (Some percent) (fun () ->
-      with_env "OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS" (Some keep) f))
+  with_env "BOILERPLATE_AUTO_COMPACT" (Some enabled) (fun () ->
+    with_env "BOILERPLATE_AUTO_COMPACT_PERCENT" (Some percent) (fun () ->
+      with_env "BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS" (Some keep) f))
 
 let injected_model_config : Model.config =
   { Model.provider = "injected";
@@ -571,7 +571,7 @@ let test_run_chat_metadata_usage_append_failure () =
         injected_model_capability ~responses ~completions ~received_schemas
           ~received_messages
       in
-      let metadata : Ocaml_agent.Model_profile.metadata =
+      let metadata : Boilerplate.Model_profile.metadata =
         { provider = "injected"; model_id = "model";
           profile = None; thinking = "off" }
       in
@@ -954,7 +954,7 @@ let test_run_tools_system_prompt_metadata_replaces_persisted_system () =
                    truncated = false },
                  None))
       in
-      let metadata : Ocaml_agent.Model_profile.metadata =
+      let metadata : Boilerplate.Model_profile.metadata =
         { provider = "injected"; model_id = "model";
           profile = Some "routine"; thinking = "high" }
       in
@@ -982,11 +982,11 @@ let test_run_tools_system_prompt_metadata_replaces_persisted_system () =
       let usage =
         List.find (fun entry -> entry.Session.kind = "usage") session.Session.entries
       in
-      let json = Ocaml_agent.Util.field "model" (Session.json usage) in
+      let json = Boilerplate.Util.field "model" (Session.json usage) in
       match json with
       | None -> failwith "combined tool usage has no model metadata"
       | Some json -> (
-        match Ocaml_agent.Model_profile.metadata_of_json json with
+        match Boilerplate.Model_profile.metadata_of_json json with
         | None -> failwith "combined tool usage metadata is malformed"
         | Some actual ->
           assert (actual.provider = metadata.provider);
@@ -1084,13 +1084,13 @@ let test_run_tools_empty_prompt_filters_persisted_system () =
         let usage =
           List.find (fun entry -> entry.Session.kind = "usage") session.Session.entries
         in
-        let model_json = Ocaml_agent.Util.field "model" (Session.json usage) in
+        let model_json = Boilerplate.Util.field "model" (Session.json usage) in
         match metadata, model_json with
         | None, None -> ()
         | None, Some _ -> failwith "capability tools usage unexpectedly has model metadata"
         | Some _, None -> failwith "metadata tools usage has no model metadata"
         | Some expected, Some json -> (
-          match Ocaml_agent.Model_profile.metadata_of_json json with
+          match Boilerplate.Model_profile.metadata_of_json json with
           | None -> failwith "metadata tools usage metadata is malformed"
           | Some actual ->
             assert (actual.provider = expected.provider);
@@ -1098,7 +1098,7 @@ let test_run_tools_empty_prompt_filters_persisted_system () =
             assert (actual.profile = expected.profile);
             assert (actual.thinking = expected.thinking))
       in
-      let metadata : Ocaml_agent.Model_profile.metadata =
+      let metadata : Boilerplate.Model_profile.metadata =
         { provider = "injected"; model_id = "model";
           profile = Some "routine"; thinking = "high" }
       in
@@ -1694,7 +1694,7 @@ let test_model_compact_context_tool () =
             (match callback with
              | _, _, Some details, Some summary ->
                summary = "compact_context keep_user_turns=1 (ok)"
-               && (match Ocaml_agent.Util.field "entryId" details with
+               && (match Boilerplate.Util.field "entryId" details with
                    | Some (`String entry_id) -> entry_id <> ""
                    | _ -> false)
              | _ -> false);
@@ -1922,7 +1922,7 @@ let test_auto_compact_ignores_thinking_for_estimate_and_summary () =
             List.find (fun entry -> entry.Session.kind = "compaction")
               session.Session.entries
           in
-          match Ocaml_agent.Util.field "summary" (Session.json compaction) with
+          match Boilerplate.Util.field "summary" (Session.json compaction) with
           | Some (`String summary) ->
             assert (not (contains summary "reasoning-secret"));
             assert (contains summary "answer one")
@@ -2065,7 +2065,71 @@ let test_final_turn_without_steering_succeeds () =
   assert (delivered = []);
   assert (roles durable = ["user"; "assistant"])
 
+let test_state_tool_uses_effective_metadata () =
+  with_temp_dir (fun directory ->
+      let id = "state-tool" in
+      let store = Store.jsonl ~session_dir:directory in
+      let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+      let call =
+        { Model.id = "call-state"; name = "state"; arguments = `Assoc [] }
+      in
+      let usage =
+        { Model.prompt_tokens = Some 10; completion_tokens = Some 2;
+          total_tokens = Some 12; cached_prompt_tokens = Some 1;
+          cache_creation_tokens = Some 0 }
+      in
+      let responses =
+        ref
+          [ { Model.text = ""; thinking = None; tool_calls = [call];
+              usage };
+            { Model.text = "done"; thinking = None; tool_calls = [];
+              usage = Model.empty_usage } ]
+      in
+      let completions = ref 0 in
+      let received_schemas = ref [] in
+      let received_messages = ref [] in
+      let model =
+        injected_model_capability ~responses ~completions ~received_schemas
+          ~received_messages
+      in
+      let tools =
+        compact_tools_capability
+          ~execute_detailed:
+            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+              failwith "state tool should be intercepted")
+      in
+      let metadata =
+        { Boilerplate.Model_profile.provider = "local"; model_id = "model";
+          profile = Some "routine"; thinking = "high" }
+      in
+      let run =
+        ok
+          (Agent_loop.run_tools_with_system_prompt_and_metadata
+             ~system_prompt:"system" ~metadata:(Some metadata) ~model ~store
+             ~tools ~provider_model:"local/model" ~models_path:"models.json"
+             ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ()) ~id
+             ~prompt:"show state" ~max_turns:5)
+      in
+      assert (run.Agent_loop.reply = Some "done");
+      let session = ok (store.read ~id) in
+      let messages = ok (Context.messages session) in
+      let tool_result =
+        List.find
+          (fun message -> message.Context.role = "toolResult")
+          messages
+      in
+      let text = Yojson.Basic.to_string tool_result.Context.content in
+      assert (contains text "sessionId");
+      assert (contains text "state-tool");
+      assert (contains text "local");
+      assert (contains text "routine");
+      assert (contains text "high");
+      assert (contains text "modelCalls");
+      assert (contains text "totalTokens");
+      assert (contains text "12"))
+
 let () =
+  test_state_tool_uses_effective_metadata ();
   test_run_chat_success ();
   test_run_chat_system_prompt_is_first_and_not_durable ();
   test_run_chat_system_prompt_replaces_persisted_system ();

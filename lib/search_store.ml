@@ -1,7 +1,7 @@
 let ( let* ) = Result.bind
 
 let directory () =
-  match Sys.getenv_opt "OCAML_AGENT_SEARCH_CACHE" with
+  match Sys.getenv_opt "BOILERPLATE_SEARCH_CACHE" with
   | Some path when path <> "" -> Ok path
   | _ -> Ok "./search-cache"
 
@@ -48,7 +48,7 @@ let save (kind : string) (key : string) (value : string) (text : string) =
       `Assoc ["id", `String id; "kind", `String kind; key, `String value; "text", `String text]
     in
     let* temporary_path =
-      try Ok (Filename.temp_file ~temp_dir:directory "ocaml-agent-cache" ".tmp") with
+      try Ok (Filename.temp_file ~temp_dir:directory "boilerplate-cache" ".tmp") with
       | Sys_error message -> Error message
     in
     try

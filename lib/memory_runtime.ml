@@ -16,7 +16,7 @@ let success ?(stderr = "") ?(truncated = false) stdout =
   Ok { Tool.stdout; stderr; exit_code = 0; truncated }
 
 let root () =
-  match Sys.getenv_opt "OCAML_AGENT_MEMORY" with
+  match Sys.getenv_opt "BOILERPLATE_MEMORY" with
   | Some value when value <> "" -> value
   | _ -> "./memory"
 

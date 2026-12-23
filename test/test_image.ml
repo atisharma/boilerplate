@@ -1,12 +1,12 @@
-module Image = Ocaml_agent.Image
-module Content = Ocaml_agent.Content
-module Model = Ocaml_agent.Model
-module Context = Ocaml_agent.Context
-module Session = Ocaml_agent.Session
-module Compaction = Ocaml_agent.Compaction
-module View = Ocaml_agent.View
-module Agent_loop = Ocaml_agent.Agent_loop
-module Jsonl = Ocaml_agent.Jsonl
+module Image = Boilerplate.Image
+module Content = Boilerplate.Content
+module Model = Boilerplate.Model
+module Context = Boilerplate.Context
+module Session = Boilerplate.Session
+module Compaction = Boilerplate.Compaction
+module View = Boilerplate.View
+module Agent_loop = Boilerplate.Agent_loop
+module Jsonl = Boilerplate.Jsonl
 
 let ok = function
   | Ok value -> value
@@ -32,7 +32,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-image-test" "" in
+  let path = Filename.temp_file "boilerplate-image-test" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)

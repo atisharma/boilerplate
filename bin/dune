@@ -1,3 +1,3 @@
 (executable
  (name main)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))

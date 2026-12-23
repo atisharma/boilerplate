@@ -35,7 +35,7 @@ let reference_of_entry (entry : Session.entry) =
     | _ -> Error "compaction entry requires string firstKeptEntryId")
   | "custom" ->
     if Util.string_field "customType" (json_of_entry entry)
-       = Some "ocaml-agent.rollback"
+       = Some "boilerplate.rollback"
     then
       match Util.field "data" (json_of_entry entry) with
       | Some (`Assoc data) -> (
@@ -168,18 +168,20 @@ let id_map identified =
       | None -> None)
     identified
 
-let output_header session ~new_id ~parent_session ~timestamp ~fallback_cwd ?project () =
+let output_header session ~new_id ~parent_session ~timestamp ~fallback_cwd
+    ?project ?network () =
   let cwd =
     match session.Session.header.cwd with
     | Some cwd -> cwd
     | None -> fallback_cwd
   in
   match project with
-  | None -> Session.header_json ~id:new_id ~cwd ~timestamp ~parent_session ()
+  | None ->
+    Session.header_json ~id:new_id ~cwd ~timestamp ~parent_session ?network ()
   | Some attachment ->
     Session.header_json ~id:new_id ~cwd ~timestamp ~parent_session
       ~project_dir:attachment.Project.directory
-      ~project_read_only:attachment.Project.read_only ()
+      ~project_read_only:attachment.Project.read_only ?network ()
 
 let convert_v1 ~id_map identified =
   let rec loop previous acc = function
@@ -220,8 +222,10 @@ let convert ?project ~new_id ~parent_session ~timestamp ~fallback_cwd values =
       | Some attachment -> Ok (Some attachment)
       | None -> Project.of_env ()
     in
+    let* network = Network_policy.of_env () in
     let header =
-      output_header session ~new_id ~parent_session ~timestamp ~fallback_cwd ?project ()
+      output_header session ~new_id ~parent_session ~timestamp ~fallback_cwd ?project
+        ~network:(Network_policy.to_string network) ()
     in
     match session.Session.header.version with
     | 1 -> (

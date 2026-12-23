@@ -78,9 +78,9 @@ let execute_detailed ~url =
     let* timeout =
       Util.validate_executable ~label:"/usr/bin/timeout" "/usr/bin/timeout"
     in
-    let* html_path = Util.temp_file "ocaml-agent-fetch" ".html" in
-    let* text_path = Util.temp_file "ocaml-agent-fetch" ".txt" in
-    let* error_path = Util.temp_file "ocaml-agent-fetch-error" ".txt" in
+    let* html_path = Util.temp_file "boilerplate-fetch" ".html" in
+    let* text_path = Util.temp_file "boilerplate-fetch" ".txt" in
+    let* error_path = Util.temp_file "boilerplate-fetch-error" ".txt" in
     Fun.protect
       ~finally:(fun () -> remove html_path; remove text_path; remove error_path)
       (fun () ->

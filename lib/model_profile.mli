@@ -26,7 +26,7 @@ val valid_thinking : string -> bool
 val parse_json : Yojson.Basic.t -> (t list, string) result
 val encode : t list -> (Yojson.Basic.t, string) result
 
-(** Read [OCAML_AGENT_PROFILES]. An absent or empty variable means no
+(** Read [BOILERPLATE_PROFILES]. An absent or empty variable means no
     profiles; malformed JSON or profile data is an error. *)
 val env : unit -> (t list, string) result
 val provider_model : t -> string

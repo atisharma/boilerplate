@@ -1,15 +1,15 @@
 let ( let* ) = Result.bind
 
 let max_depth () =
-  Util.timeout_seconds ~env:"OCAML_AGENT_SUBAGENT_MAX_DEPTH" ~default:1
+  Util.timeout_seconds ~env:"BOILERPLATE_SUBAGENT_MAX_DEPTH" ~default:1
 
 let current_depth () =
-  match Sys.getenv_opt "OCAML_AGENT_SUBAGENT_DEPTH" with
+  match Sys.getenv_opt "BOILERPLATE_SUBAGENT_DEPTH" with
   | None -> Ok 0
   | Some value -> (
     match int_of_string_opt value with
     | Some depth when depth >= 0 -> Ok depth
-    | _ -> Error "OCAML_AGENT_SUBAGENT_DEPTH must be a non-negative integer")
+    | _ -> Error "BOILERPLATE_SUBAGENT_DEPTH must be a non-negative integer")
 
 let valid_id id =
   id <> ""
@@ -20,12 +20,12 @@ let valid_id id =
        id
 
 let current_lineage () =
-  match Sys.getenv_opt "OCAML_AGENT_SUBAGENT_LINEAGE" with
+  match Sys.getenv_opt "BOILERPLATE_SUBAGENT_LINEAGE" with
   | None | Some "" -> Ok []
   | Some value ->
     let ids = String.split_on_char ',' value in
     if not (List.for_all valid_id ids) then
-      Error "OCAML_AGENT_SUBAGENT_LINEAGE must be a comma-separated list of session ids"
+      Error "BOILERPLATE_SUBAGENT_LINEAGE must be a comma-separated list of session ids"
     else if List.length (List.sort_uniq String.compare ids) <> List.length ids then
       Error "subagent lineage cycle/re-entry detected: duplicate session id"
     else Ok ids

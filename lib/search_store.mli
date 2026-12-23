@@ -1,6 +1,6 @@
 (** File-backed search and fetch retention with retained-text views. *)
 
-(** Cache root from OCAML_AGENT_SEARCH_CACHE, defaulting to ./search-cache. *)
+(** Cache root from BOILERPLATE_SEARCH_CACHE, defaulting to ./search-cache. *)
 val directory : unit -> (string, string) result
 
 (** Create a cache directory and missing parents, rejecting non-directories. *)

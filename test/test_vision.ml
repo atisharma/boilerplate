@@ -1,11 +1,11 @@
-module Image = Ocaml_agent.Image
-module Model = Ocaml_agent.Model
-module Context = Ocaml_agent.Context
-module Store = Ocaml_agent.Store
-module Session = Ocaml_agent.Session
-module Tools = Ocaml_agent.Tools
-module Tool = Ocaml_agent.Tool
-module Agent_loop = Ocaml_agent.Agent_loop
+module Image = Boilerplate.Image
+module Model = Boilerplate.Model
+module Context = Boilerplate.Context
+module Store = Boilerplate.Store
+module Session = Boilerplate.Session
+module Tools = Boilerplate.Tools
+module Tool = Boilerplate.Tool
+module Agent_loop = Boilerplate.Agent_loop
 module Test_support = Test_support
 
 let ok = function
@@ -27,7 +27,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-vision-test" "" in
+  let path = Filename.temp_file "boilerplate-vision-test" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -219,9 +219,9 @@ let test_view_image_nested_session_guard () =
       Unix.mkdir sessions 0o755;
       write (Filename.concat project "visible.png") png_raw;
       write (Filename.concat sessions "secret.png") png_raw;
-      with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
-        with_env "OCAML_AGENT_PROJECT_DEFAULT" (Some "true") (fun () ->
-          with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "false") (fun () ->
+      with_env "BOILERPLATE_PROJECT_DIR" (Some project) (fun () ->
+        with_env "BOILERPLATE_PROJECT_DEFAULT" (Some "true") (fun () ->
+          with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "false") (fun () ->
             let _, _, _, secret_summaries =
               run_view_case ~id:"secret" sessions ~supports_images:true
                 ~path:"sessions/secret.png"
@@ -297,9 +297,9 @@ let test_compact_context_allowlist () =
       assert (List.length (ok (Context.messages allowed_session)) = 4))
 
 let test_text_only_history_rejected_before_compaction () =
-  Unix.putenv "OCAML_AGENT_AUTO_COMPACT" "true";
-  Unix.putenv "OCAML_AGENT_AUTO_COMPACT_PERCENT" "1";
-  Unix.putenv "OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS" "0";
+  Unix.putenv "BOILERPLATE_AUTO_COMPACT" "true";
+  Unix.putenv "BOILERPLATE_AUTO_COMPACT_PERCENT" "1";
+  Unix.putenv "BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS" "0";
   with_temp_dir (fun directory ->
       let run_case name use_tools =
         let directory = Filename.concat directory name in
@@ -352,8 +352,8 @@ let test_view_image_schema_and_summary () =
   let names =
     List.filter_map
       (fun schema ->
-        match Ocaml_agent.Util.field "function" schema with
-        | Some function_json -> Ocaml_agent.Util.string_field "name" function_json
+        match Boilerplate.Util.field "function" schema with
+        | Some function_json -> Boilerplate.Util.string_field "name" function_json
         | None -> None)
       Tools.schemas
   in
@@ -423,7 +423,7 @@ let run_process ~arguments ~env ~input =
   in
   let is_prompt command =
     try
-      match Ocaml_agent.Util.field "type" (Yojson.Basic.from_string command) with
+      match Boilerplate.Util.field "type" (Yojson.Basic.from_string command) with
       | Some (`String "prompt") -> true
       | _ -> false
     with Yojson.Json_error _ -> false
@@ -443,11 +443,11 @@ let run_process ~arguments ~env ~input =
       Buffer.add_char captured '\n';
       let record = Yojson.Basic.from_string line in
       let finished =
-        match Ocaml_agent.Util.field "type" record with
+        match Boilerplate.Util.field "type" record with
         | Some (`String "agent_settled") -> true
         | Some (`String "response") -> (
-          match Ocaml_agent.Util.field "command" record,
-                Ocaml_agent.Util.field "success" record with
+          match Boilerplate.Util.field "command" record,
+                Boilerplate.Util.field "success" record with
           | Some (`String "prompt"), Some (`Bool false) -> true
           | _ -> false)
         | _ -> false
@@ -572,9 +572,9 @@ let test_rpc_prompt_image_rejection () =
 let run_terminal directory ~config ~project ~input =
   let env =
     environment
-      ["OCAML_AGENT_CONFIG", "";
-       "OCAML_AGENT_PROJECT_DIR", project;
-       "OCAML_AGENT_PROJECT_READ_ONLY", "true";
+      ["BOILERPLATE_CONFIG", "";
+       "BOILERPLATE_PROJECT_DIR", project;
+       "BOILERPLATE_PROJECT_READ_ONLY", "true";
        "CURL", fake_curl directory;
        "CURL_COUNT", Filename.concat directory "terminal-count";
        "CURL_DIR", directory]
@@ -587,9 +587,9 @@ let run_terminal directory ~config ~project ~input =
 let run_terminal_without_project directory ~config ~input =
   let env =
     environment
-      ["OCAML_AGENT_CONFIG", "";
-       "OCAML_AGENT_PROJECT_DIR", "";
-       "OCAML_AGENT_PROJECT_READ_ONLY", "";
+      ["BOILERPLATE_CONFIG", "";
+       "BOILERPLATE_PROJECT_DIR", "";
+       "BOILERPLATE_PROJECT_READ_ONLY", "";
        "CURL", fake_curl directory;
        "CURL_COUNT", Filename.concat directory "terminal-count";
        "CURL_DIR", directory]
@@ -601,7 +601,7 @@ let run_terminal_without_project directory ~config ~input =
 
 let test_terminal_no_project_paths () =
   let inside =
-    Filename.temp_file ~temp_dir:(Sys.getcwd ()) "ocaml-agent-terminal-image" ".png"
+    Filename.temp_file ~temp_dir:(Sys.getcwd ()) "boilerplate-terminal-image" ".png"
   in
   write inside png_raw;
   Fun.protect

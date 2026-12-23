@@ -1,9 +1,9 @@
-module Memory_runtime = Ocaml_agent.Memory_runtime
-module Recall = Ocaml_agent.Recall
-module Store = Ocaml_agent.Store
-module Session = Ocaml_agent.Session
-module Model = Ocaml_agent.Model
-module Tool = Ocaml_agent.Tool
+module Memory_runtime = Boilerplate.Memory_runtime
+module Recall = Boilerplate.Recall
+module Store = Boilerplate.Store
+module Session = Boilerplate.Session
+module Model = Boilerplate.Model
+module Tool = Boilerplate.Tool
 
 let ok = function
   | Ok value -> value
@@ -16,7 +16,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-memory-recall" "" in
+  let path = Filename.temp_file "boilerplate-memory-recall" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -1180,10 +1180,10 @@ let call name fields = { Model.id = "call"; name; arguments = arguments fields }
 let test_tool_dispatch_uses_memory_environment () =
   with_temp_dir (fun directory ->
       let root = Filename.concat directory "memory" in
-      Unix.putenv "OCAML_AGENT_MEMORY" root;
+      Unix.putenv "BOILERPLATE_MEMORY" root;
       let output =
         ok
-          (Ocaml_agent.Tools.execute ~session_dir:directory ~id:"demo"
+          (Boilerplate.Tools.execute ~session_dir:directory ~id:"demo"
              ~call:(call "memory_write"
                       ["target", string "note"; "path", string "dispatch.md";
                        "content", string "through tools"]))
@@ -1192,7 +1192,7 @@ let test_tool_dispatch_uses_memory_environment () =
       assert (read (Filename.concat root "notes/dispatch.md") = "through tools");
       let output =
         ok
-          (Ocaml_agent.Tools.execute ~session_dir:directory ~id:"demo"
+          (Boilerplate.Tools.execute ~session_dir:directory ~id:"demo"
              ~call:(call "memory_read" ["target", string "note"; "path", string "dispatch.md"]))
       in
       assert (output.Tool.stdout = "through tools"))

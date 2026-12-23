@@ -1,4 +1,4 @@
-# PLAN — ocaml-agent
+# PLAN — boilerplate
 
 Use multiple local subagents in parallel for independent work; the model
 server handles about four subagents per model. Isolate writers by file or
@@ -326,7 +326,7 @@ no folder auto-scan parity with Pi core is claimed.
   testing binary copy.
 - **Verified:** `Config` TOML parser/mapping/apply and CLI integration tests pass.
   Full build and tests pass: unit suite, sandbox tests, Python tests, strict spec
-  lint, and diff checks. The testing copy `./ocaml-agent` will be created only
+  lint, and diff checks. The testing copy `./boilerplate` will be created only
   after final verification and commit.
 
 ### Gate 0: Integration and defects — COMPLETED
@@ -391,11 +391,11 @@ blocking defects with regression tests.
 ## Phase 4: Final cleanup (P1) — COMPLETED
 
 - [x] Remove the merged feature worktrees and branches, including
-  `/tmp/ocaml-agent-process-fix`, `/tmp/ocaml-agent-sse-parse-fix`,
-  `/tmp/ocaml-agent-sse-stream-fix`, and
-  `/src/llms/ocaml-agent-worktree-b`.
+  `/tmp/boilerplate-process-fix`, `/tmp/boilerplate-sse-parse-fix`,
+  `/tmp/boilerplate-sse-stream-fix`, and
+  `/src/llms/boilerplate-worktree-b`.
 - [x] Remove the obsolete `HANDOFF.md` entry from `.gitignore`.
-- [x] Delete `/src/llms/ocaml-agent-coordination.md` and prune obsolete
+- [x] Delete `/src/llms/boilerplate-coordination.md` and prune obsolete
   coordination artifacts.
 - [x] Sweep for stale `DESIGN.md`, `HANDOFF.md`, and B-worktree references.
 - [x] Prune worktrees and confirm only the main checkout remains.

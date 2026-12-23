@@ -4,7 +4,9 @@ let ( let* ) = Result.bind
    read and append so a reader never observes a partially written JSONL line.
    This mutex does not make an unlocked read-validate-append sequence atomic;
    callers must hold the run lock for that exclusion. *)
-let session_io_mutex = Mutex.create ()
+let session_io_mutex = ref (Mutex.create ())
+
+let reset_locks_after_fork () = session_io_mutex := Mutex.create ()
 
 let errorf format = Printf.ksprintf (fun message -> Error message) format
 
@@ -58,6 +60,7 @@ type capability = {
     id:string -> target_id:string -> replacement:Yojson.Basic.t -> (string, string) result;
   append_branch_summary : id:string -> summary:string -> (string, string) result;
   append_custom_message : id:string -> content:Yojson.Basic.t -> (string, string) result;
+  set_session_name : id:string -> name:string -> (string, string) result;
   append_tool_call :
     id:string -> text:string ->
     calls:(string * string * Yojson.Basic.t) list -> (string, string) result;
@@ -168,9 +171,10 @@ let write_new_file_with_workspace ~session_dir ~id ~path ~contents =
 
 let append_file path text =
   try
-    Mutex.lock session_io_mutex;
+    let mutex = !session_io_mutex in
+    Mutex.lock mutex;
     Fun.protect
-      ~finally:(fun () -> Mutex.unlock session_io_mutex)
+      ~finally:(fun () -> Mutex.unlock mutex)
       (fun () ->
         let fd = Unix.openfile path [Unix.O_WRONLY; Unix.O_APPEND] 0 in
         Fun.protect
@@ -239,13 +243,16 @@ let fresh_entry_id session =
 
 let session_header ~id ~cwd ~timestamp ?parent_session () =
   let* project = Project.of_env () in
+  let* network = Network_policy.of_env () in
+  let network = Network_policy.to_string network in
   match project with
-  | None -> Ok (Session.header_json ~id ~cwd ~timestamp ?parent_session ())
+  | None ->
+    Ok (Session.header_json ~id ~cwd ~timestamp ?parent_session ~network ())
   | Some attachment ->
     Ok
       (Session.header_json ~id ~cwd ~timestamp ?parent_session
          ~project_dir:attachment.Project.directory
-         ~project_read_only:attachment.Project.read_only ())
+         ~project_read_only:attachment.Project.read_only ~network ())
 
 let create_jsonl ~session_dir ~id ~cwd =
   if not (valid_id id) then errorf "invalid session id %s" id
@@ -263,9 +270,10 @@ let with_run_lock_jsonl ~session_dir ~id f =
 let read_checked ~session_dir ~id =
   if not (valid_id id) then errorf "invalid session id %s" id
   else (
-    Mutex.lock session_io_mutex;
+    let mutex = !session_io_mutex in
+    Mutex.lock mutex;
     Fun.protect
-      ~finally:(fun () -> Mutex.unlock session_io_mutex)
+      ~finally:(fun () -> Mutex.unlock mutex)
       (fun () ->
         let* session = Session.read_file (session_path session_dir id) in
         if Session.header_id session <> id then
@@ -541,6 +549,16 @@ let append_custom_message_jsonl ~session_dir ~id ~content =
     (fun _ _ new_id parent_id timestamp ->
       Ok (Session.custom_message_json ~id:new_id ~parent_id ~timestamp ~content))
 
+let set_session_name_jsonl ~session_dir ~id ~name =
+  let name = Session.normalize_name name in
+  if String.contains name '\000' then Error "session name contains a NUL byte"
+  else if String.length name > 256 then
+    Error "session name exceeds 256 bytes"
+  else
+    append_with ~session_dir ~id ~validate:(fun _ _ -> Ok ())
+      (fun _ _ new_id parent_id timestamp ->
+        Ok (Session.session_info_json ~id:new_id ~parent_id ~timestamp ~name))
+
 let validate_tool_calls calls =
   let rec loop seen = function
     | [] -> Ok ()
@@ -787,6 +805,7 @@ let jsonl ~session_dir =
     append_context_edit = append_context_edit_jsonl ~session_dir;
     append_branch_summary = append_branch_summary_jsonl ~session_dir;
     append_custom_message = append_custom_message_jsonl ~session_dir;
+    set_session_name = set_session_name_jsonl ~session_dir;
     append_tool_call = append_tool_call_jsonl ~session_dir;
     append_tool_call_unlocked = append_tool_call_unlocked_jsonl ~session_dir;
     append_tool_call_with_thinking_unlocked =
@@ -874,6 +893,9 @@ let append_branch_summary ~session_dir ~id ~summary =
 
 let append_custom_message ~session_dir ~id ~content =
   (jsonl ~session_dir).append_custom_message ~id ~content
+
+let set_session_name ~session_dir ~id ~name =
+  (jsonl ~session_dir).set_session_name ~id ~name
 
 let append_tool_call ~session_dir ~id ~text ~calls =
   (jsonl ~session_dir).append_tool_call ~id ~text ~calls

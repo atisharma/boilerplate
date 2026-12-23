@@ -56,13 +56,13 @@ let env_integer name default validate expectation =
     | _ -> Error (name ^ " must be " ^ expectation))
 
 let auto_compact_settings () =
-  let* enabled = env_boolean "OCAML_AGENT_AUTO_COMPACT" true in
+  let* enabled = env_boolean "BOILERPLATE_AUTO_COMPACT" true in
   let* percent =
-    env_integer "OCAML_AGENT_AUTO_COMPACT_PERCENT" 85
+    env_integer "BOILERPLATE_AUTO_COMPACT_PERCENT" 85
       (fun value -> value >= 1 && value <= 99) "an integer between 1 and 99"
   in
   let* keep_user_turns =
-    env_integer "OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS" 1
+    env_integer "BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS" 1
       (fun value -> value >= 0) "a non-negative integer"
   in
   Ok { enabled; percent; keep_user_turns }
@@ -353,6 +353,19 @@ let scratchpad_confirmation_id output prefix =
     if id = "" then None else Some id
   | _ -> None
 
+let subagent_output_status output =
+  let words =
+    String.split_on_char ' ' output.Tool.stdout
+    |> List.concat_map (fun word -> String.split_on_char '\n' word)
+    |> List.filter (fun word -> word <> "")
+  in
+  let rec find = function
+    | [] -> None
+    | word :: rest ->
+      if String.starts_with ~prefix:"status=" word then Some word else find rest
+  in
+  find words
+
 let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
   let arguments = call.Model.arguments in
   let with_status fields =
@@ -621,16 +634,44 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
       | Some _ -> None)
     | None -> None)
   | "subagent" -> (
-    match Util.field "tasks" arguments with
-    | Some (`List tasks) ->
-      if List.for_all (function `String _ -> true | _ -> false) tasks then
-        with_status
-          (Printf.sprintf "tasks=%d" (List.length tasks)
-           :: (subagent_tools_summary arguments @ subagent_timeout_summary arguments
-               @ Subagent_depth.summary_fields ()
-               @ subagent_selection_summary arguments))
-      else None
-    | _ -> None)
+    let legacy extra =
+      match Util.field "tasks" arguments with
+      | Some (`List tasks) ->
+        if List.for_all (function `String _ -> true | _ -> false) tasks then
+          with_status
+            (Printf.sprintf "tasks=%d" (List.length tasks)
+             :: (extra @ subagent_tools_summary arguments
+                 @ subagent_timeout_summary arguments
+                 @ Subagent_depth.summary_fields ()
+                 @ subagent_selection_summary arguments))
+        else None
+      | _ -> None
+    in
+    match Util.string_field "action" arguments with
+    | None -> legacy []
+    | Some "run" -> legacy ["action=\"run\""]
+    | Some action
+      when List.mem action ["start"; "status"; "steer"; "cancel"] ->
+      let fields = ["action=" ^ summary_argument action] in
+      let fields =
+        match string_field "id" with
+        | Some id -> fields @ ["id=" ^ summary_argument id]
+        | None -> fields
+      in
+      let fields =
+        match subagent_output_status output with
+        | Some status -> fields @ [status]
+        | None -> fields
+      in
+      let fields =
+        match Util.field "tasks" arguments with
+        | Some (`List tasks)
+          when List.for_all (function `String _ -> true | _ -> false) tasks ->
+          fields @ [Printf.sprintf "tasks=%d" (List.length tasks)]
+        | _ -> fields
+      in
+      with_status fields
+    | Some _ -> None)
   | _ -> None
 
 let append_message_with_thinking store ~id ~role ~text ~thinking =
@@ -946,7 +987,20 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
           let* () = cancellation_check () in
           let viewed_image_content = ref None in
           let output_details =
-            if call.Model.name = "compact_context" && tool_allowed tools call.Model.name then
+            if call.Model.name = "state" && tool_allowed tools call.Model.name then
+              Ok
+                (match
+                   State_snapshot.project ?metadata ~usage:!usage
+                     ~model_calls:!model_calls
+                     ~session_dir:store.Store.session_dir ~id ()
+                 with
+                 | Ok json ->
+                   ({ Tool.stdout = Yojson.Basic.pretty_to_string json;
+                      stderr = ""; exit_code = 0; truncated = false }, None, None)
+                 | Error error ->
+                   ({ Tool.stdout = ""; stderr = error; exit_code = 125;
+                      truncated = false }, None, None))
+            else if call.Model.name = "compact_context" && tool_allowed tools call.Model.name then
               compact_context_result ~store ~id ~call
             else if call.Model.name = "view_image" && tool_allowed tools call.Model.name then (
               let output, content = view_image_intercept ~store ~model ~id call in

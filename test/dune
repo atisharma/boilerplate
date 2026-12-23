@@ -3,166 +3,166 @@
 (test
  (name test_config)
  (modules test_config)
- (libraries ocaml_agent yojson unix test_support))
+ (libraries boilerplate yojson unix test_support))
 
 (test
  (name test_project)
  (modules test_project)
- (libraries ocaml_agent unix))
+ (libraries boilerplate unix))
 
 (test
  (name test_prompt_runtime)
  (modules test_prompt_runtime)
- (libraries ocaml_agent yojson unix test_support))
+ (libraries boilerplate yojson unix test_support))
 
 (test
  (name test_session)
  (modules test_session)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_migration)
  (modules test_migration)
- (libraries ocaml_agent yojson unix)
+ (libraries boilerplate yojson unix)
  (deps (glob_files fixtures/*)))
 
 (test
  (name test_store)
  (modules test_store)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_model)
  (modules test_model)
- (libraries ocaml_agent yojson unix test_support))
+ (libraries boilerplate yojson unix test_support))
 
 (test
  (name test_thinking)
  (modules test_thinking)
- (libraries ocaml_agent yojson unix test_support))
+ (libraries boilerplate yojson unix test_support))
 
 (test
  (name test_tool)
  (modules test_tool)
- (libraries ocaml_agent yojson unix test_support))
+ (libraries boilerplate yojson unix test_support))
 
 (test
  (name test_sandbox)
  (modules test_sandbox)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_inputs)
  (modules test_inputs)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_skills)
  (modules test_skills)
- (libraries ocaml_agent yojson unix)
+ (libraries boilerplate yojson unix)
  (deps (glob_files fixtures/skill_*.md)))
 
 (test
  (name test_memory_recall)
  (modules test_memory_recall)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_tools)
  (modules test_tools)
- (libraries ocaml_agent yojson unix test_support))
+ (libraries boilerplate yojson unix test_support))
 
 (test
  (name test_web)
  (modules test_web)
- (libraries ocaml_agent yojson unix test_support))
+ (libraries boilerplate yojson unix test_support))
 
 (test
  (name test_rerank)
  (modules test_rerank)
- (libraries ocaml_agent yojson unix test_support))
+ (libraries boilerplate yojson unix test_support))
 
 (test
  (name test_fetch)
  (modules test_fetch)
- (libraries ocaml_agent yojson unix test_support))
+ (libraries boilerplate yojson unix test_support))
 
 (test
  (name test_search_store)
  (modules test_search_store)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_subagent)
  (modules test_subagent)
- (libraries ocaml_agent yojson unix test_support))
+ (libraries boilerplate yojson unix test_support))
 
 (test
  (name test_agent_loop)
  (modules test_agent_loop)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_steering_state)
  (modules test_steering_state)
- (libraries ocaml_agent yojson unix threads))
+ (libraries boilerplate yojson unix threads))
 
 (test
  (name test_rpc)
  (modules test_rpc)
- (libraries ocaml_agent yojson unix test_support))
+ (libraries boilerplate yojson unix test_support))
 
 (test
  (name test_search_stats)
  (modules test_search_stats)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_content)
  (modules test_content)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_image)
  (modules test_image)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_vision)
  (modules test_vision)
- (libraries ocaml_agent yojson unix test_support))
+ (libraries boilerplate yojson unix test_support))
 
 (test
  (name test_view)
  (modules test_view)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_net)
  (modules test_net)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_process)
  (modules test_process)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_component)
  (modules test_component)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_service_context)
  (modules test_service_context)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_profile)
  (modules test_profile)
- (libraries ocaml_agent yojson unix))
+ (libraries boilerplate yojson unix))
 
 (test
  (name test_tui)
  (modules test_tui)
- (libraries ocaml_agent yojson unix test_support notty.unix zed))
+ (libraries boilerplate yojson unix test_support notty.unix zed))

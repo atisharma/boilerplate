@@ -29,7 +29,7 @@ let run_with_system_prompt ~system_prompt ~session_dir ~id ~provider_model ~mode
     ~session_dir ~id ~provider_model ~models_path ~prompt
 
 let run_selected ~profile ~thinking ~session_dir ~id ~provider_model ~models_path ~prompt =
-  let* system_prompt = Prompt_runtime.load () in
+  let* system_prompt = Prompt_runtime.load ~session_dir () in
   run_selected_with_system_prompt ~system_prompt ~profile ~thinking ~session_dir ~id
     ~provider_model ~models_path ~prompt
 
@@ -38,12 +38,12 @@ let run ~session_dir ~id ~provider_model ~models_path ~prompt =
     ~session_dir ~id ~provider_model ~models_path ~prompt
 
 let max_turns () =
-  match Sys.getenv_opt "OCAML_AGENT_MAX_TURNS" with
+  match Sys.getenv_opt "BOILERPLATE_MAX_TURNS" with
   | None -> Ok 20
   | Some value -> (
     match int_of_string_opt value with
     | Some turns when turns > 0 -> Ok turns
-    | _ -> Error "OCAML_AGENT_MAX_TURNS must be a positive integer")
+    | _ -> Error "BOILERPLATE_MAX_TURNS must be a positive integer")
 
 let agent_loop_tools (tools : Tools.capability) =
   { Agent_loop.schemas = tools.Tools.schemas;
@@ -189,7 +189,7 @@ let run_tools_with_options_and_system_prompt_and_compaction_callback
 
 let run_tools_with_options ~profile ~thinking ~on_text_delta ~on_tool_result ~session_dir
     ~id ~provider_model ~models_path ~prompt =
-  let* system_prompt = Prompt_runtime.load () in
+  let* system_prompt = Prompt_runtime.load ~session_dir () in
   run_tools_with_options_and_system_prompt ~system_prompt ~profile ~thinking ~on_text_delta
     ~on_tool_result ~session_dir ~id ~provider_model ~models_path ~prompt
 

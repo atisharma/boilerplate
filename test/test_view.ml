@@ -1,6 +1,6 @@
-module Jsonl = Ocaml_agent.Jsonl
-module Session = Ocaml_agent.Session
-module View = Ocaml_agent.View
+module Jsonl = Boilerplate.Jsonl
+module Session = Boilerplate.Session
+module View = Boilerplate.View
 
 let ok = function
   | Ok value -> value

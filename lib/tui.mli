@@ -13,7 +13,7 @@ type options = {
 type runtime
 
 (** Embeddable client steps used by the event loop and deterministic drivers.
-    Direct callers of [create_runtime] must validate [OCAML_AGENT_COLOR]
+    Direct callers of [create_runtime] must validate [BOILERPLATE_COLOR]
     themselves; the CLI validates it before startup. *)
 val create_runtime : options -> Rpc.connection -> runtime
 val state : runtime -> Tui_state.t

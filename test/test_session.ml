@@ -1,8 +1,8 @@
-module Jsonl = Ocaml_agent.Jsonl
-module Session = Ocaml_agent.Session
-module Context = Ocaml_agent.Context
-module Compaction = Ocaml_agent.Compaction
-module Content = Ocaml_agent.Content
+module Jsonl = Boilerplate.Jsonl
+module Session = Boilerplate.Session
+module Context = Boilerplate.Context
+module Compaction = Boilerplate.Compaction
+module Content = Boilerplate.Content
 
 let value json = { Jsonl.json = json; raw = ""; line = 1; offset = 0 }
 
@@ -40,7 +40,7 @@ let rollback_entry id parent target =
       ["type", `String "custom"; "id", `String id;
        "parentId", (match parent with Some parent -> `String parent | None -> `Null);
        "timestamp", `String "2026-01-01T00:00:00Z";
-       "customType", `String "ocaml-agent.rollback";
+       "customType", `String "boilerplate.rollback";
        "data", `Assoc ["targetId", `String target]])
 
 let compaction id parent first_kept =
@@ -82,7 +82,7 @@ let ids (entries : Session.entry list) =
     entries
 
 let test_reads_one_jsonl_record () =
-  let path = Filename.temp_file "ocaml-agent-jsonl" ".jsonl" in
+  let path = Filename.temp_file "boilerplate-jsonl" ".jsonl" in
   Fun.protect
     ~finally:(fun () -> try Sys.remove path with Sys_error _ -> ())
     (fun () ->
@@ -96,7 +96,7 @@ let test_reads_one_jsonl_record () =
         assert ((List.hd records).text = "{\"type\":\"session\"}"))
 
 let test_blank_jsonl_lines_are_ignored () =
-  let path = Filename.temp_file "ocaml-agent-blank" ".jsonl" in
+  let path = Filename.temp_file "boilerplate-blank" ".jsonl" in
   Fun.protect
     ~finally:(fun () -> try Sys.remove path with Sys_error _ -> ())
     (fun () ->
@@ -109,18 +109,19 @@ let test_blank_jsonl_lines_are_ignored () =
 
 let test_header_project_fields_are_preserved () =
   let raw =
-    "{\"type\":\"session\",\"id\":\"s\",\"version\":3,\"projectDir\":\"/tmp/project\",\"projectReadOnly\":true,\"future\":\"kept\"}"
+    "{\"type\":\"session\",\"id\":\"s\",\"version\":3,\"projectDir\":\"/tmp/project\",\"projectReadOnly\":true,\"network\":\"lan\",\"future\":\"kept\"}"
   in
   let header_value = value (Yojson.Basic.from_string raw) in
   let header_value = { header_value with Jsonl.raw = raw } in
   let session = parse [header_value] in
   assert (session.Session.header.raw.Jsonl.raw = raw);
   assert
-    (Ocaml_agent.Util.field "projectDir" session.Session.header.raw.Jsonl.json
+    (Boilerplate.Util.field "projectDir" session.Session.header.raw.Jsonl.json
     = Some (`String "/tmp/project"));
   assert
-    (Ocaml_agent.Util.field "projectReadOnly" session.Session.header.raw.Jsonl.json
-    = Some (`Bool true))
+    (Boilerplate.Util.field "projectReadOnly" session.Session.header.raw.Jsonl.json
+    = Some (`Bool true));
+  assert (Session.network session = Some "lan")
 
 let test_non_string_header_cwd_is_rejected () =
   let invalid_header =
@@ -434,7 +435,7 @@ let test_rollback_selection_edges () =
         (`Assoc
           ["type", `String "custom"; "id", `String "r"; "parentId", `String "a";
            "timestamp", `String "2026-01-01T00:00:00Z";
-           "customType", `String "ocaml-agent.rollback"]) ]
+           "customType", `String "boilerplate.rollback"]) ]
     "rollback entry requires object data";
   expect_parse_error
     [ header "s"; entry "a" None "message";
@@ -442,14 +443,14 @@ let test_rollback_selection_edges () =
         (`Assoc
           ["type", `String "custom"; "id", `String "r"; "parentId", `String "a";
            "timestamp", `String "2026-01-01T00:00:00Z";
-           "customType", `String "ocaml-agent.rollback"; "data", `Assoc []]) ]
+           "customType", `String "boilerplate.rollback"; "data", `Assoc []]) ]
     "rollback entry requires string data.targetId";
   expect_parse_error
     [ header "s"; entry "a" None "message"; rollback_entry "r" (Some "a") "missing" ]
     "rollback reference missing does not name a source entry"
 
 let test_session_read_file () =
-  let path = Filename.temp_file "ocaml-agent-session" ".jsonl" in
+  let path = Filename.temp_file "boilerplate-session" ".jsonl" in
   Fun.protect
     ~finally:(fun () -> try Sys.remove path with Sys_error _ -> ())
     (fun () ->
@@ -631,6 +632,11 @@ let test_session_constructors () =
      = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"T\",\"cwd\":\"/tmp/work\",\"parentSession\":\"parent.jsonl\"}");
   assert
     (json
+       (Session.header_json ~id:"s" ~cwd:"/tmp/work" ~timestamp:"T"
+          ~network:"loopback" ())
+     = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"T\",\"cwd\":\"/tmp/work\",\"network\":\"loopback\"}");
+  assert
+    (json
        (Session.message_json ~id:"m1" ~parent_id:None ~timestamp:"T" ~role:"user"
           ~text:"hello" ~message_timestamp:7)
      = "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"timestamp\":\"T\",\"message\":{\"role\":\"user\",\"content\":\"hello\",\"timestamp\":7}}");
@@ -648,7 +654,7 @@ let test_session_constructors () =
     (json
        (Session.rollback_json ~id:"r" ~parent_id:(Some "a") ~timestamp:"T"
           ~target_id:"a")
-     = "{\"type\":\"custom\",\"id\":\"r\",\"parentId\":\"a\",\"timestamp\":\"T\",\"customType\":\"ocaml-agent.rollback\",\"data\":{\"targetId\":\"a\"}}");
+     = "{\"type\":\"custom\",\"id\":\"r\",\"parentId\":\"a\",\"timestamp\":\"T\",\"customType\":\"boilerplate.rollback\",\"data\":{\"targetId\":\"a\"}}");
   assert
     (json
        (Session.context_edit_json ~id:"e" ~parent_id:(Some "a") ~timestamp:"T"
@@ -669,7 +675,7 @@ let test_session_constructors () =
        (Session.usage_json ~id:"u" ~parent_id:(Some "a") ~timestamp:"T"
           ~model_calls:2 ~usage:(`Assoc ["promptTokens", `Int 3]))
      = "{\"type\":\"usage\",\"id\":\"u\",\"parentId\":\"a\",\"timestamp\":\"T\",\"modelCalls\":2,\"usage\":{\"promptTokens\":3}}");
-  let metadata : Ocaml_agent.Model_profile.metadata =
+  let metadata : Boilerplate.Model_profile.metadata =
     { provider = "local"; model_id = "model"; profile = Some "routine";
       thinking = "high" }
   in
@@ -761,7 +767,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-session" "" in
+  let path = Filename.temp_file "boilerplate-session" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)

@@ -153,12 +153,12 @@ let rec trim_trailing_slashes value =
 
 let endpoint () =
   let* base =
-    match Sys.getenv_opt "OCAML_AGENT_SEARCH_URL" with
+    match Sys.getenv_opt "BOILERPLATE_SEARCH_URL" with
     | Some value when String.trim value <> "" -> Ok value
     | _ -> (
       match Sys.getenv_opt "SEARXNG_URL" with
       | Some value when String.trim value <> "" -> Ok value
-      | _ -> Error "OCAML_AGENT_SEARCH_URL or SEARXNG_URL must be set")
+      | _ -> Error "BOILERPLATE_SEARCH_URL or SEARXNG_URL must be set")
   in
   let base = trim_trailing_slashes (String.trim base) in
   if base = "" then Error "search endpoint is empty"
@@ -561,8 +561,8 @@ let execute_url_with_config_and_query ~config_path ~url ~query ~request_query ~n
   else if String.length query > 2000 then Error "search query exceeds 2000 characters"
   else
     let* curl = validate_curl () in
-    let* response_path = Util.temp_file "ocaml-agent-search" ".json" in
-    let* error_path = Util.temp_file "ocaml-agent-search-error" ".txt" in
+    let* response_path = Util.temp_file "boilerplate-search" ".json" in
+    let* error_path = Util.temp_file "boilerplate-search-error" ".txt" in
     Fun.protect
       ~finally:(fun () -> remove response_path; remove error_path)
       (fun () ->
@@ -755,7 +755,7 @@ let execute_mojeek ~result_limit ~domain_filter ~query =
       else Ok ()
     in
     let started = Unix.gettimeofday () in
-    let* config_path = Util.temp_file "ocaml-agent-mojeek-config" ".conf" in
+    let* config_path = Util.temp_file "boilerplate-mojeek-config" ".conf" in
     Fun.protect
       ~finally:(fun () -> remove config_path)
       (fun () ->
@@ -790,32 +790,32 @@ let parse_command_template value =
       match string_arguments rest with
       | Error error -> Error error
       | Ok arguments -> Ok (argument :: arguments))
-    | _ -> Error "OCAML_AGENT_SEARCH_COMMAND must be an array of strings without NUL bytes"
+    | _ -> Error "BOILERPLATE_SEARCH_COMMAND must be an array of strings without NUL bytes"
   in
   try
     match Yojson.Basic.from_string value with
     | `List entries -> (
       match string_arguments entries with
       | Error error -> Error error
-      | Ok [] -> Error "OCAML_AGENT_SEARCH_COMMAND must not be an empty array"
+      | Ok [] -> Error "BOILERPLATE_SEARCH_COMMAND must not be an empty array"
       | Ok ((executable :: _) as arguments) ->
         if String.trim executable = "" then
-          Error "OCAML_AGENT_SEARCH_COMMAND executable must not be empty"
+          Error "BOILERPLATE_SEARCH_COMMAND executable must not be empty"
         else Ok arguments)
-    | _ -> Error "OCAML_AGENT_SEARCH_COMMAND must be an array of strings"
+    | _ -> Error "BOILERPLATE_SEARCH_COMMAND must be an array of strings"
   with Yojson.Json_error message ->
-    Error ("OCAML_AGENT_SEARCH_COMMAND contains invalid JSON: " ^ message)
+    Error ("BOILERPLATE_SEARCH_COMMAND contains invalid JSON: " ^ message)
 
 let command_template () =
-  match Sys.getenv_opt "OCAML_AGENT_SEARCH_COMMAND" with
+  match Sys.getenv_opt "BOILERPLATE_SEARCH_COMMAND" with
   | None | Some "" -> Ok None
   | Some value -> Result.map Option.some (parse_command_template value)
 
 let command_timeout_seconds () =
-  match Sys.getenv_opt "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" with
+  match Sys.getenv_opt "BOILERPLATE_SEARCH_COMMAND_TIMEOUT" with
   | None | Some "" -> Ok 30
   | Some _ ->
-    Util.timeout_seconds ~env:"OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" ~default:30
+    Util.timeout_seconds ~env:"BOILERPLATE_SEARCH_COMMAND_TIMEOUT" ~default:30
 
 let substitute_command_argument argument ~query ~limit =
   let buffer = Buffer.create (String.length argument) in
@@ -839,7 +839,7 @@ let substitute_command_argument argument ~query ~limit =
 
 let command_arguments template ~query ~result_limit =
   match template with
-  | [] -> Error "OCAML_AGENT_SEARCH_COMMAND must not be an empty array"
+  | [] -> Error "BOILERPLATE_SEARCH_COMMAND must not be an empty array"
   | executable :: arguments ->
     let has_query =
       List.exists (fun argument -> contains_text argument "{query}") arguments
@@ -873,7 +873,7 @@ let execute_command_with_template ~template ~result_limit ~domain_filter ~query 
     let* timeout_command =
       Util.validate_executable ~label:"/usr/bin/timeout" "/usr/bin/timeout"
     in
-    let* error_path = Util.temp_file "ocaml-agent-command-error" ".txt" in
+    let* error_path = Util.temp_file "boilerplate-command-error" ".txt" in
     Fun.protect
       ~finally:(fun () -> remove error_path)
       (fun () ->
@@ -976,10 +976,10 @@ let execute_kagi ~result_limit ~domain_filter ~query =
     in
     let started = Unix.gettimeofday () in
     let* curl = validate_curl () in
-    let* request_path = Util.temp_file "ocaml-agent-kagi-request" ".json" in
-    let* header_path = Util.temp_file "ocaml-agent-kagi-headers" ".conf" in
-    let* response_path = Util.temp_file "ocaml-agent-kagi" ".json" in
-    let* error_path = Util.temp_file "ocaml-agent-kagi-error" ".txt" in
+    let* request_path = Util.temp_file "boilerplate-kagi-request" ".json" in
+    let* header_path = Util.temp_file "boilerplate-kagi-headers" ".conf" in
+    let* response_path = Util.temp_file "boilerplate-kagi" ".json" in
+    let* error_path = Util.temp_file "boilerplate-kagi-error" ".txt" in
     Fun.protect
       ~finally:(fun () -> remove request_path; remove header_path; remove response_path; remove error_path)
       (fun () ->

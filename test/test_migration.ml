@@ -1,6 +1,6 @@
-module Jsonl = Ocaml_agent.Jsonl
-module Session = Ocaml_agent.Session
-module Pi_migration = Ocaml_agent.Pi_migration
+module Jsonl = Boilerplate.Jsonl
+module Session = Boilerplate.Session
+module Pi_migration = Boilerplate.Pi_migration
 
 let fixed_timestamp = "2026-12-22T01:02:03.004Z"
 let parent_session = "/pi/source.jsonl"
@@ -47,7 +47,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-migration-project" "" in
+  let path = Filename.temp_file "boilerplate-migration-project" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -167,19 +167,19 @@ let test_fixed_timestamp_and_header_fields () =
   let output = convert_fixture "v2_valid.jsonl" "dest-v2" in
   assert
     (first_line output
-     = "{\"type\":\"session\",\"version\":3,\"id\":\"dest-v2\",\"timestamp\":\"2026-12-22T01:02:03.004Z\",\"cwd\":\"/v2/work\",\"parentSession\":\"/pi/source.jsonl\"}\n");
+     = "{\"type\":\"session\",\"version\":3,\"id\":\"dest-v2\",\"timestamp\":\"2026-12-22T01:02:03.004Z\",\"cwd\":\"/v2/work\",\"network\":\"off\",\"parentSession\":\"/pi/source.jsonl\"}\n");
   let header = List.hd (values_of_output output) in
   assert (field "extra" header.Jsonl.json = None);
   assert (field "ignored" header.Jsonl.json = None);
   let output = convert_fixture "v3_valid.jsonl" "dest-v3" in
   assert
     (first_line output
-     = "{\"type\":\"session\",\"version\":3,\"id\":\"dest-v3\",\"timestamp\":\"2026-12-22T01:02:03.004Z\",\"cwd\":\"/fallback/work\",\"parentSession\":\"/pi/source.jsonl\"}\n")
+     = "{\"type\":\"session\",\"version\":3,\"id\":\"dest-v3\",\"timestamp\":\"2026-12-22T01:02:03.004Z\",\"cwd\":\"/fallback/work\",\"network\":\"off\",\"parentSession\":\"/pi/source.jsonl\"}\n")
 
 let test_project_header_uses_current_environment () =
   with_temp_dir (fun project ->
-      with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
-        with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some " TrUe ") (fun () ->
+      with_env "BOILERPLATE_PROJECT_DIR" (Some project) (fun () ->
+        with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some " TrUe ") (fun () ->
           let output = convert_fixture "v2_valid.jsonl" "dest-project" in
           let header = List.hd (values_of_output output) in
           assert
@@ -188,8 +188,8 @@ let test_project_header_uses_current_environment () =
           assert (field "projectReadOnly" header.Jsonl.json = Some (`Bool true)))))
 
 let test_project_header_absent_without_invocation () =
-  with_env "OCAML_AGENT_PROJECT_DIR" None (fun () ->
-    with_env "OCAML_AGENT_PROJECT_READ_ONLY" None (fun () ->
+  with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+    with_env "BOILERPLATE_PROJECT_READ_ONLY" None (fun () ->
       let output = convert_fixture "v2_valid.jsonl" "dest-isolated" in
       let header = List.hd (values_of_output output) in
       assert (field "projectDir" header.Jsonl.json = None);
@@ -318,7 +318,7 @@ let test_graph_validation_for_v2_and_v3 () =
 
 let test_malformed_reference_shapes_for_every_version () =
   let target = entry_value "message" (Some "a") None [] in
-  let rollback_type = "ocaml-agent.rollback" in
+  let rollback_type = "boilerplate.rollback" in
   let cases =
     [ entry_value "compaction" (Some "c") (Some "a") [], "firstKeptEntryId";
       entry_value "compaction" (Some "c") (Some "a")
@@ -358,7 +358,7 @@ let test_missing_references_for_every_version () =
     [ entry_value "compaction" (Some "c") (Some "a")
         ["firstKeptEntryId", `String "missing"];
       entry_value "custom" (Some "c") (Some "a")
-        ["customType", `String "ocaml-agent.rollback";
+        ["customType", `String "boilerplate.rollback";
          "data", `Assoc ["targetId", `String "missing"]];
       entry_value "context_edit" (Some "c") (Some "a")
         ["targetId", `String "missing"; "replacement", `Null] ]

@@ -1,4 +1,4 @@
-module Search_store = Ocaml_agent.Search_store
+module Search_store = Boilerplate.Search_store
 
 let ok = function
   | Ok value -> value
@@ -11,7 +11,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-search-store" "" in
+  let path = Filename.temp_file "boilerplate-search-store" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -26,7 +26,7 @@ let contains text fragment =
 
 let test_cache_round_trip_and_views () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       let search_id = ok (Search_store.save_search ~query:"q" ~text:"hello") in
       assert (ok (Search_store.load_search ~id:search_id) = "hello");
       assert (ok (Search_store.load_retained ~id:search_id) = "hello");
@@ -62,7 +62,7 @@ let test_cache_round_trip_and_views () =
       (match Search_store.case_insensitive_of_mode (Some "invalid") with
        | Error _ -> ()
        | Ok _ -> failwith "invalid findMode was accepted");
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE"
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE"
         (Filename.concat directory "missing/parents/cache");
       let nested_id = ok (Search_store.save_search ~query:"nested" ~text:"nested text") in
       assert (ok (Search_store.load_search ~id:nested_id) = "nested text");
@@ -73,7 +73,7 @@ let test_cache_round_trip_and_views () =
 let test_fetch_retention_and_truncation () =
   with_temp_dir (fun directory ->
       let cache = Filename.concat directory "cache" in
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" cache;
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" cache;
       let first_id = ok (Search_store.save_fetch ~url:"https://first.example" ~text:"first") in
       for index = 1 to 64 do
         let _ = ok (Search_store.save_fetch ~url:("https://example.com/" ^ string_of_int index) ~text:"x") in
@@ -101,7 +101,7 @@ let write_entry directory id json =
 
 let test_load_validation () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       let search_id = ok (Search_store.save_search ~query:"q" ~text:"hello") in
       let fetch_id = ok (Search_store.save_fetch ~url:"https://example.com" ~text:"body") in
       expect_load_error "invalid cache ID" (Search_store.load_search ~id:"");
@@ -352,7 +352,7 @@ let test_slice_and_find_edges () =
 let test_prune_keeps_search_entries () =
   with_temp_dir (fun directory ->
       let cache = Filename.concat directory "cache" in
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" cache;
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" cache;
       let search_id = ok (Search_store.save_search ~query:"keep" ~text:"search body") in
       for index = 1 to 65 do
         let _ =
@@ -366,7 +366,7 @@ let test_prune_keeps_search_entries () =
 let test_prune_skips_symlinks_and_malformed_entries () =
   with_temp_dir (fun directory ->
       let cache = Filename.concat directory "cache" in
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" cache;
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" cache;
       let _ = ok (Search_store.save_fetch ~url:"https://example.com/0" ~text:"x") in
       let target = Filename.concat directory "target.json" in
       let target_json = "{\"kind\":\"fetch\",\"text\":\"target\"}" in

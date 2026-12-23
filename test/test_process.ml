@@ -1,9 +1,9 @@
-module Process = Ocaml_agent.Process
-module Cancel = Ocaml_agent.Cancel
-module Util = Ocaml_agent.Util
+module Process = Boilerplate.Process
+module Cancel = Boilerplate.Cancel
+module Util = Boilerplate.Util
 
 let with_temp_file suffix f =
-  let path = Filename.temp_file "ocaml-agent-process" suffix in
+  let path = Filename.temp_file "boilerplate-process" suffix in
   Fun.protect
     ~finally:(fun () -> if Sys.file_exists path then Sys.remove path)
     (fun () -> f path)
@@ -76,7 +76,7 @@ let test_on_stdout_delivers_and_conflict () =
 
 let test_missing_executable () =
   (* A failed exec exits the child with status 127, as Sys.command does. *)
-  match Process.run ["/nonexistent/ocaml-agent-no-such-program"] with
+  match Process.run ["/nonexistent/boilerplate-no-such-program"] with
   | Ok 127 -> ()
   | Ok status -> failwith (Printf.sprintf "unexpected status %d" status)
   | Error error -> failwith error

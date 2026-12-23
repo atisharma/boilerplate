@@ -1,5 +1,6 @@
 type info = {
   id : string;
+  name : string option;
   cwd : string option;
   readable : bool;
   detail : string;
@@ -29,10 +30,15 @@ let list session_dir =
            match Store.read ~session_dir ~id with
            | Ok session ->
              let cwd = Session.cwd session in
-             { id; cwd; readable = true;
+             let name =
+               match Session.display_name session with
+               | Ok name -> name
+               | Error _ -> None
+             in
+             { id; name; cwd; readable = true;
                detail = (match cwd with Some path -> path | None -> "no cwd metadata") }
            | Error error ->
-             { id; cwd = None; readable = false; detail = error })
+             { id; name = None; cwd = None; readable = false; detail = error })
       |> fun infos -> Ok infos
   with Sys_error message -> Error message
 

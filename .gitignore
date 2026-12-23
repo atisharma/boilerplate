@@ -11,4 +11,4 @@ models/
 search-cache/
 tags
 __pycache__/
-/ocaml-agent
+/boilerplate

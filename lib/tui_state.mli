@@ -12,6 +12,8 @@ type entry = {
 type t = {
   mutable entries_rev : entry list;
   mutable session_id : string;
+  mutable session_name : string option;
+  mutable project_dir : string option;
   mutable active : bool;
   mutable streaming : bool;
   mutable show_thinking : bool;
@@ -22,6 +24,8 @@ type t = {
   mutable prompt_tokens : int option;
   mutable completion_tokens : int option;
   mutable context_messages : int option;
+  mutable context_tokens : int option;
+  mutable context_window : int option;
   mutable pending_steer : int;
   mutable pending_follow_up : int;
   mutable pending_steer_unacked : int;
@@ -44,6 +48,7 @@ type command =
   | Image_add of string list
   | New
   | Resume
+  | Name of string option
   | Help
   | Quit
   | Invalid of string
@@ -75,6 +80,7 @@ val follow_up_request :
   id:string -> message:string -> images:Tui_images.t -> Yojson.Basic.t
 val clear_queue_request : id:string -> Yojson.Basic.t
 val get_state_request : id:string -> Yojson.Basic.t
+val set_name_request : id:string -> name:string -> Yojson.Basic.t
 val get_messages_request : id:string -> Yojson.Basic.t
 val compact_request : id:string -> keep_user_turns:int option -> Yojson.Basic.t
 

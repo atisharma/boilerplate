@@ -10,6 +10,8 @@ type entry = {
 type t = {
   mutable entries_rev : entry list;
   mutable session_id : string;
+  mutable session_name : string option;
+  mutable project_dir : string option;
   mutable active : bool;
   mutable streaming : bool;
   mutable show_thinking : bool;
@@ -20,6 +22,8 @@ type t = {
   mutable prompt_tokens : int option;
   mutable completion_tokens : int option;
   mutable context_messages : int option;
+  mutable context_tokens : int option;
+  mutable context_window : int option;
   mutable pending_steer : int;
   mutable pending_follow_up : int;
   mutable pending_steer_unacked : int;
@@ -42,15 +46,18 @@ type command =
   | Image_add of string list
   | New
   | Resume
+  | Name of string option
   | Help
   | Quit
   | Invalid of string
 
 let create ~session_id ~show_thinking =
-  { entries_rev = []; session_id; active = false; streaming = false;
+  { entries_rev = []; session_id; session_name = None; project_dir = None;
+    active = false; streaming = false;
     show_thinking; model = "unknown"; profile = None; thinking = "off";
     total_tokens = None; prompt_tokens = None; completion_tokens = None;
-    context_messages = None; pending_steer = 0; pending_follow_up = 0;
+    context_messages = None; context_tokens = None; context_window = None;
+    pending_steer = 0; pending_follow_up = 0;
     pending_steer_unacked = 0; pending_follow_up_unacked = 0;
     pending_steer_accepted = 0; pending_follow_up_accepted = 0;
     pending_clear = 0; pending_total = None; queued_text = None; revision = 0 }
@@ -74,6 +81,8 @@ let add_error state text = add_entry state Error text
 let reset_for_session state ~session_id =
   state.entries_rev <- [];
   state.session_id <- session_id;
+  state.session_name <- None;
+  state.project_dir <- None;
   state.active <- false;
   state.streaming <- false;
   state.model <- "unknown";
@@ -83,6 +92,8 @@ let reset_for_session state ~session_id =
   state.prompt_tokens <- None;
   state.completion_tokens <- None;
   state.context_messages <- None;
+  state.context_tokens <- None;
+  state.context_window <- None;
   state.pending_steer <- 0;
   state.pending_follow_up <- 0;
   state.pending_steer_unacked <- 0;
@@ -259,8 +270,19 @@ let apply_pending_queue state data =
      | _ -> ())
   | _ -> ()
 
+let apply_session_name state data =
+  match field "sessionName" data with
+  | Some (`String name) when name <> "" -> state.session_name <- Some name
+  | Some (`String _) | Some `Null -> state.session_name <- None
+  | _ -> ()
+
 let apply_state state data =
   (match string_field "sessionId" data with Some id -> state.session_id <- id | None -> ());
+  apply_session_name state data;
+  (match field "projectDir" data with
+   | Some (`String path) when path <> "" -> state.project_dir <- Some path
+   | Some (`String _) | Some `Null -> state.project_dir <- None
+   | _ -> ());
   (match field "model" data with
    | Some model ->
      state.model <- model_text model;
@@ -286,6 +308,13 @@ let apply_state state data =
   (match int_field "contextMessages" data with
    | Some value -> state.context_messages <- Some value
    | None -> ());
+  (match int_field "contextTokens" data with
+   | Some value when value >= 0 -> state.context_tokens <- Some value
+   | _ -> ());
+  (match field "contextWindow" data with
+   | Some (`Int value) when value > 0 -> state.context_window <- Some value
+   | Some `Null -> state.context_window <- None
+   | _ -> ());
   apply_pending_queue state data;
   touch state
 
@@ -454,6 +483,12 @@ let handle_response state record =
       match string_field "entryId" data with
       | Some entry_id -> add_notice state ("compacted: " ^ entry_id)
       | None -> ())
+    | "set_name" ->
+      apply_session_name state data;
+      (match state.session_name with
+       | Some name -> add_notice state ("session name: " ^ name)
+       | None -> add_notice state "session name cleared");
+      touch state
     | _ -> ())
   | None -> ()
 
@@ -509,6 +544,7 @@ let clear_queue_request ~id =
   `Assoc ["id", `String id; "type", `String "clear_queue"]
 
 let get_state_request ~id = `Assoc ["id", `String id; "type", `String "get_state"]
+let set_name_request ~id ~name = `Assoc ["id", `String id; "type", `String "set_name"; "name", `String name]
 let get_messages_request ~id = `Assoc ["id", `String id; "type", `String "get_messages"]
 
 let compact_request ~id ~keep_user_turns =
@@ -556,11 +592,13 @@ let parse_slash line =
   | "/image" :: paths when paths <> [] -> Image_add paths
   | ["/new"] -> New
   | ["/resume"] -> Resume
+  | ["/name"] -> Name None
+  | "/name" :: words -> Name (Some (String.concat " " words))
   | ["/help"] -> Help
   | ["/quit"] -> Quit
   | command :: _ when List.mem command
                         ["/state"; "/messages"; "/compact"; "/thinking"; "/image";
-                         "/new"; "/resume"; "/help"; "/quit"] ->
+                         "/new"; "/resume"; "/name"; "/help"; "/quit"] ->
     Invalid ("invalid arguments for " ^ command)
   | command :: _ -> Invalid ("unknown tui command: " ^ command)
   | [] -> Invalid "empty command"

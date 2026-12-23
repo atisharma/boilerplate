@@ -1,4 +1,4 @@
-module Steering = Ocaml_agent.Steering
+module Steering = Boilerplate.Steering
 
 let ok = function
   | Ok value -> value

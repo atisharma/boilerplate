@@ -44,6 +44,28 @@ let starts_with prefix value =
   let length = String.length prefix in
   length <= String.length value && String.sub value 0 length = prefix
 
+let validate_model = function
+  | None -> Ok None
+  | Some model when String.contains model '\000' ->
+    Error "BOILERPLATE_RERANK_MODEL contains a NUL byte"
+  | Some model when String.trim model = "" ->
+    Error "BOILERPLATE_RERANK_MODEL must not be empty or whitespace-only"
+  | Some model
+    when String.exists (fun character -> Char.code character < 32 || Char.code character = 127) model ->
+    Error "BOILERPLATE_RERANK_MODEL contains control characters"
+  | Some model -> Ok (Some model)
+
+let api_key_configuration () =
+  match optional_env "BOILERPLATE_RERANK_API_KEY" with
+  | Some key when String.contains key '\000' ->
+    Error "BOILERPLATE_RERANK_API_KEY contains a NUL byte"
+  | key -> Ok key
+
+let timeout_configuration () =
+  match Sys.getenv_opt "BOILERPLATE_RERANK_TIMEOUT" with
+  | None | Some "" -> Ok 30
+  | Some _ -> Util.timeout_seconds ~env:"BOILERPLATE_RERANK_TIMEOUT" ~default:30
+
 let parse_port value =
   match int_of_string_opt value with
   | Some port when port > 0 && port <= 65535 -> Some port
@@ -155,7 +177,7 @@ let normalize_host host =
   else lowered
 
 let endpoint_format ~host ~path =
-  match optional_env "OCAML_AGENT_RERANK_FORMAT" with
+  match optional_env "BOILERPLATE_RERANK_FORMAT" with
   | Some "cohere" -> Ok `Cohere
   | Some "deepinfra" -> Ok `Deepinfra
   | None | Some "" | Some "auto" ->
@@ -360,22 +382,15 @@ let resolve_arguments host port addresses =
 let rank_with_endpoint ~query results =
   let results = dedup results in
   let* url =
-    match optional_env "OCAML_AGENT_RERANK_URL" with
+    match optional_env "BOILERPLATE_RERANK_URL" with
     | Some url -> Ok url
-    | None -> Error "OCAML_AGENT_RERANK_URL must be set"
+    | None -> Error "BOILERPLATE_RERANK_URL must be set"
   in
   let* _scheme, host, port, path, addresses = resolve_endpoint url in
   let* format = endpoint_format ~host ~path in
-  let* timeout =
-    Util.timeout_seconds ~env:"OCAML_AGENT_RERANK_TIMEOUT" ~default:30
-  in
-  let* api_key =
-    match optional_env "OCAML_AGENT_RERANK_API_KEY" with
-    | Some key when String.contains key '\000' ->
-      Error "OCAML_AGENT_RERANK_API_KEY contains a NUL byte"
-    | key -> Ok key
-  in
-  let model = optional_env "OCAML_AGENT_RERANK_MODEL" in
+  let* timeout = timeout_configuration () in
+  let* api_key = api_key_configuration () in
+  let* model = validate_model (optional_env "BOILERPLATE_RERANK_MODEL") in
   let curl =
     match Sys.getenv_opt "CURL" with
     | Some curl when curl <> "" -> curl
@@ -391,10 +406,10 @@ let rank_with_endpoint ~query results =
         paths := path :: !paths;
         Ok path
       in
-      let* request_path = temp "ocaml-agent-rerank-endpoint-request" ".json" in
-      let* config_path = temp "ocaml-agent-rerank-endpoint-config" ".conf" in
-      let* response_path = temp "ocaml-agent-rerank-endpoint-response" ".json" in
-      let* error_path = temp "ocaml-agent-rerank-endpoint-error" ".txt" in
+      let* request_path = temp "boilerplate-rerank-endpoint-request" ".json" in
+      let* config_path = temp "boilerplate-rerank-endpoint-config" ".conf" in
+      let* response_path = temp "boilerplate-rerank-endpoint-response" ".json" in
+      let* error_path = temp "boilerplate-rerank-endpoint-error" ".txt" in
       let* () =
         Util.write_text ~chmod:0o600 request_path
           (Yojson.Basic.to_string (endpoint_request_json ~format ~model query results))
@@ -437,6 +452,89 @@ let rank_with_endpoint ~query results =
 let rank ~query results =
   if results = [] then Ok []
   else
-    match optional_env "OCAML_AGENT_RERANK_URL" with
+    match optional_env "BOILERPLATE_RERANK_URL" with
     | Some _ -> rank_with_endpoint ~query results
     | None -> Ok (dedup results)
+
+let format_label = function
+  | `Cohere -> "cohere"
+  | `Deepinfra -> "deepinfra"
+
+let status_json () =
+  let api_key = optional_env "BOILERPLATE_RERANK_API_KEY" in
+  let model = optional_env "BOILERPLATE_RERANK_MODEL" in
+  let endpoint = optional_env "BOILERPLATE_RERANK_URL" in
+  let configured_format =
+    match Sys.getenv_opt "BOILERPLATE_RERANK_FORMAT" with
+    | Some value when value <> "" -> value
+    | _ -> "auto"
+  in
+  let timeout = timeout_configuration () in
+  let redact text =
+    match api_key with
+    | Some key when key <> "" -> replace_all text key "[redacted]"
+    | _ -> text
+  in
+  let make ~enabled ~validity ~effective ~error endpoint =
+    let endpoint_fields =
+      match endpoint with
+      | Some value when validity = "valid" -> ["endpoint", `String (redact value)]
+      | Some _ | None -> []
+    in
+    let model_json =
+      match model with
+      | Some value -> `String (redact value)
+      | None -> `Null
+    in
+    let timeout_json =
+      match timeout with
+      | Ok seconds -> `Int seconds
+      | Error _ -> `Null
+    in
+    let error_json =
+      match error with
+      | Some message -> `String (redact message)
+      | None -> `Null
+    in
+    `Assoc
+      (endpoint_fields
+       @ ["enabled", `Bool enabled; "endpointModel", model_json;
+          "configuredFormat", `String (redact configured_format);
+          "effectiveFormat",
+          (match effective with
+           | Some value -> `String value
+           | None -> `Null);
+          "timeoutSeconds", timeout_json;
+          "apiKeyConfigured", `Bool (api_key <> None);
+          "validity", `String validity; "error", error_json])
+  in
+  match endpoint with
+  | None ->
+    let validated =
+      let* timeout_seconds = timeout in
+      let* _model = validate_model model in
+      let* _api_key = api_key_configuration () in
+      Ok timeout_seconds
+    in
+    let error =
+      match validated with
+      | Ok _ -> None
+      | Error error -> Some error
+    in
+    make ~enabled:false ~validity:"disabled" ~effective:None ~error:(error) None
+  | Some url -> (
+    let validated =
+      let* _scheme, host, _port, path, _addresses = resolve_endpoint url in
+      let* format = endpoint_format ~host ~path in
+      let* timeout_seconds = timeout in
+      let* _model = validate_model model in
+      let* _api_key = api_key_configuration () in
+      Ok (format, timeout_seconds)
+    in
+    match validated with
+    | Error error ->
+      make ~enabled:true ~validity:"invalid" ~effective:None
+        ~error:(Some error) None
+    | Ok (format, _timeout_seconds) ->
+      make ~enabled:true ~validity:"valid"
+        ~effective:(Some (format_label format)) ~error:None (Some url))

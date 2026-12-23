@@ -1,9 +1,9 @@
-module Model = Ocaml_agent.Model
-module Model_profile = Ocaml_agent.Model_profile
-module Context = Ocaml_agent.Context
-module Store = Ocaml_agent.Store
-module Session = Ocaml_agent.Session
-module Runner = Ocaml_agent.Runner
+module Model = Boilerplate.Model
+module Model_profile = Boilerplate.Model_profile
+module Context = Boilerplate.Context
+module Store = Boilerplate.Store
+module Session = Boilerplate.Session
+module Runner = Boilerplate.Runner
 
 let ok = function
   | Ok value -> value
@@ -16,7 +16,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-model" "" in
+  let path = Filename.temp_file "boilerplate-model" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -228,7 +228,7 @@ let test_model_and_runner_use_local_curl_without_exposing_key () =
       write fake_sandbox
         "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\ncd \"$workspace\"\nexec \"$@\"\n";
       Unix.chmod fake_sandbox 0o755;
-      Unix.putenv "OCAML_AGENT_SANDBOX" fake_sandbox;
+      Unix.putenv "BOILERPLATE_SANDBOX" fake_sandbox;
       Unix.putenv "CURL_SEQUENCE_DIR" sequence_dir;
       let tools_dir = Filename.concat directory "tools" in
       let _ = ok (Store.create ~session_dir:tools_dir ~id:"demo" ~cwd:"/tmp/work") in
@@ -304,6 +304,13 @@ let test_base_url_validation () =
   ok (Model.validate_base_url "http://127.0.0.1:9/v1");
   ok (Model.validate_base_url "http://jupiter.wg.letterbox.pw:7003/v1");
   ok (Model.validate_base_url "http://[::1]/v1");
+  ok (Model.validate_base_url "https://93.184.216.34/v1");
+  (match Model.validate_base_url "http://93.184.216.34/v1" with
+   | Error error -> assert (contains error "loopback or private-network")
+   | Ok () -> failwith "public HTTP URL was accepted");
+  (match Model.validate_base_url "https://169.254.169.254/latest" with
+   | Error _ -> ()
+   | Ok () -> failwith "public HTTPS link-local address was accepted");
   (match Model.validate_base_url "http://169.254.169.254/latest" with
    | Error _ -> ()
    | Ok () -> failwith "link-local metadata address was accepted");
@@ -452,12 +459,12 @@ let test_complete_detailed_default_curl_and_file_modes () =
             not
               (List.exists
                  (fun prefix -> String.starts_with ~prefix entry)
-                 ["CURL="; "PATH="; "MODE_LOG="; "OCAML_AGENT_MODELS=";
-                  "OCAML_AGENT_MODEL_CONNECT_TIMEOUT="; "OCAML_AGENT_MODEL_TIMEOUT="]))
+                 ["CURL="; "PATH="; "MODE_LOG="; "BOILERPLATE_MODELS=";
+                  "BOILERPLATE_MODEL_CONNECT_TIMEOUT="; "BOILERPLATE_MODEL_TIMEOUT="]))
           (Array.to_list (Unix.environment ()))
         |> List.cons ("PATH=" ^ path)
         |> List.cons ("MODE_LOG=" ^ mode_log)
-        |> List.cons ("OCAML_AGENT_MODELS=" ^ config)
+        |> List.cons ("BOILERPLATE_MODELS=" ^ config)
         |> Array.of_list
       in
       let arguments =
@@ -493,8 +500,8 @@ let test_complete_detailed_default_curl_and_file_modes () =
 
 
 let test_default_curl_ignores_inherited_timeouts () =
-  Unix.putenv "OCAML_AGENT_MODEL_CONNECT_TIMEOUT" "abc";
-  Unix.putenv "OCAML_AGENT_MODEL_TIMEOUT" "abc";
+  Unix.putenv "BOILERPLATE_MODEL_CONNECT_TIMEOUT" "abc";
+  Unix.putenv "BOILERPLATE_MODEL_TIMEOUT" "abc";
   test_complete_detailed_default_curl_and_file_modes ()
 
 let test_complete_detailed_timeouts_and_headers () =
@@ -518,7 +525,7 @@ let test_complete_detailed_timeouts_and_headers () =
            thinking = None }]
       in
       let previous = List.map (fun name -> name, Sys.getenv_opt name)
-          ["OCAML_AGENT_MODEL_CONNECT_TIMEOUT"; "OCAML_AGENT_MODEL_TIMEOUT"] in
+          ["BOILERPLATE_MODEL_CONNECT_TIMEOUT"; "BOILERPLATE_MODEL_TIMEOUT"] in
       (* Restoring to "" would itself be an invalid timeout, so fall back
          to a valid default when the variable was previously unset. *)
       let restore () =
@@ -537,20 +544,20 @@ let test_complete_detailed_timeouts_and_headers () =
           (* Invalid timeout values are rejected before curl runs. *)
           List.iter
             (fun (name, value) ->
-              set "OCAML_AGENT_MODEL_CONNECT_TIMEOUT"
-                (if name = "OCAML_AGENT_MODEL_CONNECT_TIMEOUT" then value else "10");
-              set "OCAML_AGENT_MODEL_TIMEOUT"
-                (if name = "OCAML_AGENT_MODEL_TIMEOUT" then value else "10");
+              set "BOILERPLATE_MODEL_CONNECT_TIMEOUT"
+                (if name = "BOILERPLATE_MODEL_CONNECT_TIMEOUT" then value else "10");
+              set "BOILERPLATE_MODEL_TIMEOUT"
+                (if name = "BOILERPLATE_MODEL_TIMEOUT" then value else "10");
               match complete_with None with
               | Error error ->
                 assert (contains error (name ^ " must be a positive integer"))
               | Ok _ -> failwith ("invalid timeout accepted: " ^ name))
-            [ ("OCAML_AGENT_MODEL_CONNECT_TIMEOUT", "abc");
-              ("OCAML_AGENT_MODEL_CONNECT_TIMEOUT", "0");
-              ("OCAML_AGENT_MODEL_TIMEOUT", "-1") ];
+            [ ("BOILERPLATE_MODEL_CONNECT_TIMEOUT", "abc");
+              ("BOILERPLATE_MODEL_CONNECT_TIMEOUT", "0");
+              ("BOILERPLATE_MODEL_TIMEOUT", "-1") ];
           (* Valid timeouts reach curl as --connect-timeout and --max-time. *)
-          set "OCAML_AGENT_MODEL_CONNECT_TIMEOUT" "3";
-          set "OCAML_AGENT_MODEL_TIMEOUT" "4";
+          set "BOILERPLATE_MODEL_CONNECT_TIMEOUT" "3";
+          set "BOILERPLATE_MODEL_TIMEOUT" "4";
           assert (ok (complete_with None) = "ok");
           assert (contains (read args_log) "--connect-timeout\n3");
           assert (contains (read args_log) "--max-time\n4");
@@ -787,7 +794,16 @@ let test_load_rejects_bad_provider_model () =
       List.iter
         (fun provider_model ->
           expect_load_error path provider_model "model must be written as provider/model")
-        [ "ninfer-jupiter"; "/model"; "provider/"; "a/b/c"; "" ])
+        [ "ninfer-jupiter"; "/model"; "provider/"; "" ]);
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "slash-model.json" in
+      write path
+        "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"vendor/model\"}]}}}";
+      let config =
+        ok (Model.load ~path ~provider_model:"local/vendor/model")
+      in
+      assert (config.Model.provider = "local");
+      assert (config.Model.model_id = "vendor/model"))
 
 let test_load_rejects_bad_config_shapes () =
   with_temp_dir (fun directory ->
@@ -850,6 +866,7 @@ let test_load_default_ports () =
       in
       assert ((load_with "http://127.0.0.1/v1").Model.port = 80);
       assert ((load_with "https://127.0.0.1/v1").Model.port = 443);
+      assert ((load_with "https://93.184.216.34/v1").Model.port = 443);
       let config = load_with "http://[::1]:9/v1" in
       assert (config.Model.host = "::1");
       assert (config.Model.port = 9))
@@ -1140,8 +1157,8 @@ let test_openai_compatible_constructor_is_pure () =
       let pid = Unix.fork () in
       if pid = 0 then (
         Unix.putenv "CURL" (Filename.concat directory "missing-curl");
-        Unix.putenv "OCAML_AGENT_MODEL_CONNECT_TIMEOUT" "invalid";
-        Unix.putenv "OCAML_AGENT_MODEL_TIMEOUT" "invalid";
+        Unix.putenv "BOILERPLATE_MODEL_CONNECT_TIMEOUT" "invalid";
+        Unix.putenv "BOILERPLATE_MODEL_TIMEOUT" "invalid";
         let capability = Model.make_openai_compatible config in
         assert (capability.Model.config = config);
         assert (not (Sys.file_exists marker));
@@ -1157,7 +1174,7 @@ let test_openai_compatible_constructor_is_pure () =
               if
                 not
                   (contains timeout_error
-                     "OCAML_AGENT_MODEL_CONNECT_TIMEOUT must be a positive integer")
+                     "BOILERPLATE_MODEL_CONNECT_TIMEOUT must be a positive integer")
               then failwith timeout_error
             | Ok _ -> failwith "invalid timeout was accepted")
          | Ok _ -> failwith "invalid completion was accepted");
@@ -1364,8 +1381,8 @@ let test_profile_selection_and_request_mapping () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
           let path = profile_registry directory in
-          Unix.putenv "OCAML_AGENT_PROFILES" profile_env;
-          Unix.putenv "OCAML_AGENT_PROFILE" "";
+          Unix.putenv "BOILERPLATE_PROFILES" profile_env;
+          Unix.putenv "BOILERPLATE_PROFILE" "";
           let loaded =
             ok
               (Model.load_selected ~profile:"routine" ~path
@@ -1394,7 +1411,7 @@ let test_profile_selection_and_request_mapping () =
           in
           let _ = ok (off.Model.capability.Model.complete ~messages:[]) in
           assert (contains (read request_log) "\"reasoning_effort\":\"low\"");
-          Unix.putenv "OCAML_AGENT_PROFILE" "routine";
+          Unix.putenv "BOILERPLATE_PROFILE" "routine";
           let default =
             ok (Model.load_selected ~path ~provider_model:"" ())
           in
@@ -1410,8 +1427,8 @@ let test_profile_rejections () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
           let path = profile_registry directory in
-          Unix.putenv "OCAML_AGENT_PROFILES" profile_env;
-          Unix.putenv "OCAML_AGENT_PROFILE" "";
+          Unix.putenv "BOILERPLATE_PROFILES" profile_env;
+          Unix.putenv "BOILERPLATE_PROFILE" "";
           let expect_error fragment result =
             match result with
             | Error error -> assert (contains error fragment)
@@ -1428,8 +1445,12 @@ let test_profile_rejections () =
           expect_error "does not support reasoning"
             (Model.load_selected ~thinking:"high" ~path
                ~provider_model:"ninfer-jupiter/plain" ());
-          Unix.putenv "OCAML_AGENT_PROFILES" "not json";
-          expect_error "invalid OCAML_AGENT_PROFILES"
+          Unix.putenv "BOILERPLATE_PROFILES"
+            "{\"ambiguous\":{\"provider\":\"local/vendor\",\"model\":\"model\",\"thinking\":\"off\"}}";
+          expect_error "must not contain a slash"
+            (Model.load_selected ~profile:"ambiguous" ~path ~provider_model:"" ());
+          Unix.putenv "BOILERPLATE_PROFILES" "not json";
+          expect_error "invalid BOILERPLATE_PROFILES"
             (Model.load_selected ~path ~provider_model:"ninfer-jupiter/nemochonk-nano" ())))
 
 let test_chat_template_and_fallback_requests () =
@@ -1445,7 +1466,7 @@ let test_chat_template_and_fallback_requests () =
           Unix.chmod curl 0o755;
           Unix.putenv "CURL" curl;
           Unix.putenv "CURL_REQUEST_LOG" request_log;
-          Unix.putenv "OCAML_AGENT_PROFILES" "";
+          Unix.putenv "BOILERPLATE_PROFILES" "";
           let chat =
             ok
               (Model.load_selected ~thinking:"medium" ~path
@@ -1476,8 +1497,8 @@ let test_run_selected_usage_metadata () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
           let path = profile_registry directory in
-          Unix.putenv "OCAML_AGENT_PROFILES" profile_env;
-          Unix.putenv "OCAML_AGENT_PROFILE" "";
+          Unix.putenv "BOILERPLATE_PROFILES" profile_env;
+          Unix.putenv "BOILERPLATE_PROFILE" "";
           let curl = Filename.concat directory "fake-curl" in
           write curl
             "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}' > \"$out\"\n";
@@ -1495,7 +1516,7 @@ let test_run_selected_usage_metadata () =
           let usage =
             List.find (fun entry -> entry.Session.kind = "usage") session.Session.entries
           in
-          match Ocaml_agent.Util.field "model" (Session.json usage) with
+          match Boilerplate.Util.field "model" (Session.json usage) with
           | None -> failwith "plain run usage entry has no model metadata"
           | Some json -> (
             match Model_profile.metadata_of_json json with
@@ -1509,8 +1530,8 @@ let test_run_selected_usage_metadata () =
 let test_chat_template_off_and_compat_validation () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
-          Unix.putenv "OCAML_AGENT_PROFILES" "";
-          Unix.putenv "OCAML_AGENT_PROFILE" "";
+          Unix.putenv "BOILERPLATE_PROFILES" "";
+          Unix.putenv "BOILERPLATE_PROFILE" "";
           let request_log = Filename.concat directory "request.log" in
           let curl = Filename.concat directory "fake-curl" in
           write curl
@@ -1587,8 +1608,8 @@ let test_runner_system_prompt_variants_use_selected_metadata () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
           let path = profile_registry directory in
-          Unix.putenv "OCAML_AGENT_PROFILES" profile_env;
-          Unix.putenv "OCAML_AGENT_PROFILE" "routine";
+          Unix.putenv "BOILERPLATE_PROFILES" profile_env;
+          Unix.putenv "BOILERPLATE_PROFILE" "routine";
           let request_log = Filename.concat directory "runner-system-request.json" in
           let curl = Filename.concat directory "runner-system-curl" in
           write curl
@@ -1623,7 +1644,7 @@ let test_runner_system_prompt_variants_use_selected_metadata () =
               List.find (fun entry -> entry.Session.kind = "usage")
                 session.Session.entries
             in
-            match Ocaml_agent.Util.field "model" (Session.json usage) with
+            match Boilerplate.Util.field "model" (Session.json usage) with
             | None -> failwith "system-prompt runner usage has no model metadata"
             | Some json -> (
               match Model_profile.metadata_of_json json with
@@ -1694,7 +1715,7 @@ let test_capability_system_prompt_variants_keep_usage_contract () =
         ok
           (Runner.run_tools_with_capabilities_and_callback_with_system_prompt
              ~system_prompt:"capability tools system" ~model_capability:capability
-             ~tools:Ocaml_agent.Tools.default_capability ~on_text_delta:(fun _ -> ())
+             ~tools:Boilerplate.Tools.default_capability ~on_text_delta:(fun _ -> ())
              ~on_tool_result:(fun _ -> ()) ~session_dir:tools_dir ~id:"demo"
              ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:path
              ~prompt:"go")
@@ -1706,7 +1727,120 @@ let test_capability_system_prompt_variants_keep_usage_contract () =
         List.find (fun entry -> entry.Session.kind = "usage")
           tools_session.Session.entries
       in
-      assert (Ocaml_agent.Util.field "model" (Session.json usage) = None))
+      assert (Boilerplate.Util.field "model" (Session.json usage) = None))
+
+let test_pi_compat_and_sampling_fields () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          Unix.putenv "BOILERPLATE_PROFILES" "";
+          Unix.putenv "BOILERPLATE_PROFILE" "";
+          let path = Filename.concat directory "pi-models.json" in
+          write path
+            ("{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\","
+             ^ "\"compat\":{\"supportsDeveloperRole\":true,\"supportsReasoningEffort\":true},"
+             ^ "\"models\":["
+             ^ "{\"id\":\"dev\",\"reasoning\":true,\"maxTokens\":2048,"
+             ^ "\"compat\":{\"supportsDeveloperRole\":true,\"maxTokensField\":\"max_completion_tokens\",\"supportsUsageInStreaming\":false},"
+             ^ "\"samplingParams\":{\"temperature\":0.2,\"top_p\":0.9},"
+             ^ "\"samplingParamsByThinkingLevel\":{\"high\":{\"temperature\":0.7,\"top_k\":10,\"reasoning_effort\":\"low\"}}},"
+             ^ "{\"id\":\"plain\",\"reasoning\":false,\"maxTokens\":512}"
+             ^ "]},"
+             ^ "\"deepseek\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"legacy\",\"maxTokens\":123}]}}}");
+          let request_log = Filename.concat directory "request.json" in
+          let curl = Filename.concat directory "fake-curl" in
+          write curl
+            "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ncp \"$request\" \"$CURL_REQUEST_LOG\"\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}' > \"$out\"\n";
+          Unix.chmod curl 0o755;
+          Unix.putenv "CURL" curl;
+          Unix.putenv "CURL_REQUEST_LOG" request_log;
+          let message role content =
+            { Context.role; content = `String content; tool_call_id = None;
+              tool_name = None; tool_calls = []; details = None; thinking = None }
+          in
+          let loaded =
+            ok
+              (Model.load_selected ~thinking:"high" ~path
+                 ~provider_model:"local/dev" ())
+          in
+          let _ =
+            ok
+              (loaded.Model.capability.Model.complete
+                 ~messages:[ message "system" "sys"; message "user" "hi" ])
+          in
+          let request = read request_log in
+          assert (contains request "\"role\":\"developer\"");
+          assert (not (contains request "\"role\":\"system\""));
+          assert (contains request "\"max_completion_tokens\":2048");
+          assert (contains request "\"temperature\":0.7");
+          assert (contains request "\"top_p\":0.9");
+          assert (contains request "\"top_k\":10");
+          assert (contains request "\"reasoning_effort\":\"low\"");
+          assert (not (contains request "\"reasoning_effort\":\"high\""));
+          assert (not (contains request "stream_options"));
+          let plain =
+            ok
+              (Model.load_selected ~thinking:"off" ~path
+                 ~provider_model:"local/plain" ())
+          in
+          let _ =
+            ok
+              (plain.Model.capability.Model.complete
+                 ~messages:[ message "system" "sys" ])
+          in
+          let request = read request_log in
+          assert (contains request "\"role\":\"system\"");
+          assert (not (contains request "\"role\":\"developer\""));
+          assert (contains request "\"max_completion_tokens\":512");
+          assert (not (contains request "\"max_tokens\":"));
+          assert (contains request "stream_options");
+          let legacy =
+            ok
+              (Model.load_selected ~thinking:"off" ~path
+                 ~provider_model:"deepseek/legacy" ())
+          in
+          let _ =
+            ok
+              (legacy.Model.capability.Model.complete
+                 ~messages:[ message "user" "hi" ])
+          in
+          let request = read request_log in
+          assert (contains request "\"max_tokens\":123");
+          assert (not (contains request "\"max_completion_tokens\":"));
+          let override_api = Filename.concat directory "override-api.json" in
+          write override_api
+            "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"api\":\"anthropic-messages\",\"models\":[{\"id\":\"model\",\"api\":\"openai-completions\"}]}}}";
+          assert
+            (match Model.load ~path:override_api ~provider_model:"local/model" with
+             | Ok _ -> true
+             | Error error -> failwith error);
+          let bad_api = Filename.concat directory "bad-api.json" in
+          write bad_api
+            "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"api\":\"anthropic-messages\",\"models\":[{\"id\":\"model\"}]}}}";
+          assert
+            (match
+               Model.load ~path:bad_api ~provider_model:"local/model"
+             with
+             | Error error -> contains error "unsupported"
+             | Ok _ -> false);
+          let bad_sampling = Filename.concat directory "bad-sampling.json" in
+          write bad_sampling
+            "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"model\",\"samplingParams\":[]}]}}}";
+          assert
+            (match
+               Model.load ~path:bad_sampling ~provider_model:"local/model"
+             with
+             | Error error -> contains error "samplingParams must be an object"
+             | Ok _ -> false);
+          let bad_field = Filename.concat directory "bad-field.json" in
+          write bad_field
+            "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"compat\":{\"maxTokensField\":\"nope\"},\"models\":[{\"id\":\"model\"}]}}}";
+          assert
+            (match
+               Model.load_selected ~path:bad_field
+                 ~provider_model:"local/model" ()
+             with
+             | Error error -> contains error "maxTokensField"
+             | Ok _ -> false)))
 
 let () =
   Test_support.run_tests
@@ -1749,5 +1883,6 @@ let () =
       test_run_selected_usage_metadata;
       test_runner_system_prompt_variants_use_selected_metadata;
       test_profile_name_validation;
-      test_chat_template_off_and_compat_validation ];
+      test_chat_template_off_and_compat_validation;
+      test_pi_compat_and_sampling_fields ];
   print_endline "test_model: ok"

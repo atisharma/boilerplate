@@ -69,13 +69,44 @@ let format_token_count = function
   | Some value when value < 1000 && value > -1000 -> string_of_int value
   | Some value ->
     let sign, magnitude = if value < 0 then "-", -value else "", value in
-    let tenths = (magnitude + 50) / 100 in
-    let whole = tenths / 10 in
-    let fraction = tenths mod 10 in
-    if fraction = 0 then Printf.sprintf "%s%dK" sign whole
-    else Printf.sprintf "%s%d.%dK" sign whole fraction
+    if magnitude >= 1_000_000 then
+      let tenths = (magnitude + 50_000) / 100_000 in
+      let whole = tenths / 10 in
+      let fraction = tenths mod 10 in
+      if fraction = 0 then Printf.sprintf "%s%dM" sign whole
+      else Printf.sprintf "%s%d.%dM" sign whole fraction
+    else
+      let tenths = (magnitude + 50) / 100 in
+      let whole = tenths / 10 in
+      let fraction = tenths mod 10 in
+      if fraction = 0 then Printf.sprintf "%s%dK" sign whole
+      else Printf.sprintf "%s%d.%dK" sign whole fraction
+
+let project_path state =
+  match state.Tui_state.project_dir with
+  | None -> "-"
+  | Some path ->
+    let path =
+      match Sys.getenv_opt "HOME" with
+      | Some home when home <> "" && path = home -> "~"
+      | Some home when home <> ""
+                    && String.starts_with ~prefix:(home ^ "/") path ->
+        "~" ^ String.sub path (String.length home) (String.length path - String.length home)
+      | _ -> path
+    in
+    if String.length path > 25 then
+      "..." ^ String.sub path (String.length path - 22) 22
+    else path
 
 let profile state = Option.value state.Tui_state.profile ~default:"-"
+
+let context_text state =
+  match state.Tui_state.context_tokens, state.context_window with
+  | Some tokens, Some window ->
+    format_token_count (Some tokens) ^ "/" ^ format_token_count (Some window)
+  | Some tokens, None -> format_token_count (Some tokens)
+  | None, Some window -> "?/" ^ format_token_count (Some window)
+  | None, None -> optional state.context_messages
 
 (* U+2500 BOX DRAWINGS LIGHT HORIZONTAL. *)
 let horizontal_rule = "\xE2\x94\x80"
@@ -93,52 +124,55 @@ let footer_lines ?(separator=false) state ~image_count ~width =
     | Some total -> total
     | None -> state.pending_steer + state.pending_follow_up + state.pending_clear
   in
-  let streaming =
-    if state.active then
-      [ span ~style:{ Tui_markdown.default_style with bold = true; tone = Error }
-          "STREAMING";
-        span "  " ]
-    else []
-  in
   let first_full =
-    streaming @ [ span ~style:{ Tui_markdown.default_style with bold = true } "session:";
+    [ span ~style:{ Tui_markdown.default_style with bold = true } "session:";
       span state.session_id;
-      span "  model:";
-      span state.model;
-      span "  profile:";
+      span "  ";
+      span (project_path state);
+      span "  ";
       span (profile state);
-      span "  thinking:";
+      span " • ";
+      span state.model;
+      span " • ";
       span state.thinking ]
   in
   let second_full =
-    [ span "tokens:";
-      span (format_token_count state.total_tokens);
-      span "  prompt:";
+    [ span "↑";
       span (format_token_count state.prompt_tokens);
-      span "  completion:";
+      span "  ↓";
       span (format_token_count state.completion_tokens);
       span "  context:";
-      span (optional state.context_messages);
-      span "  pending queue total:";
+      span (context_text state);
+      span "  pending:";
       span (string_of_int queue);
       span "  image count:";
       span (string_of_int image_count) ]
   in
   let first, second =
     if width < 40 then
-      ( streaming @ [ span ~style:{ Tui_markdown.default_style with bold = true } "s:";
-          span state.session_id ],
+      ( [ span ~style:{ Tui_markdown.default_style with bold = true } "s:";
+          span state.session_id;
+          span "  ";
+          span (project_path state) ],
         [ span "q:";
           span (string_of_int queue);
           span "  i:";
           span (string_of_int image_count) ] )
     else if width < 100 then
-      ( streaming @ [ span ~style:{ Tui_markdown.default_style with bold = true } "session:";
+      ( [ span ~style:{ Tui_markdown.default_style with bold = true } "session:";
           span state.session_id;
-          span "  model:";
+          span "  ";
+          span (project_path state);
+          span "  ";
+          span (profile state);
+          span " • ";
           span state.model ],
-        [ span "tokens:";
-          span (format_token_count state.total_tokens);
+        [ span "↑";
+          span (format_token_count state.prompt_tokens);
+          span "  ↓";
+          span (format_token_count state.completion_tokens);
+          span "  context:";
+          span (context_text state);
           span "  pending:";
           span (string_of_int queue);
           span "  images:";
@@ -256,31 +290,66 @@ let editor_lines ?(framed=false) editor ~width ~height =
 
 let selector_lines selector ~current_id ~width =
   let width = max 1 width in
+  let truncate limit text =
+    let limit = max 0 limit in
+    if Tui_markdown.display_width text <= limit then text
+    else if limit <= 3 then Tui_markdown.clip ~offset:0 ~width:limit text
+    else Tui_markdown.clip ~offset:0 ~width:(limit - 3) text ^ "..."
+  in
+  let title_text =
+    truncate width "resume session (Up/Down, PageUp/PageDown, Enter, Esc):"
+  in
   let title =
-    [ span ~style:{ Tui_markdown.default_style with bold = true }
-        "resume session (Up/Down, PageUp/PageDown, Enter, Esc):" ]
+    [ span ~style:{ Tui_markdown.default_style with bold = true } title_text ]
   in
   let selected_id =
     match Tui_sessions.selected selector with
     | Some info -> Some info.Tui_sessions.id
     | None -> None
   in
-  let rows =
-    Tui_sessions.visible selector
-    |> List.map (fun info ->
-         let marker = if info.Tui_sessions.id = current_id then "*" else " " in
-         let selected = if Some info.Tui_sessions.id = selected_id then "> " else "  " in
-         let detail =
-           if info.readable then Option.value info.cwd ~default:info.detail
-           else "unreadable: " ^ info.detail
-         in
-         let text = marker ^ selected ^ info.id ^ "  " ^ detail in
-         [ span
-             ~style:(if info.readable then Tui_markdown.default_style
-                     else { Tui_markdown.default_style with tone = Error })
-             text ])
+  let items = Tui_sessions.visible selector in
+  let max_id_width =
+    List.fold_left
+      (fun maximum info ->
+        max maximum (Tui_markdown.display_width info.Tui_sessions.id))
+      0 items
   in
-  ([ title ] @ rows) |> Tui_markdown.wrap_lines ~width
+  let available = max 0 (width - 3) in
+  let id_column =
+    if available = 0 then 0
+    else min max_id_width (max 1 (available / 3))
+  in
+  let rows =
+    List.map
+      (fun info ->
+        let marker = if info.Tui_sessions.id = current_id then "*" else " " in
+        let selected = if Some info.Tui_sessions.id = selected_id then "> " else "  " in
+        let prefix = marker ^ selected in
+        let id_text = truncate id_column info.Tui_sessions.id in
+        let id_width = Tui_markdown.display_width id_text in
+        let id_padding = String.make (max 0 (id_column - id_width)) ' ' in
+        let name_text =
+          match info.name with
+          | Some name when name <> "" -> name
+          | _ ->
+            if info.readable then ""
+            else "unreadable: " ^ info.detail
+        in
+        let name_width =
+          max 0 (width - Tui_markdown.display_width prefix - id_column - 2)
+        in
+        let text =
+          prefix ^ id_text ^ id_padding ^ "  "
+          ^ truncate name_width name_text
+        in
+        let text = truncate width text in
+        [ span
+            ~style:(if info.readable then Tui_markdown.default_style
+                    else { Tui_markdown.default_style with tone = Error })
+            text ])
+      items
+  in
+  title :: rows
 
 let attribute ?(color=true) style =
   if not color then Notty.A.empty

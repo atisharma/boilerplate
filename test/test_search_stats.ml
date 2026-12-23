@@ -1,4 +1,4 @@
-module Stats = Ocaml_agent.Search_stats
+module Stats = Boilerplate.Search_stats
 
 let rec remove_tree path =
   if (Unix.lstat path).Unix.st_kind = Unix.S_DIR then (
@@ -7,7 +7,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-stats" "" in
+  let path = Filename.temp_file "boilerplate-stats" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)

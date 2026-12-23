@@ -7,6 +7,7 @@ type header = {
   id : string;
   version : int;
   cwd : string option;
+  network : string option;
 }
 
 type entry = {
@@ -48,12 +49,19 @@ val context_entries : t -> (entry list, string) result
 val path_to : t -> string -> (entry list, string) result
 val raw_line : entry -> string
 val json : entry -> Yojson.Basic.t
+val normalize_name : string -> string
+val explicit_name : t -> (string option, string) result
+val display_name : t -> (string option, string) result
 val header_id : t -> string
 val cwd : t -> string option
+
+(** Optional effective network policy recorded in a version-3 header. *)
+val network : t -> string option
 val header_version : t -> int
 val header_json :
   id:string -> cwd:string -> timestamp:string -> ?parent_session:string ->
-  ?project_dir:string -> ?project_read_only:bool -> unit -> Yojson.Basic.t
+  ?project_dir:string -> ?project_read_only:bool -> ?network:string ->
+  unit -> Yojson.Basic.t
 val message_json :
   id:string -> parent_id:string option -> timestamp:string -> role:string -> text:string ->
   message_timestamp:int -> Yojson.Basic.t
@@ -71,6 +79,11 @@ val compaction_json :
   first_kept_entry_id:string -> Yojson.Basic.t
 val rollback_json :
   id:string -> parent_id:string option -> timestamp:string -> target_id:string -> Yojson.Basic.t
+
+(** Build a session-info record carrying a normalized display name. *)
+val session_info_json :
+  id:string -> parent_id:string option -> timestamp:string -> name:string ->
+  Yojson.Basic.t
 
 (** Build a context-edit record. [replacement] is null for deletion or an
     object containing [content]; projection applies the latest selected edit.

@@ -27,13 +27,21 @@ let source_summary sources =
          sources)
 
 let base_prompt =
-  "You are an AI coding assistant operating inside the ocaml-agent harness. \
-   Work only within the session workspace and explicitly configured read-only \
-   input paths; do not access or modify files outside them. Use the available \
-   tools to inspect and edit files according to their schemas. Be truthful: \
-   report what you actually did, distinguish assumptions from verified results, \
-   and surface errors. When a tool returns an error, read it and retry or adjust \
-   the approach when appropriate."
+  {|You are an AI coding assistant operating inside the boilerplate harness.
+Work only within the attached project or session workspace and paths explicitly exposed by the harness, respecting their read/write boundaries; do not access other host paths.
+Treat permission and path errors as authoritative.
+Shell commands start in `/workspace` with host-environment isolation and the configured network policy.
+Project and workspace file tools take relative paths.
+Documentation is available read-only at `/opt/boilerplate-docs` (or `.boilerplate-docs/` through file tools).
+Use the available tools according to their schemas.
+When a skill in the appended catalogue matches the task, read its `SKILL.md` with `skill_read` first.
+Use `skill_read` for confined, read-only skill and resource inspection; never execute skill scripts automatically.
+Use the memory tools to save durable notes and the scratchpad to track outstanding checklist items.
+Be truthful: report what you actually did, distinguish assumptions from verified results, and surface errors.
+Do not claim a task is complete without verification.
+When a tool returns an error, read it and retry or adjust the approach when appropriate.
+Be concise, and show file paths clearly.
+|}
 
 let configured name =
   match Sys.getenv_opt name with
@@ -134,20 +142,39 @@ let append_skill_catalogue prompt sources =
         (prompt ^ "\n\n" ^ section,
          sources @ [source "skills" (Some root)])
   | Error error -> (
-    match configured "OCAML_AGENT_SKILLS" with
+    match configured "BOILERPLATE_SKILLS" with
     | Some _ -> Error error
     | None -> Ok (prompt, sources))
 
-let load_detailed () =
+let docs_section =
+  "## Documentation\n\n"
+  ^ "User documentation for boilerplate is available read-only to read_file and "
+  ^ "search_files under `" ^ Docs.mount_name ^ "/`. When the user asks about "
+  ^ "boilerplate itself, its "
+  ^ "configuration, CLI, TUI, tools, memory, or limitations, read `"
+  ^ Docs.prompt_index
+  ^ "` with read_file or search_files and follow the relevant page instead "
+  ^ "of guessing."
+
+let append_docs prompt sources =
+  match Docs.resolve () with
+  | Error error -> Error error
+  | Ok None -> Ok (prompt, sources)
+  | Ok (Some root) ->
+    Ok
+      (prompt ^ "\n\n" ^ docs_section,
+       sources @ [source "docs" (Some root)])
+
+let load_detailed ?session_dir () =
   let* prompt, sources =
-    match configured "OCAML_AGENT_SYSTEM_PROMPT_FILE" with
+    match configured "BOILERPLATE_SYSTEM_PROMPT_FILE" with
     | Some path ->
       let* content = read_required ~label:"system prompt file" path in
       Ok (content, [source "replacement" (Some path)])
     | None -> Ok (base_prompt, [source "embedded" None])
   in
   let* prompt, sources =
-    match configured "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE" with
+    match configured "BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE" with
     | None -> Ok (prompt, sources)
     | Some path ->
       let* addition = read_required ~label:"append system prompt file" path in
@@ -156,7 +183,7 @@ let load_detailed () =
          sources @ [source "append" (Some path)])
   in
   let* prompt, sources =
-    match configured "OCAML_AGENT_CONTEXT_DIR" with
+    match configured "BOILERPLATE_CONTEXT_DIR" with
     | None -> Ok (prompt, sources)
     | Some directory -> (
       let* entries = read_context directory in
@@ -174,8 +201,12 @@ let load_detailed () =
            @ List.map (fun (_, path) -> source "context" (Some path)) entries))
   in
   let* prompt, sources = append_skill_catalogue prompt sources in
-  Ok { prompt; sources }
+  let* prompt, sources = append_docs prompt sources in
+  let snapshot = Runtime_visibility.status ?session_dir () in
+  Ok
+    { prompt = prompt ^ "\n\n" ^ Runtime_visibility.environment_section snapshot;
+      sources }
 
-let load () =
-  let* loaded = load_detailed () in
+let load ?session_dir () =
+  let* loaded = load_detailed ?session_dir () in
   Ok loaded.prompt

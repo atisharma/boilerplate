@@ -43,7 +43,7 @@ let yaml_fail line message =
   raise (Yaml_error (Printf.sprintf "line %d: %s" line.number message))
 
 let configured_root () =
-  match Sys.getenv_opt "OCAML_AGENT_SKILLS" with
+  match Sys.getenv_opt "BOILERPLATE_SKILLS" with
   | Some root when root <> "" -> root
   | _ -> "./skills"
 

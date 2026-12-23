@@ -64,6 +64,7 @@ type capability = {
     id:string -> target_id:string -> replacement:Yojson.Basic.t -> (string, string) result;
   append_branch_summary : id:string -> summary:string -> (string, string) result;
   append_custom_message : id:string -> content:Yojson.Basic.t -> (string, string) result;
+  set_session_name : id:string -> name:string -> (string, string) result;
   append_tool_call :
     id:string -> text:string ->
     calls:(string * string * Yojson.Basic.t) list -> (string, string) result;
@@ -100,6 +101,11 @@ val with_capability_run_lock :
   capability -> id:string -> (unit -> ('a, string) result) -> ('a, string) result
 
 val session_path : string -> string -> string
+
+(** Reinitialize process-local mutexes after [Unix.fork] in the child process.
+    A child forked while another parent thread held a [Store] mutex would
+    otherwise inherit a locked mutex with no owner thread. *)
+val reset_locks_after_fork : unit -> unit
 val workspace_path : string -> string -> string
 
 val ensure_session_dir : session_dir:string -> (unit, string) result
@@ -201,6 +207,10 @@ val append_branch_summary :
 (** Append arbitrary non-image JSON for a custom message. *)
 val append_custom_message :
   session_dir:string -> id:string -> content:Yojson.Basic.t -> (string, string) result
+
+(** Append a session-info record; the name is whitespace-normalized and bounded. *)
+val set_session_name :
+  session_dir:string -> id:string -> name:string -> (string, string) result
 
 val append_tool_call :
   session_dir:string -> id:string -> text:string ->

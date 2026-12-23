@@ -1,0 +1,334 @@
+# TUI and interactive use
+
+## Full-screen TUI
+
+Run `boilerplate tui` with the same global configuration, `--session-dir`,
+`--project`/`--project-read-only`, `--id`, `--provider-model`, `--models-path`,
+`--profile`, and `--thinking` options as the other RPC clients. It requires a
+TTY on stdin and stdout and an ANSI `TERM`; a non-TTY invocation exits with a
+clear error. The separate `terminal` command remains the simple line REPL and
+does not gain Markdown rendering or full-screen behavior.
+
+The TUI uses notty for full-screen display and zed for the undoable multiline
+editor. Its transcript includes user and assistant messages, tool-result
+summaries, optional thinking, errors, and notices. Historical tool results
+replayed from the session appear as one-line `<tool name>: <first line>`
+summaries truncated to 120 bytes, not full JSON payloads. User, assistant, tool-result,
+and notice entries rely on tone colours and blank separators rather than header
+rows; thinking and error entries keep explicit labels. Headings retain their
+level markers, quotes and lists retain their markers, and fenced code is
+indented and styled. Tool-result output is rendered as an indented code block
+without Markdown interpretation. The editor has no prompt prefix and is
+separated from the transcript by a U+2500 box-drawing divider, while the footer
+has the same divider on taller terminals and a compact status on narrow ones;
+footer token counts use compact `K` notation from 1000 upward and switch to
+`M` from 1,000,000 (`1M` for one million, `1.5M` for one and a half million).
+The first status line shows `session:<id>`, then the attached project directory
+(agent's working path, with `HOME` shortened to `~` and long paths clipped to a
+trailing `...` fragment), then the profile, model, and thinking values joined
+with ` • `; the values themselves carry no `project:`, `profile:`, `model:`, or
+`thinking:` labels. The second status line shows cumulative input/output tokens
+as `↑`/`↓`, current estimated context usage as `context:<current>/<window>`,
+pending work, and image count. The editor shows one input row when idle and
+grows to two rows for multiline input without trailing blank padding.
+An empty transcript explains how to send a prompt. Active generation uses one
+ASCII spinner and steering hint in the transcript, with no duplicate footer
+indicator, and a scrolled transcript reserves a row for a
+`^ more above` indicator. Explicit labels, markers, dividers, and status cues
+remain available without colour, and resize redraws the layout within the
+available rows.
+
+Markdown headings, emphasis, strong text, inline code, fenced code, lists,
+blockquotes, and readable links are rendered with restrained styling.
+Intraword underscores remain literal, so identifiers such as `memory_delete` are
+not parsed as emphasis; underscore emphasis and strong delimiters apply only at
+word boundaries. Control characters and malformed UTF-8 are escaped or clipped
+rather than emitted to the terminal.
+
+The full-screen transcript also renders inline math `$...$` and `\(...\)` and
+display math `$$...$$` and `\[...\]`. The offline fallback covers common Greek
+letters, operators, relations, arrows, sets, logic, fractions, roots, Unicode
+superscripts and subscripts where safe, accents, delimiters, spacing commands,
+and simple matrix/array rows. Display math is indented and its delimiters are
+removed. Unknown commands remain visible, and malformed or mismatched input is
+returned as source text. Fenced code, inline code, and escaped `\$` are not
+interpreted as math. Single-dollar math requires a non-empty single-line body
+with non-whitespace boundaries and at least one letter, command, or operator;
+purely numeric dollar pairs such as `$5$` remain source text to avoid treating
+currency prose as equations. Unicode output depends on the terminal font;
+unsupported scripts use readable `^{...}` or `_{...}` notation. Nested group
+parsing is capped at 64 levels and deeper input remains source text. Direct
+callers of the pure LaTeX API must sanitise terminal controls and malformed
+UTF-8 before use; the TUI sanitises before rendering. The line `terminal`
+command remains source text and does not render Markdown or math.
+
+The TUI follows the existing `[terminal] color` / `BOILERPLATE_COLOR` policy.
+In `auto`, a non-empty `NO_COLOR` suppresses colour and text-style attributes;
+`never` suppresses them as well, while `always` retains the existing explicit
+override. Invalid values are rejected by the `tui` command with the same error
+as `terminal`. Direct embedders of `Tui.create_runtime` must validate the
+variable themselves; that low-level constructor defaults invalid values to
+`auto`. Layout, labels, markers, and other non-colour cues remain in plain mode.
+
+Keybindings:
+
+- Enter submits a prompt while idle and sends `steer` while generation is active.
+- Ctrl-F sends `follow_up` while generation is active and is ignored while idle.
+- Alt-Enter inserts a newline.
+- Up/Down moves within the editor. Ctrl-Up/Ctrl-Down and PageUp/PageDown scroll
+  the transcript.
+- Ctrl-C or Esc cancels an active generation; while idle it clears the editor.
+  Cancellation sends `clear_queue` before signalling the RPC server with SIGINT.
+- Ctrl-D quits. Ctrl-T toggles thinking, F1 shows help, Ctrl-L redraws, and
+  Ctrl-Z undoes an editor action. Typing and slash commands request a redraw.
+- Home/End and Ctrl-A/Ctrl-E move within a line; Ctrl-B moves left.
+  Ctrl-Home/Ctrl-End move to the buffer boundaries. Ctrl-K/Ctrl-U kill to the
+  line end/beginning, and Ctrl-W deletes the previous word.
+- Bracketed paste is enabled; Enter inserts a newline while a paste is active.
+
+Rejected prompt, steer, and follow-up requests restore their submitted text and
+staged images unless they were accepted or cancelled. Requests are correlated by
+id, including multiple pending requests. RPC output and stderr are drained through
+available bursts, and stderr EOF stops further stderr polling while stdout remains
+monitored.
+
+Slash commands are `/state`, `/messages`, `/compact [N]`, `/thinking on|off`,
+`/image`, `/image clear`, `/image PATH...`, `/new`, `/resume`, `/name [NAME]`,
+`/help`, and `/quit`. `/state` displays the full readable `get_state` fields
+using the same labels and value formatting as the terminal client. `/new`
+creates a fresh session and reconnects a new RPC server child.
+`/name` shows the current session name; `/name NAME` stores a normalized
+display name while idle. A session without an explicit name uses its first
+user message as its display name. A session name is metadata only: the session
+ID, header ID, workspace, locks, and references do not change.
+`/resume` opens a keyboard selector with two-column rows: session id, then
+display name. Rows are clipped to the terminal width and never wrap: Up/Down
+chooses, PageUp/PageDown scrolls, Enter reconnects, and Esc cancels. Switching during an
+active generation cancels and settles the old generation before closing its
+connection; the target connection is opened first so an open failure leaves the
+current session connected.
+
+The TUI staging buffer accepts regular PNG, JPEG, GIF, or WebP files of at most
+5 MiB, with eight pending files and 16 MiB total. `/image` lists staged files and
+`/image clear` clears them. The next prompt, steer, or follow-up request carries
+an additive `images` array whose entries have `type:"image"`, base64 `data`, and
+`mimeType`. The RPC server applies the stricter vision contract: 4 MiB raw bytes
+per image, four images per message, eight per outgoing request, and selected-model
+image capability. Invalid or incompatible requests are rejected and the TUI
+restores the submitted text and images. With an attached project, relative TUI
+paths resolve beneath that project and root escapes are rejected. The line
+terminal remains simple.
+
+Detailed OpenAI-compatible responses expose reasoning separately as
+`Model.response.thinking`. Streaming `delta.reasoning_content` and
+`delta.reasoning` chunks, non-streaming `message.reasoning_content` and
+`message.reasoning` fields, and textual `thinking`/`reasoning` content blocks are
+collected without changing ordinary answer `content`. The first non-empty
+`reasoning_content` field wins, then `reasoning`, then content blocks in order.
+Empty and malformed reasoning values are ignored, and an empty result is `None`.
+Thinking callbacks are available through the detailed capability and the
+thinking-aware agent-loop/runner variants; the legacy string `run_chat`/
+`Model.complete` path does not observe or persist thinking.
+
+Assistant entries produced by detailed chat and tool loops durably store textual
+reasoning as `message.reasoning_content`, including tool-call turns. This storage
+is unconditional and does not depend on terminal display or replay. RPC emits
+`{"type":"thinking_update","text":"..."}` for each non-empty thinking delta;
+`message_update` and `message_end` remain answer-only. `get_messages` additively
+includes assistant `reasoning_content` when present. Context edits remove stale
+`reasoning_content` and `reasoning` fields from the projected message, so edited
+answers are not paired with old reasoning; raw history remains append-only and
+compaction uses answer-only content.
+
+Stored reasoning is replayed as OpenAI `reasoning_content` only when the selected
+model registry has
+`compat.requiresReasoningContentOnAssistantMessages = true`. The flag applies to
+plain assistant messages and tool-call continuation turns. When it is false or
+absent, reasoning is not sent back, although it remains durable.
+`chatTemplateKwargs.preserve_thinking` does not independently enable replay.
+Redacted/opaque `redacted_thinking` blocks are excluded from answer text, string
+reasoning, callbacks, and replay rather than flattened into plain
+`reasoning_content`; imported raw JSON remains unchanged, but newly generated
+durable entries do not preserve an opaque payload. This is a deliberate
+limitation for providers that require structured signed reasoning.
+
+## Thinking observation and replay
+
+Reasoning can contain sensitive data. It is stored locally and exposed through
+RPC/terminal observation, but is sent to a model only under the registry rule
+above. Terminal display defaults to off, while RPC clients receive thinking
+events regardless of that display setting.
+
+A named profile is declared as `[profiles.routine]` with required string `provider`,
+`model`, and `thinking` keys; select it with `--profile routine` or the
+`[models] profile = "routine"` setting. A `[profiles.default]` table is selected
+automatically when no explicit `--profile`, non-empty `BOILERPLATE_PROFILE`, or
+`[models] profile` is set, so model and thinking can be configured together;
+`[models] default` remains a provider/model fallback when no default profile is
+defined, and
+`[models] registry = "./models.json"` (or `--models-path`) locates the registry.
+Profile names are 1-64 lowercase
+alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens.
+Unknown keys, invalid types, unknown selected
+profiles/models, and unsupported thinking levels fail closed. A valid selected
+profile is ignored only when explicit provider/model selection wins; invalid or
+unknown profiles still error. Explicit `--thinking` overrides the profile's
+thinking value. The remaining selection order is explicit `--profile`, non-empty
+`BOILERPLATE_PROFILE` (including `[models] profile` when the environment variable
+is unset), implicit `[profiles.default]`, then `[models] default`. The normalized
+profile map is exposed as `BOILERPLATE_PROFILES`; `BOILERPLATE_PROFILE` holds the
+selected profile name, including `"default"` when implicit selection fires.
+`models.example.json` shows the registry shape, including `reasoning`, `input`, a complete
+`thinkingLevelMap`, and `compat.supportsReasoningEffort`; those fields are
+supported registry metadata, not additional TOML profile keys. The `off` mapping
+may name a provider-minimum level, as in the example, or be null to omit
+reasoning; non-`off` levels still require a string mapping. The optional
+`input` array accepts `text` and `image`; missing input means text-only, and a
+model without `image` rejects image requests before network execution.
+
+Thinking accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
+Non-reasoning models accept only `off`. A registry `thinkingLevelMap` must map
+requested non-`off` levels to strings; missing or null mappings are errors. With
+`compat.supportsReasoningEffort`, requests send `reasoning_effort`; chat-template
+compat sends `chat_template_kwargs` with the declared thinking variables. Other
+unsupported formats are rejected rather than silently downgraded.
+
+The registry accepts pi-compatible OpenAI-completions fields. Supported
+compatibility fields are `supportsReasoningEffort`, `thinkingFormat`
+(`chat-template`), `chatTemplateKwargs`,
+`requiresReasoningContentOnAssistantMessages`, `supportsDeveloperRole` (system
+messages use the `developer` role for reasoning models when true; default is
+true only for provider `openai` or a base URL containing `api.openai.com`),
+`supportsUsageInStreaming` (default true;
+false omits `stream_options`), and `maxTokensField` (`max_tokens` or
+`max_completion_tokens`; default `max_tokens` only for known legacy endpoints
+such as DeepSeek, Moonshot, Together, NVIDIA, Z.ai, Cloudflare AI Gateway,
+Ant-ling, and chutes.ai, otherwise `max_completion_tokens`). Model `maxTokens`
+is sent using that field; `samplingParamsByThinkingLevel` overrides
+`samplingParams`, and both are applied after named thinking fields so sampling
+parameters win on conflicts, matching Pi. The effective `api` is model
+`api` overriding provider `api`, defaulting to `openai-completions`; unsupported
+effective API types fail explicitly. `$NAME` API-key
+interpolation is not implemented (`!command` and literal keys are). Metadata
+fields such as `name`, `cost`, `inputLimits`, `promptCache`, `supportsStore`,
+`supportsLongCacheRetention`, `sendSessionAffinityHeaders`,
+`sessionAffinityFormat`, `headers`, and `modelOverrides` are not used by this
+harness. Usage records
+and `/state` include effective provider, model, profile, and thinking metadata,
+including `lastModel` for the latest durable usage entry. `/state` also reports
+`systemPromptSource` and `systemPromptDetails`: `embedded` identifies the built-in
+prompt, while replacement, append, context-file, skill-root, and docs labels
+identify their paths. Prompt contents are never included in these fields.
+`/state` also includes `network` (mode, description, and `credentialsGranted:false`),
+`sessionNetwork` from the session header when present, `mounts` with sandbox-visible
+paths/access/kind, `rerank` status, `valid`, and `error`. Network and mount labels
+are formatted by `State_report`; reranker output reports validity rather than the
+API key. The legacy `Model.load_capability` API remains a direct provider/model
+loader and does not consult profiles; profile-aware callers use `Model.load_selected_capability`.
+`provider/model` splits at the first slash, so model ids may themselves contain
+slashes (for example `deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1214`). HTTP
+base URLs must resolve only to loopback or private networks; HTTPS base URLs
+from the trusted registry may resolve to public IPv4 addresses as well.
+Link-local and other special-purpose addresses are rejected, and resolved
+addresses are pinned for each request. Leading `!command` credentials run at request time
+with shell metacharacters rejected. The registry and its credential commands are
+trusted configuration. Web search uses `[search] url` (or
+`BOILERPLATE_SEARCH_URL` / `SEARXNG_URL`) and sends only the query to that endpoint.
+
+## Agent steering and follow-up
+
+The persistent RPC server runs a prompt on a worker thread and continues to read
+requests while that prompt is active. It accepts `steer`, `follow_up`,
+`clear_queue`, `prompt` with `streamingBehavior`, `get_state`, `get_messages`,
+and SIGINT cancellation. It rejects `rollback`, `context_edit`, and `compact`
+while the run is active. RPC output lines are serialized, and server EOF waits
+for the prompt worker to finish before exiting. The worker emits `started` and
+later prompt events asynchronously, so they may appear after responses to other
+in-flight requests. `started` is not an ordering barrier; clients correlate
+responses by request id and use `agent_settled` for prompt completion.
+
+Steering and follow-up requests use the existing response envelope:
+
+```json
+{"id":"s1","type":"steer","message":"check the image","images":[{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}]}
+{"id":"s1","type":"response","command":"steer","success":true,"data":{"disposition":"queued"}}
+{"id":"f1","type":"follow_up","message":"continue with that constraint"}
+{"id":"f1","type":"response","command":"follow_up","success":true,"data":{"disposition":"queued"}}
+```
+
+Both commands require an active prompt and a string `message`. Optional
+`images` use the same validation as `prompt`: canonical base64, supported MIME
+types and magic bytes, per-message and per-request bounds, and selected-model
+image capability are checked before the queued response is accepted. Invalid
+messages, images, and text-only model requests return explicit errors. Each
+queue is FIFO and holds at most 32 messages; a full queue rejects additional
+input with an overflow error. A transport failure while writing a command
+response is terminal for that command; the dispatcher does not emit a second
+response for the same request id.
+
+`clear_queue` returns the pending text in request order and clears both queues.
+Queued images are discarded and are not included in the response:
+
+```json
+{"id":"c1","type":"clear_queue"}
+{"id":"c1","type":"response","command":"clear_queue","success":true,"data":{"steering":["check the image"],"followUp":["continue with that constraint"]}}
+```
+
+`get_state` adds the nested pending counts:
+
+```json
+{"pendingQueue":{"steer":1,"followUp":1}}
+```
+
+A `prompt` request may also carry `streamingBehavior:"steer"` or
+`streamingBehavior:"followUp"`. While a prompt is active, omitting this field is
+an error; a valid field enqueues the message and returns the prompt response
+command with `data:{"disposition":"queued"}`. While idle, a valid field starts
+a normal prompt with the existing `data:{"disposition":"started"}` response.
+Other values are rejected explicitly.
+
+After tool results are durable, and after an assistant response without tool
+calls is durable, pending steering messages are appended as durable user
+messages in order before the next model call. Follow-ups are drained only after
+a no-tool response and only when steering is empty. Delivered images remain in
+the session JSONL and model context; queued images are memory-only until then.
+The final empty drain closes queue acceptance before settlement. On the last
+allowed model turn, the agent loop checks for queued work without delivering
+it. If work remains, it returns the explicit `tool loop exceeded N model turns`
+error before persisting that reply or delivering queued messages, matching the
+tool-call branch. If no work remains, it closes acceptance and preserves the
+successful final reply. RPC unwind clears pending queues; earlier durable turns
+and usage records remain intact. Max-turn limits, usage records, compaction,
+thinking, cancellation, and single settlement retain their existing behaviour.
+
+The line terminal intentionally has no active-run steering UI. Persistent RPC
+clients and a TUI can use the additive commands above without changing the line
+terminal's simple prompt flow.
+
+## Generation cancellation
+
+Ctrl-C cancels the current generation in the persistent terminal and RPC server
+and returns to the prompt. The server terminates the active model, sandbox tool,
+or subagent child process tree, emits exactly one `agent_settled` event with
+`aborted:true` and error `generation cancelled`, releases the session run lock,
+and continues serving later requests. SIGINT while the server is idle does not
+stop it. At an idle terminal prompt, Ctrl-C is intentionally swallowed so it
+cannot terminate the client; use `/quit` or EOF to exit. The terminal ignores
+SIGINT so the server in the same foreground process group can perform the
+cancellation; `/help` lists this behaviour.
+
+Cancellation preserves the append-only JSONL history. Already appended partial
+entries and any usage entry required by the existing error path remain readable,
+but a killed tool execution does not gain a tool result and no final reply is
+presented as complete. The next prompt starts with a fresh cancellation flag.
+One-shot `rpc-client` and direct CLI model commands retain their existing
+default signal behaviour.
+
+`[terminal] show_thinking` / `BOILERPLATE_SHOW_THINKING` is a Boolean and defaults
+to `false`. The terminal command also accepts `--show-thinking` and
+`--hide-thinking`; `/thinking on` and `/thinking off` toggle the current client,
+and `/help` lists the toggle. When enabled, streamed reasoning is printed with a
+distinct `thinking> ` prefix, dim/magenta when colour is enabled. Terminal display
+does not control RPC delivery. The `tui` command accepts the same
+`--show-thinking`/`--hide-thinking` overrides and uses this setting for its
+initial reasoning display.

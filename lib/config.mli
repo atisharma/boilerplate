@@ -1,7 +1,7 @@
 (** TOML configuration loading and process-environment wiring.
 
     The configuration file is optional unless selected explicitly by
-    [~path] or [OCAML_AGENT_CONFIG]. Values from the file become process
+    [~path] or [BOILERPLATE_CONFIG]. Values from the file become process
     environment variables only when the same variable is absent or empty, so
     explicit non-empty environment overrides retain precedence. Empty mapped
     values are treated as unset and are not written, except that an explicitly
@@ -36,12 +36,15 @@ val parse_file : string -> (document, string) result
     non-empty array with a non-empty executable. [agent] project_dir and
     project_read_only select an optional project
     attachment. In addition to the flat keys, [profiles.NAME.FIELD]
-    entries are collected into the JSON object in [OCAML_AGENT_PROFILES].
+    entries are collected into the JSON object in [BOILERPLATE_PROFILES].
     Profile names, fields, string types, and thinking vocabulary are validated;
     unknown keys are rejected and validation errors do not echo credential
-    values. [models.profile] maps to [OCAML_AGENT_PROFILE]. The first
+    values. [models.profile] maps to [BOILERPLATE_PROFILE]. The first
     [search.command] executable must contain a non-whitespace character;
-    command strings are validated but not trimmed or otherwise rewritten. *)
+    command strings are validated but not trimmed or otherwise rewritten.
+    [sandbox.network] is normalized through [Network_policy.parse];
+    [sandbox.secrets_mounts] uses the same string-array and path expansion rules
+    as the other mount arrays. *)
 val mappings : document -> ((string * string) list, string) result
 
 (** Standard user configuration path, preferring non-empty
@@ -50,12 +53,14 @@ val default_path : unit -> string option
 
 (** Load and apply the selected configuration.
 
-    Selection order is [path], then [OCAML_AGENT_CONFIG], then the existing
-    standard user configuration path. An empty OCAML_AGENT_CONFIG value
+    Selection order is [path], then [BOILERPLATE_CONFIG], then the existing
+    standard user configuration path. An empty BOILERPLATE_CONFIG value
     disables auto-discovery; a whitespace-only path is an error. An explicitly
     selected missing file is an error; an absent default path means no
-    configuration file. Sets [OCAML_AGENT_CONFIG] to the selected file and
+    configuration file. Sets [BOILERPLATE_CONFIG] to the selected file and
     applies each non-empty mapping only when its environment variable is
     absent or empty. Empty mapped values are skipped except for an explicitly
-    empty [agent] project_dir, which is an error. *)
+    empty [agent] project_dir, which is an error. The effective network value is
+    validated and normalized to [BOILERPLATE_SANDBOX_NETWORK], defaulting to
+    [off] when unset. *)
 val apply : ?path:string -> unit -> (string option, string) result

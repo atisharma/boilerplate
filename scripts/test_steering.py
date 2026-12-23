@@ -26,7 +26,7 @@ BINARY = ROOT / "_build" / "default" / "bin" / "main.exe"
 
 class SteeringRpcTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="ocaml-agent-steering-")
+        self.temp = tempfile.TemporaryDirectory(prefix="boilerplate-steering-")
         self.directory = Path(self.temp.name)
         self.session_dir = self.directory / "sessions"
         self.session_dir.mkdir()
@@ -48,7 +48,7 @@ class SteeringRpcTest(unittest.TestCase):
         self.curl.chmod(0o755)
         self.env = os.environ.copy()
         self.env["CURL"] = str(self.curl)
-        self.env["OCAML_AGENT_CONFIG"] = ""
+        self.env["BOILERPLATE_CONFIG"] = ""
         self.process = None
         self.output = queue.Queue()
         self.stderr_lines = []
@@ -373,7 +373,7 @@ fi
         self.assertFalse(settled[0]["aborted"])
 
     def test_final_turn_with_steering_is_explicit_max_turn_error(self):
-        self.env["OCAML_AGENT_MAX_TURNS"] = "1"
+        self.env["BOILERPLATE_MAX_TURNS"] = "1"
         self.env["FAKE_CURL_NO_TOOL"] = "1"
         self.start_server()
         self.send({"id": "max-prompt", "type": "prompt", "message": "start"})

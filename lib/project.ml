@@ -50,20 +50,20 @@ let parse_read_only value =
   | "" | "false" | "0" -> Ok false
   | "true" | "1" -> Ok true
   | _ ->
-    Error "OCAML_AGENT_PROJECT_READ_ONLY must be true, false, 1, or 0"
+    Error "BOILERPLATE_PROJECT_READ_ONLY must be true, false, 1, or 0"
 
 let of_env () =
   let* read_only =
-    match Sys.getenv_opt "OCAML_AGENT_PROJECT_READ_ONLY" with
+    match Sys.getenv_opt "BOILERPLATE_PROJECT_READ_ONLY" with
     | None | Some "" -> Ok false
     | Some value -> parse_read_only value
   in
-  match Sys.getenv_opt "OCAML_AGENT_PROJECT_DIR" with
+  match Sys.getenv_opt "BOILERPLATE_PROJECT_DIR" with
   | None | Some "" -> Ok None
   | Some path ->
     let* directory = canonical_directory path in
     let default =
-      match Sys.getenv_opt "OCAML_AGENT_PROJECT_DEFAULT" with
+      match Sys.getenv_opt "BOILERPLATE_PROJECT_DEFAULT" with
       | Some value ->
         value = "true" || value = "1"
       | None -> false
@@ -71,8 +71,8 @@ let of_env () =
     Ok (Some { directory; read_only; default })
 
 let set_env attachment =
-  Unix.putenv "OCAML_AGENT_PROJECT_DIR" attachment.directory;
-  Unix.putenv "OCAML_AGENT_PROJECT_READ_ONLY"
+  Unix.putenv "BOILERPLATE_PROJECT_DIR" attachment.directory;
+  Unix.putenv "BOILERPLATE_PROJECT_READ_ONLY"
     (if attachment.read_only then "true" else "false");
-  Unix.putenv "OCAML_AGENT_PROJECT_DEFAULT"
+  Unix.putenv "BOILERPLATE_PROJECT_DEFAULT"
     (if attachment.default then "true" else "false")

@@ -3,7 +3,7 @@
     Paths are relative to [root]. Reads, listings, and searches create a missing
     root; edit, forget, and delete require an existing root. *)
 
-(** Return [OCAML_AGENT_MEMORY], or [./memory] when it is absent or empty.
+(** Return [BOILERPLATE_MEMORY], or [./memory] when it is absent or empty.
     This function does not access the filesystem. *)
 val root : unit -> string
 

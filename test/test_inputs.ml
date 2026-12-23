@@ -1,4 +1,4 @@
-module Inputs = Ocaml_agent.Inputs
+module Inputs = Boilerplate.Inputs
 
 let ok = function
   | Ok value -> value
@@ -11,7 +11,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-inputs" "" in
+  let path = Filename.temp_file "boilerplate-inputs" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)

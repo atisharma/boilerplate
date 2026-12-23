@@ -14,6 +14,8 @@ type effective = {
   metadata : Model_profile.metadata;
   request_fields : (string * Yojson.Basic.t) list;
   replay_thinking : bool;
+  developer_role : bool;
+  stream_usage : bool;
 }
 
 type tool_call = {
@@ -176,6 +178,9 @@ type registry_info = {
   reasoning : bool;
   thinking_level_map : Yojson.Basic.t option;
   compat : Yojson.Basic.t option;
+  sampling_params : (string * Yojson.Basic.t) list;
+  sampling_params_by_thinking_level : (string * (string * Yojson.Basic.t) list) list;
+  max_tokens : int option;
 }
 
 let ( let* ) = Result.bind
@@ -187,8 +192,11 @@ let parse_document text =
   with Yojson.Json_error message -> Error message
 
 let split_provider_model value =
-  match String.split_on_char '/' value with
-  | [provider; model] when provider <> "" && model <> "" -> Ok (provider, model)
+  match String.index_opt value '/' with
+  | Some index when index > 0 && index < String.length value - 1 ->
+    Ok
+      ( String.sub value 0 index,
+        String.sub value (index + 1) (String.length value - index - 1) )
   | _ -> Error "model must be written as provider/model"
 
 let find_model_config models model_id =
@@ -200,6 +208,14 @@ let find_model_config models model_id =
 let starts_with prefix value =
   let length = String.length prefix in
   length <= String.length value && String.sub value 0 length = prefix
+
+let contains_substring needle value =
+  let length = String.length needle in
+  let rec loop index =
+    index + length <= String.length value
+    && (String.sub value index length = needle || loop (index + 1))
+  in
+  length = 0 || loop 0
 
 let parse_port value =
   match int_of_string_opt value with
@@ -239,6 +255,8 @@ let authority_parts authority =
 
 (* Resolve every address before returning; request-time curl --resolve uses
    this pinned set rather than performing a second host lookup. *)
+(* models.json is trusted operator configuration, so entries in it may target
+   public HTTPS endpoints; HTTP remains restricted to loopback/private hosts. *)
 let resolve_base_url url =
   let scheme_length =
     if starts_with "http://" url then 7
@@ -262,9 +280,14 @@ let resolve_base_url url =
       | None -> if scheme_length = 7 then 80 else 443
     in
     let* addresses = Net.resolve_addresses ~kind:"model" host in
-    if List.for_all Net.is_loopback_or_private addresses then Ok (host, port, addresses)
-    else Error "model baseUrl must resolve only to loopback or private-network addresses"
-
+    let private_ok = List.for_all Net.is_loopback_or_private addresses in
+    let public_ok =
+      scheme_length = 8 && List.for_all Net.is_public_ipv4 addresses
+    in
+    if private_ok || public_ok then Ok (host, port, addresses)
+    else
+      Error
+        "model baseUrl must resolve only to loopback or private-network addresses, or public IPv4 over HTTPS"
 let validate_base_url url =
   let* _ = resolve_base_url url in
   Ok ()
@@ -317,7 +340,7 @@ let merge_compat provider_compat model_compat =
   | None, Some override -> Some override
   | None, None -> None
 
-let load_registry ~path ~provider_model =
+let load_registry_parts ~path ~provider_model =
   let* provider, model_id = split_provider_model provider_model in
   let* text = Util.read_text path in
   let* document = parse_document text in
@@ -339,6 +362,59 @@ let load_registry ~path ~provider_model =
         | None -> Error "model is not present in the provider configuration")
       | _ -> Error "model provider has no models array"
   in
+  Ok (provider, model_id, provider_config, model)
+
+let parse_api label json =
+  match Util.field "api" json with
+  | None | Some `Null -> Ok None
+  | Some (`String value) -> Ok (Some value)
+  | Some _ -> Error (label ^ " api must be a string")
+
+let validate_effective_api ~provider_config ~model =
+  let* provider_api = parse_api "provider" provider_config in
+  let* model_api = parse_api "model" model in
+  let api =
+    match model_api with
+    | Some value -> value
+    | None -> Option.value provider_api ~default:"openai-completions"
+  in
+  if api = "openai-completions" then Ok ()
+  else
+    Error
+      ("model api " ^ api
+     ^ " is unsupported; only openai-completions is supported")
+
+let parse_object_field name model =
+  match Util.field name model with
+  | None | Some `Null -> Ok []
+  | Some (`Assoc fields) -> Ok fields
+  | Some _ -> Error ("model " ^ name ^ " must be an object")
+
+let parse_sampling_params_by_level model =
+  match Util.field "samplingParamsByThinkingLevel" model with
+  | None | Some `Null -> Ok []
+  | Some (`Assoc entries) ->
+    let rec loop acc = function
+      | [] -> Ok (List.rev acc)
+      | (level, value) :: rest ->
+        if not (Model_profile.valid_thinking level) then
+          Error (Printf.sprintf "model samplingParamsByThinkingLevel has unknown level %s" level)
+        else (
+          match value with
+          | `Null -> loop ((level, []) :: acc) rest
+          | `Assoc fields -> loop ((level, fields) :: acc) rest
+          | _ ->
+            Error
+              (Printf.sprintf "model samplingParamsByThinkingLevel.%s must be an object" level))
+    in
+    loop [] entries
+  | Some _ -> Error "model samplingParamsByThinkingLevel must be an object"
+
+let load_registry ~path ~provider_model =
+  let* provider, model_id, provider_config, model =
+    load_registry_parts ~path ~provider_model
+  in
+  let* () = validate_effective_api ~provider_config ~model in
   let* base_url =
       match Util.string_field "baseUrl" model with
       | Some url -> Ok url
@@ -359,6 +435,14 @@ let load_registry ~path ~provider_model =
     | Some (`Int value) when value > 0 -> Ok (Some value)
     | Some _ -> Error "model contextWindow must be a positive integer"
   in
+  let* max_tokens =
+    match Util.field "maxTokens" model with
+    | None | Some `Null -> Ok None
+    | Some (`Int value) when value > 0 -> Ok (Some value)
+    | Some _ -> Error "model maxTokens must be a positive integer"
+  in
+  let* sampling_params = parse_object_field "samplingParams" model in
+  let* sampling_params_by_thinking_level = parse_sampling_params_by_level model in
   let* () =
     let valid_compat = function
       | None | Some `Null | Some (`Assoc _) -> Ok ()
@@ -369,7 +453,8 @@ let load_registry ~path ~provider_model =
   in
   let compat = merge_compat (Util.field "compat" provider_config) (Util.field "compat" model) in
   let info =
-    { reasoning; thinking_level_map = Util.field "thinkingLevelMap" model; compat }
+    { reasoning; thinking_level_map = Util.field "thinkingLevelMap" model; compat;
+      sampling_params; sampling_params_by_thinking_level; max_tokens }
   in
   Ok
     ( { provider; model_id; base_url; host; port; addresses; api_key;
@@ -379,6 +464,15 @@ let load_registry ~path ~provider_model =
 let load ~path ~provider_model =
   let* config, _info = load_registry ~path ~provider_model in
   Ok config
+
+let registry_context_window ~path ~provider_model =
+  let* _provider, _model_id, _provider_config, model =
+    load_registry_parts ~path ~provider_model
+  in
+  match Util.field "contextWindow" model with
+  | None | Some `Null -> Ok None
+  | Some (`Int value) when value > 0 -> Ok (Some value)
+  | Some _ -> Error "model contextWindow must be a positive integer"
 
 let parse_thinking_map info =
   match info.thinking_level_map with
@@ -429,6 +523,58 @@ let compat_bool fields name =
   | None | Some `Null -> Ok false
   | Some (`Bool value) -> Ok value
   | Some _ -> Error (Printf.sprintf "model compat.%s must be a boolean" name)
+
+let compat_bool_default fields name default =
+  match List.assoc_opt name fields with
+  | None | Some `Null -> Ok default
+  | Some (`Bool value) -> Ok value
+  | Some _ -> Error (Printf.sprintf "model compat.%s must be a boolean" name)
+
+let merge_fields base extras =
+  List.fold_left
+    (fun fields (name, value) ->
+      if List.mem_assoc name fields then
+        List.map
+          (fun (key, current) -> if key = name then key, value else key, current)
+          fields
+      else fields @ [name, value])
+    base extras
+
+let max_tokens_field_default ~provider ~base_url =
+  let has = contains_substring in
+  let use_max_tokens =
+    has "chutes.ai" base_url
+    || provider = "deepseek" || has "deepseek.com" (String.lowercase_ascii base_url)
+    || provider = "moonshotai" || provider = "moonshotai-cn"
+    || has "api.moonshot." base_url
+    || provider = "cloudflare-ai-gateway"
+    || has "gateway.ai.cloudflare.com" base_url
+    || provider = "together" || has "api.together.ai" base_url
+    || has "api.together.xyz" base_url
+    || provider = "nvidia" || has "integrate.api.nvidia.com" base_url
+    || provider = "ant-ling" || has "api.ant-ling.com" base_url
+    || provider = "zai" || provider = "zai-coding-cn"
+    || has "api.z.ai" base_url || has "open.bigmodel.cn" base_url
+  in
+  if use_max_tokens then "max_tokens" else "max_completion_tokens"
+
+let max_tokens_field info ~provider ~base_url =
+  let* fields = compat_fields info in
+  let default = max_tokens_field_default ~provider ~base_url in
+  match List.assoc_opt "maxTokensField" fields with
+  | None | Some `Null -> Ok default
+  | Some (`String ("max_tokens" | "max_completion_tokens" as name)) -> Ok name
+  | Some (`String _) ->
+    Error "model compat.maxTokensField must be max_tokens or max_completion_tokens"
+  | Some _ -> Error "model compat.maxTokensField must be a string"
+
+let sampling_request_fields info thinking =
+  let by_level =
+    match List.assoc_opt thinking info.sampling_params_by_thinking_level with
+    | Some fields -> fields
+    | None -> []
+  in
+  merge_fields info.sampling_params by_level
 
 let compat_string fields name =
   match List.assoc_opt name fields with
@@ -528,16 +674,40 @@ let make_effective config info ~profile ~thinking =
          config.provider config.model_id)
   else
     let* mapped = mapped_thinking_level config info thinking in
-    let* request_fields = thinking_request_fields info thinking mapped in
+    let* thinking_fields = thinking_request_fields info thinking mapped in
     let* fields = compat_fields info in
     let* replay_thinking =
       compat_bool fields "requiresReasoningContentOnAssistantMessages"
+    in
+    let* supports_developer_role =
+      compat_bool_default fields "supportsDeveloperRole"
+        (config.provider = "openai"
+        || contains_substring "api.openai.com" config.base_url)
+    in
+    let* stream_usage =
+      compat_bool_default fields "supportsUsageInStreaming" true
+    in
+    let* max_tokens_field =
+      max_tokens_field info ~provider:config.provider ~base_url:config.base_url
+    in
+    let max_tokens_fields =
+      match info.max_tokens with
+      | Some tokens -> [max_tokens_field, `Int tokens]
+      | None -> []
+    in
+    let sampling_fields = sampling_request_fields info thinking in
+    let request_fields =
+      merge_fields
+        (merge_fields (merge_fields [] max_tokens_fields) thinking_fields)
+        sampling_fields
     in
     Ok
       { metadata =
           { Model_profile.provider = config.provider; model_id = config.model_id;
             profile; thinking };
-        request_fields; replay_thinking }
+        request_fields; replay_thinking;
+        developer_role = info.reasoning && supports_developer_role;
+        stream_usage }
 
 let rec map_result f = function
   | [] -> Ok []
@@ -631,7 +801,7 @@ let validate_request_images config messages =
          config.provider config.model_id)
   else Ok ()
 
-let api_message ~replay_thinking (message : Context.message) =
+let api_message ?(developer_role = false) ~replay_thinking (message : Context.message) =
   if message.Context.tool_call_id <> None && message.Context.tool_calls <> [] then
     Error "message has both a tool result id and tool calls"
   else
@@ -668,21 +838,32 @@ let api_message ~replay_thinking (message : Context.message) =
         else Ok (api_content message)
       in
       let* content = content in
+      let role =
+        if developer_role && message.Context.role = "system" then "developer"
+        else message.Context.role
+      in
       Ok
         (`Assoc
-          (["role", `String message.Context.role;
+          (["role", `String role;
             "content", content]
            @ reasoning_fields ~replay_thinking message)))
 
-let request_json ?(request_fields = []) ?(replay_thinking = false) config messages tools =
+let request_json ?(request_fields = []) ?(replay_thinking = false)
+    ?(developer_role = false) ?(stream_usage = true) config messages tools =
   let* () = validate_request_images config messages in
-  let* messages = map_result (api_message ~replay_thinking) messages in
-  let fields =
-    ["model", `String config.model_id; "messages", `List messages; "stream", `Bool true;
-     "stream_options", `Assoc ["include_usage", `Bool true]]
-    @ request_fields
+  let* messages =
+    map_result (api_message ~developer_role ~replay_thinking) messages
   in
-  let fields = if tools = [] then fields else fields @ ["tools", `List tools] in
+  let fields =
+    ["model", `String config.model_id; "messages", `List messages; "stream", `Bool true]
+  in
+  let fields =
+    if stream_usage then
+      merge_fields fields ["stream_options", `Assoc ["include_usage", `Bool true]]
+    else fields
+  in
+  let fields = merge_fields fields request_fields in
+  let fields = if tools = [] then fields else merge_fields fields ["tools", `List tools] in
   Ok (`Assoc fields)
 
 let parse_tool_call value =
@@ -1011,8 +1192,8 @@ let credential_words raw =
 let resolve_api_key = function
   | None -> Ok None
   | Some raw when String.length raw > 0 && raw.[0] = '!' ->
-    let output_path = Filename.temp_file "ocaml-agent-key" ".txt" in
-    let error_path = Filename.temp_file "ocaml-agent-key-error" ".txt" in
+    let output_path = Filename.temp_file "boilerplate-key" ".txt" in
+    let error_path = Filename.temp_file "boilerplate-key-error" ".txt" in
     Fun.protect
       ~finally:(fun () -> remove output_path; remove error_path)
       (fun () ->
@@ -1036,11 +1217,12 @@ let resolve_api_key = function
 
 
 let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
-    ?(replay_thinking = false) ~on_text_delta config ~messages ~tools =
+    ?(replay_thinking = false) ?(developer_role = false) ?(stream_usage = true)
+    ~on_text_delta config ~messages ~tools =
   let on_thinking_delta = Option.value ~default:(fun _ -> ()) on_thinking_delta in
-  let request_path = Filename.temp_file "ocaml-agent-request" ".json" in
-  let headers_path = Filename.temp_file "ocaml-agent-headers" ".txt" in
-  let error_path = Filename.temp_file "ocaml-agent-error" ".txt" in
+  let request_path = Filename.temp_file "boilerplate-request" ".json" in
+  let headers_path = Filename.temp_file "boilerplate-headers" ".txt" in
+  let error_path = Filename.temp_file "boilerplate-error" ".txt" in
   let paths = [request_path; headers_path; error_path] in
   Fun.protect
     ~finally:(fun () -> List.iter remove paths)
@@ -1067,7 +1249,10 @@ let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
             stream_parser := Some parser;
             feed_parser parser body)
       in
-      let* request = request_json ~request_fields ~replay_thinking config messages tools in
+      let* request =
+        request_json ~request_fields ~replay_thinking ~developer_role ~stream_usage
+          config messages tools
+      in
       let* () = Util.write_text ~chmod:0o600 request_path (Yojson.Basic.to_string request) in
       let* api_key = resolve_api_key config.api_key in
       let escape value =
@@ -1098,10 +1283,10 @@ let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
         | None -> "curl"
       in
       let* connect_timeout =
-        Util.timeout_seconds ~env:"OCAML_AGENT_MODEL_CONNECT_TIMEOUT" ~default:10
+        Util.timeout_seconds ~env:"BOILERPLATE_MODEL_CONNECT_TIMEOUT" ~default:10
       in
       let* total_timeout =
-        Util.timeout_seconds ~env:"OCAML_AGENT_MODEL_TIMEOUT" ~default:300
+        Util.timeout_seconds ~env:"BOILERPLATE_MODEL_TIMEOUT" ~default:300
       in
       let resolve_args =
         List.flatten
@@ -1148,18 +1333,20 @@ let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
                | _ -> ());
               Ok response))
 
-let complete_with_config ?(request_fields = []) ?(replay_thinking = false) config
-    ~messages =
+let complete_with_config ?(request_fields = []) ?(replay_thinking = false)
+    ?(developer_role = false) ?(stream_usage = true) config ~messages =
   let* response =
     complete_detailed_with_config ~request_fields ~replay_thinking
-      ~on_text_delta:(fun _ -> ()) config ~messages ~tools:[]
+      ~developer_role ~stream_usage ~on_text_delta:(fun _ -> ()) config
+      ~messages ~tools:[]
   in
   Ok response.text
 
 let complete_detailed_with_options ?on_thinking_delta ?(request_fields = [])
-    ?(replay_thinking = false) ~on_text_delta config ~messages ~tools =
+    ?(replay_thinking = false) ?(developer_role = false) ?(stream_usage = true)
+    ~on_text_delta config ~messages ~tools =
   complete_detailed_with_config ?on_thinking_delta ~request_fields ~replay_thinking
-    ~on_text_delta config ~messages ~tools
+    ~developer_role ~stream_usage ~on_text_delta config ~messages ~tools
 
 let complete_detailed ?on_thinking_delta ~on_text_delta config ~messages ~tools =
   complete_detailed_with_options ?on_thinking_delta ~on_text_delta config ~messages ~tools
@@ -1180,18 +1367,23 @@ let make_openai_compatible config =
 let make_loaded_capability config effective =
   let request_fields = effective.request_fields in
   let replay_thinking = effective.replay_thinking in
+  let developer_role = effective.developer_role in
+  let stream_usage = effective.stream_usage in
   { config;
     complete =
       (fun ~messages ->
-        complete_with_config ~request_fields ~replay_thinking config ~messages);
+        complete_with_config ~request_fields ~replay_thinking ~developer_role
+          ~stream_usage config ~messages);
     complete_detailed =
       (fun ~on_text_delta ~messages ~tools ->
         complete_detailed_with_config ~on_thinking_delta:(fun _ -> ())
-          ~request_fields ~replay_thinking ~on_text_delta config ~messages ~tools);
+          ~request_fields ~replay_thinking ~developer_role ~stream_usage
+          ~on_text_delta config ~messages ~tools);
     complete_detailed_with_thinking =
       (fun ~on_thinking_delta ~on_text_delta ~messages ~tools ->
         complete_detailed_with_config ~on_thinking_delta ~request_fields
-          ~replay_thinking ~on_text_delta config ~messages ~tools) }
+          ~replay_thinking ~developer_role ~stream_usage ~on_text_delta config
+          ~messages ~tools) }
 
 let complete config ~messages = complete_with_config config ~messages
 
@@ -1216,7 +1408,7 @@ let load_selected ?profile ?thinking ~path ~provider_model () =
       let* selected = find_profile name profiles in
       Ok (Some selected)
     | None -> (
-      match Sys.getenv_opt "OCAML_AGENT_PROFILE" with
+      match Sys.getenv_opt "BOILERPLATE_PROFILE" with
       | Some name when name <> "" ->
         let* selected = find_profile name profiles in
         Ok (Some selected)

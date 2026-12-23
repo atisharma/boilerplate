@@ -306,49 +306,52 @@ let color_value key = function
 
 let schema =
   [
-    ("agent.session_dir", "OCAML_AGENT_SESSION_DIR", `String);
-    ("agent.project_dir", "OCAML_AGENT_PROJECT_DIR", `String);
-    ("agent.project_read_only", "OCAML_AGENT_PROJECT_READ_ONLY", `Boolean);
-    ("agent.max_turns", "OCAML_AGENT_MAX_TURNS", `Positive_int);
-    ("agent.auto_compact", "OCAML_AGENT_AUTO_COMPACT", `Boolean);
-    ("agent.auto_compact_percent", "OCAML_AGENT_AUTO_COMPACT_PERCENT", `Percent);
-    ("agent.auto_compact_keep_user_turns", "OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS", `Non_negative_int);
-    ("agent.system_prompt_file", "OCAML_AGENT_SYSTEM_PROMPT_FILE", `String);
-    ("agent.append_system_prompt_file", "OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE", `String);
-    ("agent.context_dir", "OCAML_AGENT_CONTEXT_DIR", `String);
-    ("models.registry", "OCAML_AGENT_MODELS", `String);
-    ("models.default", "OCAML_AGENT_MODEL", `String);
-    ("models.profile", "OCAML_AGENT_PROFILE", `String);
-    ("models.connect_timeout_seconds", "OCAML_AGENT_MODEL_CONNECT_TIMEOUT", `Positive_int);
-    ("models.timeout_seconds", "OCAML_AGENT_MODEL_TIMEOUT", `Positive_int);
-    ("sandbox.wrapper", "OCAML_AGENT_SANDBOX", `String);
-    ("sandbox.tool_timeout_seconds", "OCAML_AGENT_TOOL_TIMEOUT", `Positive_int);
-    ("sandbox.read_only_mounts", "OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS", `String_array);
-    ("sandbox.read_write_mounts", "OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS", `String_array);
-    ("sandbox.path_prepend", "OCAML_AGENT_SANDBOX_PATH_PREPEND", `String_array);
-    ("search.url", "OCAML_AGENT_SEARCH_URL", `String);
-    ("search.cache_dir", "OCAML_AGENT_SEARCH_CACHE", `String);
+    ("agent.session_dir", "BOILERPLATE_SESSION_DIR", `String);
+    ("agent.project_dir", "BOILERPLATE_PROJECT_DIR", `String);
+    ("agent.project_read_only", "BOILERPLATE_PROJECT_READ_ONLY", `Boolean);
+    ("agent.max_turns", "BOILERPLATE_MAX_TURNS", `Positive_int);
+    ("agent.auto_compact", "BOILERPLATE_AUTO_COMPACT", `Boolean);
+    ("agent.auto_compact_percent", "BOILERPLATE_AUTO_COMPACT_PERCENT", `Percent);
+    ("agent.auto_compact_keep_user_turns", "BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS", `Non_negative_int);
+    ("agent.system_prompt_file", "BOILERPLATE_SYSTEM_PROMPT_FILE", `String);
+    ("agent.append_system_prompt_file", "BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE", `String);
+    ("agent.context_dir", "BOILERPLATE_CONTEXT_DIR", `String);
+    ("agent.docs_dir", "BOILERPLATE_DOCS_DIR", `String);
+    ("models.registry", "BOILERPLATE_MODELS", `String);
+    ("models.default", "BOILERPLATE_MODEL", `String);
+    ("models.profile", "BOILERPLATE_PROFILE", `String);
+    ("models.connect_timeout_seconds", "BOILERPLATE_MODEL_CONNECT_TIMEOUT", `Positive_int);
+    ("models.timeout_seconds", "BOILERPLATE_MODEL_TIMEOUT", `Positive_int);
+    ("sandbox.wrapper", "BOILERPLATE_SANDBOX", `String);
+    ("sandbox.tool_timeout_seconds", "BOILERPLATE_TOOL_TIMEOUT", `Positive_int);
+    ("sandbox.network", "BOILERPLATE_SANDBOX_NETWORK", `String);
+    ("sandbox.read_only_mounts", "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS", `String_array);
+    ("sandbox.secrets_mounts", "BOILERPLATE_SANDBOX_SECRETS_MOUNTS", `String_array);
+    ("sandbox.read_write_mounts", "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS", `String_array);
+    ("sandbox.path_prepend", "BOILERPLATE_SANDBOX_PATH_PREPEND", `String_array);
+    ("search.url", "BOILERPLATE_SEARCH_URL", `String);
+    ("search.cache_dir", "BOILERPLATE_SEARCH_CACHE", `String);
     ("search.stats_path", "SEARCH_STATS_PATH", `String);
-    ("search.command", "OCAML_AGENT_SEARCH_COMMAND", `String_array);
-    ("search.command_timeout_seconds", "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT", `Positive_int);
+    ("search.command", "BOILERPLATE_SEARCH_COMMAND", `String_array);
+    ("search.command_timeout_seconds", "BOILERPLATE_SEARCH_COMMAND_TIMEOUT", `Positive_int);
     ("search.kagi_api_key", "KAGI_API_KEY", `String);
     ("search.mojeek_api_key", "MOJEEK_API_KEY", `String);
-    ("rerank.endpoint", "OCAML_AGENT_RERANK_URL", `String);
-    ("rerank.endpoint_model", "OCAML_AGENT_RERANK_MODEL", `String);
-    ("rerank.endpoint_api_key", "OCAML_AGENT_RERANK_API_KEY", `String);
-    ("rerank.format", "OCAML_AGENT_RERANK_FORMAT", `String);
-    ("rerank.timeout_seconds", "OCAML_AGENT_RERANK_TIMEOUT", `Positive_int);
+    ("rerank.endpoint", "BOILERPLATE_RERANK_URL", `String);
+    ("rerank.endpoint_model", "BOILERPLATE_RERANK_MODEL", `String);
+    ("rerank.endpoint_api_key", "BOILERPLATE_RERANK_API_KEY", `String);
+    ("rerank.format", "BOILERPLATE_RERANK_FORMAT", `String);
+    ("rerank.timeout_seconds", "BOILERPLATE_RERANK_TIMEOUT", `Positive_int);
     ("runtime.curl", "CURL", `String);
     ("runtime.pager", "PAGER", `String);
-    ("inputs.skills", "OCAML_AGENT_SKILLS", `String);
-    ("inputs.memory", "OCAML_AGENT_MEMORY", `String);
-    ("subagent.timeout_seconds", "OCAML_AGENT_SUBAGENT_TIMEOUT", `Positive_int);
-    ("subagent.max_depth", "OCAML_AGENT_SUBAGENT_MAX_DEPTH", `Positive_int);
-    ("rpc.binary", "OCAML_AGENT_BIN", `String);
-    ("terminal.color", "OCAML_AGENT_COLOR", `Color);
-    ("terminal.input_prompt", "OCAML_AGENT_INPUT_PROMPT", `String);
-    ("terminal.agent_prefix", "OCAML_AGENT_AGENT_PREFIX", `String);
-    ("terminal.show_thinking", "OCAML_AGENT_SHOW_THINKING", `Boolean);
+    ("inputs.skills", "BOILERPLATE_SKILLS", `String);
+    ("inputs.memory", "BOILERPLATE_MEMORY", `String);
+    ("subagent.timeout_seconds", "BOILERPLATE_SUBAGENT_TIMEOUT", `Positive_int);
+    ("subagent.max_depth", "BOILERPLATE_SUBAGENT_MAX_DEPTH", `Positive_int);
+    ("rpc.binary", "BOILERPLATE_BIN", `String);
+    ("terminal.color", "BOILERPLATE_COLOR", `Color);
+    ("terminal.input_prompt", "BOILERPLATE_INPUT_PROMPT", `String);
+    ("terminal.agent_prefix", "BOILERPLATE_AGENT_PREFIX", `String);
+    ("terminal.show_thinking", "BOILERPLATE_SHOW_THINKING", `Boolean);
   ]
 
 let lookup_schema key =
@@ -363,6 +366,94 @@ let mapping_value kind key value =
   | `Percent -> percent_value key value
   | `Boolean -> boolean_value key value
   | `Color -> color_value key value
+
+let starts_with prefix value =
+  String.length prefix <= String.length value
+  && String.sub value 0 (String.length prefix) = prefix
+
+let expand_tilde key path =
+  if path = "~" || starts_with "~/" path then
+    match Sys.getenv_opt "HOME" with
+    | Some home when home <> "" ->
+      if path = "~" then Ok home
+      else Ok (home ^ String.sub path 1 (String.length path - 1))
+    | _ -> Error (key ^ ": ~ requires HOME")
+  else Ok path
+
+let path_string_keys =
+  [ "agent.session_dir"; "agent.project_dir"; "agent.system_prompt_file";
+    "agent.append_system_prompt_file"; "agent.context_dir"; "agent.docs_dir";
+    "models.registry"; "sandbox.wrapper"; "search.cache_dir";
+    "search.stats_path"; "runtime.curl"; "inputs.skills"; "inputs.memory";
+    "rpc.binary" ]
+
+let path_array_keys =
+  [ "sandbox.read_only_mounts"; "sandbox.read_write_mounts";
+    "sandbox.secrets_mounts"; "sandbox.path_prepend" ]
+
+let expand_json_array ?(first = false) key json =
+  try
+    match Yojson.Basic.from_string json with
+    | `List values ->
+      let rec loop index acc = function
+        | [] -> Ok (List.rev acc)
+        | value :: rest ->
+          let* mapped =
+            match value with
+            | `String path when (not first) || index = 0 ->
+              Result.map (fun path -> `String path) (expand_tilde key path)
+            | other -> Ok other
+          in
+          loop (index + 1) (mapped :: acc) rest
+      in
+      let* values = loop 0 [] values in
+      Ok (Yojson.Basic.to_string (`List values))
+    | _ -> Ok json
+  with Yojson.Json_error _ -> Ok json
+
+let expand_mapped_value key value =
+  if List.mem key path_string_keys then expand_tilde key value
+  else if List.mem key path_array_keys then expand_json_array key value
+  else if key = "search.command" then expand_json_array ~first:true key value
+  else Ok value
+
+let env_path_kinds =
+  [ ("BOILERPLATE_SESSION_DIR", `String);
+    ("BOILERPLATE_PROJECT_DIR", `String);
+    ("BOILERPLATE_SYSTEM_PROMPT_FILE", `String);
+    ("BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE", `String);
+    ("BOILERPLATE_CONTEXT_DIR", `String);
+    ("BOILERPLATE_DOCS_DIR", `String);
+    ("BOILERPLATE_MODELS", `String);
+    ("BOILERPLATE_SANDBOX", `String);
+    ("BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS", `Array);
+    ("BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS", `Array);
+    ("BOILERPLATE_SANDBOX_SECRETS_MOUNTS", `Array);
+    ("BOILERPLATE_SANDBOX_PATH_PREPEND", `Array);
+    ("BOILERPLATE_SEARCH_CACHE", `String);
+    ("SEARCH_STATS_PATH", `String);
+    ("BOILERPLATE_SEARCH_COMMAND", `Array_first);
+    ("CURL", `String); ("BOILERPLATE_SKILLS", `String);
+    ("BOILERPLATE_MEMORY", `String); ("BOILERPLATE_BIN", `String) ]
+
+let expand_env_path name kind value =
+  match kind with
+  | `String -> expand_tilde name value
+  | `Array -> expand_json_array name value
+  | `Array_first -> expand_json_array ~first:true name value
+
+let normalize_env_paths () =
+  let rec loop = function
+    | [] -> Ok ()
+    | (name, kind) :: rest -> (
+      match Sys.getenv_opt name with
+      | None | Some "" -> loop rest
+      | Some value ->
+        let* expanded = expand_env_path name kind value in
+        if expanded <> value then Unix.putenv name expanded;
+        loop rest)
+  in
+  loop env_path_kinds
 
 let profile_key key =
   match String.split_on_char '.' key with
@@ -403,9 +494,21 @@ let mappings document =
         match profiles_json (List.rev profile_assignments) with
         | Error error -> Error error
         | Ok json ->
+          let assignments =
+            let has_default_profile =
+              List.exists
+                (fun (name, _, _) -> name = "default")
+                profile_assignments
+            in
+            if
+              has_default_profile
+              && not (List.mem_assoc "BOILERPLATE_PROFILE" assignments)
+            then ("BOILERPLATE_PROFILE", "default") :: assignments
+            else assignments
+          in
           Ok
             (List.rev
-               (("OCAML_AGENT_PROFILES", Yojson.Basic.to_string json) :: assignments))))
+               (("BOILERPLATE_PROFILES", Yojson.Basic.to_string json) :: assignments))))
     | (key, value) :: rest -> (
       if List.mem key seen then
         Error (Printf.sprintf "duplicate configuration key %s" key)
@@ -429,6 +532,12 @@ let mappings document =
           | None -> Error (Printf.sprintf "unknown configuration key %s" key)
           | Some (_, env_name, kind) ->
             let* mapped = mapping_value kind key value in
+            let* mapped = expand_mapped_value key mapped in
+            let* mapped =
+              if key = "sandbox.network" then
+                Result.map Network_policy.to_string (Network_policy.parse mapped)
+              else Ok mapped
+            in
             let* () =
               if key = "agent.project_dir" && String.trim mapped = "" then
                 Error "agent.project_dir must not be empty"
@@ -445,18 +554,18 @@ let mappings document =
 let default_path () =
   match Sys.getenv_opt "XDG_CONFIG_HOME" with
   | Some directory when directory <> "" ->
-    Some (Filename.concat directory "ocaml-agent/config.toml")
+    Some (Filename.concat directory "boilerplate/config.toml")
   | _ -> (
     match Sys.getenv_opt "HOME" with
     | Some home when home <> "" ->
-      Some (Filename.concat home ".config/ocaml-agent/config.toml")
+      Some (Filename.concat home ".config/boilerplate/config.toml")
     | _ -> None)
 
 let select_path = function
   | Some path when String.trim path <> "" -> Ok (Some path)
   | Some _ -> Error "configuration path must not be empty"
   | None -> (
-    match Sys.getenv_opt "OCAML_AGENT_CONFIG" with
+    match Sys.getenv_opt "BOILERPLATE_CONFIG" with
     | Some "" -> Ok None
     | Some path when String.trim path <> "" -> Ok (Some path)
     | Some _ -> Error "configuration path must not be empty"
@@ -481,7 +590,7 @@ let load ?path () =
 let apply ?path () =
   let* path, assignments = load ?path () in
   (match path with
-  | Some path -> Unix.putenv "OCAML_AGENT_CONFIG" path
+  | Some path -> Unix.putenv "BOILERPLATE_CONFIG" path
   | None -> ());
   List.iter
     (fun (name, value) ->
@@ -490,4 +599,7 @@ let apply ?path () =
         if value <> "" then Unix.putenv name value
       | Some _ -> ())
     assignments;
+  let* () = normalize_env_paths () in
+  let* policy = Network_policy.of_env () in
+  Unix.putenv "BOILERPLATE_SANDBOX_NETWORK" (Network_policy.to_string policy);
   Ok path

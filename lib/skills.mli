@@ -28,7 +28,7 @@ val max_file_bytes : int
 (** Maximum frontmatter bytes, including delimiters and line endings: 65,536. *)
 val max_frontmatter_bytes : int
 
-(** The configured root is [OCAML_AGENT_SKILLS], or [./skills] when that
+(** The configured root is [BOILERPLATE_SKILLS], or [./skills] when that
     variable is absent or empty. *)
 val configured_root : unit -> string
 

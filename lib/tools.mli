@@ -22,6 +22,7 @@ val memory_search_schema : Yojson.Basic.t
 val session_list_schema : Yojson.Basic.t
 val session_search_schema : Yojson.Basic.t
 val session_read_schema : Yojson.Basic.t
+val state_schema : Yojson.Basic.t
 val compact_context_schema : Yojson.Basic.t
 
 (** The default schema list. *)
@@ -67,7 +68,7 @@ val execute_with_models_detailed :
   provider_model:string -> models_path:string -> session_dir:string -> id:string ->
   call:Model.tool_call -> (Tool.output * Yojson.Basic.t option, string) result
 
-(** Execute using OCAML_AGENT_MODEL and OCAML_AGENT_MODELS defaults. *)
+(** Execute using BOILERPLATE_MODEL and BOILERPLATE_MODELS defaults. *)
 val execute :
   session_dir:string -> id:string -> call:Model.tool_call -> (Tool.output, string) result
 

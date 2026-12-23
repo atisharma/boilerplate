@@ -1,0 +1,17 @@
+# boilerplate documentation
+
+User documentation for boilerplate.
+
+- [Configuration](configuration.md): configuration file, models and profiles,
+  sandbox, search, rerank, prompts, skills, memory, and terminal settings.
+- [TUI and interactive use](tui.md): full-screen TUI, keybindings, thinking
+  display, steering and follow-up, and generation cancellation.
+- [Tools, images, and context](tools.md): multimodal images, automatic context
+  compaction, memory and session recall, and web search and fetching.
+- [CLI and sessions](cli.md): session layout, project attachment, command
+  examples, and model request failures.
+- [Current scope](scope.md): implemented features, deferred work, and limits.
+
+The agent reads these files on demand from `.boilerplate-docs/` inside
+its sandbox. Start at `.boilerplate-docs/index.md` when answering questions
+about boilerplate itself.

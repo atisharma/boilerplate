@@ -1,4 +1,4 @@
-module Content = Ocaml_agent.Content
+module Content = Boilerplate.Content
 
 let ok = function
   | Ok value -> value

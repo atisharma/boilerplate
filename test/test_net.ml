@@ -1,4 +1,4 @@
-module Net = Ocaml_agent.Net
+module Net = Boilerplate.Net
 
 let test_ipv4_octets () =
   assert (Net.ipv4_octets "192.168.0.1" = Some [192; 168; 0; 1]);

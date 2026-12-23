@@ -3,6 +3,7 @@ type header = {
   id : string;
   version : int;
   cwd : string option;
+  network : string option;
 }
 
 type entry = {
@@ -37,9 +38,25 @@ let parse_header (value : Jsonl.value) =
   | Some "session" -> (
     match Util.string_field "id" value.json, int_field "version" value.json with
     | Some id, Some version when List.mem version [1; 2; 3] -> (
-      match optional_string_field "cwd" value.json with
-      | Ok cwd -> Ok { raw = value; id; version; cwd }
-      | Error error -> Error ("invalid session header cwd: " ^ error))
+      let* cwd =
+        match optional_string_field "cwd" value.json with
+        | Ok cwd -> Ok cwd
+        | Error error -> Error ("invalid session header cwd: " ^ error)
+      in
+      let* network =
+        match optional_string_field "network" value.json with
+        | Ok network -> Ok network
+        | Error error -> Error ("invalid session header network: " ^ error)
+      in
+      let* () =
+        match network with
+        | Some mode -> (
+          match Network_policy.parse mode with
+          | Ok _ -> Ok ()
+          | Error error -> Error ("invalid session header network: " ^ error))
+        | None -> Ok ()
+      in
+      Ok { raw = value; id; version; cwd; network })
     | Some _, Some _ -> Error "unsupported session header version"
     | _ -> Error "session header requires string id and integer version")
   | _ -> Error "first JSONL record must be a session header"
@@ -68,7 +85,7 @@ let reference_of_entry (entry : entry) =
     | _ -> Error "compaction entry requires string firstKeptEntryId")
   | "custom" ->
     if Util.string_field "customType" entry.raw.json
-       = Some "ocaml-agent.rollback"
+       = Some "boilerplate.rollback"
     then
       match Util.field "data" entry.raw.json with
       | Some (`Assoc data) -> (
@@ -214,7 +231,7 @@ let rollback_target entry =
   if entry.kind <> "custom" then Ok None
   else
     match Util.field "customType" (json entry) with
-    | Some (`String "ocaml-agent.rollback") -> (
+    | Some (`String "boilerplate.rollback") -> (
       match Util.field "data" (json entry) with
       | Some (`Assoc data) -> (
         match List.assoc_opt "targetId" data with
@@ -269,6 +286,73 @@ let message_role entry =
     | None -> None
 
 let is_system_message entry = message_role entry = Some "system"
+
+let normalize_name text =
+  let buffer = Buffer.create (String.length text) in
+  let pending_space = ref false in
+  String.iter
+    (fun character ->
+      match character with
+      | ' ' | '\t' | '\n' | '\r' ->
+        if Buffer.length buffer > 0 then pending_space := true
+      | character ->
+        if !pending_space then Buffer.add_char buffer ' ';
+        pending_space := false;
+        Buffer.add_char buffer character)
+    text;
+  Buffer.contents buffer |> String.trim
+
+let clip_utf8 ~max_bytes text =
+  if String.length text <= max_bytes then text
+  else
+    let rec boundary index =
+      if index <= 0 then 0
+      else if Char.code text.[index] land 0xc0 = 0x80 then boundary (index - 1)
+      else index
+    in
+    String.sub text 0 (boundary max_bytes) ^ "..."
+
+let session_info_name entry =
+  if entry.kind <> "session_info" then None
+  else
+    match Util.string_field "name" (json entry) with
+    | Some name -> Some (normalize_name name)
+    | None -> None
+
+let explicit_name session =
+  let* path = active_path session in
+  Ok
+    (List.fold_left
+       (fun current entry ->
+         match session_info_name entry with
+         | Some name -> Some name
+         | None -> current)
+       None path)
+
+let first_user_name session =
+  let* path = active_path session in
+  let rec loop = function
+    | [] -> Ok None
+    | entry :: rest ->
+      if message_role entry <> Some "user" then loop rest
+      else
+        match Util.field "message" (json entry) with
+        | None -> loop rest
+        | Some message -> (
+          match Content.answer_text message with
+          | Error _ -> loop rest
+          | Ok text ->
+            let name = normalize_name text in
+            if name = "" then loop rest
+            else Ok (Some (clip_utf8 ~max_bytes:80 name)))
+  in
+  loop path
+
+let display_name session =
+  let* explicit = explicit_name session in
+  match explicit with
+  | Some name when name <> "" -> Ok (Some name)
+  | _ -> first_user_name session
 
 let compaction_first_kept entry =
   if entry.kind <> "compaction" then Ok None
@@ -441,10 +525,11 @@ let path_to session id =
 let raw_line (entry : entry) = entry.raw.raw
 let header_id session = session.header.id
 let cwd session = session.header.cwd
+let network session = session.header.network
 let header_version session = session.header.version
 
 let header_json ~id ~cwd ~timestamp ?parent_session ?project_dir
-    ?project_read_only () =
+    ?project_read_only ?network () =
   let parent =
     match parent_session with
     | None -> []
@@ -457,10 +542,15 @@ let header_json ~id ~cwd ~timestamp ?parent_session ?project_dir
       ["projectDir", `String directory;
        "projectReadOnly", `Bool (Option.value project_read_only ~default:false)]
   in
+  let network =
+    match network with
+    | None -> []
+    | Some mode -> ["network", `String mode]
+  in
   `Assoc
     (["type", `String "session"; "version", `Int 3; "id", `String id;
       "timestamp", `String timestamp; "cwd", `String cwd]
-     @ project @ parent)
+     @ project @ network @ parent)
 
 let message_content_json_with_thinking ~thinking ~id ~parent_id ~timestamp ~role
     ~content ~message_timestamp =
@@ -506,7 +596,7 @@ let rollback_json ~id ~parent_id ~timestamp ~target_id =
   `Assoc
     ["type", `String "custom"; "id", `String id;
      "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
-     "timestamp", `String timestamp; "customType", `String "ocaml-agent.rollback";
+     "timestamp", `String timestamp; "customType", `String "boilerplate.rollback";
      "data", `Assoc ["targetId", `String target_id]]
 
 let context_edit_json ~id ~parent_id ~timestamp ~target_id ~replacement =
@@ -515,6 +605,12 @@ let context_edit_json ~id ~parent_id ~timestamp ~target_id ~replacement =
      "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
      "timestamp", `String timestamp; "targetId", `String target_id;
      "replacement", replacement]
+
+let session_info_json ~id ~parent_id ~timestamp ~name =
+  `Assoc
+    ["type", `String "session_info"; "id", `String id;
+     "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
+     "timestamp", `String timestamp; "name", `String name]
 
 let branch_summary_json ~id ~parent_id ~timestamp ~summary =
   `Assoc

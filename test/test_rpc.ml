@@ -1,13 +1,13 @@
-module Store = Ocaml_agent.Store
-module Rpc = Ocaml_agent.Rpc
-module Runner = Ocaml_agent.Runner
-module Context = Ocaml_agent.Context
-module Session = Ocaml_agent.Session
-module Model = Ocaml_agent.Model
-module Tool = Ocaml_agent.Tool
-module Tools = Ocaml_agent.Tools
-module Search_store = Ocaml_agent.Search_store
-module Util = Ocaml_agent.Util
+module Store = Boilerplate.Store
+module Rpc = Boilerplate.Rpc
+module Runner = Boilerplate.Runner
+module Context = Boilerplate.Context
+module Session = Boilerplate.Session
+module Model = Boilerplate.Model
+module Tool = Boilerplate.Tool
+module Tools = Boilerplate.Tools
+module Search_store = Boilerplate.Search_store
+module Util = Boilerplate.Util
 
 let ok = function
   | Ok value -> value
@@ -20,7 +20,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-rpc-test" "" in
+  let path = Filename.temp_file "boilerplate-rpc-test" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -171,7 +171,7 @@ let test_rpc_process () =
       assert (contains output "\"details\"");
       assert (contains output "\"responseId\":\"abc\"");
       assert (errors = "");
-      Unix.putenv "OCAML_AGENT_BIN" main_exe;
+      Unix.putenv "BOILERPLATE_BIN" main_exe;
       let client_output =
         ok
           (Rpc.client ~session_dir:directory ~id:"rpc"
@@ -263,9 +263,9 @@ let test_rpc_tool_prompt () =
       Unix.chmod curl 0o755;
       Unix.putenv "CURL" curl;
       Unix.putenv "CURL_MODEL_COUNT" (Filename.concat directory "model-count");
-      Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search";
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
-      Unix.putenv "OCAML_AGENT_RERANK_URL" "";
+      Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9/search";
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_RERANK_URL" "";
       let _ = ok (Store.create ~session_dir:directory ~id:"rpc-tools" ~cwd:"/tmp/work") in
       let main_exe =
         Unix.realpath
@@ -297,7 +297,7 @@ let test_rpc_tool_prompt () =
       assert (index_of output "\"type\":\"tool_result\""
               < index_of output "\"type\":\"message_end\"");
       assert (errors = "");
-      Unix.putenv "OCAML_AGENT_SEARCH_URL" "file:///tmp/search";
+      Unix.putenv "BOILERPLATE_SEARCH_URL" "file:///tmp/search";
       Unix.putenv "CURL_MODEL_COUNT" (Filename.concat directory "model-count-failure");
       let _ = ok (Store.create ~session_dir:directory ~id:"rpc-tools-failure" ~cwd:"/tmp/work") in
       let arguments =
@@ -321,7 +321,7 @@ let test_rpc_tool_prompt () =
       assert (contains failure_output "\"isStreaming\":false");
       assert (index_of failure_output "\"type\":\"tool_result\""
               < index_of failure_output "\"type\":\"agent_settled\"");
-      Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search";
+      Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9/search";
       Unix.putenv "CURL_TWO_CALLS" "1";
       Unix.putenv "CURL_MODEL_COUNT" (Filename.concat directory "model-count-multi");
       let _ = ok (Store.create ~session_dir:directory ~id:"rpc-tools-multi" ~cwd:"/tmp/work") in
@@ -607,7 +607,7 @@ let test_rpc_system_prompt_reaches_request_only () =
         environment_with
           [ ("CURL", Some curl);
             ("CURL_REQUEST_LOG", Some request_log);
-            ("OCAML_AGENT_SYSTEM_PROMPT_FILE", Some prompt) ]
+            ("BOILERPLATE_SYSTEM_PROMPT_FILE", Some prompt) ]
       in
       let output, errors, status =
         run_rpc_commands_with_env ~env ~id ~directory ~config
@@ -629,10 +629,14 @@ let test_rpc_system_prompt_reaches_request_only () =
         | _ -> failwith "model request is not an object"
       in
       assert
-        (List.hd messages
-        = `Assoc
-            ["role", `String "system";
-             "content", `String "rpc system marker"]);
+        (match List.hd messages with
+         | `Assoc fields -> (
+           match List.assoc_opt "role" fields, List.assoc_opt "content" fields with
+           | Some (`String "system"), Some (`String content) ->
+             contains content "rpc system marker"
+             && contains content "## Environment"
+           | _ -> false)
+         | _ -> false);
       let session = ok (Store.read ~session_dir:directory ~id) in
       let durable = ok (Context.messages session) in
       assert (List.map (fun message -> message.Context.role) durable
@@ -671,7 +675,7 @@ let test_rpc_prompt_snapshot_survives_file_changes () =
           [ ("CURL", Some curl);
             ("CURL_COUNT_FILE", Some count_file);
             ("CURL_REQUEST_DIR", Some request_dir);
-            ("OCAML_AGENT_SYSTEM_PROMPT_FILE", Some prompt) ]
+            ("BOILERPLATE_SYSTEM_PROMPT_FILE", Some prompt) ]
       in
       let exe = main_exe () in
       let arguments =
@@ -768,7 +772,7 @@ let test_rpc_prompt_load_failure_is_returned () =
   with_temp_dir (fun directory ->
       let missing = Filename.concat directory "missing-rpc-prompt.md" in
       Test_support.run_isolated (fun () ->
-          Unix.putenv "OCAML_AGENT_SYSTEM_PROMPT_FILE" missing;
+          Unix.putenv "BOILERPLATE_SYSTEM_PROMPT_FILE" missing;
           match
             Rpc.serve ~session_dir:directory ~id:"prompt-load-failure"
               ~provider_model:"provider/model" ~models_path:"unused.json"
@@ -970,7 +974,7 @@ let test_rpc_corrupt_session_recovers () =
 
 let with_fake_server path f =
   Test_support.run_isolated (fun () ->
-    Unix.putenv "OCAML_AGENT_BIN" path;
+    Unix.putenv "BOILERPLATE_BIN" path;
     f ())
 
 let with_env values f =
@@ -1092,7 +1096,7 @@ let test_rpc_client_nonzero_exit () =
         "stdout-text\nstderr-text\n")
 
 let test_rpc_client_spawn_failure () =
-  (* A missing OCAML_AGENT_BIN executable must become Error, not a raise. *)
+  (* A missing BOILERPLATE_BIN executable must become Error, not a raise. *)
   with_temp_dir (fun directory ->
       with_fake_server "/definitely/no-such-executable" (fun () ->
           match
@@ -1208,6 +1212,46 @@ let test_rpc_get_state_metadata () =
       check "provider/" "\"provider\":\"unknown\",\"modelId\":\"unknown\"";
       check "/model" "\"provider\":\"unknown\",\"modelId\":\"unknown\"")
 
+let test_rpc_session_name_command () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let _ = ok (Store.create ~session_dir:directory ~id:"named-rpc" ~cwd:"/tmp/work") in
+      let output, errors, status =
+        run_rpc_commands_with_provider ~provider_model:"ninfer-jupiter/nemochonk-nano"
+          ~id:"named-rpc" ~directory ~config
+          ~commands:
+            [ "{\"id\":\"1\",\"type\":\"set_name\",\"name\":\"  My\\n  name  \"}";
+              "{\"id\":\"2\",\"type\":\"get_state\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (contains output "\"command\":\"set_name\",\"success\":true");
+      assert (contains output "\"sessionName\":\"My name\"");
+      let data = get_state_data output in
+      assert (json_field "sessionName" data = Some (`String "My name")))
+
+let test_rpc_get_state_context_fields () =
+  with_temp_dir (fun directory ->
+      let config = Filename.concat directory "context-models.json" in
+      write config
+        "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"models\":[{\"id\":\"nemochonk-nano\",\"contextWindow\":1000000}]}}}";
+      let _ = ok (Store.create ~session_dir:directory ~id:"ctx" ~cwd:"/tmp/work") in
+      ignore (ok (Store.append_message ~session_dir:directory ~id:"ctx"
+                    ~role:"user" ~text:"hello"));
+      let output, errors, status =
+        run_rpc_commands_with_provider ~provider_model:"ninfer-jupiter/nemochonk-nano"
+          ~id:"ctx" ~directory ~config
+          ~commands:[ "{\"id\":\"1\",\"type\":\"get_state\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      let data = get_state_data output in
+      assert (json_field "contextWindow" data = Some (`Int 1_000_000));
+      (match json_field "contextTokens" data with
+       | Some (`Int tokens) -> assert (tokens > 0)
+       | _ -> failwith "get_state has no contextTokens");
+      assert (json_field "contextMessages" data = Some (`Int 1)))
+
 let test_rpc_get_state_prompt_sources () =
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
@@ -1216,20 +1260,24 @@ let test_rpc_get_state_prompt_sources () =
       let context = Filename.concat directory "context" in
       let skills = Filename.concat directory "skills" in
       let demo = Filename.concat skills "demo" in
+      let docs = Filename.concat directory "docs" in
       Unix.mkdir context 0o755;
       Unix.mkdir skills 0o755;
       Unix.mkdir demo 0o755;
+      Unix.mkdir docs 0o755;
       write replacement "replacement instructions";
       write append "append instructions";
       write (Filename.concat context "early.md") "early context";
       write (Filename.concat demo "SKILL.md")
         "---\nname: demo\ndescription: Demo skill\n---\nDemo instructions.\n";
+      write (Filename.concat docs "index.md") "# Docs\n";
       let env =
         environment_with
-          [ ("OCAML_AGENT_SYSTEM_PROMPT_FILE", Some replacement);
-            ("OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE", Some append);
-            ("OCAML_AGENT_CONTEXT_DIR", Some context);
-            ("OCAML_AGENT_SKILLS", Some skills) ]
+          [ ("BOILERPLATE_SYSTEM_PROMPT_FILE", Some replacement);
+            ("BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE", Some append);
+            ("BOILERPLATE_CONTEXT_DIR", Some context);
+            ("BOILERPLATE_SKILLS", Some skills);
+            ("BOILERPLATE_DOCS_DIR", Some docs) ]
       in
       let output, errors, status =
         run_rpc_commands_with_env ~env ~id:"prompt-sources" ~directory ~config
@@ -1259,6 +1307,7 @@ let test_rpc_get_state_prompt_sources () =
       assert (contains source ("append=" ^ append));
       assert (contains source ("context=" ^ Filename.concat context "early.md"));
       assert (contains source ("skills=" ^ skills));
+      assert (contains source ("docs=" ^ docs));
       assert (not (contains source "replacement instructions"));
       assert (not (contains source "early context"));
       let details =
@@ -1269,7 +1318,8 @@ let test_rpc_get_state_prompt_sources () =
       assert (contains details "\"kind\":\"replacement\"");
       assert (contains details "\"kind\":\"append\"");
       assert (contains details "\"kind\":\"context\"");
-      assert (contains details "\"kind\":\"skills\""))
+      assert (contains details "\"kind\":\"skills\"");
+      assert (contains details "\"kind\":\"docs\""))
 
 let test_rpc_get_state_empty_metrics () =
   with_temp_dir (fun directory ->
@@ -1293,7 +1343,15 @@ let test_rpc_get_state_empty_metrics () =
       assert (json_field "cacheHitRate" data = Some `Null);
       assert (json_field "contextMessages" data = Some (`Int 0));
       assert (json_field "sessionEntries" data = Some (`Int 0));
-      assert (json_field "usageRecords" data = Some (`Int 0)))
+      assert (json_field "usageRecords" data = Some (`Int 0));
+      assert (json_field "credentialsGranted" data = Some (`Bool false));
+      assert
+        (match json_field "sessionNetwork" data with
+         | Some (`String mode) -> mode <> ""
+         | _ -> false);
+      assert (json_field "network" data <> None);
+      assert (json_field "mounts" data <> None);
+      assert (json_field "rerank" data <> None))
 
 let test_rpc_get_state_usage_metrics () =
   with_temp_dir (fun directory ->
@@ -1416,7 +1474,7 @@ let test_rpc_prompt_tool_failure_then_recovery () =
       Unix.chmod fake_sandbox 0o755;
       with_env
         [ ("CURL", Some curl); ("CURL_CALL_COUNT", Some counter);
-          ("OCAML_AGENT_SANDBOX", Some fake_sandbox) ]
+          ("BOILERPLATE_SANDBOX", Some fake_sandbox) ]
         (fun () ->
           let _ =
             ok (Store.create ~session_dir:directory ~id:"recover" ~cwd:"/tmp/work")
@@ -1540,8 +1598,8 @@ let test_rpc_client_rejects_missing_option_values () =
           check "--provider-model";
           check "--models-path"))
 
-let test_rpc_client_without_ocaml_agent_bin () =
-  (* With OCAML_AGENT_BIN unset, Rpc.client spawns Sys.executable_name;
+let test_rpc_client_without_boilerplate_bin () =
+  (* With BOILERPLATE_BIN unset, Rpc.client spawns Sys.executable_name;
      through main.exe rpc-client that is main.exe itself. *)
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
@@ -1551,7 +1609,7 @@ let test_rpc_client_without_ocaml_agent_bin () =
       in
       let env =
         List.filter
-          (fun entry -> not (String.starts_with ~prefix:"OCAML_AGENT_BIN=" entry))
+          (fun entry -> not (String.starts_with ~prefix:"BOILERPLATE_BIN=" entry))
           (Array.to_list (Unix.environment ()))
         |> Array.of_list
       in
@@ -1600,7 +1658,7 @@ let test_rpc_prompt_tool_result_append_failure () =
       Unix.chmod fake_sandbox 0o755;
       with_env
         [ ("CURL", Some curl); ("CURL_CALL_COUNT", Some counter);
-          ("OCAML_AGENT_SANDBOX", Some fake_sandbox) ]
+          ("BOILERPLATE_SANDBOX", Some fake_sandbox) ]
         (fun () ->
           let _ =
             ok (Store.create ~session_dir:directory ~id:"corrupt-tool" ~cwd:"/tmp/work")
@@ -1673,7 +1731,7 @@ let test_rpc_prompt_later_append_failure () =
         let curl = write_sequence_curl directory responses in
         with_env
           [ ("CURL", Some curl); ("CURL_CALL_COUNT", Some counter);
-            ("OCAML_AGENT_SANDBOX", Some fake_sandbox);
+            ("BOILERPLATE_SANDBOX", Some fake_sandbox);
             ("CURL_CORRUPT_ON", Some "2");
             ("CURL_CORRUPT_PATH", Some (Store.session_path directory id)) ]
           (fun () ->
@@ -1716,8 +1774,8 @@ let test_run_tools_loop_exhaustion_exits_one () =
       Unix.chmod fake_sandbox 0o755;
       with_env
         [ ("CURL", Some curl);
-          ("OCAML_AGENT_SANDBOX", Some fake_sandbox);
-          ("OCAML_AGENT_MODELS", Some config) ]
+          ("BOILERPLATE_SANDBOX", Some fake_sandbox);
+          ("BOILERPLATE_MODELS", Some config) ]
         (fun () ->
           let _ =
             ok (Store.create ~session_dir:directory ~id:"cli-loop" ~cwd:"/tmp/work")
@@ -1728,7 +1786,7 @@ let test_run_tools_loop_exhaustion_exits_one () =
           in
           let server_out, server_in, server_err =
             Unix.open_process_args_full (main_exe ()) arguments
-              (environment_without "OCAML_AGENT_MAX_TURNS")
+              (environment_without "BOILERPLATE_MAX_TURNS")
           in
           close_out server_in;
           let output = read_all server_out in
@@ -1757,7 +1815,7 @@ let test_run_tools_detailed_result_ordering () =
       Unix.chmod fake_sandbox 0o755;
       with_env
         [ ("CURL", Some curl); ("CURL_CALL_COUNT", Some counter);
-          ("OCAML_AGENT_SANDBOX", Some fake_sandbox) ]
+          ("BOILERPLATE_SANDBOX", Some fake_sandbox) ]
         (fun () ->
           let _ =
             ok (Store.create ~session_dir:directory ~id:"detailed" ~cwd:"/tmp/work")
@@ -2058,8 +2116,8 @@ let test_rpc_durable_live_event_boundary () =
       Unix.putenv "CURL" curl;
       Unix.putenv "CURL_CALL_COUNT" counter;
       Unix.putenv "CURL_CORRUPT_ON" "";
-      Unix.putenv "OCAML_AGENT_SANDBOX" fake_sandbox;
-      Unix.putenv "OCAML_AGENT_MAX_TURNS" "20";
+      Unix.putenv "BOILERPLATE_SANDBOX" fake_sandbox;
+      Unix.putenv "BOILERPLATE_MAX_TURNS" "20";
       let id = "boundary" in
       let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
       let _ =
@@ -2122,7 +2180,7 @@ let test_rpc_live_event_failure_preserves_durable_history () =
       Unix.chmod curl 0o755;
       Unix.putenv "CURL" curl;
       Unix.putenv "CURL_RELEASE" release;
-      Unix.putenv "OCAML_AGENT_MAX_TURNS" "20";
+      Unix.putenv "BOILERPLATE_MAX_TURNS" "20";
       let id = "live-failure" in
       let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
       let _ =
@@ -2197,7 +2255,7 @@ let test_rpc_tool_loop_partial_session () =
       Unix.chmod fake_sandbox 0o755;
       with_env
         [ ("CURL", Some (Filename.concat directory "fake-curl"));
-          ("OCAML_AGENT_SANDBOX", Some fake_sandbox) ]
+          ("BOILERPLATE_SANDBOX", Some fake_sandbox) ]
         (fun () ->
           let _ =
             ok (Store.create ~session_dir:directory ~id:"partial" ~cwd:"/tmp/work")
@@ -2336,7 +2394,7 @@ let test_main_cli_session_directory_scope () =
       assert (not (Sys.file_exists missing));
       let skills = Filename.concat directory "skills" in
       Unix.mkdir skills 0o755;
-      Unix.putenv "OCAML_AGENT_SKILLS" skills;
+      Unix.putenv "BOILERPLATE_SKILLS" skills;
       let status, output, errors =
         run_main ["--session-dir"; missing; "skills-list"]
       in
@@ -2357,7 +2415,7 @@ let test_run_tools_stream_prints_deltas_without_duplicate_reply () =
       let _ =
         ok (Store.create ~session_dir:directory ~id:"cli-stream" ~cwd:"/tmp/work")
       in
-      with_env [ ("CURL", Some curl); ("OCAML_AGENT_MODELS", Some config) ] (fun () ->
+      with_env [ ("CURL", Some curl); ("BOILERPLATE_MODELS", Some config) ] (fun () ->
           let _ = write_fake_curl directory stream_reply 0 in
           let status, output, errors =
             run_main
@@ -2412,7 +2470,7 @@ let run_main_filtered ~exclude arguments =
 
 let test_main_cli_retained_content () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       let search_id =
         ok (Search_store.save_search ~query:"q" ~text:"retained search body")
       in
@@ -2454,8 +2512,8 @@ let test_main_cli_retained_content () =
 
 let test_main_cli_required_model_errors () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_CONFIG" "";
-      let exclude = ["OCAML_AGENT_MODEL="; "OCAML_AGENT_MODELS="] in
+      Unix.putenv "BOILERPLATE_CONFIG" "";
+      let exclude = ["BOILERPLATE_MODEL="; "BOILERPLATE_MODELS="] in
       let status, _output, errors =
         run_main_filtered ~exclude
           ["rpc"; "--session-dir"; directory; "--id"; "required"]
@@ -2475,8 +2533,8 @@ let test_main_prompt_file_errors_reach_all_run_commands () =
       let config = write_models_config directory in
       let missing = Filename.concat directory "missing-prompt.md" in
       with_env
-        [ ("OCAML_AGENT_MODELS", Some config);
-          ("OCAML_AGENT_SYSTEM_PROMPT_FILE", Some missing) ]
+        [ ("BOILERPLATE_MODELS", Some config);
+          ("BOILERPLATE_SYSTEM_PROMPT_FILE", Some missing) ]
         (fun () ->
           List.iter
             (fun command ->
@@ -2491,7 +2549,7 @@ let test_main_prompt_file_errors_reach_all_run_commands () =
               ["run-tools"; "--stream"; "demo"; "provider/model"; "hello"] ]))
 
 let test_main_cli_skills_memory_defaults () =
-  (* Absent and empty OCAML_AGENT_SKILLS/OCAML_AGENT_MEMORY values resolve
+  (* Absent and empty BOILERPLATE_SKILLS/BOILERPLATE_MEMORY values resolve
      relative to the agent's working directory. *)
   with_temp_dir (fun directory ->
       let skills = Filename.concat directory "skills" in
@@ -2515,9 +2573,9 @@ let test_main_cli_skills_memory_defaults () =
         in
         check
           (run_main_filtered
-             ~exclude:["OCAML_AGENT_SKILLS="; "OCAML_AGENT_MEMORY="]);
-        Unix.putenv "OCAML_AGENT_SKILLS" "";
-        Unix.putenv "OCAML_AGENT_MEMORY" "";
+             ~exclude:["BOILERPLATE_SKILLS="; "BOILERPLATE_MEMORY="]);
+        Unix.putenv "BOILERPLATE_SKILLS" "";
+        Unix.putenv "BOILERPLATE_MEMORY" "";
         check run_main
       in
       let previous_cwd = Sys.getcwd () in
@@ -2541,8 +2599,8 @@ let test_main_cli_skills_memory_import () =
       let channel = open_out_bin (Filename.concat memory "MEMORY.md") in
       output_string channel "memory text";
       close_out channel;
-      Unix.putenv "OCAML_AGENT_SKILLS" skills;
-      Unix.putenv "OCAML_AGENT_MEMORY" memory;
+      Unix.putenv "BOILERPLATE_SKILLS" skills;
+      Unix.putenv "BOILERPLATE_MEMORY" memory;
       expect_main_ok ["skills-list"] "demo";
       expect_main_ok ["skill"; "demo"] "skill text";
       let status, _output, _errors = run_main ["skill"; "missing"] in
@@ -2564,7 +2622,7 @@ let test_main_cli_skills_memory_import () =
         (Filename.concat imported_dir "imported.jsonl"))
 
 let test_rpc_max_turns_env () =
-  (* OCAML_AGENT_MAX_TURNS bounds the loop: with 3 turns, two tool
+  (* BOILERPLATE_MAX_TURNS bounds the loop: with 3 turns, two tool
      executions run, the third model call hits the guard, and the error
      names the configured limit. *)
   with_temp_dir (fun directory ->
@@ -2577,8 +2635,8 @@ let test_rpc_max_turns_env () =
       Unix.chmod fake_sandbox 0o755;
       with_env
         [ ("CURL", Some curl); ("CURL_CALL_COUNT", Some counter);
-          ("OCAML_AGENT_SANDBOX", Some fake_sandbox);
-          ("OCAML_AGENT_MAX_TURNS", Some "3") ]
+          ("BOILERPLATE_SANDBOX", Some fake_sandbox);
+          ("BOILERPLATE_MAX_TURNS", Some "3") ]
         (fun () ->
           let _ =
             ok (Store.create ~session_dir:directory ~id:"max-turns" ~cwd:"/tmp/work")
@@ -2604,7 +2662,7 @@ let test_rpc_max_turns_env () =
           assert (calls = 3)))
 
 let test_rpc_max_turns_invalid () =
-  (* An invalid OCAML_AGENT_MAX_TURNS settles the prompt aborted before any
+  (* An invalid BOILERPLATE_MAX_TURNS settles the prompt aborted before any
      model call runs. *)
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
@@ -2612,7 +2670,7 @@ let test_rpc_max_turns_invalid () =
       let curl = write_sequence_curl directory [ ok_reply ] in
       with_env
         [ ("CURL", Some curl); ("CURL_CALL_COUNT", Some counter);
-          ("OCAML_AGENT_MAX_TURNS", Some "abc") ]
+          ("BOILERPLATE_MAX_TURNS", Some "abc") ]
         (fun () ->
           let _ =
             ok (Store.create ~session_dir:directory ~id:"bad-turns" ~cwd:"/tmp/work")
@@ -2626,7 +2684,7 @@ let test_rpc_max_turns_invalid () =
           assert (errors = "");
           assert (occurrences output "\"type\":\"agent_settled\"" = 1);
           assert (contains output "\"aborted\":true");
-          assert (contains output "OCAML_AGENT_MAX_TURNS must be a positive integer");
+          assert (contains output "BOILERPLATE_MAX_TURNS must be a positive integer");
           assert (not (Sys.file_exists counter))))
 
 let test_rpc_prompt_tool_loop_exhaustion_resets_streaming () =
@@ -2652,13 +2710,13 @@ let test_rpc_prompt_tool_loop_exhaustion_resets_streaming () =
       write fake_sandbox
         "#!/bin/sh\nworkspace=$2\nshift 2\ncd \"$workspace\"\nexec \"$@\"\n";
       Unix.chmod fake_sandbox 0o755;
-      with_env [("OCAML_AGENT_SANDBOX", Some fake_sandbox)] (fun () ->
+      with_env [("BOILERPLATE_SANDBOX", Some fake_sandbox)] (fun () ->
           let _ =
             ok (Store.create ~session_dir:directory ~id:"loop" ~cwd:"/tmp/work")
           in
           let output, errors, status =
             run_rpc_commands_with_env
-              ~env:(environment_without "OCAML_AGENT_MAX_TURNS")
+              ~env:(environment_without "BOILERPLATE_MAX_TURNS")
               ~id:"loop" ~directory ~config
               ~commands:
                 [ "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"search\"}";
@@ -2740,7 +2798,7 @@ let test_rpc_client_unconfigured_model_error () =
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
       let _ = write_fake_curl directory ok_reply 0 in
-      Unix.putenv "OCAML_AGENT_BIN" (main_exe ());
+      Unix.putenv "BOILERPLATE_BIN" (main_exe ());
       let _ = ok (Store.create ~session_dir:directory ~id:"client-allow" ~cwd:"/tmp/work") in
       match
         Rpc.client ~session_dir:directory ~id:"client-allow"
@@ -2753,7 +2811,7 @@ let test_rpc_client_unconfigured_model_error () =
 
 let test_rpc_client_missing_models_error () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_BIN" (main_exe ());
+      Unix.putenv "BOILERPLATE_BIN" (main_exe ());
       let _ =
         ok (Store.create ~session_dir:directory ~id:"client-missing" ~cwd:"/tmp/work")
       in
@@ -2771,7 +2829,7 @@ let test_rpc_client_missing_models_error () =
 
 
 let test_default_turn_limit_ignores_ambient_setting () =
-  Unix.putenv "OCAML_AGENT_MAX_TURNS" "3";
+  Unix.putenv "BOILERPLATE_MAX_TURNS" "3";
   test_run_tools_loop_exhaustion_exits_one ();
   test_rpc_prompt_tool_loop_exhaustion_resets_streaming ()
 
@@ -2785,11 +2843,11 @@ let test_rpc_multi_content_details () =
       with_env
         [("CURL", Some curl);
          ("CURL_MODEL_COUNT", Some (Filename.concat directory "model-count"));
-         ("OCAML_AGENT_SEARCH_URL", Some "http://127.0.0.1:9/search");
-         ("OCAML_AGENT_SEARCH_CACHE", Some (Filename.concat directory "cache"));
+         ("BOILERPLATE_SEARCH_URL", Some "http://127.0.0.1:9/search");
+         ("BOILERPLATE_SEARCH_CACHE", Some (Filename.concat directory "cache"));
          ("SEARCH_STATS_PATH", Some (Filename.concat directory "stats.jsonl"));
-         ("OCAML_AGENT_RERANK_URL", Some "");
-         ("OCAML_AGENT_MAX_TURNS", Some "20")]
+         ("BOILERPLATE_RERANK_URL", Some "");
+         ("BOILERPLATE_MAX_TURNS", Some "20")]
         (fun () ->
           let _ =
             ok
@@ -3172,9 +3230,9 @@ let test_rpc_automatic_compaction_event () =
       let env =
         environment_with
           [ "CURL", Some curl;
-            "OCAML_AGENT_AUTO_COMPACT", Some "true";
-            "OCAML_AGENT_AUTO_COMPACT_PERCENT", Some "50";
-            "OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS", Some "1" ]
+            "BOILERPLATE_AUTO_COMPACT", Some "true";
+            "BOILERPLATE_AUTO_COMPACT_PERCENT", Some "50";
+            "BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS", Some "1" ]
       in
       let output, errors, status =
         run_rpc_commands_with_env ~env ~id ~directory ~config
@@ -3231,7 +3289,7 @@ let test_terminal_creates_missing_session () =
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
       let session_dir = Filename.concat directory "nested/sessions" in
-      Unix.putenv "OCAML_AGENT_BIN" (main_exe ());
+      Unix.putenv "BOILERPLATE_BIN" (main_exe ());
       let status, output, errors =
         run_main_with_input "/state\n/quit\n"
           ["--session-dir"; session_dir; "terminal"; "--id"; "demo";
@@ -3445,8 +3503,8 @@ let run_terminal_color_script ?(extra_env=[]) color input script =
       let server = write_fake_server directory script in
       let env =
         environment_with
-          ([ ("OCAML_AGENT_COLOR", Some color);
-             ("OCAML_AGENT_BIN", Some server);
+          ([ ("BOILERPLATE_COLOR", Some color);
+             ("BOILERPLATE_BIN", Some server);
              ("TERM", Some "xterm-256color");
              ("NO_COLOR", None) ]
            @ extra_env)
@@ -3481,8 +3539,8 @@ let test_terminal_special_events_respect_agent_prefix () =
   let status, output, errors =
     run_terminal_color_script
       ~extra_env:
-        [ ("OCAML_AGENT_SHOW_THINKING", Some "true");
-          ("OCAML_AGENT_AGENT_PREFIX", Some "") ]
+        [ ("BOILERPLATE_SHOW_THINKING", Some "true");
+          ("BOILERPLATE_AGENT_PREFIX", Some "") ]
       "always" "hello\n/quit\n" script
   in
   assert_clean_exit status;
@@ -3495,8 +3553,8 @@ let test_terminal_special_events_respect_agent_prefix () =
   let status, output, errors =
     run_terminal_color_script
       ~extra_env:
-        [ ("OCAML_AGENT_SHOW_THINKING", Some "true");
-          ("OCAML_AGENT_AGENT_PREFIX", Some "agent> ") ]
+        [ ("BOILERPLATE_SHOW_THINKING", Some "true");
+          ("BOILERPLATE_AGENT_PREFIX", Some "agent> ") ]
       "always" "hello\n/quit\n" script
   in
   assert_clean_exit status;
@@ -3505,7 +3563,7 @@ let test_terminal_special_events_respect_agent_prefix () =
 
 let test_terminal_color_custom_agent_prefix () =
   let status, output, errors =
-    run_terminal_color_fixture ~extra_env:[("OCAML_AGENT_AGENT_PREFIX", Some "agent> ")]
+    run_terminal_color_fixture ~extra_env:[("BOILERPLATE_AGENT_PREFIX", Some "agent> ")]
       "always"
   in
   assert_clean_exit status;
@@ -3702,11 +3760,11 @@ let test_rpc_profile_state_metadata () =
       in
       let env =
         environment_with
-          [ "OCAML_AGENT_CONFIG", Some "";
-            "OCAML_AGENT_MODEL", None; "OCAML_AGENT_PROFILE", None;
-            "OCAML_AGENT_PROFILES", Some profiles; "CURL", Some curl;
-            "OCAML_AGENT_SYSTEM_PROMPT_FILE", Some prompt;
-            "OCAML_AGENT_SKILLS", Some root ]
+          [ "BOILERPLATE_CONFIG", Some "";
+            "BOILERPLATE_MODEL", None; "BOILERPLATE_PROFILE", None;
+            "BOILERPLATE_PROFILES", Some profiles; "CURL", Some curl;
+            "BOILERPLATE_SYSTEM_PROMPT_FILE", Some prompt;
+            "BOILERPLATE_SKILLS", Some root ]
       in
       let output, errors, status =
         run_rpc_commands_with_profile_env ~env ~profile:"routine" ~id:"profile-state"
@@ -3752,13 +3810,13 @@ let test_main_cli_profile_prompt_skill_and_usage () =
       Unix.chmod curl 0o755;
       Unix.putenv "CURL" curl;
       Unix.putenv "CURL_REQUEST_LOG" request_log;
-      Unix.putenv "OCAML_AGENT_CONFIG" "";
-      Unix.putenv "OCAML_AGENT_MODEL" "";
-      Unix.putenv "OCAML_AGENT_PROFILE" "";
-      Unix.putenv "OCAML_AGENT_PROFILES"
+      Unix.putenv "BOILERPLATE_CONFIG" "";
+      Unix.putenv "BOILERPLATE_MODEL" "";
+      Unix.putenv "BOILERPLATE_PROFILE" "";
+      Unix.putenv "BOILERPLATE_PROFILES"
         "{\"routine\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"medium\"}}";
-      Unix.putenv "OCAML_AGENT_SYSTEM_PROMPT_FILE" prompt;
-      Unix.putenv "OCAML_AGENT_SKILLS" root;
+      Unix.putenv "BOILERPLATE_SYSTEM_PROMPT_FILE" prompt;
+      Unix.putenv "BOILERPLATE_SKILLS" root;
       let _ = ok (Store.create ~session_dir:directory ~id:"cli-demo" ~cwd:"/tmp/work") in
       let status, output, errors =
         run_main
@@ -3904,7 +3962,7 @@ let test_rpc_sigint_cancels_tool_tree () =
       let env =
         environment_with
           [ ("CURL", Some curl); ("CURL_CALL_COUNT", Some count);
-            ("OCAML_AGENT_SANDBOX", Some sandbox);
+            ("BOILERPLATE_SANDBOX", Some sandbox);
             ("TOOL_PID", Some tool_pid); ("TOOL_CHILD_PID", Some tool_child_pid) ]
       in
       let exe = main_exe () in
@@ -4012,7 +4070,7 @@ let test_rpc_sigint_cancels_subagent_tree () =
           [ ("CURL", Some curl); ("CURL_COUNT", Some count);
             ("CURL_PID", Some curl_pid); ("CURL_CHILD_PID", Some curl_child_pid);
             ("SUBAGENT_PID", Some child_pid);
-            ("OCAML_AGENT_SUBAGENT_TIMEOUT", Some "10") ]
+            ("BOILERPLATE_SUBAGENT_TIMEOUT", Some "10") ]
       in
       let exe = main_exe () in
       let arguments =
@@ -4111,7 +4169,7 @@ let test_terminal_sigint_cancels_and_continues () =
       let exe = main_exe () in
       let env =
         environment_with
-          [ ("OCAML_AGENT_BIN", Some exe); ("CURL", Some curl);
+          [ ("BOILERPLATE_BIN", Some exe); ("CURL", Some curl);
             ("CURL_COUNT", Some count); ("CURL_PID", Some curl_pid);
             ("CURL_CHILD_PID", Some curl_child_pid) ]
       in
@@ -4247,6 +4305,8 @@ let () =
       test_rpc_prompt_run_lock_failure_resets_streaming;
       test_rpc_invalid_session_id;
       test_rpc_get_state_metadata;
+      test_rpc_get_state_context_fields;
+      test_rpc_session_name_command;
       test_rpc_get_state_prompt_sources;
       test_rpc_get_state_empty_metrics;
       test_rpc_get_state_usage_metrics;
@@ -4257,7 +4317,7 @@ let () =
       test_rpc_compact_command;
       test_rpc_automatic_compaction_event;
       test_rpc_prompt_empty_message_and_id_handling;
-      test_rpc_client_without_ocaml_agent_bin;
+      test_rpc_client_without_boilerplate_bin;
       test_rpc_prompt_tool_result_append_failure;
       test_run_tools_loop_exhaustion_exits_one;
       test_rpc_prompt_first_turn_append_failure;

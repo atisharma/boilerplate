@@ -15,9 +15,14 @@
     are appended as a stable name/description catalogue; an absent implicit
     [./skills] root is ignored, while an explicitly configured unreadable root
     is an error. Invalid-skill diagnostics are not included. A skills source is
-    recorded only when a non-empty catalogue is appended. The returned string
-    is deterministic while the configured inputs are unchanged and is never
-    written to session storage. *)
+    recorded only when a non-empty catalogue is appended. A resolved
+    documentation directory from [Docs.resolve] appends a stable
+    [## Documentation] pointer and a [docs] source; an absent default directory
+    omits both, while an invalid explicit directory returns an error. The
+    returned string is deterministic while the configured inputs are unchanged
+    and is never written to session storage. The detailed prompt also appends a
+    compact [## Environment] section with network, mount, and reranker status;
+    runtime configuration errors are represented in that section. *)
 
 type source = {
   kind : string;
@@ -34,9 +39,9 @@ val max_file_bytes : int
 
 (** Load the prompt and the non-content source labels used by RPC state.
     [source_summary] renders those labels without exposing prompt contents. *)
-val load_detailed : unit -> (loaded, string) result
+val load_detailed : ?session_dir:string -> unit -> (loaded, string) result
 val source : string -> string option -> source
 val source_summary : source list -> string
 
 (** Compatibility wrapper returning only the assembled prompt. *)
-val load : unit -> (string, string) result
+val load : ?session_dir:string -> unit -> (string, string) result

@@ -18,17 +18,19 @@ type config = {
   supports_images : bool;
 }
 
-(** Validate an HTTP(S) base URL and resolve its host. Every resolved address
-    must be loopback or private; public, link-local, and otherwise unapproved
-    destinations are rejected, so a public DNS answer cannot become an SSRF
-    path. The resolved addresses are retained in [config.addresses] for
-    request-time pinning. *)
+(** Validate an HTTP(S) base URL and resolve its host. HTTP is limited to
+    loopback/private addresses; HTTPS may target public IPv4 addresses from
+    the trusted model registry as well. Link-local and other special-purpose
+    addresses are rejected, and the resolved addresses are retained in
+    [config.addresses] for request-time pinning. *)
 val validate_base_url : string -> (unit, string) result
 
 type effective = {
   metadata : Model_profile.metadata;
   request_fields : (string * Yojson.Basic.t) list;
   replay_thinking : bool;
+  developer_role : bool;
+  stream_usage : bool;
 }
 
 type tool_call = {
@@ -79,13 +81,20 @@ type loaded = {
   effective : effective;
 }
 
-(** Load a registry entry using exactly two non-empty components separated by
-    one slash in [provider/model]. The selected model's [input] array is
+(** Load a registry entry from [provider/model], splitting at the first slash;
+    the provider must be non-empty and the model id may contain further
+    slashes. The selected model's [input] array is
     validated fail-closed: only [text] and [image] are known, and a missing
     input means text-only. Provider/model compatibility objects are merged
     with model values taking precedence; only [chatTemplateKwargs] is merged
     recursively. *)
 val load : path:string -> provider_model:string -> (config, string) result
+
+(** Read only the selected model's [contextWindow] from the registry without
+    resolving its base URL or loading credentials. Missing or null returns
+    [Ok None]; invalid values fail closed. *)
+val registry_context_window :
+  path:string -> provider_model:string -> (int option, string) result
 
 (** Legacy direct loader. It does not consult profile environment variables;
     use [load_selected] for profile-aware selection. *)
@@ -121,5 +130,6 @@ val complete_detailed :
     provider process is started. *)
 val request_json :
   ?request_fields:(string * Yojson.Basic.t) list ->
-  ?replay_thinking:bool -> config -> Context.message list -> Yojson.Basic.t list ->
+  ?replay_thinking:bool -> ?developer_role:bool -> ?stream_usage:bool ->
+  config -> Context.message list -> Yojson.Basic.t list ->
   (Yojson.Basic.t, string) result

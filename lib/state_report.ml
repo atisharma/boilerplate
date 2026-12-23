@@ -9,9 +9,18 @@ let value_text = function
 let label key =
   match key with
   | "sessionId" -> "session"
+  | "sessionName" -> "session name"
+  | "projectDir" -> "project"
   | "sessionFile" -> "file"
   | "systemPromptSource" -> "system prompt source"
   | "systemPromptDetails" -> "system prompt details"
+  | "network" -> "sandbox network"
+  | "sessionNetwork" -> "session network"
+  | "mounts" -> "sandbox mounts"
+  | "rerank" -> "reranker"
+  | "valid" -> "runtime valid"
+  | "error" -> "runtime error"
+  | "credentialsGranted" -> "credentials granted"
   | "isStreaming" -> "prompt active"
   | "tokenStreaming" -> "token streaming"
   | "promptTokens" -> "prompt tokens"
@@ -22,6 +31,8 @@ let label key =
   | "cacheHitRate" -> "cache hit rate"
   | "modelCalls" -> "model calls"
   | "contextMessages" -> "context messages"
+  | "contextTokens" -> "context tokens"
+  | "contextWindow" -> "context window"
   | "sessionEntries" -> "session entries"
   | "usageRecords" -> "usage records"
   | "lastModel" -> "last model"
@@ -51,6 +62,16 @@ let model_text json =
 let value key json =
   match key, json with
   | ("model" | "lastModel"), _ -> model_text json
+  | "network", `Assoc fields -> (
+    match List.assoc_opt "mode" fields, List.assoc_opt "description" fields with
+    | Some (`String mode), Some (`String description) -> mode ^ ": " ^ description
+    | _ -> value_text json)
+  | "rerank", `Assoc fields -> (
+    match List.assoc_opt "validity" fields with
+    | Some (`String validity) -> validity
+    | _ -> value_text json)
+  | "mounts", `List mounts -> string_of_int (List.length mounts) ^ " mount(s)"
+  | "error", `Null -> "none"
   | "tokenStreaming", `Bool enabled -> if enabled then "enabled" else "disabled"
   | "cacheHitRate", `Float rate -> Printf.sprintf "%.1f%%" (rate *. 100.0)
   | "cacheHitRate", `Null -> "n/a"

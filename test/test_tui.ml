@@ -1,14 +1,14 @@
-module Markdown = Ocaml_agent.Tui_markdown
-module State = Ocaml_agent.Tui_state
-module Images = Ocaml_agent.Tui_images
-module Editor = Ocaml_agent.Tui_editor
-module Keys = Ocaml_agent.Tui_keys
-module Sessions = Ocaml_agent.Tui_sessions
-module View = Ocaml_agent.Tui_view
-module Rpc = Ocaml_agent.Rpc
-module Tui = Ocaml_agent.Tui
-module Store = Ocaml_agent.Store
-module Latex = Ocaml_agent.Tui_latex
+module Markdown = Boilerplate.Tui_markdown
+module State = Boilerplate.Tui_state
+module Images = Boilerplate.Tui_images
+module Editor = Boilerplate.Tui_editor
+module Keys = Boilerplate.Tui_keys
+module Sessions = Boilerplate.Tui_sessions
+module View = Boilerplate.Tui_view
+module Rpc = Boilerplate.Rpc
+module Tui = Boilerplate.Tui
+module Store = Boilerplate.Store
+module Latex = Boilerplate.Tui_latex
 
 let ok = function Ok value -> value | Error error -> failwith error
 let contains text fragment =
@@ -49,7 +49,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-tui-test" "" in
+  let path = Filename.temp_file "boilerplate-tui-test" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -295,12 +295,16 @@ let test_state_state_and_queue_fields () =
                                               "profile", `String "routine"; "thinking", `String "high"];
                              "isStreaming", `Bool true; "totalTokens", `Int 42;
                              "contextMessages", `Int 7;
+                             "contextTokens", `Int 7000;
+                             "contextWindow", `Int 1_000_000;
                              "pendingQueue", `Assoc ["steer", `Int 2; "followUp", `Int 1]]]);
   assert (state.session_id = "new");
   assert (state.model = "p/m");
   assert (state.profile = Some "routine");
   assert (state.total_tokens = Some 42);
   assert (state.context_messages = Some 7);
+  assert (state.context_tokens = Some 7000);
+  assert (state.context_window = Some 1_000_000);
   assert (state.pending_steer = 2);
   assert (state.pending_follow_up = 1);
   State.handle_record state
@@ -414,6 +418,8 @@ let test_request_shapes () =
 let test_slash_dispatch () =
   assert (State.parse_slash "/new" = State.New);
   assert (State.parse_slash "/resume" = State.Resume);
+  assert (State.parse_slash "/name" = State.Name None);
+  assert (State.parse_slash "/name rename me" = State.Name (Some "rename me"));
   assert (State.parse_slash "/compact 2" = State.Compact (Some 2));
   assert (State.parse_slash "/thinking off" = State.Thinking false);
   assert (State.parse_slash "/image a.png b.jpg" = State.Image_add ["a.png"; "b.jpg"]);
@@ -516,24 +522,115 @@ let test_sessions_and_injected_reconnect () =
                   ~target_id:"bad" with Error _ -> true | Ok _ -> false);
   assert (!log = [ "open:bad" ])
 
+let test_resume_names () =
+  with_temp_dir (fun directory ->
+      ignore (ok (Store.create ~session_dir:directory ~id:"a" ~cwd:"/tmp/a"));
+      ignore
+        (ok
+           (Store.append_message ~session_dir:directory ~id:"a" ~role:"user"
+              ~text:"First user message\nmore"));
+      let infos = ok (Sessions.list directory) in
+      assert ((List.hd infos).Sessions.name = Some "First user message more");
+      let selector = Sessions.selector ~height:3 infos in
+      let lines = View.selector_lines selector ~current_id:"a" ~width:120 in
+      assert (List.length lines = 2);
+      let row = plain [ List.nth lines 1 ] in
+      assert (contains row "a");
+      assert (contains row "First user message more");
+      assert (index_of row "a" < index_of row "First user message more");
+      ignore
+        (ok
+           (Store.set_session_name ~session_dir:directory ~id:"a"
+              ~name:"Custom label"));
+      let infos = ok (Sessions.list directory) in
+      assert ((List.hd infos).Sessions.name = Some "Custom label");
+      let selector = Sessions.selector ~height:3 infos in
+      let lines = View.selector_lines selector ~current_id:"a" ~width:120 in
+      assert (contains (plain lines) "Custom label");
+      let long_name = String.make 40 'x' in
+      ignore
+        (ok
+           (Store.set_session_name ~session_dir:directory ~id:"a"
+              ~name:long_name));
+      let infos = ok (Sessions.list directory) in
+      let selector = Sessions.selector ~height:3 infos in
+      let narrow = View.selector_lines selector ~current_id:"a" ~width:24 in
+      assert (List.length narrow = 2);
+      List.iter
+        (fun line ->
+          assert (Markdown.display_width (plain [ line ]) <= 24))
+        narrow;
+      let narrow_row = plain [ List.nth narrow 1 ] in
+      assert (contains narrow_row "...");
+      assert (not (contains narrow_row long_name));
+      let state = State.create ~session_id:"a" ~show_thinking:false in
+      State.handle_record state
+        (`Assoc
+           ["type", `String "response"; "command", `String "set_name";
+            "success", `Bool true;
+            "data", `Assoc ["sessionName", `String "Custom label"]]);
+      assert (state.session_name = Some "Custom label");
+      let last = List.hd (List.rev (State.entries state)) in
+      assert (contains last.State.text "session name: Custom label");
+      State.handle_record state
+        (`Assoc
+           ["type", `String "response"; "command", `String "get_state";
+            "success", `Bool true;
+            "data",
+            `Assoc
+              ["projectDir", `String "/tmp/work";
+               "sessionName", `String "Custom label"]]);
+      assert (state.project_dir = Some "/tmp/work"))
+
 let test_view_layout () =
   let state = State.create ~session_id:"session" ~show_thinking:false in
   State.add_entry state State.User "hello";
   let footer = View.footer_lines state ~image_count:2 ~width:120 in
   let text = plain footer in
   assert (contains text "session:session");
-  assert (contains text "pending queue total:0");
+  state.profile <- Some "routine";
+  state.model <- "provider/model";
+  state.thinking <- "high";
+  let ordered = plain (View.footer_lines state ~image_count:0 ~width:120) in
+  assert (contains ordered "routine");
+  assert (contains ordered "provider/model");
+  assert (contains ordered "high");
+  assert (index_of ordered "routine" < index_of ordered "provider/model");
+  assert (index_of ordered "provider/model" < index_of ordered "high");
+  assert (not (contains ordered "profile:"));
+  assert (not (contains ordered "model:"));
+  assert (not (contains ordered "thinking:"));
+  assert (not (contains ordered "project:"));
+  assert (contains text "pending:0");
+  assert (not (contains text "pending queue total"));
   assert (contains text "image count:2");
-  state.total_tokens <- Some 12345;
   state.prompt_tokens <- Some 950;
   state.completion_tokens <- Some 11395;
   let token_footer = plain (View.footer_lines state ~image_count:0 ~width:120) in
-  assert (contains token_footer "tokens:12.3K");
-  assert (contains token_footer "prompt:950");
-  assert (contains token_footer "completion:11.4K");
-  state.total_tokens <- Some 1000;
-  let whole_k_footer = plain (View.footer_lines state ~image_count:0 ~width:120) in
-  assert (contains whole_k_footer "tokens:1K");
+  assert (contains token_footer "↑950");
+  assert (contains token_footer "↓11.4K");
+  assert (not (contains token_footer "tokens:"));
+  state.prompt_tokens <- Some 1_000_000;
+  let mega_footer = plain (View.footer_lines state ~image_count:0 ~width:160) in
+  assert (contains mega_footer "↑1M");
+  state.completion_tokens <- Some 1_500_000;
+  let decimal_mega_footer =
+    plain (View.footer_lines state ~image_count:0 ~width:160)
+  in
+  assert (contains decimal_mega_footer "↓1.5M");
+  state.context_tokens <- Some 150_000;
+  state.context_window <- Some 1_048_576;
+  let context_footer = plain (View.footer_lines state ~image_count:0 ~width:160) in
+  assert (contains context_footer "context:150K/1M");
+  state.project_dir <- Some "/tmp/example/project";
+  let project_footer = plain (View.footer_lines state ~image_count:0 ~width:160) in
+  assert (contains project_footer "/tmp/example/project");
+  state.project_dir <- Some "/very/long/path/to/the/attached/project/directory";
+  let truncated_project =
+    plain (View.footer_lines state ~image_count:0 ~width:160)
+  in
+  assert (contains truncated_project "...");
+  assert (not (contains truncated_project "/very/long/path/to/the/attached/project/directory"));
   let editor = Editor.create () in
   Editor.insert_text editor "draft";
   let lines, cursor = View.editor_lines editor ~width:20 ~height:3 in
@@ -559,7 +656,7 @@ let test_nonblocking_rpc_and_cli_non_tty () =
           in
           let release = Filename.concat directory "release" in
           Unix.putenv "RPC_RELEASE" release;
-          Unix.putenv "OCAML_AGENT_BIN" server;
+          Unix.putenv "BOILERPLATE_BIN" server;
           let connection =
             ok (Rpc.open_connection ~session_dir:directory ~id:"fake"
                   ~provider_model:"provider/model" ~models_path:"unused")
@@ -614,7 +711,7 @@ let test_fake_rpc_cancellation () =
             write_fake_server directory
               "#!/usr/bin/env python3\nimport sys, signal\ndef stop(signum, frame):\n  print('{\"type\":\"agent_settled\",\"aborted\":true,\"error\":\"generation cancelled\"}', flush=True)\n  sys.exit(0)\nsignal.signal(signal.SIGINT, stop)\nfor line in sys.stdin:\n  if '\"prompt\"' in line:\n    print('{\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}', flush=True)\n"
           in
-          Unix.putenv "OCAML_AGENT_BIN" server;
+          Unix.putenv "BOILERPLATE_BIN" server;
           let connection =
             ok (Rpc.open_connection ~session_dir:directory ~id:"cancel"
                   ~provider_model:"provider/model" ~models_path:"unused")
@@ -689,7 +786,7 @@ let wait_for_lines path count =
 
 let with_runtime directory script f =
   let server = write_fake_server directory script in
-  Unix.putenv "OCAML_AGENT_BIN" server;
+  Unix.putenv "BOILERPLATE_BIN" server;
   let connection =
     ok (Rpc.open_connection ~session_dir:directory ~id:"old"
           ~provider_model:"provider/model" ~models_path:"unused")
@@ -834,11 +931,11 @@ let write_real_curl directory =
 let with_real_runtime ?(profile=None) ?(thinking=None)
     ?(provider_model="local/model") ?(profiles="") directory id config f =
   let executable = real_main_exe () in
-  Unix.putenv "OCAML_AGENT_BIN" executable;
-  Unix.putenv "OCAML_AGENT_CONFIG" "";
-  Unix.putenv "OCAML_AGENT_PROFILES" profiles;
-  Unix.putenv "OCAML_AGENT_PROJECT_DIR" "";
-  Unix.putenv "OCAML_AGENT_PROJECT_READ_ONLY" "";
+  Unix.putenv "BOILERPLATE_BIN" executable;
+  Unix.putenv "BOILERPLATE_CONFIG" "";
+  Unix.putenv "BOILERPLATE_PROFILES" profiles;
+  Unix.putenv "BOILERPLATE_PROJECT_DIR" "";
+  Unix.putenv "BOILERPLATE_PROJECT_READ_ONLY" "";
   Unix.putenv "CURL_DIR" directory;
   Unix.putenv "CURL" (Filename.concat directory "fake-curl");
   let options =
@@ -1071,8 +1168,8 @@ let test_tui_image_project_root () =
           let project = Filename.concat directory "project" in
           Unix.mkdir project 0o755;
           write (Filename.concat project "pixel.png") "\137PNG\013\010\026\010";
-          Unix.putenv "OCAML_AGENT_PROJECT_DIR" project;
-          Unix.putenv "OCAML_AGENT_PROJECT_READ_ONLY" "true";
+          Unix.putenv "BOILERPLATE_PROJECT_DIR" project;
+          Unix.putenv "BOILERPLATE_PROJECT_READ_ONLY" "true";
           with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
             (fun runtime ->
               ok (Tui.stage_images runtime [ "pixel.png" ]);
@@ -1553,7 +1650,7 @@ let test_viewport_plan_hides_indicator_at_bottom () =
   assert (plan.View.content_height = 4);
   assert (plan.View.top = 6)
 
-let test_footer_streaming_survives_narrow_widths () =
+let test_transcript_streaming_survives_narrow_widths () =
   let state =
     State.create ~session_id:"a-very-long-session-identifier"
       ~show_thinking:false
@@ -1562,8 +1659,10 @@ let test_footer_streaming_survives_narrow_widths () =
   state.active <- true;
   List.iter
     (fun width ->
-      let text = plain (View.footer_lines state ~image_count:0 ~width) in
-      assert (contains text "STREAMING"))
+      let text = plain (View.transcript_lines ~spinner:"|" state ~width) in
+      assert (contains text "| streaming");
+      let footer = plain (View.footer_lines state ~image_count:0 ~width) in
+      assert (not (contains footer "STREAMING")))
     [ 39; 40; 41; 50; 60; 99 ]
 
 let test_tui_aesthetic_layout_helpers () =
@@ -1690,6 +1789,7 @@ let () =
       test_slash_command_requests_redraw;
       test_multiline_submit;
       test_sessions_and_injected_reconnect;
+      test_resume_names;
       test_view_layout;
       test_nonblocking_rpc_and_cli_non_tty;
       test_fake_rpc_cancellation;
@@ -1719,7 +1819,7 @@ let () =
       test_latex_currency_and_code_boundaries;
       test_latex_display_and_matrices;
       test_markdown_math_styles_and_wrapping;
-      test_footer_streaming_survives_narrow_widths;
+      test_transcript_streaming_survives_narrow_widths;
       test_spinner_step_active_frames;
       test_spinner_step_inactive_reset;
       test_viewport_plan_reserves_indicator_row;

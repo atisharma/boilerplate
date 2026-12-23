@@ -55,11 +55,11 @@ let help_text =
    Bracketed paste: Enter inserts a newline until the paste ends\n\
    /resume selector: Up/Down choose, PageUp/PageDown scroll, Enter reconnect, Esc cancel\n\
    /state /messages /compact [N] /thinking on|off /image [PATH...|clear]\n\
-   /new /resume /help /quit"
+   /new /resume /name [NAME] /help /quit"
 
 let terminal_color () =
   let mode =
-    match Sys.getenv_opt "OCAML_AGENT_COLOR" with
+    match Sys.getenv_opt "BOILERPLATE_COLOR" with
     | Some value -> (
       match String.lowercase_ascii (String.trim value) with
       | "always" | "true" | "on" | "yes" -> Terminal_style.Always
@@ -303,6 +303,15 @@ let handle_command runtime line =
     | Ok () -> Tui_state.add_notice runtime.state (Tui_images.list_text runtime.images))
   | New -> request_new runtime
   | Resume -> open_resume runtime
+  | Name None ->
+    Tui_state.add_notice runtime.state
+      (match runtime.state.session_name with
+       | Some name -> "session name: " ^ name
+       | None -> "session name: (unnamed)")
+  | Name (Some name) ->
+    ignore
+      (send runtime
+         (Tui_state.set_name_request ~id:(request_id runtime) ~name))
   | Help -> Tui_state.add_notice runtime.state help_text
   | Quit -> request_quit runtime
   | Invalid error -> Tui_state.add_error runtime.state error);
@@ -558,8 +567,17 @@ let draw runtime term =
   let width = max 1 width in
   let height = max 1 height in
   let footer_height = if height < 5 then 0 else if height >= 6 then 3 else 2 in
+  let desired_input_height =
+    match runtime.selector with
+    | Some _ -> 1
+    | None ->
+      let line_count = List.length (Tui_editor.lines runtime.editor) in
+      if height >= 3 then max 2 (min 3 (line_count + 1)) else height
+  in
   let input_height =
-    if height >= 3 then min 3 (max 1 (height - footer_height - 1)) else height
+    if height >= 3 then
+      min desired_input_height (max 1 (height - footer_height - 1))
+    else height
   in
   let transcript_height = max 0 (height - footer_height - input_height) in
   runtime.transcript_height <- transcript_height;

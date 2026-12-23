@@ -1,4 +1,4 @@
-module Skills = Ocaml_agent.Skills
+module Skills = Boilerplate.Skills
 
 let ok = function
   | Ok value -> value
@@ -11,7 +11,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-skills" "" in
+  let path = Filename.temp_file "boilerplate-skills" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -69,19 +69,19 @@ let test_direct_discovery_and_catalogue () =
       make_skill root "alpha" (simple "alpha" "Alpha instructions") "";
       make_skill root "beta"
         "---\nname: beta\ndescription: >-\n  First part\n  second part\n---\nBeta body.\n" "";
-      let catalogue = ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.list) in
+      let catalogue = ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.list) in
       assert (List.map (fun entry -> entry.Skills.name) catalogue.Skills.entries =
                 ["alpha"; "beta"]);
       assert ((List.nth catalogue.Skills.entries 1).Skills.description =
                 "First part second part");
       assert (catalogue.Skills.diagnostics = []);
       let section =
-        ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.catalogue_section)
+        ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.catalogue_section)
       in
       assert (section =
                 "## Skills\n- alpha: Alpha instructions\n- beta: First part second part\n");
       let text =
-        ok (with_env "OCAML_AGENT_SKILLS" (Some root)
+        ok (with_env "BOILERPLATE_SKILLS" (Some root)
               (fun () -> Skills.read ~name:"alpha" ()))
       in
       assert (contains text "Instructions for alpha.");
@@ -98,12 +98,12 @@ let test_shared_tree_symlink () =
       write (Filename.concat target "reference.txt") "shared reference";
       Unix.symlink target (Filename.concat root "demo");
       let catalogue =
-        ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.list)
+        ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.list)
       in
       assert (List.length catalogue.Skills.entries = 1);
       assert ((List.hd catalogue.Skills.entries).Skills.directory = Unix.realpath target);
       let text =
-        ok (with_env "OCAML_AGENT_SKILLS" (Some root)
+        ok (with_env "BOILERPLATE_SKILLS" (Some root)
               (fun () -> Skills.read ~name:"demo" ~path:"reference.txt" ()))
       in
       assert (text = "shared reference"))
@@ -142,7 +142,7 @@ let test_invalid_skills_are_diagnostics () =
       Unix.symlink (Filename.concat directory "outside-secret")
         (Filename.concat linked_file "SKILL.md");
       write (Filename.concat directory "outside-secret") "secret";
-      let catalogue = ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.list) in
+      let catalogue = ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.list) in
       assert (catalogue.Skills.entries = []);
       let diagnostics =
         List.map (fun diagnostic -> diagnostic.Skills.skill) catalogue.Skills.diagnostics
@@ -165,7 +165,7 @@ let test_invalid_skills_are_diagnostics () =
       assert (contains formatted "Diagnostics:");
       assert (contains formatted "Upper:");
       let section =
-        ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.catalogue_section)
+        ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.catalogue_section)
       in
       assert (section = "## Skills\n");
       assert (not (contains section "Diagnostics:"));
@@ -183,7 +183,7 @@ let test_quoted_blocks_metadata_and_allowed_tools () =
         "---\nname: 'quoted'\ndescription: \"A \\\"quoted\\\" description\"\nlicense: 'MIT'\ncompatibility: >-\n  linux and python3\nmetadata:\n  author: 'example'\n  nested:\n    values:\n      - one\n      - \"two\"\nallowed-tools: Bash(read:*) Grep\n---\nBody\n" "";
       make_skill root "literal"
         "---\nname: literal\ndescription: |\n  First line\n  second line\nallowed-tools:\n  - Read\n  - Write\nmetadata:\n  version: \"1.0\"\n---\nBody\n" "";
-      let catalogue = ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.list) in
+      let catalogue = ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.list) in
       assert (List.map (fun entry -> entry.Skills.name) catalogue.Skills.entries =
                 ["literal"; "quoted"]);
       assert (catalogue.Skills.diagnostics = []);
@@ -202,7 +202,7 @@ let test_malformed_yaml_is_an_error () =
       make_skill root "numeric" (simple "numeric" "123") "";
       make_skill root "boolean" (simple "boolean" "true") "";
       make_skill root "null" (simple "null" "null") "";
-      let catalogue = ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.list) in
+      let catalogue = ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.list) in
       assert (catalogue.Skills.entries = []);
       assert (List.length catalogue.Skills.diagnostics = 5);
       assert (List.exists
@@ -219,16 +219,16 @@ let test_malformed_yaml_is_an_error () =
 let test_missing_root_and_environment_default () =
   with_temp_dir (fun directory ->
       let missing = Filename.concat directory "missing" in
-      with_env "OCAML_AGENT_SKILLS" (Some missing) (fun () ->
+      with_env "BOILERPLATE_SKILLS" (Some missing) (fun () ->
           expect_error "cannot read skills root" (Skills.list ());
           expect_error "cannot read skills root"
             (Skills.read ~name:"demo" ());
           expect_error "cannot read skills root" (Skills.catalogue_section ()));
-      with_env "OCAML_AGENT_SKILLS" None (fun () ->
+      with_env "BOILERPLATE_SKILLS" None (fun () ->
           assert (Skills.configured_root () = "./skills"));
-      with_env "OCAML_AGENT_SKILLS" (Some "") (fun () ->
+      with_env "BOILERPLATE_SKILLS" (Some "") (fun () ->
           assert (Skills.configured_root () = "./skills"));
-      with_env "OCAML_AGENT_SKILLS" (Some "relative-skills") (fun () ->
+      with_env "BOILERPLATE_SKILLS" (Some "relative-skills") (fun () ->
           assert (Skills.configured_root () = "relative-skills")))
 
 let test_resource_confinement_and_types () =
@@ -253,7 +253,7 @@ let test_resource_confinement_and_types () =
         (Filename.concat references "escape.txt");
       Unix.symlink outside (Filename.concat references "escape-dir");
       let read path =
-        with_env "OCAML_AGENT_SKILLS" (Some root)
+        with_env "BOILERPLATE_SKILLS" (Some root)
           (fun () -> Skills.read ~name:"demo" ~path ())
       in
       assert (ok (read "references/ok.txt") = "reference");
@@ -275,7 +275,7 @@ let test_size_limits () =
       make_skill root "huge"
         ("---\nname: huge\ndescription: Huge\n---\n"
          ^ String.make (Skills.max_file_bytes + 1) 'x') "";
-      let catalogue = ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.list) in
+      let catalogue = ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.list) in
       assert (catalogue.Skills.entries = []);
       assert (List.length catalogue.Skills.diagnostics = 1);
       assert (contains (List.hd catalogue.Skills.diagnostics).Skills.message "exceeds");
@@ -284,12 +284,12 @@ let test_size_limits () =
       write (Filename.concat skill "large.txt")
         (String.make (Skills.max_file_bytes + 1) 'x');
       expect_error "exceeds"
-        (with_env "OCAML_AGENT_SKILLS" (Some root)
+        (with_env "BOILERPLATE_SKILLS" (Some root)
            (fun () -> Skills.read ~name:"resource" ~path:"large.txt" ()));
       make_skill root "frontmatter"
         ("---\nname: frontmatter\ndescription: Frontmatter\nmetadata:\n  value: \""
          ^ String.make Skills.max_frontmatter_bytes 'x' ^ "\"\n---\nBody\n") "";
-      let catalogue = ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.list) in
+      let catalogue = ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.list) in
       assert (List.exists
                 (fun diagnostic ->
                   diagnostic.Skills.skill = "frontmatter"
@@ -319,7 +319,7 @@ let test_checked_in_frontmatter_fixture () =
           Unix.mkdir skill 0o755;
           write (Filename.concat skill "SKILL.md") (read (fixture_path name)))
         names;
-      let catalogue = ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.list) in
+      let catalogue = ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.list) in
       assert (List.map (fun entry -> entry.Skills.name) catalogue.Skills.entries = names);
       assert (catalogue.Skills.diagnostics = []);
       let descriptions =
@@ -334,10 +334,10 @@ let test_checked_in_frontmatter_fixture () =
                 "First literal line\nsecond literal line\n"))
 
 let test_optional_corpus () =
-  match Sys.getenv_opt "OCAML_AGENT_SKILLS_CORPUS" with
+  match Sys.getenv_opt "BOILERPLATE_SKILLS_CORPUS" with
   | None | Some "" -> ()
   | Some root ->
-    let catalogue = ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.list) in
+    let catalogue = ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.list) in
     assert (catalogue.Skills.entries <> []);
     if catalogue.Skills.diagnostics <> [] then (
       let messages =
@@ -348,11 +348,11 @@ let test_optional_corpus () =
         |> String.concat "; "
       in
       failwith ("corpus diagnostics: " ^ messages));
-    if Sys.getenv_opt "OCAML_AGENT_SKILLS_CORPUS_VERBOSE" = Some "1" then
+    if Sys.getenv_opt "BOILERPLATE_SKILLS_CORPUS_VERBOSE" = Some "1" then
       List.iter
         (fun entry ->
           match
-            with_env "OCAML_AGENT_SKILLS" (Some root)
+            with_env "BOILERPLATE_SKILLS" (Some root)
               (fun () -> Skills.read_detailed ~name:entry.Skills.name ())
           with
           | Ok result ->
@@ -371,7 +371,7 @@ let test_name_boundary () =
       let over = String.make 65 'b' in
       make_skill root exact (simple exact "Boundary") "";
       make_skill root over (simple over "Boundary") "";
-      let catalogue = ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.list) in
+      let catalogue = ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.list) in
       assert (List.map (fun entry -> entry.Skills.name) catalogue.Skills.entries = [exact]);
       assert (List.map (fun diagnostic -> diagnostic.Skills.skill)
                 catalogue.Skills.diagnostics = [over]))
@@ -382,7 +382,7 @@ let test_description_boundary () =
       Unix.mkdir root 0o755;
       make_skill root "exact" (simple "exact" (String.make 1024 'd')) "";
       make_skill root "over" (simple "over" (String.make 1025 'd')) "";
-      let catalogue = ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.list) in
+      let catalogue = ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.list) in
       assert (List.map (fun entry -> entry.Skills.name) catalogue.Skills.entries = ["exact"]);
       assert (List.map (fun diagnostic -> diagnostic.Skills.skill)
                 catalogue.Skills.diagnostics = ["over"]))
@@ -397,7 +397,7 @@ let test_compatibility_boundary () =
       Unix.mkdir root 0o755;
       make_skill root "exact" (compatibility_skill "exact" 500) "";
       make_skill root "over" (compatibility_skill "over" 501) "";
-      let catalogue = ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.list) in
+      let catalogue = ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.list) in
       assert (List.map (fun entry -> entry.Skills.name) catalogue.Skills.entries = ["exact"]);
       assert (List.length catalogue.Skills.diagnostics = 1);
       assert (contains (List.hd catalogue.Skills.diagnostics).Skills.message "compatibility"))
@@ -417,7 +417,7 @@ let test_frontmatter_boundary () =
         (frontmatter_with_size "exact" Skills.max_frontmatter_bytes) "";
       make_skill root "over"
         (frontmatter_with_size "over" (Skills.max_frontmatter_bytes + 1)) "";
-      let catalogue = ok (with_env "OCAML_AGENT_SKILLS" (Some root) Skills.list) in
+      let catalogue = ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.list) in
       assert (List.map (fun entry -> entry.Skills.name) catalogue.Skills.entries = ["exact"]);
       assert (List.length catalogue.Skills.diagnostics = 1);
       assert (contains (List.hd catalogue.Skills.diagnostics).Skills.message

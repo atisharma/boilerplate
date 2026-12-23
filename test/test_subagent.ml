@@ -1,10 +1,10 @@
-module Subagent = Ocaml_agent.Subagent
-module Tool = Ocaml_agent.Tool
-module Tools = Ocaml_agent.Tools
-module Store = Ocaml_agent.Store
-module Model = Ocaml_agent.Model
-module Subagent_depth = Ocaml_agent.Subagent_depth
-module Agent_loop = Ocaml_agent.Agent_loop
+module Subagent = Boilerplate.Subagent
+module Tool = Boilerplate.Tool
+module Tools = Boilerplate.Tools
+module Store = Boilerplate.Store
+module Model = Boilerplate.Model
+module Subagent_depth = Boilerplate.Subagent_depth
+module Agent_loop = Boilerplate.Agent_loop
 
 let ok = function
   | Ok value -> value
@@ -17,7 +17,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-subagent-test" "" in
+  let path = Filename.temp_file "boilerplate-subagent-test" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -67,8 +67,8 @@ let test_parallel_subagents () =
         "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"subagent reply\"}}]}' > \"$out\"\n";
       Unix.chmod curl 0o755;
       Unix.putenv "CURL" curl;
-      Unix.putenv "OCAML_AGENT_MODELS" config;
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_MODELS" config;
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       let output =
         ok
           (Subagent.execute ~session_dir:directory ~parent_id:"parent"
@@ -101,7 +101,7 @@ let test_parallel_subagents () =
                ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config [] with
        | Error _ -> ()
        | Ok _ -> failwith "empty subagent tasks were accepted");
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "0";
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "0";
       match Subagent.execute ~session_dir:directory ~parent_id:"parent"
               ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config ["x"]
       with
@@ -174,7 +174,7 @@ let write_nested_curl ?(grandchild_action = "") directory =
   let child_reply = model_response "child done" [] |> Yojson.Basic.to_string in
   let curl = Filename.concat directory "nested-curl" in
   let script =
-    "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ndepth=${OCAML_AGENT_SUBAGENT_DEPTH:-0}\nlineage=${OCAML_AGENT_SUBAGENT_LINEAGE:-}\nmax_depth=${OCAML_AGENT_SUBAGENT_MAX_DEPTH:-}\ntimeout=${OCAML_AGENT_SUBAGENT_TIMEOUT:-}\nprintf 'depth=%s lineage=%s max=%s timeout=%s\\n' \"$depth\" \"$lineage\" \"$max_depth\" \"$timeout\" >> \"$NESTED_LOG\"\ncount_file=\"$NESTED_COUNT_DIR/count-$depth\"\ncount=0\nif [ -f \"$count_file\" ]; then count=$(cat \"$count_file\"); fi\ncount=$((count + 1))\nprintf '%s' \"$count\" > \"$count_file\"\ncp \"$request\" \"$NESTED_COUNT_DIR/request-$depth-$count.json\"\nif [ \"$depth\" = \"2\" ]; then\n" ^ grandchild_action ^ "  printf '%s' '" ^ grandchild_reply ^ "' > \"$out\"\nelif [ \"$depth\" = \"1\" ] && [ \"$count\" = \"1\" ]; then\n  printf '%s' '" ^ nested_call ^ "' > \"$out\"\nelse\n  printf '%s' '" ^ child_reply ^ "' > \"$out\"\nfi\n"
+    "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ndepth=${BOILERPLATE_SUBAGENT_DEPTH:-0}\nlineage=${BOILERPLATE_SUBAGENT_LINEAGE:-}\nmax_depth=${BOILERPLATE_SUBAGENT_MAX_DEPTH:-}\ntimeout=${BOILERPLATE_SUBAGENT_TIMEOUT:-}\nprintf 'depth=%s lineage=%s max=%s timeout=%s\\n' \"$depth\" \"$lineage\" \"$max_depth\" \"$timeout\" >> \"$NESTED_LOG\"\ncount_file=\"$NESTED_COUNT_DIR/count-$depth\"\ncount=0\nif [ -f \"$count_file\" ]; then count=$(cat \"$count_file\"); fi\ncount=$((count + 1))\nprintf '%s' \"$count\" > \"$count_file\"\ncp \"$request\" \"$NESTED_COUNT_DIR/request-$depth-$count.json\"\nif [ \"$depth\" = \"2\" ]; then\n" ^ grandchild_action ^ "  printf '%s' '" ^ grandchild_reply ^ "' > \"$out\"\nelif [ \"$depth\" = \"1\" ] && [ \"$count\" = \"1\" ]; then\n  printf '%s' '" ^ nested_call ^ "' > \"$out\"\nelse\n  printf '%s' '" ^ child_reply ^ "' > \"$out\"\nfi\n"
   in
   write curl script;
   Unix.chmod curl 0o755;
@@ -188,7 +188,7 @@ let use_fake_sandbox directory =
   write sandbox
     "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\ncd \"$workspace\"\nexec \"$@\"\n";
   Unix.chmod sandbox 0o755;
-  Unix.putenv "OCAML_AGENT_SANDBOX" sandbox
+  Unix.putenv "BOILERPLATE_SANDBOX" sandbox
 
 let expect_error fragment result =
   match result with
@@ -201,7 +201,7 @@ let test_subagent_timeout_kills_child () =
       let _ =
         write_curl directory "slow-curl" "#!/bin/sh\nsleep 5\n"
       in
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "1";
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "1";
       expect_error "subagent timed out"
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
            ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
@@ -215,7 +215,7 @@ let test_subagent_signal_kill () =
       let _ =
         write_curl directory "kill-curl" "#!/bin/sh\nkill -KILL $PPID\n"
       in
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       (* WSIGNALED decoding is runtime-specific (SIGKILL reports as -7 on
          this OCaml build), so pin the branch, not the number. *)
       expect_error "subagent killed by signal"
@@ -232,8 +232,8 @@ let test_subagent_invalid_timeout_values () =
       in
       List.iter
         (fun timeout ->
-          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" timeout;
-          expect_error "OCAML_AGENT_SUBAGENT_TIMEOUT must be a positive integer"
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" timeout;
+          expect_error "BOILERPLATE_SUBAGENT_TIMEOUT must be a positive integer"
             (Subagent.execute ~session_dir:directory ~parent_id:"parent"
                ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
                [ "x" ]))
@@ -246,7 +246,7 @@ let test_subagent_first_error_aborts_later_batches () =
         write_curl directory "selective-curl"
           "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\nif grep -q '\"content\":\"one\"' \"$request\"; then\n  printf '%s' 'failure for one' >&2\n  exit 22\nfi\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}' > \"$out\"\n"
       in
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       expect_error "failure for one"
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
            ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
@@ -265,7 +265,7 @@ let test_subagent_child_create_failure () =
         write_curl directory "ok-curl"
           "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}' > \"$out\"\n"
       in
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       let blocked = Filename.concat directory "blocked" in
       write blocked "not a directory";
       expect_error (Unix.error_message Unix.ENOTDIR)
@@ -281,7 +281,7 @@ let test_subagent_endpoint_load_failure_stays_in_child () =
       let invoked = Filename.concat directory "curl-invoked" in
       let _ = write_curl directory "ok-curl" "#!/bin/sh\n: > \"$CURL_INVOKED\"\n" in
       Unix.putenv "CURL_INVOKED" invoked;
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       expect_error
         "subagent exited with status 1: model baseUrl must use http or https"
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
@@ -300,7 +300,7 @@ let test_subagent_child_model_load_failure () =
           "#!/bin/sh\n: > \"$CURL_INVOKED\"\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}' > \"$out\"\n"
       in
       Unix.putenv "CURL_INVOKED" invoked;
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       expect_error
         "subagent exited with status 1: model provider is not present in models.json"
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
@@ -319,9 +319,9 @@ let test_subagent_default_has_no_tool_schemas () =
       let sequence_dir =
         write_sequence_curl directory [model_response "tool-less reply" []]
       in
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       let output =
-        with_env "OCAML_AGENT_SUBAGENT_MAX_TURNS" (Some "invalid") (fun () ->
+        with_env "BOILERPLATE_SUBAGENT_MAX_TURNS" (Some "invalid") (fun () ->
             ok
               (Subagent.execute ~session_dir:directory ~parent_id:"parent"
                  ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
@@ -356,8 +356,8 @@ let test_subagent_allowed_tools_metadata_and_isolation () =
       in
       let sequence_dir = write_sequence_curl directory responses in
       use_fake_sandbox directory;
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
-      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "5";
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
       let call =
         { Model.id = "parent-call"; name = "subagent";
           arguments =
@@ -445,8 +445,8 @@ let test_subagent_disallowed_call_is_returned_to_child () =
       in
       let _ = write_sequence_curl directory responses in
       use_fake_sandbox directory;
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
-      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "5";
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
       let call =
         { Model.id = "parent-call"; name = "subagent";
           arguments =
@@ -490,8 +490,8 @@ let test_subagent_tool_turn_limit_and_validation () =
           [model_response ""
              ["call", "shell", `Assoc ["command", `String "true"]]]
       in
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
-      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "1";
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "1";
       let call =
         { Model.id = "parent-call"; name = "subagent";
           arguments =
@@ -503,8 +503,8 @@ let test_subagent_tool_turn_limit_and_validation () =
         (Tools.execute_with_models_detailed
            ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
            ~session_dir:directory ~id:"parent" ~call);
-      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "0";
-      expect_error "OCAML_AGENT_SUBAGENT_MAX_TURNS must be a positive integer"
+      Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "0";
+      expect_error "BOILERPLATE_SUBAGENT_MAX_TURNS must be a positive integer"
         (Tools.execute_with_models_detailed
            ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
            ~session_dir:directory ~id:"parent" ~call);
@@ -522,7 +522,7 @@ let run_subagent_result_write_failure_case () =
           let marker = Filename.concat directory "sabotaged-result-path" in
           Unix.putenv "RESULT_MARKER" marker;
           let command =
-            "for path in \"$TMPDIR\"/ocaml-agent-subagent-result*.txt; do " ^
+            "for path in \"$TMPDIR\"/boilerplate-subagent-result*.txt; do " ^
             "if [ -f \"$path\" ]; then rm -f \"$path\"; mkdir \"$path\"; " ^
             "printf '%s' \"$path\" > \"$RESULT_MARKER\"; fi; done"
           in
@@ -533,8 +533,8 @@ let run_subagent_result_write_failure_case () =
                     `Assoc ["command", `String command] ];
                 model_response "unreachable" [] ]
           in
-          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "5";
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
           let call =
             { Model.id = "parent-call"; name = "subagent";
               arguments =
@@ -562,7 +562,7 @@ let test_subagent_result_write_failure_is_observable () =
       if pid = 0 then (
         try
           Unix.putenv "TMPDIR" tmp;
-          Unix.putenv "OCAML_AGENT_TEST_SUBAGENT_RESULT_WRITE_FAILURE" "1";
+          Unix.putenv "BOILERPLATE_TEST_SUBAGENT_RESULT_WRITE_FAILURE" "1";
           Unix.execv (Unix.realpath Sys.executable_name) Sys.argv
         with _ -> Unix._exit 127)
       else if pid < 0 then failwith "could not fork write-failure test"
@@ -581,8 +581,8 @@ let test_subagent_child_uses_system_prompt () =
           "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"${request#@}\" \"$CURL_REQUEST_LOG\"\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"subagent reply\"}}]}' > \"$out\"\n"
       in
       Unix.putenv "CURL_REQUEST_LOG" request_log;
-      Unix.putenv "OCAML_AGENT_SYSTEM_PROMPT_FILE" prompt;
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_SYSTEM_PROMPT_FILE" prompt;
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       let output =
         ok
           (Subagent.execute ~session_dir:directory ~parent_id:"parent"
@@ -601,8 +601,8 @@ let test_subagent_child_prompt_load_failure () =
       let _ = write_curl directory "ok-curl" "#!/bin/sh\n: > \"$CURL_INVOKED\"\n" in
       let missing = Filename.concat directory "missing-subagent-prompt.md" in
       Unix.putenv "CURL_INVOKED" invoked;
-      Unix.putenv "OCAML_AGENT_SYSTEM_PROMPT_FILE" missing;
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_SYSTEM_PROMPT_FILE" missing;
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       expect_error
         ("subagent exited with status 1: " ^ missing)
         (Subagent.execute ~session_dir:directory ~parent_id:"parent"
@@ -615,10 +615,10 @@ let test_subagent_profile_selection () =
           let config = Filename.concat directory "models.json" in
           write config
             "{\"providers\":{\"ninfer-jupiter\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"nemochonk-nano\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"high\"}}]}}}";
-          Unix.putenv "OCAML_AGENT_PROFILES"
+          Unix.putenv "BOILERPLATE_PROFILES"
             "{\"routine\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"medium\"}}";
-          Unix.putenv "OCAML_AGENT_PROFILE" "";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_PROFILE" "";
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
           let request_log = Filename.concat directory "request.log" in
           let curl = Filename.concat directory "fake-curl" in
           write curl
@@ -634,7 +634,7 @@ let test_subagent_profile_selection () =
           in
           assert (contains output.Tool.stdout "profile child");
           assert
-            (contains (ok (Ocaml_agent.Util.read_text request_log))
+            (contains (ok (Boilerplate.Util.read_text request_log))
                "\"reasoning_effort\":\"high\"");
           (match
              Subagent.execute_with_options ~profile:(Some "missing") ~thinking:None
@@ -683,7 +683,7 @@ let test_subagent_profile_selection () =
                  else
                    let text =
                      ok
-                       (Ocaml_agent.Util.read_text
+                       (Boilerplate.Util.read_text
                           (Filename.concat directory name))
                    in
                    contains text "\"type\":\"usage\""
@@ -705,17 +705,17 @@ let test_subagent_allowlist_profile_prompt_and_skills () =
       Unix.mkdir demo 0o755;
       write (Filename.concat demo "SKILL.md")
         "---\nname: demo\ndescription: Demo skill\n---\nDemo instructions.\n";
-      Unix.putenv "OCAML_AGENT_PROFILES"
+      Unix.putenv "BOILERPLATE_PROFILES"
         "{\"routine\":{\"provider\":\"ninfer-jupiter\",\"model\":\"nemochonk-nano\",\"thinking\":\"medium\"}}";
-      Unix.putenv "OCAML_AGENT_PROFILE" "";
-      Unix.putenv "OCAML_AGENT_SYSTEM_PROMPT_FILE" prompt;
-      Unix.putenv "OCAML_AGENT_SKILLS" root;
+      Unix.putenv "BOILERPLATE_PROFILE" "";
+      Unix.putenv "BOILERPLATE_SYSTEM_PROMPT_FILE" prompt;
+      Unix.putenv "BOILERPLATE_SKILLS" root;
       let memory_root = Filename.concat directory "combined-memory" in
       Unix.mkdir memory_root 0o755;
       write (Filename.concat memory_root "MEMORY.md") "combined memory marker";
-      Unix.putenv "OCAML_AGENT_MEMORY" memory_root;
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
-      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "5";
+      Unix.putenv "BOILERPLATE_MEMORY" memory_root;
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
       let sequence_dir =
         write_sequence_curl directory
           [ model_response ""
@@ -802,7 +802,7 @@ let test_subagent_allowlist_profile_prompt_and_skills () =
         write_curl directory "default-curl"
           "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then out=$2; shift 2; else shift; fi\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"default child\"}}]}' > \"$out\"\n"
       in
-      Unix.putenv "OCAML_AGENT_PROFILE" "routine";
+      Unix.putenv "BOILERPLATE_PROFILE" "routine";
       let _, default_details =
         ok
           (Subagent.execute_detailed ~session_dir:directory ~parent_id:"parent"
@@ -826,9 +826,9 @@ let test_subagent_direct_provider_details_use_effective_off () =
         write_curl directory "direct-off-curl"
           "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then out=$2; shift 2; else shift; fi\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"direct child\"}}]}' > \"$out\"\n"
       in
-      Unix.putenv "OCAML_AGENT_PROFILE" "";
-      Unix.putenv "OCAML_AGENT_PROFILES" "";
-      Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_PROFILE" "";
+      Unix.putenv "BOILERPLATE_PROFILES" "";
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
       let _, details =
         ok
@@ -854,10 +854,10 @@ let test_subagent_default_depth_rejects_nested_allowlist () =
             write_curl directory "nested-default-curl"
               ("#!/bin/sh\n: > " ^ marker ^ "\n")
           in
-          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "1";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "1";
+          Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "0";
+          Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "";
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
           let call =
             { Model.id = "parent-call"; name = "subagent";
               arguments =
@@ -880,12 +880,12 @@ let test_subagent_depth_exhaustion_rejects_before_spawn () =
             write_curl directory "depth-exhausted-curl"
               ("#!/bin/sh\n: > " ^ marker ^ "\n")
           in
-          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
           List.iter
             (fun (max_depth, depth, lineage, parent_id) ->
-              Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" max_depth;
-              Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" depth;
-              Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" lineage;
+              Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" max_depth;
+              Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" depth;
+              Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" lineage;
               expect_error "subagent depth limit reached"
                 (Subagent.execute ~session_dir:directory ~parent_id
                    ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
@@ -908,44 +908,44 @@ let test_subagent_cycle_and_environment_validation () =
       expect_error "cycle/re-entry"
         (Subagent_depth.child_context ~parent_id:"root" ~child_id:"ancestor"
            ~depth:1 ~lineage:["root"; "ancestor"]);
-      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
-      Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "1";
-      Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "child,root";
+      Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "2";
+      Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "1";
+      Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "child,root";
       expect_error "cycle/re-entry"
         (Subagent_depth.current_context ~parent_id:"child");
-      Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "child,child";
+      Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "child,child";
       expect_error "cycle/re-entry"
         (Subagent_depth.current_context ~parent_id:"child");
-      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "0";
-      expect_error "OCAML_AGENT_SUBAGENT_MAX_DEPTH must be a positive integer"
+      Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "0";
+      expect_error "BOILERPLATE_SUBAGENT_MAX_DEPTH must be a positive integer"
         (Subagent_depth.max_depth ());
-      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
-      Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "-1";
-      expect_error "OCAML_AGENT_SUBAGENT_DEPTH must be a non-negative integer"
+      Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "2";
+      Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "-1";
+      expect_error "BOILERPLATE_SUBAGENT_DEPTH must be a non-negative integer"
         (Subagent_depth.current_depth ());
-      Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
-      Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "root,,child";
-      expect_error "OCAML_AGENT_SUBAGENT_LINEAGE must be a comma-separated list"
+      Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "0";
+      Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "root,,child";
+      expect_error "BOILERPLATE_SUBAGENT_LINEAGE must be a comma-separated list"
         (Subagent_depth.current_lineage ()))
 
 let test_subagent_lineage_invariant_validation () =
   Test_support.run_isolated (fun () ->
-      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
-      Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "1";
-      Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+      Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "2";
+      Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "1";
+      Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "";
       expect_error "lineage invariant"
         (Subagent_depth.current_context ~parent_id:"child");
       expect_error "lineage invariant"
         (Subagent_depth.child_context ~parent_id:"child" ~child_id:"grandchild"
            ~depth:1 ~lineage:[]);
-      Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "root,other,child";
+      Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "root,other,child";
       expect_error "lineage invariant"
         (Subagent_depth.current_context ~parent_id:"child");
-      Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
-      Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "root";
+      Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "0";
+      Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "root";
       expect_error "root lineage must be empty"
         (Subagent_depth.current_context ~parent_id:"root");
-      Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+      Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "";
       assert
         (Subagent_depth.current_context ~parent_id:"root" = Ok (0, 2, [])))
 
@@ -955,13 +955,13 @@ let test_subagent_nested_depth_lineage_and_metadata () =
           let config = write_config directory in
           let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
           let count_dir, log = write_nested_curl directory in
-          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "5";
-          Unix.putenv "OCAML_AGENT_PROFILE" "";
-          Unix.putenv "OCAML_AGENT_PROFILES" "";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "2";
+          Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "0";
+          Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "";
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+          Unix.putenv "BOILERPLATE_PROFILE" "";
+          Unix.putenv "BOILERPLATE_PROFILES" "";
           let call =
             { Model.id = "parent-call"; name = "subagent";
               arguments =
@@ -1052,10 +1052,10 @@ let test_subagent_grandchild_depth_exhaustion_through_tools () =
             write_curl directory "grandchild-tools-curl"
               ("#!/bin/sh\n: > " ^ marker ^ "\n")
           in
-          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "2";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "root,child,grandchild";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "2";
+          Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "2";
+          Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "root,child,grandchild";
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
           let call =
             { Model.id = "grandchild-call"; name = "subagent";
               arguments = `Assoc ["tasks", `List [`String "work"]] }
@@ -1068,8 +1068,8 @@ let test_subagent_grandchild_depth_exhaustion_through_tools () =
 
 let test_subagent_child_summary_depth () =
   Test_support.run_isolated (fun () ->
-      Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
-      Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "1";
+      Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "2";
+      Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "1";
       let call =
         { Model.id = "child-call"; name = "subagent";
           arguments = `Assoc ["tasks", `List [`String "work"]] }
@@ -1078,20 +1078,20 @@ let test_subagent_child_summary_depth () =
         { Tool.stdout = ""; stderr = ""; exit_code = 0; truncated = false }
       in
       assert
-        (Ocaml_agent.Agent_loop.tool_result_summary call output
+        (Boilerplate.Agent_loop.tool_result_summary call output
          = Some "subagent tasks=1 depth=1 max_depth=2 (ok)"))
 
 let test_subagent_custom_capability_preserves_nested_guard () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
           let config = write_config directory in
-          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "5";
-          Unix.putenv "OCAML_AGENT_PROFILE" "";
-          Unix.putenv "OCAML_AGENT_PROFILES" "";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "2";
+          Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "0";
+          Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "";
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+          Unix.putenv "BOILERPLATE_PROFILE" "";
+          Unix.putenv "BOILERPLATE_PROFILES" "";
           let _ =
             write_sequence_curl directory
               [ model_response ""
@@ -1160,15 +1160,15 @@ let test_subagent_per_call_timeout_metadata_and_environment () =
           let response = model_response "override child" [] |> Yojson.Basic.to_string in
           let _ =
             write_curl directory "metadata-curl"
-              ("#!/bin/sh\nprintf '%s\\n' \"${OCAML_AGENT_SUBAGENT_TIMEOUT:-}\" >> \"$TIMEOUT_ENV_LOG\"\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '" ^ response ^ "' > \"$out\"\n")
+              ("#!/bin/sh\nprintf '%s\\n' \"${BOILERPLATE_SUBAGENT_TIMEOUT:-}\" >> \"$TIMEOUT_ENV_LOG\"\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '" ^ response ^ "' > \"$out\"\n")
           in
           Unix.putenv "TIMEOUT_ENV_LOG" log;
-          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "1";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
-          Unix.putenv "OCAML_AGENT_PROFILE" "";
-          Unix.putenv "OCAML_AGENT_PROFILES" "";
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "1";
+          Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "0";
+          Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "";
+          Unix.putenv "BOILERPLATE_PROFILE" "";
+          Unix.putenv "BOILERPLATE_PROFILES" "";
           let run ?timeout_seconds () =
             Subagent.execute_detailed_with_options ?timeout_seconds ~profile:None
               ~thinking:None ~session_dir:directory ~parent_id:"parent"
@@ -1186,12 +1186,12 @@ let test_subagent_per_call_timeout_metadata_and_environment () =
             assert (json_field "timeout_seconds" child = Some (`Int expected))
           in
           assert_details 5 (run ~timeout_seconds:5 ());
-          assert (Sys.getenv_opt "OCAML_AGENT_SUBAGENT_TIMEOUT" = Some "10");
+          assert (Sys.getenv_opt "BOILERPLATE_SUBAGENT_TIMEOUT" = Some "10");
           assert_details 10 (run ());
           assert (read log = "10\n10\n");
-          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "0";
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "0";
           assert_details 3 (run ~timeout_seconds:3 ());
-          expect_error "OCAML_AGENT_SUBAGENT_TIMEOUT must be a positive integer"
+          expect_error "BOILERPLATE_SUBAGENT_TIMEOUT must be a positive integer"
             (run ());
           expect_error "timeout_seconds must be a positive integer"
             (Subagent.execute ~timeout_seconds:0 ~session_dir:directory
@@ -1217,10 +1217,10 @@ let test_subagent_per_call_timeout_kills_before_global () =
           in
           Unix.putenv "SUBAGENT_TEST_PID" pid_path;
           Unix.putenv "SUBAGENT_TEST_SURVIVED" survived_path;
-          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "1";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "1";
+          Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "0";
+          Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "";
           Fun.protect
             ~finally:(fun () -> cleanup_pid_file pid_path)
             (fun () ->
@@ -1233,7 +1233,7 @@ let test_subagent_per_call_timeout_kills_before_global () =
               let pid = read_pid pid_path in
               assert (not (process_is_live pid));
               assert (not (Sys.file_exists survived_path));
-              assert (Sys.getenv_opt "OCAML_AGENT_SUBAGENT_TIMEOUT" = Some "10"))))
+              assert (Sys.getenv_opt "BOILERPLATE_SUBAGENT_TIMEOUT" = Some "10"))))
 
 let test_subagent_per_call_timeout_allows_longer_than_global () =
   Test_support.run_isolated (fun () ->
@@ -1244,10 +1244,10 @@ let test_subagent_per_call_timeout_allows_longer_than_global () =
             write_curl directory "override-long-curl"
               ("#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nsleep 2\nprintf '%s' '" ^ response ^ "' > \"$out\"\n")
           in
-          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "1";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "1";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "1";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "1";
+          Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "0";
+          Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "";
           let output =
             ok
               (Subagent.execute ~timeout_seconds:5 ~session_dir:directory
@@ -1256,7 +1256,7 @@ let test_subagent_per_call_timeout_allows_longer_than_global () =
                  ["slow but allowed"])
           in
           assert (contains output.Tool.stdout "long enough");
-          assert (Sys.getenv_opt "OCAML_AGENT_SUBAGENT_TIMEOUT" = Some "1")))
+          assert (Sys.getenv_opt "BOILERPLATE_SUBAGENT_TIMEOUT" = Some "1")))
 
 let test_subagent_nested_timeout_kills_grandchild () =
   Test_support.run_isolated (fun () ->
@@ -1271,13 +1271,13 @@ let test_subagent_nested_timeout_kills_grandchild () =
              printf survived > \"$NESTED_COUNT_DIR/survived\"\n"
           in
           let _ = write_nested_curl ~grandchild_action directory in
-          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "2";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "2";
-          Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_TURNS" "5";
-          Unix.putenv "OCAML_AGENT_PROFILE" "";
-          Unix.putenv "OCAML_AGENT_PROFILES" "";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "2";
+          Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "0";
+          Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "";
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "2";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+          Unix.putenv "BOILERPLATE_PROFILE" "";
+          Unix.putenv "BOILERPLATE_PROFILES" "";
           let curl_pid_path = Filename.concat directory "nested-count/curl.pid" in
           let grandchild_pid_path =
             Filename.concat directory "nested-count/grandchild.pid"
@@ -1318,15 +1318,15 @@ let test_subagent_inherits_project_attachment () =
       let response = model_response "project child" [] |> Yojson.Basic.to_string in
       let _ =
         write_curl directory "project-curl"
-          ("#!/bin/sh\nprintf '%s\\n' \"$OCAML_AGENT_PROJECT_DIR\" \"$OCAML_AGENT_PROJECT_READ_ONLY\" > \"$PROJECT_ENV_LOG\"\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '" ^ response ^ "' > \"$out\"\n")
+          ("#!/bin/sh\nprintf '%s\\n' \"$BOILERPLATE_PROJECT_DIR\" \"$BOILERPLATE_PROJECT_READ_ONLY\" > \"$PROJECT_ENV_LOG\"\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '" ^ response ^ "' > \"$out\"\n")
       in
-      with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
-        with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "true") (fun () ->
+      with_env "BOILERPLATE_PROJECT_DIR" (Some project) (fun () ->
+        with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "true") (fun () ->
           with_env "PROJECT_ENV_LOG" (Some log) (fun () ->
-            Unix.putenv "OCAML_AGENT_SUBAGENT_TIMEOUT" "10";
-            Unix.putenv "OCAML_AGENT_SUBAGENT_MAX_DEPTH" "1";
-            Unix.putenv "OCAML_AGENT_SUBAGENT_DEPTH" "0";
-            Unix.putenv "OCAML_AGENT_SUBAGENT_LINEAGE" "";
+            Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+            Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "1";
+            Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "0";
+            Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "";
             let output =
               ok
                 (Subagent.execute ~session_dir:directory ~parent_id:"parent"
@@ -1355,6 +1355,450 @@ let test_subagent_inherits_project_attachment () =
                 = Some (`String (Unix.realpath project)));
               assert (List.assoc_opt "projectReadOnly" fields = Some (`Bool true))
             | _ -> failwith "child session header is not an object"))))
+
+let control_call fields =
+  { Model.id = "control-call"; name = "subagent"; arguments = `Assoc fields }
+
+let execute_control directory config fields =
+  match
+    Tools.execute_with_models_detailed
+      ~provider_model:"ninfer-jupiter/nemochonk-nano" ~models_path:config
+      ~session_dir:directory ~id:"parent" ~call:(control_call fields)
+  with
+  | Error error -> Error error
+  | Ok (output, Some details) -> Ok (output, details)
+  | Ok (_, None) -> Error "control details are missing"
+
+let start_control directory config tasks extra =
+  execute_control directory config
+    (["action", `String "start";
+      "tasks", `List (List.map (fun task -> `String task) tasks)]
+     @ extra)
+
+let status_control directory config ?id () =
+  let fields =
+    ["action", `String "status"]
+    @ (match id with Some id -> ["id", `String id] | None -> [])
+  in
+  execute_control directory config fields
+
+let child_from_details ?id details =
+  match json_field "children" details with
+  | Some (`List children) -> (
+    match id with
+    | None -> ( match children with [child] -> child | _ -> failwith "expected one child")
+    | Some id ->
+      (match
+         List.find_opt
+           (fun child -> json_field "id" child = Some (`String id))
+           children
+       with
+       | Some child -> child
+       | None -> failwith ("child not found: " ^ id)))
+  | _ -> failwith "control child details are missing"
+
+let string_json_field name json =
+  match json_field name json with Some (`String value) -> value | _ -> failwith (name ^ " missing")
+
+let rec wait_until predicate attempts =
+  if predicate () then true
+  else if attempts = 0 then false
+  else (
+    (try ignore (Unix.select [] [] [] 0.05) with Unix.Unix_error _ -> ());
+    wait_until predicate (attempts - 1))
+
+let wait_for_path path =
+  if not (wait_until (fun () -> Sys.file_exists path) 200) then
+    failwith ("timed out waiting for " ^ path)
+
+let status_child directory config id =
+  let _, details = ok (status_control directory config ~id ()) in
+  child_from_details ~id details
+
+let wait_for_status directory config id expected =
+  let rec loop attempts =
+    let child = status_child directory config id in
+    if json_field "status" child = Some (`String expected) then child
+    else if attempts = 0 then
+      failwith
+        ("timed out waiting for status " ^ expected ^ ": "
+         ^ Yojson.Basic.to_string child)
+    else (
+      (try ignore (Unix.select [] [] [] 0.05) with Unix.Unix_error _ -> ());
+      loop (attempts - 1))
+  in
+  loop 200
+
+let cleanup_control_children directory =
+  match status_control directory "" () with
+  | Error _ -> ()
+  | Ok (_, details) -> (
+    match json_field "children" details with
+    | Some (`List children) ->
+      List.iter
+        (fun child ->
+          match json_field "id" child with
+          | Some (`String id) ->
+            ignore
+              (ok
+                 (execute_control directory ""
+                    ["action", `String "cancel"; "id", `String id]))
+          | _ -> ())
+        children
+    | _ -> ())
+
+let test_subagent_start_status_and_partial_progress () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () -> cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let first = Filename.concat directory "first-chunk" in
+          let release = Filename.concat directory "release-chunk" in
+          let _ =
+            write_curl directory "stream-curl"
+              "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf 'data: {\"choices\":[{\"delta\":{\"content\":\"working\"}}]}\\n\\n' > \"$out\"\n: > \"$CURL_FIRST_CHUNK\"\nwhile [ ! -f \"$CURL_RELEASE\" ]; do sleep 0.05; done\nprintf 'data: [DONE]\\n\\n' >> \"$out\"\n"
+          in
+          Unix.putenv "CURL_FIRST_CHUNK" first;
+          Unix.putenv "CURL_RELEASE" release;
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let started_at = Unix.gettimeofday () in
+          let output, details =
+            ok (start_control directory config ["work"] [])
+          in
+          assert (Unix.gettimeofday () -. started_at < 1.0);
+          assert (contains output.Tool.stdout "status=running");
+          let child = child_from_details details in
+          let id = string_json_field "id" child in
+          assert (json_field "sessionId" child = Some (`String id));
+          assert (json_field "status" child = Some (`String "running"));
+          wait_for_path first;
+          let rec wait_for_text attempts =
+            let current = status_child directory config id in
+            match json_field "lastText" current with
+            | Some (`String text) when contains text "working" -> current
+            | _ when attempts = 0 -> failwith "partial text was not exposed"
+            | _ ->
+              (try ignore (Unix.select [] [] [] 0.05) with Unix.Unix_error _ -> ());
+              wait_for_text (attempts - 1)
+          in
+          let partial = wait_for_text 40 in
+          assert (json_field "status" partial = Some (`String "running"));
+          (match Boilerplate.Util.write_text release "go" with
+           | Ok () -> ()
+           | Error error -> failwith error);
+          let completed = wait_for_status directory config id "completed" in
+          (match json_field "resultPreview" completed with
+           | Some (`String preview) -> assert (contains preview "working")
+           | _ -> failwith "completed result preview is missing"));
+          assert (
+            Sys.readdir directory
+            |> Array.to_list
+            |> List.for_all (fun name ->
+                   not (String.starts_with ~prefix:".subagent-control" name))))
+
+let test_subagent_steer_reaches_running_child () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () ->
+          cleanup_control_children directory;
+          let release = Filename.concat directory "release-shell" in
+          if Sys.file_exists release then Sys.remove release)
+        (fun () ->
+          let config = write_config directory in
+          let marker = Filename.concat directory "shell-started" in
+          let release = Filename.concat directory "release-shell" in
+          let responses =
+            [ model_response ""
+                [ "shell-call", "shell",
+                  `Assoc
+                    ["command",
+                     `String
+                       "printf started > \"$STEER_SHELL_MARKER\"; while [ ! -f \"$STEER_RELEASE\" ]; do sleep 0.05; done"] ];
+              model_response "steered reply" [] ]
+          in
+          let sequence_dir = write_sequence_curl directory responses in
+          use_fake_sandbox directory;
+          Unix.putenv "STEER_SHELL_MARKER" marker;
+          Unix.putenv "STEER_RELEASE" release;
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let _, details = ok (start_control directory config ["work"] ["tools", `List [`String "shell"]]) in
+          let child = child_from_details details in
+          let id = string_json_field "id" child in
+          wait_for_path marker;
+          let _, steer_details =
+            ok
+              (execute_control directory config
+                 ["action", `String "steer"; "id", `String id;
+                  "message", `String "please continue"])
+          in
+          assert (json_field "steerQueued" steer_details = Some (`Int 1));
+          for _ = 1 to 31 do
+            ignore
+              (ok
+                 (execute_control directory config
+                    ["action", `String "steer"; "id", `String id;
+                     "message", `String "queued"]))
+          done;
+          expect_error "subagent steering queue is full"
+            (execute_control directory config
+               ["action", `String "steer"; "id", `String id;
+                "message", `String "overflow"]);
+          write release "go";
+          let _ = wait_for_status directory config id "completed" in
+          let request =
+            read (Filename.concat sequence_dir "request-2.json")
+          in
+          assert (contains request "Parent steering: please continue");
+          assert (contains request "\"role\":\"user\"");
+          expect_error "subagent child is not running"
+            (execute_control directory config
+               ["action", `String "steer"; "id", `String id;
+                "message", `String "too late"])))
+
+let test_subagent_cancel_only_target_child () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () ->
+          cleanup_control_children directory;
+          List.iter
+            (fun name ->
+              let path = Filename.concat directory name in
+              if Sys.file_exists path then Sys.remove path)
+            ["release-target"; "release-sibling"])
+        (fun () ->
+          let config = write_config directory in
+          let pid_dir = Filename.concat directory "cancel-pids" in
+          let release_dir = Filename.concat directory "cancel-release" in
+          Unix.mkdir pid_dir 0o755;
+          Unix.mkdir release_dir 0o755;
+          let _ =
+            write_curl directory "cancel-curl"
+              "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ntask=sibling\nif grep -q '\\\"target\\\"' \"$request\"; then task=target; fi\nprintf '%s' \"$$\" > \"$CANCEL_PID_DIR/$task.pid\"\nsleep 30 &\nchild=$!\nprintf '%s' \"$child\" > \"$CANCEL_PID_DIR/$task.child.pid\"\nwhile [ ! -f \"$CANCEL_RELEASE_DIR/$task\" ]; do sleep 0.05; done\nkill \"$child\" 2>/dev/null || true\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"'\"$task\"' done\"}}]}' > \"$out\"\n"
+          in
+          Unix.putenv "CANCEL_PID_DIR" pid_dir;
+          Unix.putenv "CANCEL_RELEASE_DIR" release_dir;
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "15";
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let _, details =
+            ok (start_control directory config ["target"; "sibling"] [])
+          in
+          let children =
+            match json_field "children" details with
+            | Some (`List children) -> children
+            | _ -> failwith "cancel children are missing"
+          in
+          assert (List.length children = 2);
+          let target = List.nth children 0 in
+          let sibling = List.nth children 1 in
+          let target_id = string_json_field "id" target in
+          let sibling_id = string_json_field "id" sibling in
+          wait_for_path (Filename.concat pid_dir "target.pid");
+          wait_for_path (Filename.concat pid_dir "sibling.pid");
+          wait_for_path (Filename.concat pid_dir "target.child.pid");
+          wait_for_path (Filename.concat pid_dir "sibling.child.pid");
+          let _, cancelled_details =
+            ok
+              (execute_control directory config
+                 ["action", `String "cancel"; "id", `String target_id])
+          in
+          let cancelled = child_from_details ~id:target_id cancelled_details in
+          assert (json_field "status" cancelled = Some (`String "cancelled"));
+          assert (json_field "alreadyFinished" cancelled_details = Some (`Bool false));
+          let target_pid = read_pid (Filename.concat pid_dir "target.pid") in
+          let target_child_pid =
+            read_pid (Filename.concat pid_dir "target.child.pid")
+          in
+          assert (not (process_is_live target_pid));
+          assert (not (process_is_live target_child_pid));
+          assert (json_field "status" (status_child directory config sibling_id)
+                  = Some (`String "running"));
+          write (Filename.concat release_dir "sibling") "go";
+          let _ = wait_for_status directory config sibling_id "completed" in
+          assert (json_field "status" (status_child directory config target_id)
+                  = Some (`String "cancelled"))))
+
+let test_subagent_background_timeout () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () -> cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let pid_path = Filename.concat directory "background-timeout.pid" in
+          let _ =
+            write_curl directory "background-slow-curl"
+              "#!/bin/sh\nprintf '%s' \"$$\" > \"$BACKGROUND_TIMEOUT_PID\"\nsleep 5\n"
+          in
+          Unix.putenv "BACKGROUND_TIMEOUT_PID" pid_path;
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let _, details =
+            ok (start_control directory config ["slow"] ["timeout_seconds", `Int 1])
+          in
+          let child = child_from_details details in
+          let id = string_json_field "id" child in
+          wait_for_path pid_path;
+          let timed_out = wait_for_status directory config id "timed_out" in
+          (match json_field "error" timed_out with
+           | Some (`String error) -> assert (contains error "subagent timed out")
+           | _ -> failwith "timeout error is missing");
+          assert (not (process_is_live (read_pid pid_path)))))
+
+let test_subagent_parent_cancel_cleans_background () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () ->
+          Boilerplate.Cancel.reset_cancel ();
+          cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let pid_path = Filename.concat directory "parent-cancel.pid" in
+          let _ =
+            write_curl directory "parent-cancel-curl"
+              "#!/bin/sh\nprintf '%s' \"$$\" > \"$PARENT_CANCEL_PID\"\nsleep 30\n"
+          in
+          Unix.putenv "PARENT_CANCEL_PID" pid_path;
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "15";
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let _, details = ok (start_control directory config ["slow"] []) in
+          let child = child_from_details details in
+          let id = string_json_field "id" child in
+          wait_for_path pid_path;
+          Boilerplate.Cancel.request_cancel ();
+          let _ = wait_for_status directory config id "cancelled" in
+          assert (not (process_is_live (read_pid pid_path)))))
+
+let test_subagent_background_failure () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () -> cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let _ =
+            write_curl directory "background-failing-curl"
+              "#!/bin/sh\nprintf 'simulated background failure\\n' >&2\nexit 22\n"
+          in
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let _, details = ok (start_control directory config ["fail"] []) in
+          let child = child_from_details details in
+          let id = string_json_field "id" child in
+          let failed = wait_for_status directory config id "failed" in
+          match json_field "error" failed with
+          | Some (`String error) ->
+            assert (contains error "simulated background failure")
+          | _ -> failwith "background failure error is missing"))
+
+let test_subagent_exit_cleans_background_child () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () -> cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let pid_path = Filename.concat directory "exit-curl.pid" in
+          let _ =
+            write_curl directory "exit-slow-curl"
+              "#!/bin/sh\nprintf '%s' \"$$\" > \"$EXIT_CURL_PID\"\nsleep 30\n"
+          in
+          Unix.putenv "EXIT_CURL_PID" pid_path;
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "15";
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let pid = Unix.fork () in
+          if pid = 0 then (
+            try
+              let _, details = ok (start_control directory config ["slow"] []) in
+              ignore (child_from_details details);
+              wait_for_path pid_path;
+              exit 0
+            with exn ->
+              Printf.eprintf "exit cleanup child failed: %s\n"
+                (Printexc.to_string exn);
+              exit 1)
+          else if pid < 0 then failwith "could not fork exit cleanup test"
+          else
+            let _, status = Unix.waitpid [] pid in
+            assert (status = Unix.WEXITED 0);
+            wait_for_path pid_path;
+            assert (not (process_is_live (read_pid pid_path)))))
+
+let test_subagent_history_is_bounded () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () -> cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let _ =
+            write_curl directory "history-curl"
+              "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"done\"}}]}' > \"$out\"\n"
+          in
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          List.iter
+            (fun _ ->
+              let _, details = ok (start_control directory config ["work"] []) in
+              let child = child_from_details details in
+              let id = string_json_field "id" child in
+              ignore (wait_for_status directory config id "completed"))
+            (List.init 17 (fun _ -> ()));
+          let _, details = ok (status_control directory "" ()) in
+          match json_field "children" details with
+          | Some (`List children) -> assert (List.length children = 16)
+          | _ -> failwith "bounded history details are missing"))
+
+let test_subagent_control_validation_and_schema () =
+  with_temp_dir (fun directory ->
+      let config = write_config directory in
+      let marker = Filename.concat directory "must-not-spawn" in
+      let _ = write_curl directory "validation-curl" ("#!/bin/sh\n: > " ^ marker ^ "\n") in
+      expect_error "at most 4 tasks"
+        (start_control directory config ["1"; "2"; "3"; "4"; "5"] []);
+      assert (not (Sys.file_exists marker));
+      expect_error "unknown subagent child"
+        (status_control directory "" ~id:"missing" ());
+      expect_error "message must be a string"
+        (execute_control directory "" ["action", `String "steer"; "id", `String "missing"]);
+      expect_error "message must be non-empty"
+        (execute_control directory ""
+           ["action", `String "steer"; "id", `String "missing";
+            "message", `String ""]);
+      expect_error "unknown subagent child"
+        (execute_control directory "" ["action", `String "cancel"; "id", `String "missing"]);
+      let properties =
+        match json_field "function" Tools.subagent_schema with
+        | Some function_json -> (
+          match json_field "parameters" function_json with
+          | Some parameters -> (
+            match json_field "properties" parameters with
+            | Some (`Assoc fields) -> fields
+            | _ -> failwith "subagent properties missing")
+          | _ -> failwith "subagent parameters missing")
+        | _ -> failwith "subagent function missing"
+      in
+      (match List.assoc_opt "action" properties with
+       | Some (`Assoc fields) -> (
+         match List.assoc_opt "enum" fields with
+         | Some (`List values) ->
+           assert
+             (List.for_all
+                (fun action -> List.mem (`String action) values)
+                ["run"; "start"; "status"; "steer"; "cancel"])
+         | _ -> failwith "action enum missing")
+       | _ -> failwith "action schema missing");
+      assert (List.mem_assoc "id" properties);
+      assert (List.mem_assoc "message" properties);
+      let summary_call =
+        control_call
+          ["action", `String "status"; "id", `String "child"]
+      in
+      let output =
+        { Tool.stdout = "id=child status=running"; stderr = "";
+          exit_code = 0; truncated = false }
+      in
+      assert
+        (Agent_loop.tool_result_summary summary_call output
+         = Some "subagent action=\"status\" id=\"child\" status=running (ok)"))
 
 let run_standard_tests () =
   Test_support.run_tests
@@ -1388,11 +1832,20 @@ let run_standard_tests () =
       test_subagent_per_call_timeout_kills_before_global;
       test_subagent_per_call_timeout_allows_longer_than_global;
       test_subagent_nested_timeout_kills_grandchild;
-      test_subagent_inherits_project_attachment ];
+      test_subagent_inherits_project_attachment;
+      test_subagent_start_status_and_partial_progress;
+      test_subagent_steer_reaches_running_child;
+      test_subagent_cancel_only_target_child;
+      test_subagent_background_timeout;
+      test_subagent_parent_cancel_cleans_background;
+      test_subagent_background_failure;
+      test_subagent_exit_cleans_background_child;
+      test_subagent_history_is_bounded;
+      test_subagent_control_validation_and_schema ];
   print_endline "test_subagent: ok"
 
 let () =
-  if Sys.getenv_opt "OCAML_AGENT_TEST_SUBAGENT_RESULT_WRITE_FAILURE" = Some "1" then
+  if Sys.getenv_opt "BOILERPLATE_TEST_SUBAGENT_RESULT_WRITE_FAILURE" = Some "1" then
     run_subagent_result_write_failure_case ()
   else
     run_standard_tests ()

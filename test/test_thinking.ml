@@ -1,12 +1,12 @@
-module Agent_loop = Ocaml_agent.Agent_loop
-module Compaction = Ocaml_agent.Compaction
-module Config = Ocaml_agent.Config
-module Context = Ocaml_agent.Context
-module Model = Ocaml_agent.Model
-module Rpc = Ocaml_agent.Rpc
-module Session = Ocaml_agent.Session
-module Store = Ocaml_agent.Store
-module Tool = Ocaml_agent.Tool
+module Agent_loop = Boilerplate.Agent_loop
+module Compaction = Boilerplate.Compaction
+module Config = Boilerplate.Config
+module Context = Boilerplate.Context
+module Model = Boilerplate.Model
+module Rpc = Boilerplate.Rpc
+module Session = Boilerplate.Session
+module Store = Boilerplate.Store
+module Tool = Boilerplate.Tool
 module Test_support = Test_support
 
 let ok = function
@@ -20,7 +20,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-thinking" "" in
+  let path = Filename.temp_file "boilerplate-thinking" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -316,7 +316,7 @@ let read_channel channel =
   Buffer.contents buffer
 
 let get_messages directory path id =
-  Unix.putenv "OCAML_AGENT_BIN" (main_exe ());
+  Unix.putenv "BOILERPLATE_BIN" (main_exe ());
   let connection =
     ok
       (Rpc.open_connection ~session_dir:directory ~id ~provider_model:"local/model"
@@ -485,7 +485,7 @@ let test_rpc_thinking_events_and_messages () =
       in
       install_sequence directory [body];
       let _ = ok (Store.create ~session_dir:directory ~id:"demo" ~cwd:"/tmp/work") in
-      Unix.putenv "OCAML_AGENT_BIN" (main_exe ());
+      Unix.putenv "BOILERPLATE_BIN" (main_exe ());
       let lines = ref [] in
       let output =
         ok
@@ -509,7 +509,7 @@ let test_rpc_thinking_events_and_messages () =
       assert (contains messages_output "\"reasoning_content\":\"secret\""))
 
 let run_terminal ~color ~show_thinking ~arguments ~input =
-  let directory = Filename.temp_file "ocaml-agent-terminal" "" in
+  let directory = Filename.temp_file "boilerplate-terminal" "" in
   Sys.remove directory;
   Unix.mkdir directory 0o755;
   Fun.protect
@@ -530,9 +530,9 @@ let run_terminal ~color ~show_thinking ~arguments ~input =
       write config "{}";
       let environment =
         Array.append (Unix.environment ())
-          [| "OCAML_AGENT_BIN=" ^ server;
-             "OCAML_AGENT_COLOR=" ^ color;
-             "OCAML_AGENT_SHOW_THINKING=" ^ string_of_bool show_thinking |]
+          [| "BOILERPLATE_BIN=" ^ server;
+             "BOILERPLATE_COLOR=" ^ color;
+             "BOILERPLATE_SHOW_THINKING=" ^ string_of_bool show_thinking |]
       in
       let arguments =
         Array.of_list
@@ -584,7 +584,7 @@ let terminal_conflict arguments =
            @ arguments)
       in
       let environment =
-        Array.append (Unix.environment ()) [|"OCAML_AGENT_COLOR=never"|]
+        Array.append (Unix.environment ()) [|"BOILERPLATE_COLOR=never"|]
       in
       let stdout, stdin, stderr =
         Unix.open_process_args_full (main_exe ()) argv environment
@@ -623,7 +623,7 @@ let test_terminal_cli_flags_and_style () =
 let test_terminal_config_mapping () =
   let document = ok (Config.parse "[terminal]\nshow_thinking = true\n") in
   let mappings = ok (Config.mappings document) in
-  assert (List.assoc_opt "OCAML_AGENT_SHOW_THINKING" mappings = Some "true")
+  assert (List.assoc_opt "BOILERPLATE_SHOW_THINKING" mappings = Some "true")
 
 let () =
   Test_support.run_tests

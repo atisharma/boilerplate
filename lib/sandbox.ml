@@ -5,6 +5,12 @@ type output = {
   truncated : bool;
 }
 
+type visible_mount = {
+  path : string;
+  access : string;
+  kind : string;
+}
+
 type capability = {
   execute :
     session_dir:string -> id:string -> argv:string list -> (output, string) result;
@@ -154,8 +160,8 @@ let system_mount_roots =
   [ "/usr"; "/bin"; "/sbin"; "/lib"; "/lib64"; "/etc";
     "/proc"; "/dev"; "/tmp" ]
 
-let validate_mount_policy ~project ~session_dir read_only read_write =
-  let all = read_only @ read_write in
+let validate_mount_policy ~project ~session_dir ~docs_root read_only read_write secrets =
+  let all = read_only @ read_write @ secrets in
   let* () =
     match
       List.find_opt
@@ -169,7 +175,9 @@ let validate_mount_policy ~project ~session_dir read_only read_write =
     match
       List.find_opt
         (fun path ->
-          overlaps path session_dir
+          (match session_dir with
+           | Some directory -> overlaps path directory
+           | None -> false)
           || match project with
              | Some attachment -> overlaps path attachment.Project.directory
              | None -> false)
@@ -177,6 +185,19 @@ let validate_mount_policy ~project ~session_dir read_only read_write =
     with
     | Some path ->
       Error ("sandbox mount overlaps the project or session directory: " ^ path)
+    | None -> Ok ()
+  in
+  let* () =
+    let protected =
+      Docs.sandbox_mount
+      :: (match docs_root with Some root -> [root] | None -> [])
+    in
+    match
+      List.find_opt
+        (fun path -> List.exists (overlaps path) protected)
+        all
+    with
+    | Some path -> Error ("sandbox mount overlaps documentation path: " ^ path)
     | None -> Ok ()
   in
   let rec unique = function
@@ -188,14 +209,34 @@ let validate_mount_policy ~project ~session_dir read_only read_write =
   in
   unique all
 
+let validate_docs_policy ~session_dir root =
+  let forbidden = ["/etc"; "/proc"; "/dev"] in
+  if root = "/" then Error "documentation directory must not be /"
+  else if List.exists (fun system -> overlaps root system) forbidden then
+    Error ("documentation directory overlaps a system mount: " ^ root)
+  else if (match session_dir with
+           | Some directory -> overlaps root directory
+           | None -> false) then
+    Error ("documentation directory overlaps the session directory: " ^ root)
+  else if overlaps root Docs.sandbox_mount then
+    Error ("documentation directory overlaps the documentation mount: " ^ root)
+  else Ok ()
+
+let entry_exists path =
+  try
+    ignore (Unix.lstat path);
+    true
+  with
+  | Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) -> false
+
 let parse_path_prepend mounts =
-  match Sys.getenv_opt "OCAML_AGENT_SANDBOX_PATH_PREPEND" with
+  match Sys.getenv_opt "BOILERPLATE_SANDBOX_PATH_PREPEND" with
   | None | Some "" -> Ok []
   | Some value -> (
     let parsed =
       try Ok (Yojson.Basic.from_string value) with
       | Yojson.Json_error _ ->
-        Error "OCAML_AGENT_SANDBOX_PATH_PREPEND must be a JSON array of paths"
+        Error "BOILERPLATE_SANDBOX_PATH_PREPEND must be a JSON array of paths"
     in
     match parsed with
     | Error error -> Error error
@@ -205,9 +246,9 @@ let parse_path_prepend mounts =
         | `String path :: rest ->
           let* path = expand_mount_path path in
           if path = "" || String.contains path '\000' || String.contains path '\n' then
-            Error "OCAML_AGENT_SANDBOX_PATH_PREPEND contains an invalid path"
+            Error "BOILERPLATE_SANDBOX_PATH_PREPEND contains an invalid path"
           else if Filename.is_relative path then
-            Error "OCAML_AGENT_SANDBOX_PATH_PREPEND paths must be absolute or start with ~/"
+            Error "BOILERPLATE_SANDBOX_PATH_PREPEND paths must be absolute or start with ~/"
           else
             let* canonical =
               try Ok (Unix.realpath path)
@@ -224,10 +265,38 @@ let parse_path_prepend mounts =
               else Ok ()
             in
             loop (canonical :: acc) rest
-        | _ -> Error "OCAML_AGENT_SANDBOX_PATH_PREPEND must be a JSON array of path strings"
+        | _ -> Error "BOILERPLATE_SANDBOX_PATH_PREPEND must be a JSON array of path strings"
       in
       loop [] values
-    | Ok _ -> Error "OCAML_AGENT_SANDBOX_PATH_PREPEND must be a JSON array of path strings")
+    | Ok _ -> Error "BOILERPLATE_SANDBOX_PATH_PREPEND must be a JSON array of path strings")
+
+let visible_mounts ?session_dir () =
+  let* project = Project.of_env () in
+  let* docs_dir =
+    match Docs.resolve () with
+    | Error error -> Error error
+    | Ok docs_dir -> Ok docs_dir
+  in
+  let* () =
+    match docs_dir with
+    | Some root -> validate_docs_policy ~session_dir root
+    | None -> Ok ()
+  in
+  let* read_only = parse_mount_list "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS" in
+  let* read_write = parse_mount_list "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS" in
+  let* secrets = parse_mount_list "BOILERPLATE_SANDBOX_SECRETS_MOUNTS" in
+  let* () =
+    validate_mount_policy ~project ~session_dir ~docs_root:docs_dir
+      read_only read_write secrets
+  in
+  let* _path_prepend =
+    parse_path_prepend (read_only @ read_write @ secrets)
+  in
+  let configured path = { path; access = "read-only"; kind = "configured" } in
+  let writable path = { path; access = "read-write"; kind = "configured" } in
+  let secret path = { path; access = "read-only"; kind = "secrets" } in
+  Ok (List.map configured read_only @ List.map writable read_write
+      @ List.map secret secrets)
 
 let run ~timeout_seconds ~session_dir ~id ~argv =
   if argv = [] then Error "no command supplied"
@@ -236,7 +305,7 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
       match timeout_seconds with
       | Some seconds when seconds > 0 -> Ok seconds
       | Some _ -> Error "timeout_seconds must be a positive integer"
-      | None -> Util.timeout_seconds ~env:"OCAML_AGENT_TOOL_TIMEOUT" ~default:30
+      | None -> Util.timeout_seconds ~env:"BOILERPLATE_TOOL_TIMEOUT" ~default:30
     in
     let* project = Project.of_env () in
     let* session_dir, workspace =
@@ -247,24 +316,47 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
         Ok (session_dir, Filename.concat session_dir (id ^ ".workspace")))
       | None -> canonical_workspace session_dir id
     in
-    let* read_only_mounts = parse_mount_list "OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS" in
-    let* read_write_mounts = parse_mount_list "OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS" in
+    let* network = Network_policy.of_env () in
+    let* docs_dir =
+      match Docs.resolve () with
+      | Error error -> Error error
+      | Ok None -> Ok None
+      | Ok (Some root) ->
+        let* () = validate_docs_policy ~session_dir:(Some session_dir) root in
+        let host_root =
+          match project with
+          | Some attachment -> attachment.Project.directory
+          | None -> workspace
+        in
+        let mounted_path = Filename.concat host_root Docs.mount_name in
+        if root = host_root then
+          Error "documentation directory must not be the workspace itself"
+        else if entry_exists mounted_path then
+          Error
+            (Printf.sprintf
+               "documentation mount %s collides with workspace path %s"
+               Docs.mount_name mounted_path)
+        else Ok (Some root)
+    in
+    let* read_only_mounts = parse_mount_list "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS" in
+    let* read_write_mounts = parse_mount_list "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS" in
+    let* secrets_mounts = parse_mount_list "BOILERPLATE_SANDBOX_SECRETS_MOUNTS" in
     let* () =
-      validate_mount_policy ~project ~session_dir read_only_mounts
-        read_write_mounts
+      validate_mount_policy ~project ~session_dir:(Some session_dir) ~docs_root:docs_dir
+        read_only_mounts read_write_mounts secrets_mounts
     in
     let* path_prepend =
-      parse_path_prepend (read_only_mounts @ read_write_mounts)
+      parse_path_prepend (read_only_mounts @ read_write_mounts @ secrets_mounts)
     in
     let* sandbox =
-      match Sys.getenv_opt "OCAML_AGENT_SANDBOX" with
+      match Sys.getenv_opt "BOILERPLATE_SANDBOX" with
       | Some sandbox -> validate_sandbox sandbox
-      | None -> Error "OCAML_AGENT_SANDBOX is not set"
+      | None -> Error "BOILERPLATE_SANDBOX is not set"
     in
     let* timeout_command =
       Util.validate_executable ~label:"/usr/bin/timeout" "/usr/bin/timeout"
     in
-    let* stderr_path = Util.temp_file "ocaml-agent-stderr" ".txt" in
+    let* stderr_path = Util.temp_file "boilerplate-stderr" ".txt" in
     Fun.protect
       ~finally:(fun () -> remove stderr_path)
       (fun () ->
@@ -274,9 +366,19 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
         in
         let stdout_accumulator = make_bounded_accumulator () in
         let sandbox_env =
-          [ ("OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS", String.concat "\n" read_only_mounts);
-            ("OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS", String.concat "\n" read_write_mounts);
-            ("OCAML_AGENT_SANDBOX_PATH_PREPEND", String.concat "\n" path_prepend) ]
+          [ ("BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS",
+             String.concat "\n" (read_only_mounts @ secrets_mounts));
+            ("BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS",
+             String.concat "\n" read_write_mounts);
+            ("BOILERPLATE_SANDBOX_SECRETS_MOUNTS",
+             Yojson.Basic.to_string
+               (`List (List.map (fun path -> `String path) secrets_mounts)));
+            ("BOILERPLATE_SANDBOX_NETWORK", Network_policy.to_string network);
+            ("BOILERPLATE_SANDBOX_PATH_PREPEND", String.concat "\n" path_prepend) ]
+          @
+          match docs_dir with
+          | Some root -> [ ("BOILERPLATE_DOCS_DIR", root) ]
+          | None -> []
         in
         let* status =
           Process.run ~env:sandbox_env

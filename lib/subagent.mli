@@ -9,11 +9,11 @@
 (** Execute tasks with an optional tool allowlist and capability.
 
     [timeout_seconds] must be positive. It overrides
-    [OCAML_AGENT_SUBAGENT_TIMEOUT] for this invocation and defaults to 60
+    [BOILERPLATE_SUBAGENT_TIMEOUT] for this invocation and defaults to 60
     seconds when the override and environment variable are both absent.
     Invalid values are errors. The override is not written to the child
-    environment. Tool-enabled children use [OCAML_AGENT_SUBAGENT_MAX_TURNS],
-    falling back to [OCAML_AGENT_MAX_TURNS], with default 20 when both are
+    environment. Tool-enabled children use [BOILERPLATE_SUBAGENT_MAX_TURNS],
+    falling back to [BOILERPLATE_MAX_TURNS], with default 20 when both are
     absent; invalid values are errors. The result contains
     [[Task N]]-labelled replies in task order. A child result-write failure is
     returned as an error with a write diagnostic when the error channel is
@@ -55,3 +55,31 @@ val execute :
   ?timeout_seconds:int ->
   session_dir:string -> parent_id:string -> provider_model:string -> models_path:string ->
   string list -> (Tool.output, string) result
+
+(** Start at most four independent background children without waiting for
+    their replies. The returned details contain bounded child handles. *)
+val start_detailed_with_options :
+  ?tools:string list ->
+  ?tool_capability:Agent_loop.tool_capability ->
+  ?timeout_seconds:int ->
+  profile:string option -> thinking:string option ->
+  session_dir:string -> parent_id:string -> provider_model:string -> models_path:string ->
+  string list -> (Tool.output * Yojson.Basic.t, string) result
+
+(** Return process-scoped status for children owned by [parent_id] in
+    [session_dir]. An optional id filters by child id or session id. *)
+val status_detailed :
+  session_dir:string -> parent_id:string -> ?id:string -> unit ->
+  (Tool.output * Yojson.Basic.t, string) result
+
+(** Enqueue a bounded steering message for one running child. *)
+val steer_detailed :
+  session_dir:string -> parent_id:string -> id:string -> message:string ->
+  (Tool.output * Yojson.Basic.t, string) result
+
+(** Cancel only the selected running child and return its terminal snapshot.
+    Cancelling an already terminal child returns that snapshot with
+    [alreadyFinished=true]. *)
+val cancel_detailed :
+  session_dir:string -> parent_id:string -> id:string ->
+  (Tool.output * Yojson.Basic.t, string) result

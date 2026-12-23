@@ -66,6 +66,8 @@ let parse_profile name json =
         then Error (Printf.sprintf "profile %s contains a NUL byte" name)
         else if provider = "" then
           Error (Printf.sprintf "profile %s provider must not be empty" name)
+        else if String.contains provider '/' then
+          Error (Printf.sprintf "profile %s provider must not contain a slash" name)
         else if model = "" then
           Error (Printf.sprintf "profile %s model must not be empty" name)
         else if thinking = "" then
@@ -92,7 +94,7 @@ let parse_json json =
           loop (name :: seen) (profile :: acc) rest
     in
     loop [] [] entries
-  | _ -> Error "OCAML_AGENT_PROFILES must contain a JSON object of profiles"
+  | _ -> Error "BOILERPLATE_PROFILES must contain a JSON object of profiles"
 
 let encode profiles =
   let rec validate seen = function
@@ -104,6 +106,8 @@ let encode profiles =
         Error (Printf.sprintf "invalid profile name %s" profile.name)
       else if profile.provider = "" || profile.model = "" || profile.thinking = "" then
         Error (Printf.sprintf "profile %s fields must not be empty" profile.name)
+      else if String.contains profile.provider '/' then
+        Error (Printf.sprintf "profile %s provider must not contain a slash" profile.name)
       else if not (valid_thinking profile.thinking) then
         Error (Printf.sprintf "profile %s has unsupported thinking level" profile.name)
       else validate (profile.name :: seen) rest
@@ -120,11 +124,11 @@ let encode profiles =
   |> fun json -> Ok json
 
 let env () =
-  match Sys.getenv_opt "OCAML_AGENT_PROFILES" with
+  match Sys.getenv_opt "BOILERPLATE_PROFILES" with
   | None | Some "" -> Ok []
   | Some text -> (
     try parse_json (Yojson.Basic.from_string text)
-    with Yojson.Json_error message -> Error ("invalid OCAML_AGENT_PROFILES: " ^ message))
+    with Yojson.Json_error message -> Error ("invalid BOILERPLATE_PROFILES: " ^ message))
 
 let provider_model (profile : t) = profile.provider ^ "/" ^ profile.model
 

@@ -27,6 +27,7 @@ type server = {
   profile : string option;
   thinking : string option;
   current_metadata : Model_profile.metadata option;
+  context_window : int option;
   state : server_state;
 }
 
@@ -239,6 +240,12 @@ let handle_get_state ~server command =
     state_snapshot server.state
   in
   let* session = Store.read ~session_dir ~id in
+  let* session_name = Session.display_name session in
+  let project_dir =
+    match Project.of_env () with
+    | Ok (Some attachment) -> Some attachment.Project.directory
+    | Ok None | Error _ -> None
+  in
   let session_file = Store.session_path session_dir id in
   let current_metadata =
     match current_metadata with
@@ -266,9 +273,32 @@ let handle_get_state ~server command =
   let last_model = last_usage_metadata session.Session.entries in
   let* messages = Context.messages session in
   let context_messages = List.length messages in
+  let context_tokens =
+    let messages =
+      List.filter (fun message -> message.Context.role <> "system") messages
+    in
+    let messages =
+      if server.system_prompt = "" then messages
+      else
+        { Context.role = "system"; content = `String server.system_prompt;
+          tool_call_id = None; tool_name = None; tool_calls = [];
+          details = None; thinking = None }
+        :: messages
+    in
+    Agent_loop.estimate_tokens messages
+  in
+  let runtime =
+    Runtime_visibility.status ~session_dir
+      ?session_network:(Session.network session) ()
+  in
   let data =
     `Assoc
-      ["sessionId", `String id; "sessionFile", `String session_file;
+      (["sessionId", `String id;
+       "sessionName",
+       (match session_name with Some name -> `String name | None -> `Null);
+       "projectDir",
+       (match project_dir with Some path -> `String path | None -> `Null);
+       "sessionFile", `String session_file;
        "systemPromptSource",
        `String (Prompt_runtime.source_summary system_prompt_sources);
        "systemPromptDetails", source_details_json system_prompt_sources;
@@ -296,8 +326,14 @@ let handle_get_state ~server command =
        "cacheCreationTokens", optional_int_json usage.Model.cache_creation_tokens;
        "cacheHitRate", cache_hit_rate;
        "contextMessages", `Int context_messages;
+       "contextTokens", `Int context_tokens;
+       "contextWindow",
+       (match server.context_window with
+        | Some window -> `Int window
+        | None -> `Null);
        "sessionEntries", `Int (List.length session.Session.entries);
        "usageRecords", `Int usage_records]
+      @ Runtime_visibility.fields runtime)
   in
   command_response (Util.string_field "id" command) "get_state" true (`Data data)
 
@@ -620,6 +656,24 @@ let handle_context_edit ~server command =
   command_response (Util.string_field "id" command) "context_edit" true
     (`Data (`Assoc ["entryId", `String entry_id]))
 
+let handle_set_name ~server command =
+  let session_dir = server.session_dir in
+  let id = server.id in
+  let* name =
+    match Util.string_field "name" command with
+    | Some name -> Ok name
+    | None -> Error "set_name command requires a string name"
+  in
+  let* entry_id = Store.set_session_name ~session_dir ~id ~name in
+  let* session = Store.read ~session_dir ~id in
+  let* session_name = Session.display_name session in
+  command_response (Util.string_field "id" command) "set_name" true
+    (`Data
+       (`Assoc
+          ["entryId", `String entry_id;
+           "sessionName",
+           (match session_name with Some name -> `String name | None -> `Null)]))
+
 let handle_compact ~server command =
   let session_dir = server.session_dir in
   let id = server.id in
@@ -644,7 +698,7 @@ let handle_command ~server command =
   | Some "follow_up" ->
     handle_enqueue_command ~server ~kind:Follow_up ~label:"follow_up" command
   | Some "clear_queue" -> handle_clear_queue ~server command
-  | Some (("rollback" | "context_edit" | "compact") as name) ->
+  | Some (("rollback" | "context_edit" | "compact" | "set_name") as name) ->
     let active, _, _ = state_snapshot server.state in
     if active then
       command_response (Util.string_field "id" command) name false
@@ -654,6 +708,7 @@ let handle_command ~server command =
        | "rollback" -> handle_rollback ~server command
        | "context_edit" -> handle_context_edit ~server command
        | "compact" -> handle_compact ~server command
+       | "set_name" -> handle_set_name ~server command
        | _ -> assert false)
   | _ -> command_response (Util.string_field "id" command) "unknown" false (`Error "unknown command")
 
@@ -761,7 +816,7 @@ let open_connection_with_options ~session_dir ~id ~provider_model ~models_path ~
     ~thinking =
   try
     let executable =
-      match Sys.getenv_opt "OCAML_AGENT_BIN" with
+      match Sys.getenv_opt "BOILERPLATE_BIN" with
       | Some path -> path
       | None -> Sys.executable_name
     in
@@ -987,17 +1042,28 @@ let serve_with_options_and_system_prompt_and_sources ~system_prompt
     ~system_prompt_sources ~session_dir ~id ~provider_model ~models_path ~profile
     ~thinking =
   let configured_default =
-    match Sys.getenv_opt "OCAML_AGENT_PROFILE" with
+    match Sys.getenv_opt "BOILERPLATE_PROFILE" with
     | Some name when name <> "" -> true
     | _ -> false
   in
-  let* current_metadata =
+  let* current_metadata, context_window =
     if provider_model = "" || profile <> None || thinking <> None || configured_default then
       let* loaded =
         Model.load_selected ?profile ?thinking ~path:models_path ~provider_model ()
       in
-      Ok (Some loaded.Model.effective.metadata)
-    else Ok (legacy_metadata provider_model None None)
+      Ok
+        ( Some loaded.Model.effective.metadata,
+          loaded.Model.capability.Model.config.Model.context_window )
+    else
+      let context_window =
+        if provider_model = "" then Ok None
+        else
+          match Model.registry_context_window ~path:models_path ~provider_model with
+          | Ok window -> Ok window
+          | Error _ -> Ok None
+      in
+      let* context_window = context_window in
+      Ok (legacy_metadata provider_model None None, context_window)
   in
   (* Invalid ids keep their per-command errors; only valid absent sessions are
      created at startup. *)
@@ -1016,7 +1082,7 @@ let serve_with_options_and_system_prompt_and_sources ~system_prompt
   in
   let server =
     { system_prompt; system_prompt_sources; session_dir; id; provider_model;
-      models_path; profile; thinking; current_metadata; state }
+      models_path; profile; thinking; current_metadata; context_window; state }
   in
   let previous_sigint =
     Sys.signal Sys.sigint
@@ -1055,7 +1121,7 @@ let serve_with_options_and_system_prompt ~system_prompt ~session_dir ~id ~provid
     ~session_dir ~id ~provider_model ~models_path ~profile ~thinking
 
 let serve_with_options ~session_dir ~id ~provider_model ~models_path ~profile ~thinking =
-  let* loaded = Prompt_runtime.load_detailed () in
+  let* loaded = Prompt_runtime.load_detailed ~session_dir () in
   serve_with_options_and_system_prompt_and_sources ~system_prompt:loaded.prompt
     ~system_prompt_sources:loaded.sources ~session_dir ~id ~provider_model
     ~models_path ~profile ~thinking

@@ -1,10 +1,10 @@
-module Web = Ocaml_agent.Web
-module Search_store = Ocaml_agent.Search_store
-module Fetch = Ocaml_agent.Fetch
-module Tools = Ocaml_agent.Tools
-module Model = Ocaml_agent.Model
-module Tool = Ocaml_agent.Tool
-module Rerank = Ocaml_agent.Rerank
+module Web = Boilerplate.Web
+module Search_store = Boilerplate.Search_store
+module Fetch = Boilerplate.Fetch
+module Tools = Boilerplate.Tools
+module Model = Boilerplate.Model
+module Tool = Boilerplate.Tool
+module Rerank = Boilerplate.Rerank
 
 let ok = function
   | Ok value -> value
@@ -17,7 +17,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-web" "" in
+  let path = Filename.temp_file "boilerplate-web" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -111,11 +111,11 @@ let assert_all_retained_handles directory output ids =
 
 let test_web_search () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
       Unix.putenv "KAGI_API_KEY" "test-key";
-      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" "";
-      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" "";
+      Unix.putenv "BOILERPLATE_SEARCH_COMMAND" "";
+      Unix.putenv "BOILERPLATE_SEARCH_COMMAND_TIMEOUT" "";
       Unix.putenv "MOJEEK_API_KEY" "test-key";
       let response = Filename.concat directory "response.json" in
       write response
@@ -131,7 +131,7 @@ let test_web_search () =
       Unix.putenv "CURL_ARGS_LOG" args_log;
       Unix.putenv "CURL_RESPONSE_FILE" response;
       Unix.putenv "CURL_HTML_RESPONSE_FILE" html_response;
-      Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9";
+      Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9";
       let output = ok (Web.execute ~query:"test query") in
       assert (contains output.Tool.stdout "Example");
       assert (contains output.Tool.stdout "https://93.184.216.34");
@@ -690,14 +690,14 @@ let test_web_search () =
         Yojson.Basic.to_string
           (`List [`String command; `String "--query={query}"; `String "{limit}"])
       in
-      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" template;
+      Unix.putenv "BOILERPLATE_SEARCH_COMMAND" template;
       let command_primary = ok (Web.execute ~query:"test query") in
       assert (contains command_primary.Tool.stdout "Command result");
       assert (contains command_primary.Tool.stdout "https://command.example/page");
       assert (contains command_primary.Tool.stdout "primary");
       assert (contains (read command_args_log) "--query=test query");
       assert (contains (read command_args_log) "5");
-      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" "";
+      Unix.putenv "BOILERPLATE_SEARCH_COMMAND" "";
       let unconfigured = ok (Web.execute ~query:"test query") in
       assert (contains unconfigured.Tool.stdout "command: not configured");
       let args = read args_log in
@@ -714,11 +714,11 @@ let test_web_search () =
       (match Web.execute ~query:"" with
        | Error _ -> ()
        | Ok _ -> failwith "empty search query was accepted");
-      Unix.putenv "OCAML_AGENT_SEARCH_URL" "file:///tmp/search";
+      Unix.putenv "BOILERPLATE_SEARCH_URL" "file:///tmp/search";
       (match Web.execute ~query:"x" with
        | Error _ -> ()
        | Ok _ -> failwith "non-HTTP search endpoint was accepted");
-      Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9";
+      Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9";
       Unix.putenv "CURL" "curl";
       (match Web.execute ~query:"x" with
        | Error _ -> ()
@@ -882,18 +882,18 @@ let test_web_search () =
       Unix.putenv "CURL" curl;
       let cache_file = Filename.concat directory "not-a-directory" in
       write cache_file "x";
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" cache_file;
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" cache_file;
       let output = ok (Web.execute ~query:"x") in
       assert (not (contains output.Tool.stdout "Search ID:")))
 
 let test_command_provider () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
-      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" "1";
+      Unix.putenv "BOILERPLATE_SEARCH_COMMAND_TIMEOUT" "1";
       Unix.putenv "MOJEEK_API_KEY" "";
       Unix.putenv "KAGI_API_KEY" "";
-      Unix.putenv "OCAML_AGENT_RERANK_URL" "";
+      Unix.putenv "BOILERPLATE_RERANK_URL" "";
       let curl_args_log = Filename.concat directory "curl-args.log" in
       let curl = Filename.concat directory "fake-curl" in
       write curl
@@ -901,7 +901,7 @@ let test_command_provider () =
       Unix.chmod curl 0o755;
       Unix.putenv "CURL" curl;
       Unix.putenv "CURL_ARGS_LOG" curl_args_log;
-      Unix.putenv "OCAML_AGENT_SEARCH_URL" "file:///command-must-win";
+      Unix.putenv "BOILERPLATE_SEARCH_URL" "file:///command-must-win";
       let response = Filename.concat directory "command-response.json" in
       let args_log = Filename.concat directory "command-args.log" in
       let command = Filename.concat directory "fake-command" in
@@ -919,7 +919,7 @@ let test_command_provider () =
                [`String command; `String "--query={query}";
                 `String "--limit={limit}"; `String "--unknown={unknown}"])
         in
-        Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" template
+        Unix.putenv "BOILERPLATE_SEARCH_COMMAND" template
       in
       configure_command ();
       write response
@@ -955,7 +955,7 @@ let test_command_provider () =
       let appended_template =
         Yojson.Basic.to_string (`List [`String literal_command; `String "--fixed"])
       in
-      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" appended_template;
+      Unix.putenv "BOILERPLATE_SEARCH_COMMAND" appended_template;
       let marker = Filename.concat directory "shell-injection-marker" in
       let query = Printf.sprintf "appended query; touch %s" marker in
       let _ = ok (Web.execute_provider ~provider:"command" ~query) in
@@ -980,25 +980,25 @@ let test_command_provider () =
       expect_command_error "exceeds 1 MiB";
       List.iter
         (fun (value, fragment) ->
-          Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" value;
+          Unix.putenv "BOILERPLATE_SEARCH_COMMAND" value;
           expect_command_error fragment)
         ["not-json", "invalid JSON"; "[]", "empty array";
          "[\"\"]", "executable must not be empty";
          "[\"command\",1]", "array of strings"];
-      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" "";
+      Unix.putenv "BOILERPLATE_SEARCH_COMMAND" "";
       (match Web.execute_provider ~provider:"command" ~query:"unconfigured" with
        | Error error -> assert (contains error "command: not configured")
        | Ok _ -> failwith "unconfigured explicit command provider was accepted");
-      Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9";
+      Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9";
       let unconfigured = ok (Web.execute ~query:"unconfigured") in
       assert (contains unconfigured.Tool.stdout "command: not configured");
       write response
         "{\"results\":[{\"title\":\"Command all\",\"url\":\"https://command.example\",\"content\":\"command\"}]}";
       configure_command ();
-      Unix.putenv "OCAML_AGENT_SEARCH_URL" "file:///command-must-win";
+      Unix.putenv "BOILERPLATE_SEARCH_URL" "file:///command-must-win";
       let automatic = ok (Web.execute ~query:"automatic") in
       assert (contains automatic.Tool.stdout "Command all");
-      Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9";
+      Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9";
       let all = ok (Web.execute_provider ~provider:"all" ~query:"all") in
       assert (contains all.Tool.stdout "Provider: command");
       assert (contains all.Tool.stdout "Command all");
@@ -1034,7 +1034,7 @@ let test_command_provider_with_rerank_endpoint () =
       write command "#!/bin/sh\ncat \"$COMMAND_RESPONSE_FILE\"\n";
       Unix.chmod command 0o755;
       Unix.putenv "COMMAND_RESPONSE_FILE" response;
-      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND"
+      Unix.putenv "BOILERPLATE_SEARCH_COMMAND"
         (Yojson.Basic.to_string
            (`List [`String command; `String "--query={query}"]));
       let args_log = Filename.concat directory "rerank-curl-args.log" in
@@ -1046,11 +1046,11 @@ let test_command_provider_with_rerank_endpoint () =
       Unix.putenv "CURL" curl;
       Unix.putenv "CURL_ARGS_LOG" args_log;
       Unix.putenv "RERANK_REQUEST_LOG" request_log;
-      Unix.putenv "OCAML_AGENT_RERANK_URL" "http://127.0.0.1:9/rerank";
-      Unix.putenv "OCAML_AGENT_RERANK_MODEL" "local-reranker";
-      Unix.putenv "OCAML_AGENT_RERANK_API_KEY" "";
-      Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_RERANK_URL" "http://127.0.0.1:9/rerank";
+      Unix.putenv "BOILERPLATE_RERANK_MODEL" "local-reranker";
+      Unix.putenv "BOILERPLATE_RERANK_API_KEY" "";
+      Unix.putenv "BOILERPLATE_RERANK_TIMEOUT" "5";
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
       let search =
         ok (Web.execute_provider_detailed ~provider:"command" ~query:"combined")
@@ -1079,13 +1079,13 @@ let test_long_output () =
       Unix.chmod curl 0o755;
       Unix.putenv "CURL" curl;
       Unix.putenv "CURL_RESPONSE_FILE" response;
-      Unix.putenv "OCAML_AGENT_RERANK_URL" "";
-      Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search";
+      Unix.putenv "BOILERPLATE_RERANK_URL" "";
+      Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9/search";
       Unix.putenv "MOJEEK_API_KEY" "";
       Unix.putenv "KAGI_API_KEY" "";
-      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" "";
-      Unix.putenv "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" "";
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_SEARCH_COMMAND" "";
+      Unix.putenv "BOILERPLATE_SEARCH_COMMAND_TIMEOUT" "";
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
       let long_results =
         List.init 12 (fun index ->
@@ -1195,28 +1195,28 @@ let test_long_output () =
       )
 
 let test_endpoint_join () =
-  Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9";
+  Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9";
   assert (ok (Web.endpoint ()) = "http://127.0.0.1:9/search");
-  Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search";
+  Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9/search";
   assert (ok (Web.endpoint ()) = "http://127.0.0.1:9/search");
-  Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search/";
+  Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9/search/";
   assert (ok (Web.endpoint ()) = "http://127.0.0.1:9/search");
-  Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search/search";
+  Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9/search/search";
   assert (ok (Web.endpoint ()) = "http://127.0.0.1:9/search/search");
-  Unix.putenv "OCAML_AGENT_SEARCH_URL" "";
+  Unix.putenv "BOILERPLATE_SEARCH_URL" "";
   Unix.putenv "SEARXNG_URL" "http://127.0.0.1:9/search";
   assert (ok (Web.endpoint ()) = "http://127.0.0.1:9/search");
-  Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search//";
+  Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9/search//";
   assert (ok (Web.endpoint ()) = "http://127.0.0.1:9/search");
-  Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://";
+  Unix.putenv "BOILERPLATE_SEARCH_URL" "http://";
   (match Web.endpoint () with
    | Error _ -> ()
    | Ok _ -> failwith "empty HTTP authority was accepted");
-  Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:99999/search";
+  Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:99999/search";
   (match Web.endpoint () with
    | Error _ -> ()
    | Ok _ -> failwith "out-of-range endpoint port was accepted");
-  Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:abc/search";
+  Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:abc/search";
   (match Web.endpoint () with
    | Error _ -> ()
    | Ok _ -> failwith "non-numeric endpoint port was accepted")
@@ -1252,7 +1252,7 @@ let test_domain_filter () =
   assert (Web.domain_filter_query ~query:"x" None = "x");
   assert (Web.valid_recency_filter "day");
   assert (not (Web.valid_recency_filter "hour"));
-  Unix.putenv "OCAML_AGENT_SEARCH_URL" "";
+  Unix.putenv "BOILERPLATE_SEARCH_URL" "";
   Unix.putenv "SEARXNG_URL" "";
   (match
      Web.execute_searxng_detailed_with_recency ~result_limit:5 ~domain_filter:None
@@ -1260,7 +1260,7 @@ let test_domain_filter () =
    with
    | Error error -> assert (contains error "recencyFilter")
    | Ok _ -> failwith "invalid direct recency filter was accepted");
-  Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9"
+  Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9"
 
 let test_truncate () =
   assert (Web.truncate "abc" 10 = "abc");
@@ -1298,7 +1298,7 @@ let with_url_env f =
   Test_support.run_isolated (fun () ->
     let previous =
       List.map (fun name -> name, Sys.getenv_opt name)
-        ["OCAML_AGENT_SEARCH_URL"; "SEARXNG_URL"]
+        ["BOILERPLATE_SEARCH_URL"; "SEARXNG_URL"]
     in
     let restore () =
       List.iter
@@ -1311,7 +1311,7 @@ let with_url_env f =
     Fun.protect ~finally:restore f)
 
 let test_endpoint_error_paths () =
-  let previous_search = Sys.getenv_opt "OCAML_AGENT_SEARCH_URL" in
+  let previous_search = Sys.getenv_opt "BOILERPLATE_SEARCH_URL" in
   let previous_searxng = Sys.getenv_opt "SEARXNG_URL" in
   with_url_env (fun () ->
     let expect_error fragment =
@@ -1319,16 +1319,16 @@ let test_endpoint_error_paths () =
     | Error error -> assert (contains error fragment)
     | Ok _ -> failwith ("endpoint accepted value expected to fail with: " ^ fragment)
   in
-  Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search?x=1";
+  Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9/search?x=1";
   expect_error "must not contain a query or fragment";
-  Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search#frag";
+  Unix.putenv "BOILERPLATE_SEARCH_URL" "http://127.0.0.1:9/search#frag";
   expect_error "must not contain a query or fragment";
-  Unix.putenv "OCAML_AGENT_SEARCH_URL" "ftp://127.0.0.1:9/search";
+  Unix.putenv "BOILERPLATE_SEARCH_URL" "ftp://127.0.0.1:9/search";
   expect_error "search endpoint must use http or https";
-  Unix.putenv "OCAML_AGENT_SEARCH_URL" "   ";
+  Unix.putenv "BOILERPLATE_SEARCH_URL" "   ";
   Unix.putenv "SEARXNG_URL" "   ";
     expect_error "must be set");
-  assert (Sys.getenv_opt "OCAML_AGENT_SEARCH_URL" = previous_search);
+  assert (Sys.getenv_opt "BOILERPLATE_SEARCH_URL" = previous_search);
   assert (Sys.getenv_opt "SEARXNG_URL" = previous_searxng)
 
 let test_web_search_uses_rerank_endpoint () =
@@ -1364,10 +1364,10 @@ esac
       Unix.putenv "CURL_ARGS_LOG" args_log;
       Unix.putenv "WEB_SEARCH_RESPONSE" search_response;
       Unix.putenv "WEB_RERANK_RESPONSE" rerank_response;
-      Unix.putenv "OCAML_AGENT_RERANK_URL" "http://127.0.0.1:9/rerank";
-      Unix.putenv "OCAML_AGENT_RERANK_MODEL" "local-reranker";
-      Unix.putenv "OCAML_AGENT_RERANK_API_KEY" "";
-      Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "BOILERPLATE_RERANK_URL" "http://127.0.0.1:9/rerank";
+      Unix.putenv "BOILERPLATE_RERANK_MODEL" "local-reranker";
+      Unix.putenv "BOILERPLATE_RERANK_API_KEY" "";
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
       let search =
         ok (Web.execute_provider_detailed ~provider:"mwmbl" ~query:"test")
@@ -1407,7 +1407,7 @@ esac
   Unix.putenv "CURL_RESPONSE_FILE" response;
   Unix.putenv "CURL_ERROR_FILE" error_file;
   Unix.putenv "FAKE_CURL_MODE" "success";
-  Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
+  Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
   Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
   response, args_log, config_log, error_file
 
@@ -1459,7 +1459,7 @@ let test_searxng_endpoint_failure_recorded () =
   with_temp_dir (fun directory ->
       let stats = Filename.concat directory "stats.jsonl" in
       Unix.putenv "SEARCH_STATS_PATH" stats;
-      Unix.putenv "OCAML_AGENT_SEARCH_URL" "";
+      Unix.putenv "BOILERPLATE_SEARCH_URL" "";
       Unix.putenv "SEARXNG_URL" "";
       (match Web.execute_searxng_detailed ~domain_filter:None ~recency_filter:None
                ~query:"q" with

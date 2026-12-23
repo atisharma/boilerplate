@@ -42,6 +42,7 @@ let render_entry entry =
     match Util.field "display" (Session.json entry) with
     | Some (`Bool false) -> Ok ""
     | _ -> Ok (prefix ^ "> [custom_message entry]\n"))
+  | "session_info" -> Ok ""
   | kind -> Ok (prefix ^ Printf.sprintf "> [%s entry]\n" kind)
 
 let rec render_entries acc = function

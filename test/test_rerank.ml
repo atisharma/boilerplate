@@ -1,4 +1,4 @@
-module Rerank = Ocaml_agent.Rerank
+module Rerank = Boilerplate.Rerank
 
 let ok = function
   | Ok value -> value
@@ -11,7 +11,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-rerank" "" in
+  let path = Filename.temp_file "boilerplate-rerank" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -33,6 +33,11 @@ let contains text fragment =
     && (String.sub text index length = fragment || loop (index + 1))
   in
   loop 0
+
+let field name json =
+  match json with
+  | `Assoc fields -> List.assoc_opt name fields
+  | _ -> None
 
 let result position url score =
   { Rerank.position; title = "title " ^ string_of_int position; url;
@@ -101,11 +106,11 @@ esac
   Unix.putenv "CURL_RESPONSE_FILE" response_path;
   Unix.putenv "RERANK_TEST_SECRET" "secret-key";
   Unix.putenv "RERANK_CURL_MODE" "normal";
-  Unix.putenv "OCAML_AGENT_RERANK_URL" url;
-  Unix.putenv "OCAML_AGENT_RERANK_MODEL" "local-reranker";
-  Unix.putenv "OCAML_AGENT_RERANK_API_KEY" "secret-key";
-  Unix.putenv "OCAML_AGENT_RERANK_FORMAT" "";
-  Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
+  Unix.putenv "BOILERPLATE_RERANK_URL" url;
+  Unix.putenv "BOILERPLATE_RERANK_MODEL" "local-reranker";
+  Unix.putenv "BOILERPLATE_RERANK_API_KEY" "secret-key";
+  Unix.putenv "BOILERPLATE_RERANK_FORMAT" "";
+  Unix.putenv "BOILERPLATE_RERANK_TIMEOUT" "5";
   { args_log; request_log; config_path_log; request_path_log;
     header_log; config_mode_log; request_mode_log }
 
@@ -114,7 +119,7 @@ let endpoint_positions ranked =
 
 let test_no_endpoint_preserves_order () =
   with_temp_dir (fun directory ->
-      Unix.putenv "OCAML_AGENT_RERANK_URL" "";
+      Unix.putenv "BOILERPLATE_RERANK_URL" "";
       let results =
         [result 5 "https://a.example" 0.0; result 2 "https://a.example" 0.0;
          result 9 "https://b.example" 0.0]
@@ -301,7 +306,7 @@ let test_endpoint_url_policy () =
           ~url:"http://127.0.0.1:9/rerank"
           "{\"scores\":[1.0]}"
       in
-      Unix.putenv "OCAML_AGENT_RERANK_FORMAT" "invalid";
+      Unix.putenv "BOILERPLATE_RERANK_FORMAT" "invalid";
       (match Rerank.rank ~query:"test" results with
        | Error error -> assert (contains error "rerank format must be")
        | Ok _ -> failwith "invalid rerank format was accepted"))
@@ -325,6 +330,91 @@ let test_endpoint_response_size_limit () =
       | Error error -> assert (contains error "exceeds 1 MiB")
       | Ok _ -> failwith "oversized endpoint response was accepted")
 
+let test_status_disabled () =
+  with_temp_dir (fun _directory ->
+      Unix.putenv "BOILERPLATE_RERANK_URL" "";
+      Unix.putenv "BOILERPLATE_RERANK_MODEL" "ignored-model";
+      Unix.putenv "BOILERPLATE_RERANK_FORMAT" "invalid-but-disabled";
+      Unix.putenv "BOILERPLATE_RERANK_API_KEY" "secret-key";
+      Unix.putenv "BOILERPLATE_RERANK_TIMEOUT" "";
+      let status = Rerank.status_json () in
+      assert (field "enabled" status = Some (`Bool false));
+      assert (field "validity" status = Some (`String "disabled"));
+      assert (field "endpoint" status = None);
+      assert (field "effectiveFormat" status = Some `Null);
+      assert (field "timeoutSeconds" status = Some (`Int 30));
+      assert (field "apiKeyConfigured" status = Some (`Bool true));
+      assert (not (contains (Yojson.Basic.to_string status) "secret-key")))
+
+let test_status_valid_local_endpoint_without_http () =
+  with_temp_dir (fun directory ->
+      let fixture = configure_endpoint directory "{\"results\":[]}" in
+      let status = Rerank.status_json () in
+      assert (field "enabled" status = Some (`Bool true));
+      assert (field "validity" status = Some (`String "valid"));
+      assert (field "endpoint" status =
+                Some (`String "http://127.0.0.1:9/rerank"));
+      assert (field "effectiveFormat" status = Some (`String "cohere"));
+      assert (field "timeoutSeconds" status = Some (`Int 5));
+      assert (field "apiKeyConfigured" status = Some (`Bool true));
+      assert (not (Sys.file_exists fixture.args_log));
+      assert (not (contains (Yojson.Basic.to_string status) "secret-key"));
+      let _ =
+        configure_endpoint directory
+          ~url:"http://127.0.0.1:9/v1/inference/local-model"
+          "{\"scores\":[]}"
+      in
+      let status = Rerank.status_json () in
+      assert (field "validity" status = Some (`String "valid"));
+      assert (field "effectiveFormat" status = Some (`String "deepinfra")))
+
+let test_status_invalid_configuration () =
+  with_temp_dir (fun directory ->
+      let _ = configure_endpoint directory "{\"results\":[]}" in
+      Unix.putenv "BOILERPLATE_RERANK_URL" "ftp://127.0.0.1:9/rerank";
+      let status = Rerank.status_json () in
+      assert (field "validity" status = Some (`String "invalid"));
+      assert (field "endpoint" status = None);
+      assert (field "error" status <> Some `Null);
+      Unix.putenv "BOILERPLATE_RERANK_URL" "http://127.0.0.1:9/rerank";
+      Unix.putenv "BOILERPLATE_RERANK_FORMAT" "invalid";
+      let status = Rerank.status_json () in
+      assert (field "validity" status = Some (`String "invalid"));
+      assert (field "error" status <> Some `Null);
+      Unix.putenv "BOILERPLATE_RERANK_FORMAT" "auto";
+      Unix.putenv "BOILERPLATE_RERANK_MODEL" "bad\nmodel";
+      let status = Rerank.status_json () in
+      assert (field "validity" status = Some (`String "invalid")))
+
+let test_status_redacts_endpoint_credentials () =
+  with_temp_dir (fun directory ->
+      let _ = configure_endpoint directory "{\"results\":[]}" in
+      List.iter
+        (fun url ->
+          Unix.putenv "BOILERPLATE_RERANK_URL" url;
+          let status = Rerank.status_json () in
+          assert (field "validity" status = Some (`String "invalid"));
+          assert (field "endpoint" status = None);
+          let text = Yojson.Basic.to_string status in
+          assert (not (contains text "secret-key"));
+          assert (not (contains text "user:secret")))
+        [ "http://127.0.0.1:9/rerank?key=secret-key";
+          "http://user:secret@127.0.0.1:9/rerank" ])
+
+let test_status_disabled_reports_configuration_errors () =
+  with_temp_dir (fun directory ->
+      let _ = configure_endpoint directory "{\"results\":[]}" in
+      Unix.putenv "BOILERPLATE_RERANK_URL" "";
+      Unix.putenv "BOILERPLATE_RERANK_TIMEOUT" "invalid";
+      let status = Rerank.status_json () in
+      assert (field "validity" status = Some (`String "disabled"));
+      assert (field "error" status <> Some `Null);
+      Unix.putenv "BOILERPLATE_RERANK_TIMEOUT" "30";
+      Unix.putenv "BOILERPLATE_RERANK_MODEL" "bad\nmodel";
+      let status = Rerank.status_json () in
+      assert (field "validity" status = Some (`String "disabled"));
+      assert (field "error" status <> Some `Null))
+
 let () =
   Test_support.run_tests
     [ test_no_endpoint_preserves_order;
@@ -336,5 +426,10 @@ let () =
       test_endpoint_rejects_invalid_curl;
       test_endpoint_url_policy;
       test_endpoint_https_public;
-      test_endpoint_response_size_limit ];
+      test_endpoint_response_size_limit;
+      test_status_disabled;
+      test_status_valid_local_endpoint_without_http;
+      test_status_invalid_configuration;
+      test_status_redacts_endpoint_credentials;
+      test_status_disabled_reports_configuration_errors ];
   print_endline "test_rerank: ok"

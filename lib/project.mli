@@ -17,7 +17,7 @@ val parse_read_only : string -> (bool, string) result
 (** Read and canonicalize the project environment. An absent or empty directory
     means no attachment. Read-only defaults to false. Invalid read-only values
     are errors even when no project directory is present. The internal
-    [OCAML_AGENT_PROJECT_DEFAULT] marker sets [attachment.default] for child
+    [BOILERPLATE_PROJECT_DEFAULT] marker sets [attachment.default] for child
     processes; CLI explicit/config attachments reset it to false. *)
 val of_env : unit -> (attachment option, string) result
 

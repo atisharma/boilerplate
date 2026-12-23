@@ -1,4 +1,4 @@
-module Profile = Ocaml_agent.Profile
+module Profile = Boilerplate.Profile
 open Profile
 
 let ok = function

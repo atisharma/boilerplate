@@ -2,6 +2,7 @@
 
 type info = {
   id : string;
+  name : string option;
   cwd : string option;
   readable : bool;
   detail : string;

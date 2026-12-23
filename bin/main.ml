@@ -1,21 +1,22 @@
 let ( let* ) = Result.bind
 
-module Store = Ocaml_agent.Store
-module View = Ocaml_agent.View
-module Runner = Ocaml_agent.Runner
-module Tool = Ocaml_agent.Tool
-module Inputs = Ocaml_agent.Inputs
-module Web = Ocaml_agent.Web
-module Fetch = Ocaml_agent.Fetch
-module Search_store = Ocaml_agent.Search_store
-module State_report = Ocaml_agent.State_report
-module Rpc = Ocaml_agent.Rpc
-module Config = Ocaml_agent.Config
-module Project = Ocaml_agent.Project
-module Model_profile = Ocaml_agent.Model_profile
-module Terminal_style = Ocaml_agent.Terminal_style
-module Image = Ocaml_agent.Image
-module Tui = Ocaml_agent.Tui
+module Store = Boilerplate.Store
+module View = Boilerplate.View
+module Runner = Boilerplate.Runner
+module Tool = Boilerplate.Tool
+module Inputs = Boilerplate.Inputs
+module Web = Boilerplate.Web
+module Fetch = Boilerplate.Fetch
+module Search_store = Boilerplate.Search_store
+module State_report = Boilerplate.State_report
+module Rpc = Boilerplate.Rpc
+module Config = Boilerplate.Config
+module Network_policy = Boilerplate.Network_policy
+module Project = Boilerplate.Project
+module Model_profile = Boilerplate.Model_profile
+module Terminal_style = Boilerplate.Terminal_style
+module Image = Boilerplate.Image
+module Tui = Boilerplate.Tui
 
 exception Usage of string
 exception Help
@@ -27,13 +28,15 @@ type project_selection = {
 
 let usage_text =
   String.concat "\n"
-    [ "usage: ocaml-agent [GLOBAL OPTIONS] COMMAND [OPTIONS] [ARGUMENTS]";
+    [ "usage: boilerplate [GLOBAL OPTIONS] COMMAND [OPTIONS] [ARGUMENTS]";
       "";
       "Global options:";
       "  --config FILE                 select a TOML configuration file";
       "  --session-dir DIR             select the session directory";
       "  --project DIR                 attach a read-write project";
       "  --project-read-only DIR       attach a read-only project";
+      "  --network MODE                set sandbox network policy";
+      "  --secrets-mount DIR           add a read-only secrets mount (repeatable)";
       "  --help, -h                  show top-level help (pre-command only)";
       "";
       "RPC and model options:";
@@ -50,8 +53,8 @@ let usage_text =
       "rollback, context-edit, branch-summary, custom-message, compact,";
       "compact-auto, import-pi, and list.";
       "";
-      "Per-command help is not provided; see README.md for command documentation.";
-      "See README.md for the complete command and option reference." ]
+      "Per-command help is not provided; see docs/cli.md for command documentation.";
+      "See docs/cli.md for the complete command and option reference." ]
 
 let print_usage channel =
   output_string channel usage_text;
@@ -102,85 +105,151 @@ let flags_without_value command =
   | "context-edit" -> [ "--delete" ]
   | _ -> []
 
-let rec parse_global config directory project = function
-  | [] -> (config, directory, project, [])
+type global_selection = {
+  config_path : string option;
+  session_dir : string option;
+  project : project_selection option;
+  network : string option;
+  secrets_mounts : string list option;
+}
+
+let empty_global_selection =
+  { config_path = None; session_dir = None; project = None; network = None;
+    secrets_mounts = None }
+
+let select_network selection mode =
+  let mode =
+    match set_once "--network" selection.network mode with
+    | Some mode -> mode
+    | None -> assert false
+  in
+  match Network_policy.parse mode with
+  | Error error -> raise (Usage error)
+  | Ok policy -> { selection with network = Some (Network_policy.to_string policy) }
+
+let add_secrets_mount selection directory =
+  if String.trim directory = "" then
+    raise (Usage "--secrets-mount requires a non-empty directory");
+  let mounts =
+    match selection.secrets_mounts with
+    | None -> []
+    | Some mounts -> mounts
+  in
+  { selection with secrets_mounts = Some (mounts @ [directory]) }
+
+let apply_cli_environment selection =
+  (match selection.network with
+   | Some mode -> Unix.putenv "BOILERPLATE_SANDBOX_NETWORK" mode
+   | None -> ());
+  match selection.secrets_mounts with
+  | None -> ()
+  | Some mounts ->
+    let json =
+      Yojson.Basic.to_string (`List (List.map (fun path -> `String path) mounts))
+    in
+    Unix.putenv "BOILERPLATE_SANDBOX_SECRETS_MOUNTS" json
+
+let rec parse_global selection = function
+  | [] -> (selection, [])
   | "--config" :: path :: rest ->
-    parse_global (set_once "--config" config path) directory project rest
+    parse_global
+      { selection with config_path = set_once "--config" selection.config_path path }
+      rest
   | "--config" :: [] -> raise (Usage "--config requires a file")
   | "--session-dir" :: new_directory :: rest ->
-    parse_global config (set_once "--session-dir" directory new_directory) project rest
+    parse_global
+      { selection with
+        session_dir = set_once "--session-dir" selection.session_dir new_directory }
+      rest
   | "--session-dir" :: [] -> raise (Usage "--session-dir requires a directory")
   | "--project" :: project_directory :: rest ->
-    let project = Some (select_project project project_directory false) in
-    parse_global config directory project rest
+    let project = Some (select_project selection.project project_directory false) in
+    parse_global { selection with project } rest
   | "--project" :: [] -> raise (Usage "--project requires a directory")
   | "--project-read-only" :: project_directory :: rest ->
-    let project = Some (select_project project project_directory true) in
-    parse_global config directory project rest
+    let project = Some (select_project selection.project project_directory true) in
+    parse_global { selection with project } rest
   | "--project-read-only" :: [] ->
     raise (Usage "--project-read-only requires a directory")
+  | "--network" :: mode :: rest -> parse_global (select_network selection mode) rest
+  | "--network" :: [] -> raise (Usage "--network requires a mode")
+  | "--secrets-mount" :: directory :: rest ->
+    parse_global (add_secrets_mount selection directory) rest
+  | "--secrets-mount" :: [] ->
+    raise (Usage "--secrets-mount requires a directory")
   | ("--help" | "-h") :: [] -> raise Help
   | first :: rest ->
-    let config, directory, project, arguments =
-      parse_command_globals first config directory project rest
-    in
-    (config, directory, project, first :: arguments)
-and parse_command_globals command config directory project arguments =
+    let selection, arguments = parse_command_globals first selection rest in
+    (selection, first :: arguments)
+and parse_command_globals command selection arguments =
   let scan = global_scan command in
   let option_with_value = options_with_value command in
   let option_without_value = flags_without_value command in
   let extract_globals =
     match scan with Scan_all -> true | Scan_until limit -> limit > 0
   in
-  let rec loop config directory project positional acc = function
-    | [] -> (config, directory, project, List.rev acc)
+  let rec loop selection positional acc = function
+    | [] -> (selection, List.rev acc)
     | remaining ->
       let stopped =
         match scan with
         | Scan_all -> false
         | Scan_until limit -> limit > 0 && positional >= limit
       in
-      if stopped then (config, directory, project, List.rev acc @ remaining)
+      if stopped then (selection, List.rev acc @ remaining)
       else
         match remaining with
-        | [] -> (config, directory, project, List.rev acc)
+        | [] -> (selection, List.rev acc)
         | "--config" :: path :: rest when extract_globals ->
-          loop (set_once "--config" config path) directory project positional acc rest
+          loop
+            { selection with
+              config_path = set_once "--config" selection.config_path path }
+            positional acc rest
         | "--config" :: [] when extract_globals ->
           raise (Usage "--config requires a file")
         | "--session-dir" :: new_directory :: rest when extract_globals ->
-          loop config (set_once "--session-dir" directory new_directory) project positional acc rest
+          loop
+            { selection with
+              session_dir =
+                set_once "--session-dir" selection.session_dir new_directory }
+            positional acc rest
         | "--session-dir" :: [] when extract_globals ->
           raise (Usage "--session-dir requires a directory")
         | "--project" :: project_directory :: rest when extract_globals ->
-          let project = Some (select_project project project_directory false) in
-          loop config directory project positional acc rest
+          let project = Some (select_project selection.project project_directory false) in
+          loop { selection with project } positional acc rest
         | "--project" :: [] when extract_globals ->
           raise (Usage "--project requires a directory")
         | "--project-read-only" :: project_directory :: rest when extract_globals ->
-          let project = Some (select_project project project_directory true) in
-          loop config directory project positional acc rest
+          let project = Some (select_project selection.project project_directory true) in
+          loop { selection with project } positional acc rest
         | "--project-read-only" :: [] when extract_globals ->
           raise (Usage "--project-read-only requires a directory")
+        | "--network" :: mode :: rest when extract_globals ->
+          loop (select_network selection mode) positional acc rest
+        | "--network" :: [] when extract_globals ->
+          raise (Usage "--network requires a mode")
+        | "--secrets-mount" :: directory :: rest when extract_globals ->
+          loop (add_secrets_mount selection directory) positional acc rest
+        | "--secrets-mount" :: [] when extract_globals ->
+          raise (Usage "--secrets-mount requires a directory")
         | option :: value :: rest when List.mem option option_with_value ->
-          loop config directory project positional (value :: option :: acc) rest
+          loop selection positional (value :: option :: acc) rest
         | option :: rest when List.mem option option_without_value ->
-          loop config directory project positional (option :: acc) rest
+          loop selection positional (option :: acc) rest
         | first :: rest -> (
           match scan with
-          | Scan_all ->
-            loop config directory project positional (first :: acc) rest
-          | Scan_until 0 ->
-            (config, directory, project, List.rev acc @ (first :: rest))
+          | Scan_all -> loop selection positional (first :: acc) rest
+          | Scan_until 0 -> (selection, List.rev acc @ (first :: rest))
           | Scan_until _ ->
-            loop config directory project (positional + 1) (first :: acc) rest)
+            loop selection (positional + 1) (first :: acc) rest)
   in
-  loop config directory project 0 [] arguments
+  loop selection 0 [] arguments
 
 let configured_models_path () =
-  match Sys.getenv_opt "OCAML_AGENT_MODELS" with
+  match Sys.getenv_opt "BOILERPLATE_MODELS" with
   | Some path when path <> "" -> Ok path
-  | _ -> Error "no model registry configured: set [models] registry or OCAML_AGENT_MODELS"
+  | _ -> Error "no model registry configured: set [models] registry or BOILERPLATE_MODELS"
 
 let join_words words = String.concat " " words
 
@@ -225,10 +294,10 @@ let parse_terminal_color_mode value =
   | "never" | "false" | "off" | "no" -> Ok Terminal_style.Never
   | _ ->
     Error
-      "OCAML_AGENT_COLOR must be auto, always, or never; aliases: true/on/yes, false/off/no"
+      "BOILERPLATE_COLOR must be auto, always, or never; aliases: true/on/yes, false/off/no"
 
 let configured_terminal_color_mode () =
-  match Sys.getenv_opt "OCAML_AGENT_COLOR" with
+  match Sys.getenv_opt "BOILERPLATE_COLOR" with
   | None | Some "" -> Ok Terminal_style.Auto
   | Some value -> parse_terminal_color_mode value
 
@@ -240,10 +309,10 @@ let parse_terminal_show_thinking value =
   | "false" | "0" | "off" | "no" -> Ok false
   | _ ->
     Error
-      "OCAML_AGENT_SHOW_THINKING must be true/1/on/yes or false/0/off/no"
+      "BOILERPLATE_SHOW_THINKING must be true/1/on/yes or false/0/off/no"
 
 let configured_terminal_show_thinking () =
-  match Sys.getenv_opt "OCAML_AGENT_SHOW_THINKING" with
+  match Sys.getenv_opt "BOILERPLATE_SHOW_THINKING" with
   | None | Some "" -> Ok false
   | Some value -> parse_terminal_show_thinking value
 
@@ -255,12 +324,12 @@ let terminal_mode_enables_color mode =
 let terminal_styling = ref false
 
 let terminal_input_prompt () =
-  match Sys.getenv_opt "OCAML_AGENT_INPUT_PROMPT" with
+  match Sys.getenv_opt "BOILERPLATE_INPUT_PROMPT" with
   | Some value when value <> "" -> value
   | None | Some _ -> "> "
 
 let terminal_agent_prefix () =
-  match Sys.getenv_opt "OCAML_AGENT_AGENT_PREFIX" with
+  match Sys.getenv_opt "BOILERPLATE_AGENT_PREFIX" with
   | Some value -> value
   | None -> ""
 
@@ -984,7 +1053,7 @@ let shell_words text =
   loop 0 None false false []
 
 let page_markdown markdown =
-  let path = Filename.temp_file "ocaml-agent-view" ".md" in
+  let path = Filename.temp_file "boilerplate-view" ".md" in
   Fun.protect
     ~finally:(fun () -> try Sys.remove path with Sys_error _ -> ())
     (fun () ->
@@ -998,13 +1067,13 @@ let page_markdown markdown =
       | Error error -> Error error
       | Ok [] -> Error "PAGER is empty"
       | Ok pager_words ->
-        let* status = Ocaml_agent.Process.run (pager_words @ [path]) in
+        let* status = Boilerplate.Process.run (pager_words @ [path]) in
         if status = 0 then Ok ()
         else Error (Printf.sprintf "pager exited with status %d" status))
 
 let search_sessions session_dir pattern =
   match
-    Ocaml_agent.Process.run ["rg"; "--fixed-strings"; "--glob"; "*.jsonl"; "--"; pattern; session_dir]
+    Boilerplate.Process.run ["rg"; "--fixed-strings"; "--glob"; "*.jsonl"; "--"; pattern; session_dir]
   with
   | Ok (0 | 1) -> Ok ()
   | Ok status -> Error (Printf.sprintf "rg exited with status %d" status)
@@ -1032,17 +1101,17 @@ let validate_thinking_level value =
 
 let parse_rpc_options arguments =
   let default_provider_model =
-    match Sys.getenv_opt "OCAML_AGENT_MODEL" with
+    match Sys.getenv_opt "BOILERPLATE_MODEL" with
     | Some model when model <> "" -> Some model
     | _ -> None
   in
   let default_profile =
-    match Sys.getenv_opt "OCAML_AGENT_PROFILE" with
+    match Sys.getenv_opt "BOILERPLATE_PROFILE" with
     | Some profile when profile <> "" -> Some profile
     | _ -> None
   in
   let default_models_path =
-    match Sys.getenv_opt "OCAML_AGENT_MODELS" with
+    match Sys.getenv_opt "BOILERPLATE_MODELS" with
     | Some path when path <> "" -> Some path
     | _ -> None
   in
@@ -1160,10 +1229,10 @@ let parse_model_command command_name arguments =
     else
       let default_selected =
         options.option_provider_model <> None || options.option_profile <> None
-        || (match Sys.getenv_opt "OCAML_AGENT_MODEL" with
+        || (match Sys.getenv_opt "BOILERPLATE_MODEL" with
            | Some value when value <> "" -> true
            | _ -> false)
-        || (match Sys.getenv_opt "OCAML_AGENT_PROFILE" with
+        || (match Sys.getenv_opt "BOILERPLATE_PROFILE" with
            | Some value when value <> "" -> true
            | _ -> false)
       in
@@ -1186,10 +1255,10 @@ let parse_model_command command_name arguments =
         | None, None -> (
           if options.option_profile <> None then Ok ""
           else
-            match Sys.getenv_opt "OCAML_AGENT_PROFILE" with
+            match Sys.getenv_opt "BOILERPLATE_PROFILE" with
             | Some profile when profile <> "" -> Ok ""
             | _ -> (
-              match Sys.getenv_opt "OCAML_AGENT_MODEL" with
+              match Sys.getenv_opt "BOILERPLATE_MODEL" with
               | Some model when model <> "" -> Ok model
               | _ -> Ok ""))
       in
@@ -1217,7 +1286,7 @@ let ensure_command_session_dir session_dir = function
   | _ -> Ok ()
 
 let validate_read_only_env () =
-  match Sys.getenv_opt "OCAML_AGENT_PROJECT_READ_ONLY" with
+  match Sys.getenv_opt "BOILERPLATE_PROJECT_READ_ONLY" with
   | None | Some "" -> Ok ()
   | Some value -> Result.map (fun _ -> ()) (Project.parse_read_only value)
 
@@ -1251,7 +1320,7 @@ let configure_project ~session_dir ~command selection =
         | None ->
           let* directory = Project.canonical_directory (Sys.getcwd ()) in
           let* read_only =
-            match Sys.getenv_opt "OCAML_AGENT_PROJECT_READ_ONLY" with
+            match Sys.getenv_opt "BOILERPLATE_PROJECT_READ_ONLY" with
             | None | Some "" -> Ok false
             | Some value -> Project.parse_read_only value
           in
@@ -1445,7 +1514,7 @@ let execute session_dir = function
     else exit output.Tool.exit_code
   | ["skills-list"] ->
     let root =
-      match Sys.getenv_opt "OCAML_AGENT_SKILLS" with
+      match Sys.getenv_opt "BOILERPLATE_SKILLS" with
       | Some root when root <> "" -> root
       | _ -> "./skills"
     in
@@ -1454,7 +1523,7 @@ let execute session_dir = function
     Ok ()
   | ["skill"; name] ->
     let root =
-      match Sys.getenv_opt "OCAML_AGENT_SKILLS" with
+      match Sys.getenv_opt "BOILERPLATE_SKILLS" with
       | Some root when root <> "" -> root
       | _ -> "./skills"
     in
@@ -1463,7 +1532,7 @@ let execute session_dir = function
     Ok ()
   | ["memory"; relative_path] ->
     let root =
-      match Sys.getenv_opt "OCAML_AGENT_MEMORY" with
+      match Sys.getenv_opt "BOILERPLATE_MEMORY" with
       | Some root when root <> "" -> root
       | _ -> "./memory"
     in
@@ -1536,28 +1605,28 @@ let execute session_dir = function
 let () =
   try
     let arguments = List.tl (Array.to_list Sys.argv) in
-    let config_path, session_dir_option, project_option, command =
-      parse_global None None None arguments
-    in
-    (match Config.apply ?path:config_path () with
+    let selection, command = parse_global empty_global_selection arguments in
+    apply_cli_environment selection;
+    (match Config.apply ?path:selection.config_path () with
      | Error error ->
        prerr_endline error;
        exit 1
      | Ok _ ->
        let session_dir =
-         match session_dir_option with
+         match selection.session_dir with
          | Some directory -> directory
          | None -> (
-           match Sys.getenv_opt "OCAML_AGENT_SESSION_DIR" with
+           match Sys.getenv_opt "BOILERPLATE_SESSION_DIR" with
            | Some directory when directory <> "" -> directory
            | _ -> "./sessions")
        in
+       Unix.putenv "BOILERPLATE_SESSION_DIR" session_dir;
        match ensure_command_session_dir session_dir command with
        | Error error ->
          prerr_endline error;
          exit 1
        | Ok () -> (
-         match configure_project ~session_dir ~command project_option with
+         match configure_project ~session_dir ~command selection.project with
          | Error error ->
            prerr_endline error;
            exit 1

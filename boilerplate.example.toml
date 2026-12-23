@@ -1,8 +1,8 @@
-# Example ocaml-agent TOML configuration.
+# Example boilerplate TOML configuration.
 #
-# Use this file as a starting point at $XDG_CONFIG_HOME/ocaml-agent/config.toml
-# (or $HOME/.config/ocaml-agent/config.toml), or pass --config FILE, or set
-# OCAML_AGENT_CONFIG=FILE. A non-empty environment variable overrides the
+# Use this file as a starting point at $XDG_CONFIG_HOME/boilerplate/config.toml
+# (or $HOME/.config/boilerplate/config.toml), or pass --config FILE, or set
+# BOILERPLATE_CONFIG=FILE. A non-empty environment variable overrides the
 # corresponding TOML value. The file is intentionally incomplete: model,
 # sandbox, search, and rerank fields needed to enable those integrations are
 # commented, so copying it unchanged does not enable them.
@@ -12,8 +12,6 @@
 # the rpc/terminal/tui commands. Fixed public web-search provider endpoints for
 # mwmbl, Mojeek, and Kagi are exceptions; SearXNG uses its configured endpoint.
 # The optional command provider uses only the executable configured by the operator.
-# Reranker weights default to
-# ./models/cross-encoder/ms-marco-MiniLM-L6-v2.
 
 [agent]
 session_dir = "./sessions"
@@ -23,8 +21,8 @@ session_dir = "./sessions"
 # project_read_only selects read-only;
 # a nested session directory is masked from sandbox access. Explicit/config
 # projects require the session directory to be outside the project (equal paths
-# and project ancestors are rejected). OCAML_AGENT_PROJECT_DIR and
-# OCAML_AGENT_PROJECT_READ_ONLY are the environment equivalents. CLI --project
+# and project ancestors are rejected). BOILERPLATE_PROJECT_DIR and
+# BOILERPLATE_PROJECT_READ_ONLY are the environment equivalents. CLI --project
 # selects read-write access; --project-read-only selects read-only access and
 # overrides both configuration values. Each CLI option may be given at most
 # once. Direct library or sandbox callers with no project use the isolated
@@ -36,21 +34,30 @@ max_turns = 20
 # registry entry declares a positive contextWindow. The threshold is the
 # estimated context size as a percentage of that window. keep_user_turns may
 # be 0 to compact all retained user turns. Environment equivalents are
-# OCAML_AGENT_AUTO_COMPACT, OCAML_AGENT_AUTO_COMPACT_PERCENT, and
-# OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS.
+# BOILERPLATE_AUTO_COMPACT, BOILERPLATE_AUTO_COMPACT_PERCENT, and
+# BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS.
 # auto_compact = true
 # auto_compact_percent = 85
 # auto_compact_keep_user_turns = 1
 # Optional prompt files and early-context directory (environment equivalents:
-# OCAML_AGENT_SYSTEM_PROMPT_FILE, OCAML_AGENT_APPEND_SYSTEM_PROMPT_FILE, and
-# OCAML_AGENT_CONTEXT_DIR). Replacement takes precedence over the built-in base;
+# BOILERPLATE_SYSTEM_PROMPT_FILE, BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE, and
+# BOILERPLATE_CONTEXT_DIR). Replacement takes precedence over the built-in base;
 # append is added after a blank line; context files are sorted by filename.
+# Path-valued config entries expand a leading ~ using HOME. Relative prompt
+# files resolve against the process working directory, not this config file.
 # system_prompt_file = "./prompts/system.md"
 # append_system_prompt_file = "./prompts/append.md"
 # context_dir = "./prompts/context"
+# Documentation read by the agent on demand. Defaults to ./docs next to the
+# executable when that directory contains index.md. Mounted read-only inside
+# the sandbox at /opt/boilerplate-docs; tools expose it as .boilerplate-docs/.
+# docs_dir = "./docs"
 
 [models]
 # Models are supplied by a JSON registry with a top-level "providers" object.
+# Registry entries are trusted operator configuration: HTTP endpoints must use
+# loopback/private addresses, while HTTPS endpoints may resolve to public IPv4
+# addresses (for example hosted OpenAI-compatible providers).
 # Each model MAY declare "input": ["text", "image"]. Missing input is text-only;
 # image requests require the image capability. Image bounds are fixed at 4 MiB
 # raw bytes per image, 5,592,408 base64 bytes, 4 images per message, and 8 per
@@ -62,10 +69,17 @@ connect_timeout_seconds = 10
 timeout_seconds = 300
 
 # Named profiles contain exactly provider, model, and thinking. The thinking
-# vocabulary is off, minimal, low, medium, high, xhigh, or max. Select one with
-# --profile NAME or the commented [models] profile setting above. A valid profile
-# is ignored only when explicit provider/model selection wins; invalid or unknown
-# profiles still fail closed.
+# vocabulary is off, minimal, low, medium, high, xhigh, or max. A [profiles.default]
+# table is selected automatically when no --profile, non-empty BOILERPLATE_PROFILE,
+# or [models] profile is set; [models] default remains a provider/model fallback
+# without a default profile. Select another profile with --profile NAME,
+# BOILERPLATE_PROFILE, or [models] profile. A valid profile is ignored only when
+# explicit provider/model selection wins; invalid or unknown profiles still fail
+# closed.
+# [profiles.default]
+# provider = "ninfer-jupiter"
+# model = "nemochonk-nano"
+# thinking = "high"
 # [profiles.routine]
 # provider = "ninfer-jupiter"
 # model = "nemochonk-nano"
@@ -79,11 +93,22 @@ timeout_seconds = 300
 # Absolute or working-directory-relative wrapper executable.
 # wrapper = "./sandbox.sh"
 tool_timeout_seconds = 30
+# Sandbox network policy: off (default), loopback, lan, public, or all.
+# BOILERPLATE_SANDBOX_NETWORK is the environment equivalent. The value is
+# normalized and validated before session creation.
+# network = "off"
 # Optional operator mounts, exposed at the same absolute path inside the
 # sandbox. Leading ~/ expands from HOME; paths must be absolute and must not
 # overlap the project, session directory, system mounts, or one another.
 # read_only_mounts = ["~/.local/bin"]
 # read_write_mounts = []
+# Optional additional read-only mounts for encrypted stores or keyrings.
+# BOILERPLATE_SANDBOX_SECRETS_MOUNTS is the JSON-array environment equivalent.
+# This is opt-in only and never defaults to a non-empty list. Read-only mounting
+# still exposes contents and decryption to sandboxed shell commands; it is a
+# lower-risk credential capability alternative, not a confidentiality boundary.
+# A warning is shown when these mounts are active with network policy not off.
+# secrets_mounts = []
 # Optional mounted directories prepended to sandbox PATH in order.
 # path_prepend = ["~/.local/bin"]
 
@@ -95,7 +120,7 @@ tool_timeout_seconds = 30
 # url = "http://127.0.0.1:8080/search"
 cache_dir = "./search-cache"
 # stats_path = "./search-stats.jsonl"
-# Optional argv template; OCAML_AGENT_SEARCH_COMMAND accepts the same JSON array.
+# Optional argv template; BOILERPLATE_SEARCH_COMMAND accepts the same JSON array.
 # The first element is the operator-selected executable and is never interpolated.
 # Arguments support literal {query} and {limit} placeholders without a shell.
 # If no argument contains {query}, the query is appended as the final argument.
@@ -103,7 +128,7 @@ cache_dir = "./search-cache"
 # object with a results array; entries use title, url, and content, snippet, or
 # abstract. The command provider itself requires no Python interpreter or script.
 # command = ["generic-search", "--json", "{limit}", "{query}"]
-# Positive timeout in seconds; OCAML_AGENT_SEARCH_COMMAND_TIMEOUT overrides it.
+# Positive timeout in seconds; BOILERPLATE_SEARCH_COMMAND_TIMEOUT overrides it.
 # command_timeout_seconds = 30
 # kagi_api_key = ""
 # mojeek_api_key = ""
@@ -140,8 +165,8 @@ cache_dir = "./search-cache"
 [subagent]
 # Maximum delegation depth. The root is depth 0 and the default is 1, which
 # permits root children but rejects nested subagent tools in child allowlists.
-# OCAML_AGENT_SUBAGENT_MAX_DEPTH overrides this value. The internal
-# OCAML_AGENT_SUBAGENT_DEPTH and OCAML_AGENT_SUBAGENT_LINEAGE variables carry
+# BOILERPLATE_SUBAGENT_MAX_DEPTH overrides this value. The internal
+# BOILERPLATE_SUBAGENT_DEPTH and BOILERPLATE_SUBAGENT_LINEAGE variables carry
 # the current depth and comma-separated ancestry to each forked child.
 max_depth = 1
 # Each nesting level gets a fresh per-invocation timeout bound. A subagent tool
@@ -152,16 +177,16 @@ max_depth = 1
 timeout_seconds = 60
 
 [rpc]
-# binary = "./ocaml-agent"
+# binary = "./boilerplate"
 
 [terminal]
-# ANSI colour mode: auto, always, or never (OCAML_AGENT_COLOR).
+# ANSI colour mode: auto, always, or never (BOILERPLATE_COLOR).
 color = "auto"
 # Entry prompt defaults to "> " including the trailing space. The assistant
 # prefix defaults to empty. Set both to restore you> / agent> presentation:
 # input_prompt = "you> "
 # agent_prefix = "agent> "
-# OCAML_AGENT_INPUT_PROMPT and OCAML_AGENT_AGENT_PREFIX are the equivalents.
+# BOILERPLATE_INPUT_PROMPT and BOILERPLATE_AGENT_PREFIX are the equivalents.
 # End a line with a backslash to continue with the ... prompt.
 # Show streamed reasoning with a distinct thinking> prefix in the line terminal,
 # or in the full-screen TUI transcript. Default: false. The terminal/tui flags

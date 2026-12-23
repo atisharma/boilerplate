@@ -1,10 +1,10 @@
-module Store = Ocaml_agent.Store
-module View = Ocaml_agent.View
-module Session = Ocaml_agent.Session
-module Context = Ocaml_agent.Context
-module Model = Ocaml_agent.Model
-module Model_profile = Ocaml_agent.Model_profile
-module Image = Ocaml_agent.Image
+module Store = Boilerplate.Store
+module View = Boilerplate.View
+module Session = Boilerplate.Session
+module Context = Boilerplate.Context
+module Model = Boilerplate.Model
+module Model_profile = Boilerplate.Model_profile
+module Image = Boilerplate.Image
 
 let ok = function
   | Ok value -> value
@@ -17,7 +17,7 @@ let rec remove_tree path =
   else Sys.remove path
 
 let with_temp_dir f =
-  let path = Filename.temp_file "ocaml-agent-store" "" in
+  let path = Filename.temp_file "boilerplate-store" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
@@ -56,12 +56,12 @@ let with_env name value f =
     f
 
 let with_project_env directory read_only f =
-  with_env "OCAML_AGENT_PROJECT_DIR" (Some directory) (fun () ->
-    with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some read_only) f)
+  with_env "BOILERPLATE_PROJECT_DIR" (Some directory) (fun () ->
+    with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some read_only) f)
 
 let without_project_env f =
-  with_env "OCAML_AGENT_PROJECT_DIR" None (fun () ->
-    with_env "OCAML_AGENT_PROJECT_READ_ONLY" None f)
+  with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+    with_env "BOILERPLATE_PROJECT_READ_ONLY" None f)
 
 let assert_header_project path directory read_only =
   let fields = header_fields path in
@@ -125,8 +125,8 @@ let test_create_records_project_attachment () =
   with_temp_dir (fun directory ->
       let project = Filename.concat directory "project" in
       Unix.mkdir project 0o755;
-      with_env "OCAML_AGENT_PROJECT_DIR" (Some project) (fun () ->
-        with_env "OCAML_AGENT_PROJECT_READ_ONLY" (Some "1") (fun () ->
+      with_env "BOILERPLATE_PROJECT_DIR" (Some project) (fun () ->
+        with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "1") (fun () ->
           let path =
             ok (Store.create ~session_dir:directory ~id:"attached" ~cwd:"/tmp/work")
           in
@@ -141,8 +141,8 @@ let test_create_records_project_attachment () =
 
 let test_create_omits_project_attachment_by_default () =
   with_temp_dir (fun directory ->
-      with_env "OCAML_AGENT_PROJECT_DIR" None (fun () ->
-        with_env "OCAML_AGENT_PROJECT_READ_ONLY" None (fun () ->
+      with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+        with_env "BOILERPLATE_PROJECT_READ_ONLY" None (fun () ->
           let path =
             ok (Store.create ~session_dir:directory ~id:"isolated" ~cwd:"/tmp/work")
           in
@@ -232,6 +232,40 @@ let test_import_does_not_restore_header_project () =
           in
           assert_header_project_absent path)))
 
+let test_network_header_records_effective_policy () =
+  with_temp_dir (fun directory ->
+      without_project_env (fun () ->
+        with_env "BOILERPLATE_SANDBOX_NETWORK" (Some "LAN") (fun () ->
+          let source_path =
+            ok (Store.create ~session_dir:directory ~id:"network-source" ~cwd:"/tmp/work")
+          in
+          assert
+            (List.assoc_opt "network" (header_fields source_path)
+            = Some (`String "lan"));
+          let entry_id =
+            ok
+              (Store.append_message ~session_dir:directory ~id:"network-source"
+                 ~role:"user" ~text:"hello")
+          in
+          let fork_path =
+            ok
+              (Store.fork ~session_dir:directory ~source_id:"network-source"
+                 ~entry_id ~new_id:"network-fork")
+          in
+          assert
+            (List.assoc_opt "network" (header_fields fork_path)
+            = Some (`String "lan"));
+          let import_dir = Filename.concat directory "network-import" in
+          Unix.mkdir import_dir 0o755;
+          let import_path =
+            ok
+              (Store.import_pi ~session_dir:import_dir ~source_path
+                 ~new_id:"network-imported")
+          in
+          assert
+            (List.assoc_opt "network" (header_fields import_path)
+            = Some (`String "lan")))))
+
 let test_fork_preserves_source () =
   with_temp_dir (fun directory ->
       let source_path = ok (Store.create ~session_dir:directory ~id:"source" ~cwd:"/tmp/work") in
@@ -241,7 +275,7 @@ let test_fork_preserves_source () =
       let fork_path = ok (Store.fork ~session_dir:directory ~source_id:"source" ~entry_id:first_id ~new_id:"fork") in
       assert (read_bytes source_path = before);
       let fork = ok (Store.read ~session_dir:directory ~id:"fork") in
-      assert (List.length (ok (Ocaml_agent.Session.active_path fork)) = 1);
+      assert (List.length (ok (Boilerplate.Session.active_path fork)) = 1);
       let _ = ok (Store.append_message ~session_dir:directory ~id:"fork" ~role:"user" ~text:"fork only") in
       assert (read_bytes source_path = before);
       assert (String.length (read_bytes fork_path) > String.length before))
@@ -596,7 +630,7 @@ let test_fork_rollback_prefix_restores_requested_leaf () =
        | `Assoc fields ->
          assert
            (List.assoc_opt "customType" fields
-            = Some (`String "ocaml-agent.rollback"));
+            = Some (`String "boilerplate.rollback"));
          (match List.assoc_opt "data" fields with
           | Some (`Assoc data) ->
             assert (List.assoc_opt "targetId" data = Some (`String rollback))
@@ -659,7 +693,7 @@ let test_fork_failures_leave_no_destination () =
       assert (read_bytes source_path = before);
       let branch_path = Filename.concat directory "branch-source.jsonl" in
       write_bytes branch_path
-        "{\"type\":\"session\",\"version\":3,\"id\":\"branch-source\"}\n{\"type\":\"message\",\"id\":\"a\",\"parentId\":null}\n{\"type\":\"message\",\"id\":\"b\",\"parentId\":\"a\"}\n{\"type\":\"message\",\"id\":\"x\",\"parentId\":\"a\"}\n{\"type\":\"custom\",\"id\":\"r\",\"parentId\":\"b\",\"customType\":\"ocaml-agent.rollback\",\"data\":{\"targetId\":\"x\"}}\n";
+        "{\"type\":\"session\",\"version\":3,\"id\":\"branch-source\"}\n{\"type\":\"message\",\"id\":\"a\",\"parentId\":null}\n{\"type\":\"message\",\"id\":\"b\",\"parentId\":\"a\"}\n{\"type\":\"message\",\"id\":\"x\",\"parentId\":\"a\"}\n{\"type\":\"custom\",\"id\":\"r\",\"parentId\":\"b\",\"customType\":\"boilerplate.rollback\",\"data\":{\"targetId\":\"x\"}}\n";
       let branch_before = read_bytes branch_path in
       expect_store_error "does not name a source entry"
         (Store.fork ~session_dir:directory ~source_id:"branch-source" ~entry_id:"r"
@@ -792,7 +826,7 @@ let test_compact_auto_rejects_short_session () =
       let before = read_bytes path in
       match Store.compact_auto ~session_dir:directory ~id:"demo" ~keep_user_turns:1 with
       | Error error ->
-        assert (Ocaml_agent.Compaction.is_nothing_to_compact error);
+        assert (Boilerplate.Compaction.is_nothing_to_compact error);
         assert (read_bytes path = before)
       | Ok _ -> failwith "short session was compacted")
 
@@ -1807,7 +1841,7 @@ let test_usage_metadata () =
       let usage =
         List.find (fun entry -> entry.Session.kind = "usage") session.Session.entries
       in
-      let json = Ocaml_agent.Util.field "model" (Session.json usage) in
+      let json = Boilerplate.Util.field "model" (Session.json usage) in
       match json with
       | Some json -> (
         match Model_profile.metadata_of_json json with
@@ -1819,7 +1853,37 @@ let test_usage_metadata () =
         | None -> failwith "usage metadata did not round-trip")
       | None -> failwith "usage entry has no effective model metadata")
 
+let test_session_names () =
+  with_temp_dir (fun directory ->
+      let store = Store.jsonl ~session_dir:directory in
+      ignore (ok (store.create ~id:"named" ~cwd:"/tmp/work"));
+      let unnamed = ok (store.read ~id:"named") in
+      assert (ok (Session.display_name unnamed) = None);
+      ignore
+        (ok
+           (store.append_message ~id:"named" ~role:"user"
+              ~text:"  Fix\n  the bug  "));
+      let session = ok (store.read ~id:"named") in
+      assert (ok (Session.display_name session) = Some "Fix the bug");
+      ignore
+        (ok (store.set_session_name ~id:"named" ~name:"  Rename\n  me "));
+      let session = ok (store.read ~id:"named") in
+      assert (ok (Session.display_name session) = Some "Rename me");
+      assert (ok (Session.explicit_name session) = Some "Rename me");
+      assert (List.length (ok (Context.messages session)) = 1);
+      ignore (ok (store.set_session_name ~id:"named" ~name:"   "));
+      let session = ok (store.read ~id:"named") in
+      assert (ok (Session.explicit_name session) = Some "");
+      assert (ok (Session.display_name session) = Some "Fix the bug");
+      assert
+        (match
+           store.set_session_name ~id:"named" ~name:(String.make 257 'x')
+         with
+         | Error error -> contains error "exceeds 256 bytes"
+         | Ok _ -> false))
+
 let () =
+  test_session_names ();
   test_usage_metadata ();
   test_create_append_and_view ();
   test_create_records_project_attachment ();
@@ -1828,6 +1892,7 @@ let () =
   test_fork_does_not_restore_header_project ();
   test_import_records_invocation_project ();
   test_import_does_not_restore_header_project ();
+  test_network_header_records_effective_policy ();
   test_fork_preserves_source ();
   test_import_pi_preserves_input ();
   test_import_pi_accepts_all_versions ();

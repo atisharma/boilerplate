@@ -5,15 +5,15 @@
     exactly [depth + 1] ids and ends at [parent_id]. The root's first child
     transition explicitly adds the parent and child ids. *)
 
-(** Read [OCAML_AGENT_SUBAGENT_MAX_DEPTH], defaulting to 1. The value must be a
+(** Read [BOILERPLATE_SUBAGENT_MAX_DEPTH], defaulting to 1. The value must be a
     positive integer. *)
 val max_depth : unit -> (int, string) result
 
-(** Read [OCAML_AGENT_SUBAGENT_DEPTH], defaulting to zero. The value must be a
+(** Read [BOILERPLATE_SUBAGENT_DEPTH], defaulting to zero. The value must be a
     non-negative integer. *)
 val current_depth : unit -> (int, string) result
 
-(** Read [OCAML_AGENT_SUBAGENT_LINEAGE] as comma-separated session IDs.
+(** Read [BOILERPLATE_SUBAGENT_LINEAGE] as comma-separated session IDs.
     Empty input means an empty lineage; malformed IDs and duplicate IDs are
     errors. [current_context] and [child_context] perform ancestry and cycle
     invariant checks. *)

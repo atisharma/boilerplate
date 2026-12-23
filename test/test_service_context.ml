@@ -1,4 +1,4 @@
-module Service_context = Ocaml_agent.Service_context
+module Service_context = Boilerplate.Service_context
 
 let ok = function
   | Ok value -> value
