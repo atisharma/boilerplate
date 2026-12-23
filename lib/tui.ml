@@ -49,7 +49,7 @@ let help_text =
    Up/Down: move in the editor; Ctrl-Up/Down or PageUp/PageDown: scroll transcript\n\
    Home/End: line; Ctrl-A/Ctrl-E: line; Ctrl-B: left; Ctrl-Home/Ctrl-End: buffer\n\
    Ctrl-K/Ctrl-U: kill line; Ctrl-W: delete word\n\
-   Ctrl-C or Esc: cancel generation, or clear the editor while idle; Ctrl-Q: quit\n\
+   Ctrl-C or Esc: cancel generation, or clear the editor while idle; Ctrl-Q or Ctrl-D: quit\n\
    Ctrl-T: toggle thinking; F1: help; Ctrl-L: redraw; Ctrl-Z: undo\n\
    Bracketed paste: Enter inserts a newline until the paste ends\n\
    /resume selector: Up/Down choose, PageUp/PageDown scroll, Enter reconnect, Esc cancel\n\

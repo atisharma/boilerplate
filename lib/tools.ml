@@ -103,27 +103,34 @@ let string_or_array_schema =
 let int_property =
   `Assoc ["type", `String "integer"; "minimum", `Int 0]
 
-let retained_only property =
-  match property with
-  | `Assoc fields ->
-    `Assoc
-      (fields
-       @ ["description", `String "Applies only when responseId is provided"])
-  | property -> property
-
 let enum_property values =
   `Assoc ["type", `String "string"; "enum", `List (List.map (fun value -> `String value) values)]
 
 let fetch_content_schema =
   function_schema "fetch_content"
-    "Fetch web pages or page through retained search and fetched content; url and urls are mutually exclusive"
+    "Fetch web pages or read retained search/fetched content. With responseId and findText, searches the entire retained text without source windowing, pages matches with offset/limit, returns matched source text (clipped to 200 bytes), 0-based Unicode character position, and bounded escaped context (up to 200 preceding and 500 following bytes, UTF-8 aligned, ellipses when clipped). findMode defaults to ASCII case-insensitive; exact is case-sensitive. No matches returns 'Content not found.'; an offset past the match count returns 'No matches in requested range (offset N, total M).'; match pages start with 'Showing matches A-B of T.' then '[i] position P: <matched>' and '    context: <context>'. A page is capped at 50 matches and 65,536 bytes with a truncation notice naming the next offset. url and urls are mutually exclusive"
     (`Assoc
        ["url", described "Single URL; cannot be combined with urls" string_property;
         "urls", described "Multiple URLs; cannot be combined with url" string_or_array_schema;
-        "responseId", string_property;
-        "offset", retained_only int_property; "limit", retained_only int_property;
-        "findText", retained_only string_property;
-        "findMode", retained_only (enum_property ["exact"; "case-insensitive"])])
+        "responseId",
+        described "Retained search or fetched cache ID; excludes url and urls"
+          string_property;
+        "offset",
+        described
+          "With responseId only; non-negative byte offset into stored text, or number of matches to skip when findText is present"
+          int_property;
+        "limit",
+        described
+          "With responseId only; non-negative maximum bytes without findText or matches with findText; 0 returns all remaining bytes or all matches subject to the page cap"
+          int_property;
+        "findText",
+        described
+          "With responseId only; searches the entire retained text and returns each matched text, 0-based character position, and bounded escaped context; ASCII case-insensitive by default"
+          string_property;
+        "findMode",
+        described
+          "With responseId and findText only; exact (case-sensitive) or case-insensitive (default; ASCII folding)"
+          (enum_property ["exact"; "case-insensitive"])])
     []
 
 let bounded_int_property ~default ~minimum ~maximum =
@@ -926,6 +933,11 @@ let execute_retained_content arguments =
   let* find_text = optional_string "findText" arguments in
   let* find_mode = optional_string "findMode" arguments in
   let* case_insensitive = Search_store.case_insensitive_of_mode find_mode in
+  let* () =
+    match find_text, find_mode with
+    | None, Some _ -> Error "findMode requires findText"
+    | _ -> Ok ()
+  in
   let* text =
     match Search_store.load_retained ~id with
     | Ok text -> Ok text

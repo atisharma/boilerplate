@@ -32,9 +32,18 @@ val slice : text:string -> offset:int -> limit:int option -> string
 (** Parse the retained find mode; the default is case-insensitive. *)
 val case_insensitive_of_mode : string option -> (bool, string) result
 
-(** Find a needle in the selected window. None and Some 0 select all text
-    remaining after the offset; an empty needle returns [Content not found.].
-    A match returns a window of at most 700 bytes around the hit. *)
+(** Search the entire retained [text] for all non-empty [needle] occurrences,
+    including overlapping matches; [case_insensitive] uses ASCII folding.
+    [offset] and [limit] must be non-negative (callers validate user input);
+    [offset] skips that many matches and [limit] bounds the number of matches
+    returned, with [None] or [Some 0] requesting all matches. Results are ordered
+    by 0-based Unicode scalar position, reporting matched source text (clipped
+    to 200 bytes with an ellipsis when longer) and bounded context of up to 200
+    preceding and 500 following bytes (UTF-8 boundaries preserved, control
+    characters escaped, ellipses when clipped). A page contains at most 50
+    matches and fits within 65,536 bytes; when capped, a truncation notice names
+    the next offset. No matches returns [Content not found.]; an offset past the
+    match count returns [No matches in requested range (offset N, total M).] *)
 val find :
   text:string -> needle:string -> case_insensitive:bool -> offset:int -> limit:int option ->
   string

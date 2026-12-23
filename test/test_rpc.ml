@@ -2462,7 +2462,14 @@ let test_main_cli_retained_content () =
       in
       assert_clean_exit status;
       assert (errors = "");
-      assert (contains output "beta");
+      assert (contains output "Showing matches 1-1 of 1.");
+      assert (contains output "position 6: beta");
+      let status, output, errors =
+        run_main ["get-search-content"; fetch_id; "1"; "1"; "BETA"]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (output = "No matches in requested range (offset 1, total 1).\n");
       let status, output, errors =
         run_main
           ["get-search-content"; fetch_id; "0"; "0"; "BETA"; "exact"]

@@ -54,6 +54,7 @@ let of_event event =
     | `ASCII 'F', _ when ctrl_only -> Follow_up
     | `ASCII 'C', _ when ctrl_only -> Cancel
     | `ASCII 'Q', _ when ctrl_only -> Quit
+    | `ASCII 'D', _ when ctrl_only -> Quit
     | `ASCII 'T', _ when ctrl_only -> Toggle_thinking
     | `ASCII 'L', _ when ctrl_only -> Redraw
     | `ASCII 'Z', _ when ctrl_only -> Undo

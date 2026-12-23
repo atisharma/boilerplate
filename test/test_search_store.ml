@@ -55,7 +55,8 @@ let test_cache_round_trip_and_views () =
       assert (Search_store.find ~text:"alpha beta gamma" ~needle:"BETA"
                 ~case_insensitive:false ~offset:0 ~limit:None = "Content not found.");
       assert (Search_store.find ~text:"alpha beta gamma" ~needle:"beta"
-                ~case_insensitive:true ~offset:10 ~limit:(Some 5) = "Content not found.");
+                ~case_insensitive:true ~offset:10 ~limit:(Some 5)
+              = "No matches in requested range (offset 10, total 1).");
       assert (ok (Search_store.case_insensitive_of_mode (Some "exact")) = false);
       assert (ok (Search_store.case_insensitive_of_mode None) = true);
       (match Search_store.case_insensitive_of_mode (Some "invalid") with
@@ -157,14 +158,196 @@ let test_slice_and_find_edges () =
   (* Empty needles never match. *)
   assert (Search_store.find ~text:"abc" ~needle:"" ~case_insensitive:true ~offset:0
             ~limit:None = "Content not found.");
-  (* Matches return a window around the hit, not the whole text. *)
+  (* Search covers the entire retained text, independent of pagination. *)
   let long_text = String.make 1000 'x' ^ "needle" ^ String.make 1000 'y' in
-  let window =
+  let found =
     Search_store.find ~text:long_text ~needle:"needle" ~case_insensitive:false
+      ~offset:0 ~limit:(Some 1)
+  in
+  assert (contains found "Showing matches 1-1 of 1.");
+  assert (contains found "position 1000: needle");
+  assert (contains found "context: ...");
+  assert (String.length found < 1000);
+  let page_text = "abcde needle" in
+  let crossed =
+    Search_store.find ~text:page_text ~needle:"needle" ~case_insensitive:false
+      ~offset:0 ~limit:(Some 1)
+  in
+  assert (contains crossed "position 6: needle");
+  (* Multiple matches are ordered by 0-based Unicode character position, and
+     offset/limit page over matches rather than source text. *)
+  let repeated = "alpha beta alpha gamma alpha" in
+  let all =
+    Search_store.find ~text:repeated ~needle:"ALPHA" ~case_insensitive:true
       ~offset:0 ~limit:None
   in
-  assert (String.length window = 700);
-  assert (contains window "needle")
+  assert (contains all "Showing matches 1-3 of 3.");
+  assert (contains all "[1] position 0: alpha");
+  assert (contains all "[2] position 11: alpha");
+  assert (contains all "[3] position 23: alpha");
+  let second =
+    Search_store.find ~text:repeated ~needle:"alpha" ~case_insensitive:false
+      ~offset:1 ~limit:(Some 1)
+  in
+  assert (contains second "Showing matches 2-2 of 3.");
+  assert (contains second "[2] position 11: alpha");
+  assert (not (contains second "[1] position 0:"));
+  assert
+    (Search_store.find ~text:repeated ~needle:"alpha" ~case_insensitive:false
+       ~offset:5 ~limit:None
+     = "No matches in requested range (offset 5, total 3).");
+  assert
+    (contains
+       (Search_store.find ~text:repeated ~needle:"alpha" ~case_insensitive:false
+          ~offset:0 ~limit:(Some 1))
+       "Showing matches 1-1 of 3.");
+  (* Exact mode is case-sensitive; case-insensitive mode preserves source
+     casing in the returned match and accepts overlapping matches. *)
+  assert (Search_store.find ~text:"Alpha" ~needle:"alpha" ~case_insensitive:false
+            ~offset:0 ~limit:None = "Content not found.");
+  let case_insensitive =
+    Search_store.find ~text:"Alpha" ~needle:"alpha" ~case_insensitive:true
+      ~offset:0 ~limit:None
+  in
+  assert (contains case_insensitive "position 0: Alpha");
+  let overlapping =
+    Search_store.find ~text:"aaaa" ~needle:"aa" ~case_insensitive:false
+      ~offset:0 ~limit:None
+  in
+  assert (contains overlapping "Showing matches 1-3 of 3.");
+  assert (contains overlapping "[1] position 0: aa");
+  assert (contains overlapping "[2] position 1: aa");
+  assert (contains overlapping "[3] position 2: aa");
+  (* Matches at boundaries and adjacent to newlines are reported with escaped
+     one-line context; positions count Unicode scalars, not bytes. *)
+  let newline_text = "start\nmiddle end" in
+  let beginning =
+    Search_store.find ~text:newline_text ~needle:"start" ~case_insensitive:false
+      ~offset:0 ~limit:None
+  in
+  assert (contains beginning "position 0: start");
+  let newline_match =
+    Search_store.find ~text:newline_text ~needle:"\n" ~case_insensitive:false
+      ~offset:0 ~limit:None
+  in
+  assert (contains newline_match "position 5: \\n");
+  assert (contains newline_match "context: start\\nmiddle end");
+  let ending =
+    Search_store.find ~text:newline_text ~needle:"end" ~case_insensitive:false
+      ~offset:0 ~limit:None
+  in
+  assert (contains ending "position 13: end");
+  let unicode_text = "caf\xc3\xa9 alpha" in
+  let unicode_match =
+    Search_store.find ~text:unicode_text ~needle:"alpha" ~case_insensitive:false
+      ~offset:0 ~limit:None
+  in
+  assert (contains unicode_match "position 5: alpha");
+  (* Context escaping covers tabs, carriage returns, backslashes, and DEL. *)
+  let escaped_text = "a\tb\rc\\d\x7fneedle" in
+  let escaped_match =
+    Search_store.find ~text:escaped_text ~needle:"needle"
+      ~case_insensitive:false ~offset:0 ~limit:None
+  in
+  assert
+    (contains escaped_match
+       "context: a\\tb\\rc\\\\d\\x7Fneedle");
+  (* Context start aligns forward across a UTF-8 boundary, never including
+     more than 200 preceding bytes. *)
+  let four_byte_char = "\xF0\x9F\x98\x80" in
+  let context_text = four_byte_char ^ String.make 199 'x' ^ "needle" in
+  let context_match =
+    Search_store.find ~text:context_text ~needle:"needle"
+      ~case_insensitive:false ~offset:0 ~limit:None
+  in
+  assert
+    (contains context_match
+       ("context: ..." ^ String.make 199 'x' ^ "needle"));
+  (* Large match sets are paginated and bounded, with a continuation offset. *)
+  let many_text = String.make 5000 'a' in
+  let capped =
+    Search_store.find ~text:many_text ~needle:"a" ~case_insensitive:false
+      ~offset:0 ~limit:None
+  in
+  assert (String.length capped <= 65_536);
+  assert (contains capped "Showing matches 1-50 of 5000.");
+  assert
+    (contains capped
+       "Output truncated after match 50 of 5000; use offset 50 to continue.");
+  let next_page =
+    Search_store.find ~text:many_text ~needle:"a" ~case_insensitive:false
+      ~offset:50 ~limit:(Some 2)
+  in
+  assert (contains next_page "Showing matches 51-52 of 5000.");
+  assert (contains next_page "[51] position 50: a");
+  (* The byte cap also bounds output when escaped context is large. *)
+  let tabbed_text =
+    String.make 300 '\t' ^ "x" ^ String.make 800 '\t'
+  in
+  let byte_capped =
+    Search_store.find ~text:tabbed_text ~needle:"\t"
+      ~case_insensitive:false ~offset:300 ~limit:None
+  in
+  assert (String.length byte_capped <= 65_536);
+  let header_end =
+    match String.index_opt byte_capped '\n' with
+    | Some index -> index
+    | None -> String.length byte_capped
+  in
+  let header = String.sub byte_capped 0 header_end in
+  let prefix = "Showing matches " in
+  assert (String.starts_with ~prefix header);
+  let rest =
+    String.sub header (String.length prefix)
+      (String.length header - String.length prefix)
+  in
+  let dash = String.index rest '-' in
+  let first = int_of_string (String.sub rest 0 dash) in
+  let after_dash =
+    String.sub rest (dash + 1) (String.length rest - dash - 1)
+  in
+  let last =
+    int_of_string
+      (String.sub after_dash 0 (String.index after_dash ' '))
+  in
+  assert (first = 301);
+  assert (last < 350);
+  assert
+    (contains byte_capped
+       (Printf.sprintf
+          "Output truncated after match %d of 1100; use offset %d to continue."
+          last last));
+  let next_page =
+    Search_store.find ~text:tabbed_text ~needle:"\t"
+      ~case_insensitive:false ~offset:last ~limit:(Some 1)
+  in
+  assert
+    (contains next_page
+       (Printf.sprintf "Showing matches %d-%d of 1100." (last + 1)
+          (last + 1)));
+  assert
+    (contains next_page
+       (Printf.sprintf "[%d] position %d:" (last + 1) (last + 1)));
+  (* Malformed UTF-8 on continuation bytes cannot panic context extraction. *)
+  let malformed = String.make 1000 '\x80' in
+  let malformed_match =
+    Search_store.find ~text:malformed ~needle:"\x80"
+      ~case_insensitive:false ~offset:0 ~limit:(Some 2)
+  in
+  assert (contains malformed_match "Showing matches 1-2 of 1000.");
+  let malformed_long =
+    Search_store.find ~text:malformed
+      ~needle:(String.make 250 '\x80') ~case_insensitive:false
+      ~offset:1 ~limit:(Some 1)
+  in
+  assert (contains malformed_long "Showing matches 2-2 of 751.");
+  (* Very long matched text is clipped in display with an ellipsis. *)
+  let long_needle = String.make 250 'x' in
+  let long_match =
+    Search_store.find ~text:long_needle ~needle:long_needle
+      ~case_insensitive:false ~offset:0 ~limit:None
+  in
+  assert (contains long_match ("position 0: " ^ String.make 200 'x' ^ "..."))
 
 let test_prune_keeps_search_entries () =
   with_temp_dir (fun directory ->

@@ -197,23 +197,153 @@ let case_insensitive_of_mode = function
   | Some "exact" -> Ok false
   | Some _ -> Error "findMode must be exact or case-insensitive"
 
-let find ~text ~needle ~case_insensitive ~offset ~limit =
-  let window =
-    match limit with
-    | Some 0 -> slice ~text ~offset ~limit:None
-    | _ -> slice ~text ~offset ~limit
+let escape_snippet text =
+  let buffer = Buffer.create (String.length text) in
+  String.iter
+    (fun character ->
+      match character with
+      | '\\' -> Buffer.add_string buffer "\\\\"
+      | '\n' -> Buffer.add_string buffer "\\n"
+      | '\r' -> Buffer.add_string buffer "\\r"
+      | '\t' -> Buffer.add_string buffer "\\t"
+      | character ->
+        let code = Char.code character in
+        if code < 32 || code = 127 then
+          Buffer.add_string buffer (Printf.sprintf "\\x%02X" code)
+        else Buffer.add_char buffer character)
+    text;
+  Buffer.contents buffer
+
+let max_find_matches = 50
+let max_find_output_bytes = 65_536
+let find_body_limit = max_find_output_bytes - 512
+let max_matched_snippet_bytes = 200
+let max_context_bytes = 700
+
+let matches_at text pattern index =
+  let pattern_length = String.length pattern in
+  let rec loop position =
+    if position = pattern_length then true
+    else if String.get text (index + position) <> String.get pattern position then
+      false
+    else loop (position + 1)
   in
-  if needle = "" then "Content not found."
+  loop 0
+
+let utf8_start_at_or_after text index =
+  let length = String.length text in
+  let rec loop position =
+    if position >= length then length
+    else if is_continuation text.[position] then loop (position + 1)
+    else position
+  in
+  loop (max 0 index)
+
+let format_occurrence ~text ~needle_length ~index (byte_index, character_index) =
+  let snippet_end =
+    if needle_length <= max_matched_snippet_bytes then byte_index + needle_length
+    else max byte_index (safe_index text (byte_index + max_matched_snippet_bytes))
+  in
+  let matched = String.sub text byte_index (snippet_end - byte_index) in
+  let matched_suffix =
+    if needle_length <= max_matched_snippet_bytes then "" else "..."
+  in
+  let requested_start = max 0 (byte_index - 200) in
+  let context_start =
+    min byte_index (utf8_start_at_or_after text requested_start)
+  in
+  let desired_end =
+    safe_index text
+      (min (String.length text) (byte_index + needle_length + 500))
+  in
+  let capped_end =
+    safe_index text
+      (min (String.length text) (context_start + max_context_bytes))
+  in
+  let context_end = max context_start (min desired_end capped_end) in
+  let context = String.sub text context_start (context_end - context_start) in
+  let prefix = if context_start > 0 then "..." else "" in
+  let suffix = if context_end < String.length text then "..." else "" in
+  Printf.sprintf "[%d] position %d: %s%s\n    context: %s%s%s" index
+    character_index (escape_snippet matched) matched_suffix prefix
+    (escape_snippet context) suffix
+
+(* Search every occurrence without materialising the full match set. Positions
+   are 0-based Unicode scalar offsets; context and output are bounded. *)
+let find ~text ~needle ~case_insensitive ~offset ~limit =
+  assert (offset >= 0);
+  assert (match limit with None -> true | Some value -> value >= 0);
+  let needle_length = String.length needle in
+  let text_length = String.length text in
+  if needle_length = 0 || text_length < needle_length then "Content not found."
   else
-    let haystack = if case_insensitive then String.lowercase_ascii window else window in
-    let needle = if case_insensitive then String.lowercase_ascii needle else needle in
-    let rec search index =
-      if index + String.length needle > String.length haystack then None
-      else if String.sub haystack index (String.length needle) = needle then Some index
-      else search (index + 1)
+    let haystack =
+      if case_insensitive then String.lowercase_ascii text else text
     in
-    match search 0 with
-    | None -> "Content not found."
-    | Some index ->
-      let start = max 0 (index - 200) in
-      slice ~text:window ~offset:start ~limit:(Some 700)
+    let needle =
+      if case_insensitive then String.lowercase_ascii needle else needle
+    in
+    let allowed =
+      match limit with None | Some 0 -> max_int | Some value -> value
+    in
+    let body = Buffer.create (min find_body_limit 4096) in
+    let total = ref 0 in
+    let selected = ref 0 in
+    let cap_hit = ref false in
+    let rec scan index character_index =
+      if index + needle_length <= text_length then (
+        let matched =
+          String.get haystack index = String.get needle 0
+          && matches_at haystack needle index
+        in
+        let next_character_index =
+          if is_continuation text.[index] then character_index
+          else character_index + 1
+        in
+        if matched then (
+          incr total;
+          let match_number = !total in
+          if (not !cap_hit) && match_number > offset && !selected < allowed
+          then
+            if !selected >= max_find_matches then cap_hit := true
+            else
+              let block =
+                format_occurrence ~text ~needle_length ~index:match_number
+                  (index, character_index)
+              in
+              let separator = if !selected = 0 then "" else "\n" in
+              let addition =
+                String.length separator + String.length block
+              in
+              if Buffer.length body + addition > find_body_limit then
+                cap_hit := true
+              else (
+                Buffer.add_string body separator;
+                Buffer.add_string body block;
+                incr selected));
+        scan (index + 1) next_character_index)
+    in
+    scan 0 0;
+    let total = !total in
+    if total = 0 then "Content not found."
+    else if !selected = 0 then
+      Printf.sprintf
+        "No matches in requested range (offset %d, total %d)." offset total
+    else
+      let first = offset + 1 in
+      let last = offset + !selected in
+      let header =
+        Printf.sprintf "Showing matches %d-%d of %d." first last total
+      in
+      let notice =
+        if !cap_hit then
+          Printf.sprintf
+            "\nOutput truncated after match %d of %d; use offset %d to continue."
+            last total last
+        else ""
+      in
+      let output =
+        header ^ "\n" ^ Buffer.contents body ^ notice
+      in
+      assert (String.length output <= max_find_output_bytes);
+      output

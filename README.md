@@ -311,8 +311,9 @@ Keybindings:
   the transcript.
 - Ctrl-C or Esc cancels an active generation; while idle it clears the editor.
   Cancellation sends `clear_queue` before signalling the RPC server with SIGINT.
-- Ctrl-Q quits. Ctrl-T toggles thinking, F1 shows help, Ctrl-L redraws, and
-  Ctrl-Z undoes an editor action. Typing and slash commands request a redraw.
+- Ctrl-Q or Ctrl-D quits. Ctrl-T toggles thinking, F1 shows help, Ctrl-L
+  redraws, and Ctrl-Z undoes an editor action. Typing and slash commands request
+  a redraw.
 - Home/End and Ctrl-A/Ctrl-E move within a line; Ctrl-B moves left.
   Ctrl-Home/Ctrl-End move to the buffer boundaries. Ctrl-K/Ctrl-U kill to the
   line end/beginning, and Ctrl-W deletes the previous word.
@@ -880,12 +881,26 @@ JSON array string, and a JSON array string in `url` is also expanded. Multiple
 URLs are fetched sequentially with per-URL errors, and normal URL fetching is
 unchanged. A `responseId` retrieves either a
 retained search result set or retained fetched content, selected by the stored
-cache kind. With `responseId`, optional zero-based `offset` and `limit` values
-page through the stored text, `findText` searches within the selected window,
-and `findMode` accepts `exact` or `case-insensitive` (the default). These
-options are rejected when `responseId` is absent. A limit of `0` means
-unlimited. Unknown or invalid IDs and conflicting input forms return clear
-errors. `Fetch.details` and
+cache kind. With `responseId` and no `findText`, optional zero-based `offset` and `limit`
+values page through the stored text; `limit: 0` returns all remaining bytes. With
+`findText`, the entire retained text
+is searched (including overlapping matches) and results are ordered by 0-based
+Unicode character position. Each result reports the matched source text (clipped
+to 200 bytes with an ellipsis when longer), its position, and bounded context
+(up to 200 preceding and 500 following bytes, UTF-8 aligned, with control
+characters escaped and ellipses when clipped); `offset` and `limit` page over
+matches rather than source text. `findMode` requires `findText` and accepts
+`exact` or `case-insensitive` (the default, with ASCII folding).
+These options are rejected when `responseId` is absent. A limit of `0` requests
+all matches subject to page bounds; a find page contains at most 50 matches and
+65,536
+bytes, and cap truncation appends `Output truncated after match B of T; use
+offset B to continue.`. An empty `findText` matches nothing; no matches returns
+`Content not found.`; an offset past the match count returns
+`No matches in requested range (offset N, total M).`; result pages contain
+`Showing matches A-B of T.`, `[i] position P: <matched>`, and
+`    context: <context>` lines. Unknown or invalid IDs and conflicting input
+forms return clear errors. `Fetch.details` and
 `Fetch.details_for_results` expose pi-shaped response and per-URL metadata.
 `Fetch.combined_details_for_results` also stores combined content and supplies
 a combined response ID. `Tools.combined_search_details` combines per-query
@@ -898,13 +913,15 @@ settlement event.
 The hyphenated CLI commands `get-search-results SEARCH_ID` and
 `get-search-content RESPONSE_ID [OFFSET] [LIMIT] [FIND_TEXT] [FIND_MODE]` remain
 human-facing compatibility commands rather than model tools. The first retrieves
-a retained search; the second pages through or searches retained fetched content.
+a retained search; the second pages through stored text or, with `FIND_TEXT`,
+searches the whole retained text and pages over matches.
 
 Search and fetch results are cached as JSON files under `OCAML_AGENT_SEARCH_CACHE`
 (or `[search] cache_dir`, default `./search-cache`) so retrieval works across CLI
 invocations. Cache writes are best-effort and parent directories are created
 recursively. The CLI find-only form is
-`get-search-content RESPONSE_ID 0 0 FIND_TEXT`. Standalone search-attempt usage
+`get-search-content RESPONSE_ID 0 0 FIND_TEXT`; in find mode the offset and
+limit arguments page over matches. Standalone search-attempt usage
 records include a UTC timestamp; aggregate
 search records retain their attempt details.
 The interpreter, script, and model directory are validated only when the

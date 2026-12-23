@@ -871,7 +871,13 @@ let test_web_search_schema () =
   List.iter
     (fun field -> assert (contains fetch_schema field))
     ["urls"; "responseId"; "offset"; "limit"; "findText"; "findMode";
-     "Applies only when responseId is provided"];
+     "With responseId only"; "searches the entire retained text";
+     "0-based character position"; "number of matches to skip";
+     "0 returns all remaining bytes";
+     "Content not found."; "No matches in requested range";
+     "Showing matches A-B of T."; "[i] position P: <matched>";
+     "context: <context>"; "50 matches and 65,536 bytes";
+     "ASCII case-insensitive"; "UTF-8 aligned"];
   assert (contains (Yojson.Basic.to_string Tools.web_search_schema) "includeContent");
   assert (contains (Yojson.Basic.to_string Tools.web_search_schema) "domainFilter");
   assert (contains (Yojson.Basic.to_string Tools.web_search_schema) "recencyFilter");
@@ -926,7 +932,9 @@ let test_fetch_retained_content () =
       in
       assert (unlimited.Tool.stdout = "beta gamma");
       let found = ok (execute fetch_id ["findText", `String "BETA"]) in
-      assert (contains found.Tool.stdout "beta");
+      assert (contains found.Tool.stdout "Showing matches 1-1 of 1.");
+      assert (contains found.Tool.stdout "position 6: beta");
+      assert (contains found.Tool.stdout "context: alpha beta gamma");
       let exact =
         ok
           (execute fetch_id
@@ -936,7 +944,19 @@ let test_fetch_retained_content () =
       let search_found =
         ok (execute search_id ["findText", `String "ALPHA"])
       in
-      assert (contains search_found.Tool.stdout "alpha"))
+      assert (contains search_found.Tool.stdout "alpha");
+      let repeated_id =
+        ok
+          (Search_store.save_fetch ~url:"https://example.com/repeat"
+             ~text:"alpha beta alpha gamma alpha")
+      in
+      let page =
+        ok
+          (execute repeated_id
+             ["findText", `String "alpha"; "offset", `Int 1; "limit", `Int 1])
+      in
+      assert (contains page.Tool.stdout "Showing matches 2-2 of 3.");
+      assert (contains page.Tool.stdout "[2] position 11: alpha"))
 
 let test_fetch_retained_content_errors () =
   with_temp_dir (fun directory ->
@@ -975,7 +995,9 @@ let test_fetch_retained_content_errors () =
       expect_error "findText must be a string"
         (execute ["responseId", `String id; "findText", `Int 1]);
       expect_error_exact "findMode must be exact or case-insensitive"
-        (execute ["responseId", `String id; "findMode", `String "invalid"]))
+        (execute ["responseId", `String id; "findMode", `String "invalid"]);
+      expect_error_exact "findMode requires findText"
+        (execute ["responseId", `String id; "findMode", `String "exact"]))
 
 let test_memory_recall_schemas () =
   let names =
