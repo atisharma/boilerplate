@@ -117,7 +117,9 @@ processes and new sessions and passed to the sandbox wrapper. CLI values overrid
 options follow the same placement rules as `--project`.
 
 Modes: `off` gives an isolated namespace with sandbox loopback only;
-`loopback` also reaches host loopback through a filtered `pasta` namespace;
+`loopback` also permits loopback addresses (`127.0.0.0/8` and `lo`) through a
+filtered `pasta` namespace (the filter alone does not prove reachability of
+a specific host-loopback service);
 `lan` allows loopback and RFC1918 IPv4 while blocking public IPv4, allowing DNS
 only to private/loopback resolvers; `public` allows loopback and public IPv4
 while blocking private/LAN, link-local, CGNAT, multicast, documentation, and

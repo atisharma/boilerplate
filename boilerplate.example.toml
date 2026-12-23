@@ -77,16 +77,16 @@ timeout_seconds = 300
 # explicit provider/model selection wins; invalid or unknown profiles still fail
 # closed.
 # [profiles.default]
-# provider = "ninfer-jupiter"
-# model = "nemochonk-nano"
+# provider = "local"
+# model = "model-name"
 # thinking = "high"
 # [profiles.routine]
-# provider = "ninfer-jupiter"
-# model = "nemochonk-nano"
+# provider = "local"
+# model = "model-name"
 # thinking = "medium"
 # [profiles.deep]
-# provider = "ninfer-jupiter"
-# model = "nemochonk-nano"
+# provider = "local"
+# model = "model-name"
 # thinking = "high"
 
 # Optional host-side validators run on proposed write_file and edit_file
@@ -179,7 +179,8 @@ cache_dir = "./search-cache"
 # directory for discovery and validation. Skills have no writable overlay or
 # skill-write tool: attach a normal skill project with --project and edit it with
 # the standard project shell/read_file/write_file/edit_file/search_files tools.
-# /pi/skills is only a testing example; no code default assumes it. Direct skill
+# A shared skills tree elsewhere on disk is only a testing example; no code
+# default assumes it. Direct skill
 # directories and per-skill symlinks into a shared tree are supported. Memory
 # writes, exact edits, forgets, confirmed deletes, and scratchpad CRUD are
 # confined to their tools. Memory read/list/search and scratchpad operations

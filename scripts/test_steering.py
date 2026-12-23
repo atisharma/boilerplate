@@ -33,11 +33,11 @@ class SteeringRpcTest(unittest.TestCase):
         self.models = self.directory / "models.json"
         self.models.write_text(json.dumps({
             "providers": {
-                "ninfer-jupiter": {
+                "local": {
                     "baseUrl": "http://127.0.0.1:9/v1",
                     "apiKey": "local",
                     "models": [{
-                        "id": "nemochonk-nano",
+                        "id": "model-name",
                         "input": ["text", "image"],
                     }],
                 }
@@ -129,7 +129,7 @@ fi
             [
                 str(BINARY), "rpc", "--session-dir", str(self.session_dir),
                 "--id", "steering", "--provider-model",
-                "ninfer-jupiter/nemochonk-nano", "--models-path", str(self.models),
+                "local/model-name", "--models-path", str(self.models),
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -401,10 +401,10 @@ fi
     def test_text_only_model_rejects_queued_image(self):
         self.models.write_text(json.dumps({
             "providers": {
-                "ninfer-jupiter": {
+                "local": {
                     "baseUrl": "http://127.0.0.1:9/v1",
                     "apiKey": "local",
-                    "models": [{"id": "nemochonk-nano", "input": ["text"]}],
+                    "models": [{"id": "model-name", "input": ["text"]}],
                 }
             }
         }))

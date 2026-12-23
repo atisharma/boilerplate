@@ -212,8 +212,10 @@ forked, and imported session headers.
 Existing headers without that field remain valid.
 
 Mode semantics: `off` runs an isolated network namespace with only sandbox
-loopback available; `loopback` additionally permits host loopback through a
-`pasta` network namespace plus `nft` output filtering; `lan` permits loopback
+loopback available; `loopback` additionally permits loopback addresses
+(`127.0.0.0/8` and `lo`) through a `pasta` network namespace plus `nft`
+output filtering (the filter alone does not prove reachability of a specific
+host-loopback service); `lan` permits loopback
 and private IPv4 LAN ranges (10/8, 172.16/12, 192.168/16) while blocking public
 IPv4, and allows DNS only to private/loopback resolvers; `public` permits
 loopback and public IPv4 while blocking private/LAN, link-local, CGNAT,
@@ -291,7 +293,8 @@ There is no writable skill overlay and no skill-write tool. A skill directory is
 normal project directory: attach it with `--project` and edit it with the standard
 `shell`, `read_file`, `write_file`, `edit_file`, and `search_files` tools. The
 `[inputs] skills` setting points at that directory for discovery and validation.
-`/pi/skills` is only a testing example; the code has no `/pi` default.
+A shared skills tree elsewhere on disk is only a testing example; the code has
+no built-in skills-tree default beyond `./skills`.
 
 Markdown reads perform a bounded, conservative companion check (at most 128
 references). It checks qualified relative Markdown links, explicit local inline-code

@@ -12,3 +12,12 @@ search-cache/
 tags
 __pycache__/
 /boilerplate
+.cache/
+.local/
+.ruff_cache/
+{tempdir}/
+memory/
+skills/
+feedback.md
+system.md
+PLAN.md

@@ -4,6 +4,8 @@ User documentation for boilerplate.
 
 - [Configuration](configuration.md): configuration file, models and profiles,
   sandbox, search, rerank, prompts, skills, memory, and terminal settings.
+- [Security](security.md): filesystem and network boundaries, secrets mounts,
+  credentials, and safe operating guidance.
 - [TUI and interactive use](tui.md): full-screen TUI, keybindings, thinking
   display, steering and follow-up, and generation cancellation.
 - [Tools, images, and context](tools.md): multimodal images, automatic context

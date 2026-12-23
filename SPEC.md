@@ -200,8 +200,10 @@ They do not provide per-command help.
   and sessions and passes it to the sandbox wrapper. New, forked, and imported
   version-3 headers record the effective policy string as `network`; older
   headers without the field remain valid. `off` runs an isolated network
-  namespace with sandbox loopback only; `loopback` also permits host loopback
-  through a filtered `pasta` namespace; `lan` permits loopback and RFC1918 IPv4
+  namespace with sandbox loopback only; `loopback` also permits loopback
+  addresses (`127.0.0.0/8` and `lo`) through a filtered `pasta` namespace
+  (the filter alone does not prove reachability of a specific host-loopback
+  service); `lan` permits loopback and RFC1918 IPv4
   while blocking public IPv4, with DNS (UDP/TCP port 53) permitted only to
   private/loopback resolvers; `public` permits loopback and public IPv4 while
   blocking private/LAN, link-local, CGNAT, multicast, documentation, and all
@@ -621,8 +623,9 @@ Requirement R33 [state]:
   `./skills`. This setting points at the directory for discovery and validation.
   There is no writable skill overlay or skill-write tool. A skill directory is a
   normal project directory attached with `--project` and edited with the standard
-  project shell/read_file/write_file/edit_file/search_files tools. `/pi/skills`
-  is only a testing example and is not a code default. `Skills.list`,
+  project shell/read_file/write_file/edit_file/search_files tools. A shared
+  skills tree elsewhere on disk is only a testing example and is not a code
+  default. `Skills.list`,
   `Skills.read`, and `Skills.catalogue_section` report a missing or unreadable
   root as an explicit error. Prompt assembly ignores only an absent implicit
   default root; an explicitly configured unreadable root remains an error.
@@ -1712,21 +1715,23 @@ session recall are not repeated here.
 ### Commands
 
 ```sh
-opam exec --switch=default -- dune build @all
+opam switch create boilerplate 5.3.0
+opam install --switch=boilerplate yojson unix uri threads zed uucp notty.unix dune
+opam exec --switch=boilerplate -- dune build @all
 cp _build/default/bin/main.exe ./boilerplate
-opam exec --switch=default -- dune runtest --force
+opam exec --switch=boilerplate -- dune runtest --force
 ./test/sandbox_test.sh
 python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 -m py_compile scripts/*.py
-shellcheck sandbox.sh test/sandbox_test.sh
-export EARS_LINT=/pi/nereus/skills/spec-authoring/scripts/ears-lint.py
-python3 -I "$EARS_LINT" --strict SPEC.md
+shellcheck sandbox.sh sandbox-network.sh test/sandbox_test.sh
 git diff --check
 ```
 
-`EARS_LINT` must be exported with the absolute path to the spec-authoring
-skill's `ears-lint.py` script. The block uses this workspace's path; adjust it
-if the skill is installed elsewhere.
+The commands above create a `boilerplate` switch; substitute any existing
+switch name for `boilerplate` in the `opam exec` commands. The EARS lint is
+an optional project-specific check, not part of the public required path:
+when an `ears-lint.py` script is available locally, run it as
+`python3 -I /path/to/ears-lint.py --strict SPEC.md`.
 
 ## Boundaries
 
@@ -1736,6 +1741,15 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
 
 ## Changelog
 
+- 2026-12-23: Release/docs cleanup: made the EARS lint optional and
+  project-specific, added `sandbox-network.sh` to the shellcheck verification,
+  replaced workspace-local `/pi` and host-specific provider/model names in
+  public examples, softened host-loopback reachability wording to what
+  `sandbox-network.sh` actually filters (`127.0.0.0/8` and `lo` via `pasta`),
+  and recorded the removal of the local Python reranker (see the superseded
+  2026-12-22 rerank entry). Local working files (`PLAN.md`, `feedback.md`,
+  `system.md`, caches, `memory/`, `skills/`) are excluded from releases via
+  `.gitignore`.
 - 2026-12-23: Clarified single-owner role resolution, caller-supplied prompts, and absent/empty environment precedence after review.
 - 2026-12-23: Added named subagent roles with strict TOML/JSON configuration, atomic environment application, field-level call precedence, bounded raw Markdown prompts, foreground/background execution metadata, and focused tests.
 - 2026-12-23: Review corrections made timeout and launch/exec statuses fail closed for non-blocking rules, moved validation checks before environment mutation, shared tilde expansion with environment JSON, and pinned matched-suffix temporary files and subagent inheritance.
@@ -1771,8 +1785,10 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
   `nothing to compact` helper is internal and has no user-facing behaviour
   change. Full integration verification passes; `main` is unchanged until this
   branch is merged.
-- 2026-12-22: Clarified global-option placement, top-level-only help, and the
-  exported `EARS_LINT` precondition to match the CLI.
+- 2026-12-22: Clarified global-option placement and top-level-only help to
+  match the CLI. (The `EARS_LINT` precondition described here is superseded by
+  the 2026-12-23 release-cleanup entry below, which makes the EARS lint
+  optional and project-specific.)
 - 2026-12-20: Initial specification.
 - 2026-12-21: Absorbed the Cordis-style design direction into the target architecture and invariants. Marked lifecycle, composition, plugin, and hot-reload work as planned rather than implemented, and added planned acceptance criteria.
 - 2026-12-21: Applied Ati's directives: removed the fixed model allowlist, added `BOILERPLATE_MAX_TURNS`, and adopted the directed skills/memory defaults and `BOILERPLATE_MEMORY` name. Endpoint restrictions and read-only-input requirements remain.
@@ -1782,7 +1798,7 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
 - 2026-12-21: Refined the component contract after review: added `mounted -> failed` for activation rollback, defined deactivation as non-failing and registration-preserving, specified exactly-once disposer tracking and primary-error precedence, dependency teardown order, non-destructive recovery destination, and live/durable payload separation.
 - 2026-12-21: Defined the pure profiles and ordered configuration patch contract: shared profile/bundle namespace, immutable definitions, caller-supplied base, depth-first expansion with cycles/diamonds, conflict and value-secrecy policy, sorted resolved entries, and idempotence. Hot reload, reconciliation, and plugin loading remain gated.
 - 2026-12-21: Defined streaming RPC client callbacks and CLI `run-tools --stream`. Added replaceable in-process Model, Store, Tools, and Sandbox capability seams, plus Agent_loop extraction, while preserving existing APIs and JSONL authority; JSONL remains the sole persistence implementation.
-- 2026-12-22: Added optional `[rerank] endpoint`, `endpoint_model`, and `endpoint_api_key` configuration with curl-based HTTP reranking, validated loopback/private address pinning, bounded response parsing, secret-safe temporary credential files, and unchanged Python fallback. The endpoint path removes the Python venv and local weights requirement; web search uses the new dispatcher and hermetic endpoint tests cover the contract.
+- 2026-12-22: Added optional `[rerank] endpoint`, `endpoint_model`, and `endpoint_api_key` configuration with curl-based HTTP reranking, validated loopback/private address pinning, bounded response parsing, secret-safe temporary credential files, and unchanged Python fallback. The endpoint path removes the Python venv and local weights requirement; web search uses the new dispatcher and hermetic endpoint tests cover the contract. (Superseded by the 2026-12-23 removal of the local Python reranker, recorded in the 2026-12-23 entry below: the Python fallback no longer exists.)
 - 2026-12-22: Defined bounded per-stream tool-output capture with UTF-8-safe truncation markers, real exit-status preservation, and truncated-flag propagation across aggregating tools.
 - 2026-12-22: Added per-query `fetches` metadata for multi-query/provider-array `includeContent` details while preserving top-level response/fetch IDs and the single-query shape.
 - 2026-12-22: Defined pi v1/v2/v3 migration, deterministic id/parent conversion, active-path/fork semantics, context-edit/branch-summary/custom-message creation, the frozen RPC mutation surface, and the RPC-only terminal client contract.
