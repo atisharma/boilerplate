@@ -550,9 +550,70 @@ let handle_action runtime redraw action =
     | Ignore -> ());
     runtime.needs_draw <- true
 
-let handle_event runtime term event =
-  let action = Tui_keys.of_event event in
-  handle_action runtime (fun () -> Notty_unix.Term.refresh term) action
+(** [handle_actions runtime redraw actions] handles a drained burst of
+    actions. While a bracketed paste is active and no resume selector is
+    open, consecutive inserts and Enters accumulate into one [insert_text]
+    call, so a paste does not touch the editor (or request a draw) per
+    character. Every other action flushes the pending batch first, which
+    preserves Enter-as-newline during a paste and normal submit outside
+    one. The [redraw] callback is deferred: the event loop draws once,
+    after the whole burst. *)
+let handle_actions runtime redraw actions =
+  let batch = Buffer.create 256 in
+  let flush_batch () =
+    if Buffer.length batch > 0 then (
+      Tui_editor.insert_text runtime.editor (Buffer.contents batch);
+      Buffer.clear batch;
+      runtime.needs_draw <- true)
+  in
+  let rec loop = function
+    | [] -> flush_batch ()
+    | action :: rest ->
+      if runtime.selector = None && runtime.paste then
+        match action with
+        | Tui_keys.Insert uchar ->
+          Buffer.add_string batch
+            (Zed_char.to_utf8 (Zed_char.unsafe_of_uChar uchar));
+          loop rest
+        | Tui_keys.Insert_text text -> Buffer.add_string batch text; loop rest
+        | Tui_keys.Submit | Tui_keys.Newline -> Buffer.add_char batch '\n'; loop rest
+        | _ ->
+          flush_batch ();
+          handle_action runtime redraw action;
+          if runtime.quit then () else loop rest
+      else (
+        flush_batch ();
+        handle_action runtime redraw action;
+        if runtime.quit then () else loop rest)
+  in
+  loop actions
+
+(** [drain_input runtime term] consumes the first terminal event plus every
+    event Notty has already decoded, then handles the burst with
+    [handle_actions]. Draining before the next draw coalesces redraws for
+    a paste or key burst, and the pending check avoids waiting in
+    [Unix.select] while decoded input is still queued. *)
+let drain_input runtime term =
+  let actions = ref [] in
+  let saw_end = ref false in
+  let rec collect first =
+    if runtime.quit then ()
+    else if first || Notty_unix.Term.pending term then
+      match Notty_unix.Term.event term with
+      | `Resize _ -> runtime.needs_draw <- true; collect false
+      | `End -> saw_end := true
+      | (`Key _ | `Mouse _ | `Paste _) as event ->
+        actions := Tui_keys.of_event event :: !actions;
+        collect false
+  in
+  collect true;
+  (* Handle the whole decoded burst before applying End: setting quit
+     first would make handle_actions stop after the first action and
+     drop the rest of the burst. *)
+  handle_actions runtime (fun () -> ()) (List.rev !actions);
+  if !saw_end then (
+    if not runtime.quit then runtime.fatal_error <- Some "terminal input closed";
+    runtime.quit <- true)
 
 let normalize_spinner_frame frame = ((frame mod 4) + 4) mod 4
 
@@ -675,14 +736,7 @@ let event_loop runtime term stop_requested =
         then read_errors runtime;
         if not runtime.quit
            && (Notty_unix.Term.pending term || List.mem input_fd ready)
-        then (
-          match Notty_unix.Term.event term with
-          | `Resize _ -> runtime.needs_draw <- true
-          | `End ->
-            if not runtime.quit then runtime.fatal_error <- Some "terminal input closed";
-            runtime.quit <- true
-          | (`Key _ | `Mouse _ | `Paste _) as event ->
-            handle_event runtime term event);
+        then drain_input runtime term;
         let next_frame, redraw =
           spinner_step ~active:runtime.state.active ~frame:runtime.spinner_frame
         in

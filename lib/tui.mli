@@ -32,6 +32,11 @@ val stage_images : runtime -> string list -> (unit, string) result
 val submit : runtime -> follow_up:bool -> unit
 val handle_rpc_record : runtime -> Yojson.Basic.t -> unit
 val handle_action : runtime -> (unit -> unit) -> Tui_keys.action -> unit
+
+(** [handle_actions runtime redraw actions] handles a burst of actions,
+    coalescing paste inserts into one editor update; see [handle_action]
+    for the single-action form used by deterministic drivers. *)
+val handle_actions : runtime -> (unit -> unit) -> Tui_keys.action list -> unit
 val cancel_generation : runtime -> unit
 val request_switch : runtime -> string -> unit
 val request_new : runtime -> unit

@@ -880,6 +880,63 @@ let test_multiline_submit () =
               Tui.handle_action runtime (fun () -> ()) Keys.Submit;
               assert (Editor.text (Tui.editor runtime) = ""))))
 
+let test_bracketed_paste_batches_inserts () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              let actions =
+                [ Keys.Paste_start ]
+                @ List.init 20000 (fun _ -> Keys.Insert (Uchar.of_char 'x'))
+                @ [ Keys.Submit; Keys.Insert (Uchar.of_char '\xE9');
+                    Keys.Insert_text " end"; Keys.Newline; Keys.Follow_up;
+                    Keys.Paste_end ]
+              in
+              let started = Unix.gettimeofday () in
+              Tui.handle_actions runtime (fun () -> ()) actions;
+              let elapsed = Unix.gettimeofday () -. started in
+              assert (elapsed < 2.0);
+              assert
+                (Editor.text (Tui.editor runtime)
+                 = String.make 20000 'x' ^ "\n\xC3\xA9 end\n");
+              Tui.handle_actions runtime (fun () -> ()) [ Keys.Submit ];
+              assert (Editor.text (Tui.editor runtime) = ""))))
+
+let test_handle_actions_quit_mid_burst_preserves_earlier_inserts () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              Tui.handle_actions runtime (fun () -> ())
+                [ Keys.Insert (Uchar.of_char 'a');
+                  Keys.Insert (Uchar.of_char 'b'); Keys.Quit;
+                  Keys.Insert (Uchar.of_char 'c') ];
+              assert (Editor.text (Tui.editor runtime) = "ab"))))
+
+let test_handle_actions_follow_up_suppressed_during_paste () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              (Tui.state runtime).active <- true;
+              Tui.handle_actions runtime (fun () -> ())
+                [ Keys.Paste_start; Keys.Insert_text "draft";
+                  Keys.Follow_up; Keys.Paste_end ];
+              assert (Editor.text (Tui.editor runtime) = "draft"))))
+
+let test_handle_actions_paste_swallowed_by_selector () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          ignore (ok (Store.create ~session_dir:directory ~id:"old" ~cwd:"/tmp/old"));
+          ignore (ok (Store.create ~session_dir:directory ~id:"new" ~cwd:"/tmp/new"));
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              Tui.open_resume runtime;
+              Tui.handle_actions runtime (fun () -> ())
+                [ Keys.Paste_start; Keys.Insert_text "x";
+                  Keys.Insert (Uchar.of_char 'y'); Keys.Paste_end ];
+              assert (Editor.text (Tui.editor runtime) = ""))))
+
 let write_png directory =
   let path = Filename.concat directory "pixel.png" in
   write path "\137PNG\013\010\026\010";
@@ -1788,6 +1845,10 @@ let () =
       test_typing_requests_redraw;
       test_slash_command_requests_redraw;
       test_multiline_submit;
+      test_bracketed_paste_batches_inserts;
+      test_handle_actions_quit_mid_burst_preserves_earlier_inserts;
+      test_handle_actions_follow_up_suppressed_during_paste;
+      test_handle_actions_paste_swallowed_by_selector;
       test_sessions_and_injected_reconnect;
       test_resume_names;
       test_view_layout;
