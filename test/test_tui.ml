@@ -425,6 +425,8 @@ let test_editor_and_keys () =
   assert (Keys.of_event (`Key (`ASCII 'B', [ `Ctrl ])) = Keys.Left);
   assert (Keys.of_event (`Key (`ASCII 'D', [ `Ctrl ])) = Keys.Quit);
   assert (Keys.of_event (`Key (`ASCII 'D', [ `Ctrl; `Meta ])) = Keys.Ignore);
+  assert (Keys.of_event (`Key (`ASCII 'Q', [ `Ctrl ])) = Keys.Ignore);
+  assert (Keys.of_event (`Key (`Enter, [ `Ctrl ])) = Keys.Ignore);
   assert (Keys.of_event (`Key (`ASCII 'F', [ `Ctrl; `Meta ])) = Keys.Ignore);
   assert (Keys.of_event (`Key (`Backspace, [ `Ctrl; `Meta ])) = Keys.Ignore);
   assert (Keys.of_event (`Key (`Tab, [])) = Keys.Insert_text "  ");
@@ -433,7 +435,9 @@ let test_editor_and_keys () =
   assert (Keys.of_event (`Key (`Escape, [])) = Keys.Cancel);
   assert (Keys.of_event (`Paste `Start) = Keys.Paste_start);
   assert (not (contains Tui.help_text "Shift-Enter"));
-  assert (contains Tui.help_text "Alt-Enter or Ctrl-Enter")
+  assert (not (contains Tui.help_text "Ctrl-Enter"));
+  assert (not (contains Tui.help_text "Ctrl-Q"));
+  assert (contains Tui.help_text "Alt-Enter: insert a newline")
 
 let test_sessions_and_injected_reconnect () =
   with_temp_dir (fun directory ->
@@ -671,7 +675,7 @@ let test_slash_command_requests_redraw () =
           let requests = Filename.concat directory "requests.log" in
           Unix.putenv "RPC_REQUEST_LOG" requests;
           with_runtime directory
-            "#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"; done\n"
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"id\":\"tui-1\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"old\",\"model\":{\"provider\":\"local\",\"modelId\":\"model\"},\"totalTokens\":42,\"contextMessages\":3}}' ;;\n  esac\ndone\n"
             (fun runtime ->
               Tui.mark_drawn runtime;
               Editor.set_text (Tui.editor runtime) "/help";
@@ -682,7 +686,31 @@ let test_slash_command_requests_redraw () =
               Tui.submit runtime ~follow_up:false;
               assert (Editor.text (Tui.editor runtime) = "");
               wait_for_lines requests 1;
-              assert (contains (read_file requests) "get_state"))))
+              assert (contains (read_file requests) "get_state");
+              let deadline = Unix.gettimeofday () +. 5. in
+              let rec wait_state_notice () =
+                Tui.read_rpc runtime;
+                let entries = State.entries (Tui.state runtime) in
+                if
+                  List.exists
+                    (fun entry -> contains entry.State.text "session: old")
+                    entries
+                then ()
+                else if Unix.gettimeofday () >= deadline then
+                  failwith "timed out waiting for /state notice"
+                else (
+                  ignore
+                    (Unix.select
+                       [ Rpc.output_fd (Tui.connection runtime) ]
+                       [] [] 0.02);
+                  wait_state_notice ())
+              in
+              wait_state_notice ();
+              let transcript =
+                plain (View.transcript_lines (Tui.state runtime) ~width:80)
+              in
+              assert (contains transcript "tokens: total 42, prompt -, completion -");
+              assert (contains transcript "context messages: 3"))))
 
 let test_multiline_submit () =
   Test_support.run_isolated (fun () ->

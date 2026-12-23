@@ -308,14 +308,13 @@ Keybindings:
 
 - Enter submits a prompt while idle and sends `steer` while generation is active.
 - Ctrl-F sends `follow_up` while generation is active and is ignored while idle.
-- Alt-Enter or Ctrl-Enter inserts a newline.
+- Alt-Enter inserts a newline.
 - Up/Down moves within the editor. Ctrl-Up/Ctrl-Down and PageUp/PageDown scroll
   the transcript.
 - Ctrl-C or Esc cancels an active generation; while idle it clears the editor.
   Cancellation sends `clear_queue` before signalling the RPC server with SIGINT.
-- Ctrl-Q or Ctrl-D quits. Ctrl-T toggles thinking, F1 shows help, Ctrl-L
-  redraws, and Ctrl-Z undoes an editor action. Typing and slash commands request
-  a redraw.
+- Ctrl-D quits. Ctrl-T toggles thinking, F1 shows help, Ctrl-L redraws, and
+  Ctrl-Z undoes an editor action. Typing and slash commands request a redraw.
 - Home/End and Ctrl-A/Ctrl-E move within a line; Ctrl-B moves left.
   Ctrl-Home/Ctrl-End move to the buffer boundaries. Ctrl-K/Ctrl-U kill to the
   line end/beginning, and Ctrl-W deletes the previous word.

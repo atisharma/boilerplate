@@ -923,13 +923,13 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   existing line `terminal` command keeps its simple input and output behavior.
 - The full-screen display uses notty 0.2.3 and zed 3.2.3. Enter submits a
   prompt while idle and sends `steer` while generation is active. Ctrl-F sends
-  `follow_up` while active and is ignored while idle. Alt-Enter or Ctrl-Enter
-  inserts a newline. Up/Down move within the editor;
+  `follow_up` while active and is ignored while idle. Alt-Enter inserts a
+  newline. Up/Down move within the editor;
   Ctrl-Up/Ctrl-Down and PageUp/PageDown scroll the transcript. Home/End and
   Ctrl-A/Ctrl-E move within a line, Ctrl-B moves left, and Ctrl-Home/Ctrl-End
   move to the buffer boundaries. Bracketed paste inserts a newline on Enter while
   active. Ctrl-C or Esc cancels an active generation and clears an idle editor.
-  Ctrl-Q or Ctrl-D quits, Ctrl-T toggles thinking,
+  Ctrl-D quits, Ctrl-T toggles thinking,
   F1 shows help, Ctrl-L redraws, and Ctrl-Z undoes an editor action. The footer
   labels the queue as `pending queue total` and attachments as `image count`.
   Footer token totals, prompt tokens, and completion tokens show exact values
@@ -982,7 +982,8 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   closing its connection. The target connection is opened before the old
   connection is closed so an open failure leaves the current session connected.
 - `/state`, `/messages`, `/compact [N]`, `/thinking on|off`, `/image`,
-  `/image clear`, `/help`, and `/quit` are available. `/image PATH...` stages
+  `/image clear`, `/help`, and `/quit` are available. `/state` prints a compact
+  session/model/token/queue summary notice. `/image PATH...` stages
   regular PNG, JPEG, GIF, or WebP files, with at most 5 MiB per file, eight
   pending files, and 16 MiB total. `/image` lists pending files. Staged images
   are sent in the additive `images` array using objects with exactly `type`
@@ -1484,5 +1485,6 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
   pagination, and invalid parameters. Ctrl-D now quits the TUI.
 - 2026-12-23: Removed the TUI editor prompt prefix, cleared the editor after
   slash commands so consecutive commands work, corrected help/docs to list only
-  Alt-Enter and Ctrl-Enter for newline insertion, and rendered TUI tool-result
-  entries as indented code blocks without Markdown interpretation.
+  Alt-Enter for newline insertion, rendered TUI tool-result entries as indented
+  code blocks without Markdown interpretation, removed Ctrl-Q, and made `/state`
+  display a state summary notice.

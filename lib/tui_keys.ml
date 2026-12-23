@@ -49,11 +49,10 @@ let of_event event =
     let unmodified = not ctrl && not meta in
     match key, modifiers with
     | `Enter, [] -> Submit
-    | `Enter, _ -> Newline
+    | `Enter, _ when meta_only -> Newline
     | `Escape, _ -> Cancel
     | `ASCII 'F', _ when ctrl_only -> Follow_up
     | `ASCII 'C', _ when ctrl_only -> Cancel
-    | `ASCII 'Q', _ when ctrl_only -> Quit
     | `ASCII 'D', _ when ctrl_only -> Quit
     | `ASCII 'T', _ when ctrl_only -> Toggle_thinking
     | `ASCII 'L', _ when ctrl_only -> Redraw

@@ -370,6 +370,22 @@ let acknowledge_queued state ~follow_up =
       state.pending_steer_accepted <- state.pending_steer_accepted + 1
     ) else state.pending_steer <- decrement state.pending_steer)
 
+let state_summary state =
+  let optional = function Some value -> string_of_int value | None -> "-" in
+  let queue =
+    match state.pending_total with
+    | Some total -> total
+    | None -> state.pending_steer + state.pending_follow_up + state.pending_clear
+  in
+  Printf.sprintf
+    "session: %s\nmodel: %s\nprofile: %s\nthinking: %s\ntokens: total %s, prompt %s, completion %s\ncontext messages: %s\npending queue: %d (steer %d, follow up %d, clear %d)"
+    state.session_id state.model
+    (Option.value state.profile ~default:"-")
+    state.thinking (optional state.total_tokens)
+    (optional state.prompt_tokens) (optional state.completion_tokens)
+    (optional state.context_messages) queue state.pending_steer
+    state.pending_follow_up state.pending_clear
+
 let handle_response state record =
   let command = Option.value (string_field "command" record) ~default:"unknown" in
   match bool_field "success" record with

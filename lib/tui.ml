@@ -34,6 +34,7 @@ type runtime = {
   mutable paste : bool;
   mutable last_submission : string;
   submissions : (string, submission) Hashtbl.t;
+  state_notices : (string, unit) Hashtbl.t;
   mutable cancel_requested : bool;
   mutable quit_after_settlement : bool;
   mutable transcript_height : int;
@@ -45,11 +46,11 @@ type runtime = {
 let help_text =
   "Enter: prompt while idle, steer while generating; Ctrl-F: follow_up while generating\n\
    Ctrl-F while idle is ignored\n\
-   Alt-Enter or Ctrl-Enter: insert a newline\n\
+   Alt-Enter: insert a newline\n\
    Up/Down: move in the editor; Ctrl-Up/Down or PageUp/PageDown: scroll transcript\n\
    Home/End: line; Ctrl-A/Ctrl-E: line; Ctrl-B: left; Ctrl-Home/Ctrl-End: buffer\n\
    Ctrl-K/Ctrl-U: kill line; Ctrl-W: delete word\n\
-   Ctrl-C or Esc: cancel generation, or clear the editor while idle; Ctrl-Q or Ctrl-D: quit\n\
+   Ctrl-C or Esc: cancel generation, or clear the editor while idle; Ctrl-D: quit\n\
    Ctrl-T: toggle thinking; F1: help; Ctrl-L: redraw; Ctrl-Z: undo\n\
    Bracketed paste: Enter inserts a newline until the paste ends\n\
    /resume selector: Up/Down choose, PageUp/PageDown scroll, Enter reconnect, Esc cancel\n\
@@ -76,7 +77,8 @@ let create_runtime (options : options) (connection : Rpc.connection) =
     next_request = 0; quit = false; server_eof = false; error_eof = false;
     server_errors = ""; fatal_error = None; scroll = 0; follow_bottom = true;
     pending_switch = None; selector = None; paste = false; last_submission = "";
-    submissions = Hashtbl.create 16; cancel_requested = false;
+    submissions = Hashtbl.create 16; state_notices = Hashtbl.create 4;
+    cancel_requested = false;
     quit_after_settlement = false; transcript_height = 0;
     needs_draw = true; color = terminal_color (); spinner_frame = 0 }
 
@@ -149,8 +151,11 @@ let handle_submission_response runtime record =
     | _ -> ())
   | _ -> ()
 
-let send_state runtime =
-  ignore (send runtime (Tui_state.get_state_request ~id:(request_id runtime)))
+let send_state ?(notify=false) runtime =
+  let id = request_id runtime in
+  if notify then Hashtbl.replace runtime.state_notices id ();
+  if not (send runtime (Tui_state.get_state_request ~id)) then
+    Hashtbl.remove runtime.state_notices id
 
 let send_messages runtime =
   ignore (send runtime (Tui_state.get_messages_request ~id:(request_id runtime)))
@@ -180,6 +185,7 @@ let switch_now runtime target_id =
   | Ok (connection, id) ->
     runtime.connection <- connection;
     Hashtbl.clear runtime.submissions;
+    Hashtbl.clear runtime.state_notices;
     runtime.images <- Tui_images.empty;
     runtime.last_submission <- "";
     Tui_state.reset_for_session runtime.state ~session_id:id;
@@ -280,7 +286,7 @@ let stage_images runtime paths =
 
 let handle_command runtime line =
   (match Tui_state.parse_slash line with
-  | State -> send_state runtime
+  | State -> send_state ~notify:true runtime
   | Messages -> send_messages runtime
   | Compact keep ->
     ignore
@@ -349,7 +355,27 @@ let finish_transition runtime =
   if runtime.quit_after_settlement && not runtime.state.active then runtime.quit <- true
 
 let handle_rpc_record runtime record =
+  let state_notice =
+    match record with
+    | `Assoc fields -> (
+      match
+        List.assoc_opt "type" fields, List.assoc_opt "command" fields,
+        List.assoc_opt "id" fields, List.assoc_opt "success" fields
+      with
+      | Some (`String "response"), Some (`String "get_state"),
+        Some (`String id), Some (`Bool true) ->
+        Hashtbl.mem runtime.state_notices id
+        && (Hashtbl.remove runtime.state_notices id; true)
+      | Some (`String "response"), Some (`String "get_state"),
+        Some (`String id), Some (`Bool false) ->
+        Hashtbl.remove runtime.state_notices id;
+        false
+      | _ -> false)
+    | _ -> false
+  in
   Tui_state.handle_record runtime.state record;
+  if state_notice then
+    Tui_state.add_notice runtime.state (Tui_state.state_summary runtime.state);
   handle_submission_response runtime record;
   runtime.needs_draw <- true;
   let clear_queue_response =
