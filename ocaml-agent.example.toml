@@ -79,6 +79,13 @@ timeout_seconds = 300
 # Absolute or working-directory-relative wrapper executable.
 # wrapper = "./sandbox.sh"
 tool_timeout_seconds = 30
+# Optional operator mounts, exposed at the same absolute path inside the
+# sandbox. Leading ~/ expands from HOME; paths must be absolute and must not
+# overlap the project, session directory, system mounts, or one another.
+# read_only_mounts = ["~/.local/bin"]
+# read_write_mounts = []
+# Optional mounted directories prepended to sandbox PATH in order.
+# path_prepend = ["~/.local/bin"]
 
 [runtime]
 # curl = "/usr/bin/curl"
@@ -102,21 +109,18 @@ cache_dir = "./search-cache"
 # mojeek_api_key = ""
 
 [rerank]
-# Optional HTTP reranker. When endpoint is set, it takes precedence over the
-# Python interpreter, script, and local weights; only curl is required for this
-# path. The endpoint must use http/https without a query or fragment and must
-# resolve only to loopback or private-network addresses. endpoint_model is
-# sent as the optional JSON model field. endpoint_api_key is sent as a bearer
-# token in a temporary 0600 curl config file, never in command arguments.
-# endpoint = "http://127.0.0.1:8000/rerank"
-# endpoint_model = "configured-local-model"
+# Optional HTTP reranker. When endpoint is unset or empty, search results keep
+# their provider order. Cohere/vLLM endpoints use /v1/rerank; DeepInfra uses the
+# inference URL shown below. Endpoint URLs must use https for public addresses;
+# http is limited to loopback/private addresses. The URL must not contain a
+# query or fragment. endpoint_model is sent as the optional Cohere/vLLM model
+# field. endpoint_api_key is sent as a bearer token in a temporary 0600 curl
+# config file, never in command arguments. format is auto, cohere, or deepinfra.
+# endpoint = "https://api.deepinfra.com/v1/inference/Qwen/Qwen3-Reranker-4B"
+# endpoint_model = "Qwen/Qwen3-Reranker-4B"
 # endpoint_api_key = ""
-# Fallback Python path, used only when endpoint is unset or empty.
-# python = "/path/to/python"
-# script = "./scripts/rerank.py"
-model_dir = "./models/cross-encoder/ms-marco-MiniLM-L6-v2"
-timeout_seconds = 30
-threads = 2
+# format = "auto"
+# timeout_seconds = 30
 
 [inputs]
 # Optional agentskills.io-aligned skill roots (restricted YAML subset) and

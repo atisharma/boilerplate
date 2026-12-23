@@ -54,23 +54,6 @@ let contains text fragment =
   in
   loop 0
 
-let find_on_path name =
-  let path =
-    match Sys.getenv_opt "PATH" with
-    | Some value -> value
-    | None -> "/usr/bin:/bin"
-  in
-  let rec search = function
-    | [] -> failwith ("executable not found on PATH: " ^ name)
-    | directory :: rest ->
-      let candidate = Filename.concat directory name in
-      (try
-         Unix.access candidate [Unix.X_OK];
-         candidate
-       with Unix.Unix_error _ -> search rest)
-  in
-  search (String.split_on_char ':' path)
-
 let call name arguments = { Model.id = "call"; name; arguments }
 
 let edit ~session_dir ~id arguments =
@@ -1356,32 +1339,7 @@ let test_single_search_details_shape () =
   with_temp_dir (fun directory ->
       Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
-      let stubs = Filename.concat directory "python-stubs" in
-      Unix.mkdir stubs 0o755;
-      write (Filename.concat stubs "torch.py") "";
-      write (Filename.concat stubs "transformers.py") "";
-      let python =
-        match Sys.getenv_opt "OCAML_AGENT_PYTHON" with
-        | Some value when value <> "" -> value
-        | _ -> find_on_path "python3"
-      in
-      let pythonpath =
-        match Sys.getenv_opt "PYTHONPATH" with
-        | Some value when value <> "" -> stubs ^ ":" ^ value
-        | _ -> stubs
-      in
-      Unix.putenv "PYTHONPATH" pythonpath;
-      let reranker = Filename.concat directory "fake_reranker.py" in
-      write reranker
-        "#!/usr/bin/env python3\nimport json, sys\nrequest = json.load(sys.stdin)\njson.dump({'scores': [{'position': result['position'], 'score': 0.0} for result in request['results']]}, sys.stdout)\n";
-      Unix.chmod reranker 0o755;
-      Unix.putenv "OCAML_AGENT_RERANK" reranker;
-      Unix.putenv "OCAML_AGENT_PYTHON" python;
-      let model_dir = Filename.concat directory "model" in
-      Unix.mkdir model_dir 0o755;
-      write (Filename.concat model_dir "model.safetensors") "";
-      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" model_dir;
-      Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
+      Unix.putenv "OCAML_AGENT_RERANK_URL" "";
       let curl = Filename.concat directory "fake-curl" in
       write curl
         "#!/bin/sh\nout=\nargs=\"$@\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$args\" in\n  *\"/search\"*)\n    printf '%s' '{\"results\":[{\"title\":\"Single\",\"url\":\"https://93.184.216.34\",\"content\":\"Single content\"}]}' > \"$out\" ;;\n  *)\n    printf '%s' '<html><body><p>Single fetch</p></body></html>' > \"$out\" ;;\nesac\n";

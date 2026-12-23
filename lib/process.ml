@@ -39,12 +39,50 @@ let status_code status =
 
 let close_noerr fd = try Unix.close fd with _ -> ()
 
-let run ?stdin ?stdout ?stderr ?on_stdout argv =
+let environment_with overrides =
+  let names = List.map fst overrides in
+  let inherited =
+    Array.to_list (Unix.environment ())
+    |> List.filter (fun entry ->
+           not
+             (List.exists
+                (fun name -> String.starts_with ~prefix:(name ^ "=") entry)
+                names))
+  in
+  Array.of_list
+    (inherited @ List.map (fun (name, value) -> name ^ "=" ^ value) overrides)
+
+let resolve_executable path executable =
+  if executable = "" || String.contains executable '/' then executable
+  else
+    let rec search = function
+      | [] -> executable
+      | directory :: rest ->
+        let candidate =
+          Filename.concat (if directory = "" then "." else directory) executable
+        in
+        (try
+           Unix.access candidate [Unix.X_OK];
+           candidate
+         with Unix.Unix_error _ -> search rest)
+    in
+    search (String.split_on_char ':' path)
+
+let run ?stdin ?stdout ?stderr ?on_stdout ?env argv =
   if Cancel.cancel_requested () then Error Cancel.cancellation_message
   else if argv = [] then Error "no command supplied"
   else if stdout <> None && on_stdout <> None then
     Error "stdout file and on_stdout cannot be combined"
   else
+    let child_environment = Option.map environment_with env in
+    let argv =
+      match env, argv with
+      | Some overrides, executable :: rest -> (
+        match List.assoc_opt "PATH" overrides with
+        | Some path -> resolve_executable path executable :: rest
+        | None -> argv)
+      | _ -> argv
+    in
     try
       let pipe =
         match on_stdout with
@@ -81,7 +119,10 @@ let run ?stdin ?stdout ?stderr ?on_stdout argv =
               (match stderr with
                | Some path -> redirect_to_file Unix.stderr path 0o600
                | None -> ());
-              Unix.execvp (List.hd argv) (Array.of_list argv)
+              (match child_environment with
+               | Some environment ->
+                 Unix.execvpe (List.hd argv) (Array.of_list argv) environment
+               | None -> Unix.execvp (List.hd argv) (Array.of_list argv))
             with exn ->
               (try write_all Unix.stderr (Printexc.to_string exn ^ "\n")
                with _ -> ());

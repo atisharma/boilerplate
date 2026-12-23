@@ -109,6 +109,16 @@ let message_json (message : Context.message) =
      "content", Content.display_content message.Context.content]
   in
   let fields =
+    match message.Context.tool_call_id with
+    | Some id -> fields @ ["toolCallId", `String id]
+    | None -> fields
+  in
+  let fields =
+    match message.Context.tool_name with
+    | Some name -> fields @ ["toolName", `String name]
+    | None -> fields
+  in
+  let fields =
     match message.Context.thinking with
     | Some thinking when message.Context.role = "assistant" && thinking <> "" ->
       fields @ ["reasoning_content", `String thinking]

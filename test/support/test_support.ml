@@ -66,24 +66,3 @@ let project_root () =
 
 let project_file relative_path =
   Filename.concat (project_root ()) relative_path
-
-let configure_python directory =
-  (* The fake reranker needs only importable modules. Keep their third-party
-     imports hermetic while using a discovered Python. *)
-  let python =
-    match Sys.getenv_opt "OCAML_AGENT_PYTHON" with
-    | Some value when value <> "" -> value
-    | _ -> find_on_path "python3"
-  in
-  let stubs = Filename.concat directory "python-stubs" in
-  Unix.mkdir stubs 0o755;
-  write_text (Filename.concat stubs "torch.py") "";
-  write_text (Filename.concat stubs "transformers.py") "";
-  let pythonpath =
-    match Sys.getenv_opt "PYTHONPATH" with
-    | Some value when value <> "" -> stubs ^ ":" ^ value
-    | _ -> stubs
-  in
-  Unix.putenv "PYTHONPATH" pythonpath;
-  Unix.putenv "OCAML_AGENT_PYTHON" python;
-  python

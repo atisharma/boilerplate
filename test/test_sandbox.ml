@@ -63,7 +63,93 @@ let test_custom_capability_returns_error_verbatim () =
   assert (result = expected);
   assert (not (Sys.file_exists marker))
 
+let contains text fragment =
+  let length = String.length fragment in
+  let rec loop index =
+    index + length <= String.length text
+    && (String.sub text index length = fragment || loop (index + 1))
+  in
+  loop 0
+
+let rec remove_tree path =
+  try
+    if (Unix.lstat path).Unix.st_kind = Unix.S_DIR then (
+      Array.iter (fun name -> remove_tree (Filename.concat path name)) (Sys.readdir path);
+      Unix.rmdir path)
+    else Sys.remove path
+  with Unix.Unix_error (Unix.ENOENT, _, _) -> ()
+
+let test_mount_policy_validation () =
+  let root = Filename.concat (Sys.getcwd ()) ".sandbox-mount-test" in
+  remove_tree root;
+  Unix.mkdir root 0o755;
+  Fun.protect
+    ~finally:(fun () -> remove_tree root)
+    (fun () ->
+      let session_dir = Filename.concat root "sessions" in
+      let workspace = Filename.concat session_dir "demo.workspace" in
+      let ro = Filename.concat root "ro" in
+      let rw = Filename.concat root "rw" in
+      List.iter (fun path -> Unix.mkdir path 0o755)
+        [session_dir; workspace; ro; rw];
+      let sandbox = Filename.concat root "fake-sandbox" in
+      let channel = open_out_bin sandbox in
+      output_string channel "#!/bin/sh\nexit 0\n";
+      close_out channel;
+      Unix.chmod sandbox 0o755;
+      let names =
+        [ "OCAML_AGENT_SANDBOX"; "OCAML_AGENT_PROJECT_DIR";
+          "OCAML_AGENT_PROJECT_READ_ONLY"; "OCAML_AGENT_PROJECT_DEFAULT";
+          "OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS";
+          "OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS";
+          "OCAML_AGENT_SANDBOX_PATH_PREPEND";
+          "OCAML_AGENT_TOOL_TIMEOUT" ]
+      in
+      let previous = List.map (fun name -> name, Sys.getenv_opt name) names in
+      Fun.protect
+        ~finally:(fun () ->
+          List.iter
+            (fun (name, value) ->
+              Unix.putenv name (match value with Some value -> value | None -> ""))
+            previous)
+        (fun () ->
+          Unix.putenv "OCAML_AGENT_SANDBOX" sandbox;
+          List.iter
+            (fun name -> Unix.putenv name "")
+            [ "OCAML_AGENT_PROJECT_DIR"; "OCAML_AGENT_PROJECT_READ_ONLY";
+              "OCAML_AGENT_PROJECT_DEFAULT" ];
+          Unix.putenv "OCAML_AGENT_TOOL_TIMEOUT" "30";
+          let json paths =
+            Yojson.Basic.to_string (`List (List.map (fun path -> `String path) paths))
+          in
+          let run ~read_only ~read_write ~prepend =
+            Unix.putenv "OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS" (json read_only);
+            Unix.putenv "OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS" (json read_write);
+            Unix.putenv "OCAML_AGENT_SANDBOX_PATH_PREPEND" (json prepend);
+            Sandbox.execute ~session_dir ~id:"demo" ~argv:["/bin/true"]
+          in
+          let expect_error fragment result =
+            match result with
+            | Error error ->
+              if not (contains error fragment) then
+                failwith
+                  (Printf.sprintf "expected error containing %S, got %S" fragment
+                     error)
+            | Ok _ -> failwith ("invalid mount policy accepted: " ^ fragment)
+          in
+          expect_error "must not mount /"
+            (run ~read_only:["/"] ~read_write:[] ~prepend:[]);
+          expect_error "overlap"
+            (run ~read_only:[ro] ~read_write:[ro] ~prepend:[]);
+          expect_error "not a configured mount"
+            (run ~read_only:[] ~read_write:[] ~prepend:[ro]);
+          assert
+            (match run ~read_only:[ro] ~read_write:[rw] ~prepend:[ro] with
+             | Ok output -> output.Sandbox.exit_code = 0
+             | Error _ -> false)))
+
 let () =
+  test_mount_policy_validation ();
   test_default_capability_uses_execute ();
   test_tool_execute_delegates_to_default_capability ();
   test_tool_output_limit_matches_sandbox ();

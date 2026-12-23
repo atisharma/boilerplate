@@ -111,24 +111,12 @@ let assert_all_retained_handles directory output ids =
 
 let test_web_search () =
   with_temp_dir (fun directory ->
-      let python = Test_support.configure_python directory in
       Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
       Unix.putenv "KAGI_API_KEY" "test-key";
       Unix.putenv "OCAML_AGENT_SEARCH_COMMAND" "";
       Unix.putenv "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" "";
       Unix.putenv "MOJEEK_API_KEY" "test-key";
-      let reranker = Filename.concat directory "fake_reranker.py" in
-      write reranker
-        "#!/usr/bin/env python3\nimport json, sys\nrequest = json.load(sys.stdin)\njson.dump({'scores': [{'position': result['position'], 'score': 0.0} for result in request['results']]}, sys.stdout)\n";
-      Unix.chmod reranker 0o755;
-      Unix.putenv "OCAML_AGENT_RERANK" reranker;
-      Unix.putenv "OCAML_AGENT_PYTHON" python;
-      let model_dir = Filename.concat directory "model" in
-      Unix.mkdir model_dir 0o755;
-      write (Filename.concat model_dir "model.safetensors") "";
-      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" model_dir;
-      Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
       let response = Filename.concat directory "response.json" in
       write response
         "{\"results\":[{\"title\":\"Example\",\"url\":\"https://93.184.216.34\",\"content\":\"Example content\"}]}";
@@ -900,23 +888,12 @@ let test_web_search () =
 
 let test_command_provider () =
   with_temp_dir (fun directory ->
-      let python = Test_support.configure_python directory in
       Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
       Unix.putenv "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT" "1";
       Unix.putenv "MOJEEK_API_KEY" "";
       Unix.putenv "KAGI_API_KEY" "";
-      let reranker = Filename.concat directory "fake_reranker.py" in
-      write reranker
-        "#!/usr/bin/env python3\nimport json, sys\nrequest = json.load(sys.stdin)\njson.dump({'scores': [{'position': result['position'], 'score': 1.0 if result['title'] == 'Wanted' else 0.0} for result in request['results']]}, sys.stdout)\n";
-      Unix.chmod reranker 0o755;
-      Unix.putenv "OCAML_AGENT_RERANK" reranker;
-      Unix.putenv "OCAML_AGENT_PYTHON" python;
-      let model_dir = Filename.concat directory "model" in
-      Unix.mkdir model_dir 0o755;
-      write (Filename.concat model_dir "model.safetensors") "";
-      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" model_dir;
-      Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
+      Unix.putenv "OCAML_AGENT_RERANK_URL" "";
       let curl_args_log = Filename.concat directory "curl-args.log" in
       let curl = Filename.concat directory "fake-curl" in
       write curl
@@ -970,7 +947,7 @@ let test_command_provider () =
              ~result_limit:1 ~domain_filter:(Some ["example.com"]) ~query:"filtered")
       in
       assert (filtered.result_count = 1);
-      assert ((List.hd filtered.results).Rerank.title = "Wanted");
+      assert ((List.hd filtered.results).Rerank.title = "Wanted second");
       assert (not (contains filtered.output.Tool.stdout "Other"));
       assert (contains (read args_log) "--limit=1");
       let literal_command = Filename.concat directory "literal-{query}" in
@@ -1073,9 +1050,6 @@ let test_command_provider_with_rerank_endpoint () =
       Unix.putenv "OCAML_AGENT_RERANK_MODEL" "local-reranker";
       Unix.putenv "OCAML_AGENT_RERANK_API_KEY" "";
       Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
-      Unix.putenv "OCAML_AGENT_PYTHON" "/nonexistent/python";
-      Unix.putenv "OCAML_AGENT_RERANK" "/nonexistent/rerank";
-      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" "/nonexistent/model";
       Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
       let search =
@@ -1097,7 +1071,6 @@ let test_command_provider_with_rerank_endpoint () =
 
 let test_long_output () =
   with_temp_dir (fun directory ->
-      let python = Test_support.configure_python directory in
       let response = Filename.concat directory "response.json" in
       let curl = Filename.concat directory "fake-curl" in
       write curl
@@ -1106,17 +1079,7 @@ let test_long_output () =
       Unix.chmod curl 0o755;
       Unix.putenv "CURL" curl;
       Unix.putenv "CURL_RESPONSE_FILE" response;
-      let reranker = Filename.concat directory "fake_reranker.py" in
-      write reranker
-        "#!/usr/bin/env python3\nimport json, sys\nrequest = json.load(sys.stdin)\njson.dump({'scores': [{'position': result['position'], 'score': 0.0} for result in request['results']]}, sys.stdout)\n";
-      Unix.chmod reranker 0o755;
-      Unix.putenv "OCAML_AGENT_RERANK" reranker;
-      Unix.putenv "OCAML_AGENT_PYTHON" python;
-      let model_dir = Filename.concat directory "model" in
-      Unix.mkdir model_dir 0o755;
-      write (Filename.concat model_dir "model.safetensors") "";
-      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" model_dir;
-      Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
+      Unix.putenv "OCAML_AGENT_RERANK_URL" "";
       Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search";
       Unix.putenv "MOJEEK_API_KEY" "";
       Unix.putenv "KAGI_API_KEY" "";
@@ -1404,9 +1367,6 @@ esac
       Unix.putenv "OCAML_AGENT_RERANK_URL" "http://127.0.0.1:9/rerank";
       Unix.putenv "OCAML_AGENT_RERANK_MODEL" "local-reranker";
       Unix.putenv "OCAML_AGENT_RERANK_API_KEY" "";
-      Unix.putenv "OCAML_AGENT_PYTHON" "/nonexistent/python";
-      Unix.putenv "OCAML_AGENT_RERANK" "/nonexistent/rerank";
-      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" "/nonexistent/model";
       Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
       Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
       let search =

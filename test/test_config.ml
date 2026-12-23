@@ -18,6 +18,7 @@ let contains text fragment =
 let config_env_names =
   [ "OCAML_AGENT_CONFIG"; "OCAML_AGENT_SESSION_DIR";
     "OCAML_AGENT_PROJECT_DIR"; "OCAML_AGENT_PROJECT_READ_ONLY";
+    "OCAML_AGENT_PROJECT_DEFAULT";
     "OCAML_AGENT_MAX_TURNS";
     "OCAML_AGENT_AUTO_COMPACT"; "OCAML_AGENT_AUTO_COMPACT_PERCENT";
     "OCAML_AGENT_AUTO_COMPACT_KEEP_USER_TURNS";
@@ -27,13 +28,15 @@ let config_env_names =
     "OCAML_AGENT_PROFILES";
     "OCAML_AGENT_MODEL_CONNECT_TIMEOUT"; "OCAML_AGENT_MODEL_TIMEOUT";
     "OCAML_AGENT_SANDBOX"; "OCAML_AGENT_TOOL_TIMEOUT";
+    "OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS";
+    "OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS";
+    "OCAML_AGENT_SANDBOX_PATH_PREPEND";
     "OCAML_AGENT_SEARCH_URL"; "OCAML_AGENT_SEARCH_CACHE"; "SEARCH_STATS_PATH";
     "OCAML_AGENT_SEARCH_COMMAND"; "OCAML_AGENT_SEARCH_COMMAND_TIMEOUT";
     "KAGI_API_KEY"; "MOJEEK_API_KEY";
     "OCAML_AGENT_RERANK_URL"; "OCAML_AGENT_RERANK_MODEL";
-    "OCAML_AGENT_RERANK_API_KEY";
-    "OCAML_AGENT_PYTHON"; "OCAML_AGENT_RERANK"; "OCAML_AGENT_RERANKER_MODEL";
-    "OCAML_AGENT_RERANK_TIMEOUT"; "OCAML_AGENT_RERANK_THREADS"; "CURL";
+    "OCAML_AGENT_RERANK_API_KEY"; "OCAML_AGENT_RERANK_FORMAT";
+    "OCAML_AGENT_RERANK_TIMEOUT"; "CURL";
     "PAGER"; "OCAML_AGENT_SKILLS"; "OCAML_AGENT_MEMORY";
     "OCAML_AGENT_SUBAGENT_TIMEOUT"; "OCAML_AGENT_SUBAGENT_MAX_DEPTH";
     "OCAML_AGENT_SUBAGENT_DEPTH"; "OCAML_AGENT_SUBAGENT_LINEAGE";
@@ -174,6 +177,9 @@ timeout_seconds = 20
 [sandbox]
 wrapper = "./sandbox.sh"
 tool_timeout_seconds = 10
+read_only_mounts = ["/tmp/ro"]
+read_write_mounts = ["/tmp/rw"]
+path_prepend = ["/tmp/ro"]
 [search]
 url = "http://127.0.0.1:9/search"
 cache_dir = "./cache"
@@ -186,11 +192,8 @@ mojeek_api_key = "mojeek"
 endpoint = "http://127.0.0.1:9/rerank"
 endpoint_model = "local-reranker"
 endpoint_api_key = "rerank-secret"
-python = "./python"
-script = "./rerank.py"
-model_dir = "./model"
+format = "deepinfra"
 timeout_seconds = 6
-threads = 3
 [runtime]
 curl = "./curl"
 pager = "./pager"
@@ -244,6 +247,9 @@ thinking = "medium"
   check "OCAML_AGENT_MODEL_TIMEOUT" "20";
   check "OCAML_AGENT_SANDBOX" "./sandbox.sh";
   check "OCAML_AGENT_TOOL_TIMEOUT" "10";
+  check "OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS" "[\"/tmp/ro\"]";
+  check "OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS" "[\"/tmp/rw\"]";
+  check "OCAML_AGENT_SANDBOX_PATH_PREPEND" "[\"/tmp/ro\"]";
   check "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search";
   check "OCAML_AGENT_SEARCH_CACHE" "./cache";
   check "SEARCH_STATS_PATH" "./stats.jsonl";
@@ -255,11 +261,8 @@ thinking = "medium"
   check "OCAML_AGENT_RERANK_URL" "http://127.0.0.1:9/rerank";
   check "OCAML_AGENT_RERANK_MODEL" "local-reranker";
   check "OCAML_AGENT_RERANK_API_KEY" "rerank-secret";
-  check "OCAML_AGENT_PYTHON" "./python";
-  check "OCAML_AGENT_RERANK" "./rerank.py";
-  check "OCAML_AGENT_RERANKER_MODEL" "./model";
+  check "OCAML_AGENT_RERANK_FORMAT" "deepinfra";
   check "OCAML_AGENT_RERANK_TIMEOUT" "6";
-  check "OCAML_AGENT_RERANK_THREADS" "3";
   check "CURL" "./curl";
   check "PAGER" "./pager";
   check "OCAML_AGENT_SKILLS" "./skills";
@@ -320,6 +323,20 @@ thinking = "medium"
     (match Config.mappings [ ("terminal.color", Config.String "off") ] with
     | Ok mappings -> List.assoc_opt "OCAML_AGENT_COLOR" mappings = Some "never"
     | Error _ -> false);
+  assert
+    (match Config.mappings [ ("rerank.format", Config.String "invalid") ] with
+    | Error error -> contains error "rerank.format must be"
+    | Ok _ -> false);
+  assert
+    (match
+       Config.mappings
+         [ ("sandbox.read_write_mounts",
+            Config.Array [ Config.String "/tmp/extra" ]) ]
+     with
+     | Ok mappings ->
+       List.assoc_opt "OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS" mappings
+       = Some "[\"/tmp/extra\"]"
+     | Error _ -> false);
   assert
     (match Config.mappings [ ("terminal.color", Config.String "sometimes") ] with
     | Error error -> contains error "must be auto, always, or never"

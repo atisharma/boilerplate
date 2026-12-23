@@ -323,6 +323,9 @@ let schema =
     ("models.timeout_seconds", "OCAML_AGENT_MODEL_TIMEOUT", `Positive_int);
     ("sandbox.wrapper", "OCAML_AGENT_SANDBOX", `String);
     ("sandbox.tool_timeout_seconds", "OCAML_AGENT_TOOL_TIMEOUT", `Positive_int);
+    ("sandbox.read_only_mounts", "OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS", `String_array);
+    ("sandbox.read_write_mounts", "OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS", `String_array);
+    ("sandbox.path_prepend", "OCAML_AGENT_SANDBOX_PATH_PREPEND", `String_array);
     ("search.url", "OCAML_AGENT_SEARCH_URL", `String);
     ("search.cache_dir", "OCAML_AGENT_SEARCH_CACHE", `String);
     ("search.stats_path", "SEARCH_STATS_PATH", `String);
@@ -333,11 +336,8 @@ let schema =
     ("rerank.endpoint", "OCAML_AGENT_RERANK_URL", `String);
     ("rerank.endpoint_model", "OCAML_AGENT_RERANK_MODEL", `String);
     ("rerank.endpoint_api_key", "OCAML_AGENT_RERANK_API_KEY", `String);
-    ("rerank.python", "OCAML_AGENT_PYTHON", `String);
-    ("rerank.script", "OCAML_AGENT_RERANK", `String);
-    ("rerank.model_dir", "OCAML_AGENT_RERANKER_MODEL", `String);
+    ("rerank.format", "OCAML_AGENT_RERANK_FORMAT", `String);
     ("rerank.timeout_seconds", "OCAML_AGENT_RERANK_TIMEOUT", `Positive_int);
-    ("rerank.threads", "OCAML_AGENT_RERANK_THREADS", `Positive_int);
     ("runtime.curl", "CURL", `String);
     ("runtime.pager", "PAGER", `String);
     ("inputs.skills", "OCAML_AGENT_SKILLS", `String);
@@ -432,6 +432,10 @@ let mappings document =
             let* () =
               if key = "agent.project_dir" && String.trim mapped = "" then
                 Error "agent.project_dir must not be empty"
+              else if
+                key = "rerank.format"
+                && not (List.mem mapped ["auto"; "cohere"; "deepinfra"])
+              then Error "rerank.format must be auto, cohere, or deepinfra"
               else Ok ()
             in
             loop (key :: seen) profile_assignments ((env_name, mapped) :: assignments) rest))

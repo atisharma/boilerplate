@@ -3,10 +3,11 @@ set -euo pipefail
 
 project_dir=$(cd "$(dirname "$0")/.." && pwd)
 workspace_root=$(mktemp -d)
+mount_root=$(mktemp -d /var/tmp/ocaml-agent-sandbox-mounts.XXXXXX)
 session_dir="$workspace_root"
 workspace="$workspace_root/session.workspace"
 mkdir "$workspace"
-trap 'rm -rf "$workspace_root"' EXIT
+trap 'rm -rf "$workspace_root" "$mount_root"' EXIT
 unset OCAML_AGENT_PROJECT_DIR OCAML_AGENT_PROJECT_READ_ONLY
 
 run_sandbox() {
@@ -96,6 +97,44 @@ test "$(cat "$default_sessions/session.jsonl")" = original
 OCAML_AGENT_PROJECT_DIR="$default_project" OCAML_AGENT_PROJECT_DEFAULT=true \
     "$project_dir/sandbox.sh" "$default_sessions" "$workspace_root/unused.workspace" \
     /bin/sh -c 'test ! -e sessions/session.jsonl && test "$(cat note.txt)" = default'
+
+ro_mount="$mount_root/ro"
+ro_two="$mount_root/ro2"
+rw_mount="$mount_root/rw"
+mkdir "$ro_mount" "$ro_two" "$rw_mount"
+printf original > "$ro_mount/file.txt"
+printf original > "$rw_mount/file.txt"
+OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS="$ro_mount"$'\n'"$ro_two" \
+OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS="$rw_mount" \
+OCAML_AGENT_SANDBOX_PATH_PREPEND="$ro_mount"$'\n'"$ro_two" \
+    run_sandbox /bin/sh -c "
+        test \"\$(cat '$ro_mount/file.txt')\" = original || exit 1
+        printf changed > '$rw_mount/file.txt' || exit 1
+        if (printf bad > '$ro_mount/file.txt') 2>/dev/null; then exit 1; fi
+        test \"\$PATH\" = '$ro_mount:$ro_two:/usr/bin:/bin' || exit 1
+    "
+test "$(cat "$rw_mount/file.txt")" = changed
+test "$(cat "$ro_mount/file.txt")" = original
+if OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS=/dev \
+    run_sandbox /bin/true >/dev/null 2>&1; then
+    echo 'sandbox accepted a system mount' >&2
+    exit 1
+fi
+if OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS="$rw_mount"$'\n'"$rw_mount" \
+    run_sandbox /bin/true >/dev/null 2>&1; then
+    echo 'sandbox accepted overlapping mounts' >&2
+    exit 1
+fi
+if OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS="$session_dir" \
+    run_sandbox /bin/true >/dev/null 2>&1; then
+    echo 'sandbox accepted a mount overlapping the session directory' >&2
+    exit 1
+fi
+if OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS=// \
+    run_sandbox /bin/true >/dev/null 2>&1; then
+    echo 'sandbox accepted the filesystem root as a mount' >&2
+    exit 1
+fi
 
 if OCAML_AGENT_PROJECT_DIR="$workspace_root/missing" run_sandbox /bin/true >/dev/null 2>&1; then
     echo 'sandbox accepted a missing project directory' >&2

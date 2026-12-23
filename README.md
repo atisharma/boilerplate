@@ -60,8 +60,7 @@ The TUI additionally uses local session metadata for `/new` and `/resume`.
 
 Configuration is TOML. There is no built-in `/pi` path or LLM provider, model,
 registry, or `baseUrl` default. Fixed public web-search provider endpoints for
-mwmbl, Mojeek, and Kagi are exceptions, as is the relative reranker weights
-default `./models/cross-encoder/ms-marco-MiniLM-L6-v2`. The optional command
+mwmbl, Mojeek, and Kagi are exceptions. The optional command
 provider uses only the executable configured by the operator. SearXNG uses the
 endpoint selected by `[search] url`, `OCAML_AGENT_SEARCH_URL`, or `SEARXNG_URL`.
 Select a configuration file with `--config FILE`,
@@ -86,11 +85,11 @@ duplicate keys, invalid TOML, and invalid value types fail closed. See the file 
 `auto_compact`, `auto_compact_percent`, `auto_compact_keep_user_turns`,
 `system_prompt_file`, `append_system_prompt_file`, `context_dir`), `[models]` (`registry`, `default`,
 `profile`, timeout settings), named `[profiles.<name>]` (`provider`, `model`,
-`thinking`), `[sandbox]` (`wrapper`, tool timeout), `[search]` (`url`,
+`thinking`), `[sandbox]` (`wrapper`, `tool_timeout_seconds`,
+`read_only_mounts`, `read_write_mounts`, `path_prepend`), `[search]` (`url`,
 `cache_dir`, `stats_path`, `command`, `command_timeout_seconds`, `kagi_api_key`,
 `mojeek_api_key`), `[rerank]` (`endpoint`, `endpoint_model`, `endpoint_api_key`,
-`script`, `python`,
-`model_dir`, `timeout_seconds`, `threads`), `[runtime]` (`curl`, `pager`),
+`format`, `timeout_seconds`), `[runtime]` (`curl`, `pager`),
 `[inputs]` (`skills`, `memory`), `[subagent]`, `[rpc]`, and
 `[terminal]` (`color`, `input_prompt`, `agent_prefix`, `show_thinking`) keys.
 
@@ -257,7 +256,9 @@ does not gain Markdown rendering or full-screen behavior.
 
 The TUI uses notty for full-screen display and zed for the undoable multiline
 editor. Its transcript includes user and assistant messages, tool-result
-summaries, optional thinking, errors, and notices. User, assistant, tool-result,
+summaries, optional thinking, errors, and notices. Historical tool results
+replayed from the session appear as one-line `<tool name>: <first line>`
+summaries truncated to 120 bytes, not full JSON payloads. User, assistant, tool-result,
 and notice entries rely on tone colours and blank separators rather than header
 rows; thinking and error entries keep explicit labels. Headings retain their
 level markers, quotes and lists retain their markers, and fenced code is
@@ -660,6 +661,14 @@ override `[sandbox] tool_timeout_seconds` / `OCAML_AGENT_TOOL_TIMEOUT` for that
 call; the tool schemas state the built-in 30-second default. The `subagent`
 tool similarly exposes optional `timeout_seconds` (default 60 seconds).
 
+`sandbox.read_only_mounts` and `sandbox.read_write_mounts` add explicit host
+directory/file mounts at the same absolute path inside the sandbox. Leading `~/`
+is expanded from `HOME`; paths must be absolute and canonicalise to a regular
+file or directory. Mounts must not overlap the attached project, session
+directory, system mount points, or one another. `sandbox.path_prepend` lists
+mounted directories to prepend to the sandbox `PATH` in order. These mounts are
+trusted operator policy and are not exposed as model tool arguments.
+
 The `read_file`, `write_file`, `edit_file`, and `search_files` tools accept `.`
 path components such as `./note.txt` and `a/./b`. They remain relative and are
 canonicalised within the attached project or workspace. Absolute paths, `..`,
@@ -849,37 +858,32 @@ exclusive to SearXNG. The command provider itself requires no Python interpreter
 or script.
 
 When `[rerank] endpoint` / `OCAML_AGENT_RERANK_URL` is non-empty, reranking uses
-that HTTP endpoint instead of the local Python runtime. The request contains
-`query`, `documents` (each title and content joined by a newline), `top_n`, and
-optionally `model` from `[rerank] endpoint_model` /
-`OCAML_AGENT_RERANK_MODEL`. `[rerank] endpoint_api_key` /
-`OCAML_AGENT_RERANK_API_KEY` is sent as an Authorization bearer token through a
-temporary mode-0600 curl config file; it is not placed in command arguments.
-The endpoint must use HTTP or HTTPS, must not contain a query or fragment, and
-must resolve only to loopback or private-network addresses. Curl is pinned to
-the validated addresses, with connection and total timeouts from
-`OCAML_AGENT_RERANK_TIMEOUT` / `[rerank] timeout_seconds` (default 30 seconds).
-Responses are limited to 1 MiB and must contain a `results` or `data` array of
-`index` plus `relevance_score` or `score` entries. Every deduplicated document
-must have one finite score, with indices in range and no duplicates. This
-endpoint path requires only `ocaml-agent` and curl, not a Python environment or
-local model weights. CURL is validated as an absolute existing executable before
-the request.
+that HTTP endpoint. `[rerank] format` / `OCAML_AGENT_RERANK_FORMAT` accepts
+`auto` (the default), `cohere`, or `deepinfra`. Cohere/vLLM endpoints (for
+example `http://127.0.0.1:8000/v1/rerank`) receive `query`, `documents` (each
+title and content joined by a newline), `top_n`, and optionally `model` from
+`[rerank] endpoint_model` / `OCAML_AGENT_RERANK_MODEL`, and must return a
+`results` or `data` array of `index` plus `relevance_score` or `score` entries.
+DeepInfra endpoints (for example
+`https://api.deepinfra.com/v1/inference/Qwen/Qwen3-Reranker-4B`) receive
+`queries` (a one-element array) and `documents`, and return a `scores` array in
+document order. `auto` selects DeepInfra for `deepinfra.com` hosts or
+`/v1/inference/` paths and Cohere otherwise. Every deduplicated document must
+receive one finite score; indices must be in range with no duplicates for
+Cohere results.
 
-When the endpoint is unset or empty, the local Python path is used with
-`OCAML_AGENT_RERANK`, `OCAML_AGENT_PYTHON`, and `OCAML_AGENT_RERANKER_MODEL`, or
-`[rerank] script`, `python`, and `model_dir`.
-`OCAML_AGENT_RERANKER_MODEL` / `[rerank] model_dir` names the local weights
-directory, defaulting to `./models/cross-encoder/ms-marco-MiniLM-L6-v2`. The
-runtime loads weights only from that directory and never downloads. Provision
-them once per machine with the separate manual script
-`<python> scripts/fetch_rerank_model.py`, which is allowed to download weights
-into the configured location and is a no-op when they are already present. Set
-`OCAML_AGENT_RERANKER_MODEL` or `[rerank] model_dir` to an existing weights
-directory to override the working-directory default. The standalone
-`scripts/fetch_rerank_model.py` reads `OCAML_AGENT_RERANKER_MODEL` from its
-environment, or uses the relative default; it does not read TOML. Export the same
-value when using `[rerank] model_dir`.
+`[rerank] endpoint_api_key` / `OCAML_AGENT_RERANK_API_KEY` is sent as an
+Authorization bearer token through a temporary mode-0600 curl config file; it
+is not placed in command arguments. Endpoint URLs must use HTTP or HTTPS and
+must not contain a query or fragment. HTTPS may target public or
+loopback/private IPv4 addresses; HTTP is limited to loopback/private IPv4
+addresses. Curl is pinned to the validated addresses with `--ipv4 --resolve`,
+using connection and total timeouts from `OCAML_AGENT_RERANK_TIMEOUT` /
+`[rerank] timeout_seconds` (default 30 seconds). Responses are limited to
+1 MiB. CURL is validated as an absolute existing executable before the request.
+When the endpoint is unset or empty, search results keep their provider order
+after URL deduplication; there is no local Python reranker or weights
+provisioning step.
 `web_search` accepts `includeContent: true` for single or multiple queries and
 single or multiple providers. It fetches the selected result URLs through the
 existing fetcher and appends their retained content, with per-query and
@@ -938,13 +942,10 @@ recursively. The CLI find-only form is
 limit arguments page over matches. Standalone search-attempt usage
 records include a UTC timestamp; aggregate
 search records retain their attempt details.
-The interpreter, script, and model directory are validated only when the
-Python fallback is invoked. Web search and fetching have an explicit network
-exception for search and rerank payloads with no workspace data; shell and file
-tools remain no-network. A configured rerank endpoint receives the query and
-result documents over the validated loopback/private network path; it does not download
-weights. Reranker weight provisioning remains an explicit manual setup step
-through `scripts/fetch_rerank_model.py` for the Python fallback. Fetching
+Web search and fetching have an explicit network exception for search and
+rerank payloads with no workspace data; shell and file tools remain no-network.
+A configured rerank endpoint receives the query and result documents over its
+validated IPv4 path (public HTTPS or loopback/private HTTP/HTTPS). Fetching
 resolves IPv4 addresses only, requires every resolved IPv4 address to be public
 and rejects private, loopback, special-purpose, and other non-public ranges. It
 pins curl to those addresses, rejects IPv6-only hosts, and does not follow
@@ -976,8 +977,8 @@ Implemented:
 - Model-driven shell and project/workspace file read/write/edit/search, and mwmbl → Mojeek →
   Kagi (opt-in) → configured command → SearXNG fallback web search with single
   or multiple queries, a bounded 20-turn loop, persisted tool results, recoverable
-  tool errors, durable usage records, and local MiniLM or configured endpoint
-  reranking.
+  tool errors, durable usage records, and configured HTTP endpoint reranking
+  (Cohere/vLLM or DeepInfra).
 - Bounded web fetching with pandoc HTML-to-text extraction, public-address
   validation, and redirect rejection.
 - File-backed search and fetch caches with `fetch_content` `responseId`

@@ -87,6 +87,148 @@ let canonical_workspace session_dir id =
 
 let validate_sandbox sandbox = Util.validate_executable ~label:sandbox sandbox
 
+let starts_with prefix value =
+  String.length prefix <= String.length value
+  && String.sub value 0 (String.length prefix) = prefix
+
+let expand_mount_path path =
+  if path = "~" then
+    match Sys.getenv_opt "HOME" with
+    | Some home when home <> "" -> Ok home
+    | _ -> Error "mount path ~ requires HOME"
+  else if starts_with "~/" path then
+    match Sys.getenv_opt "HOME" with
+    | Some home when home <> "" -> Ok (home ^ String.sub path 1 (String.length path - 1))
+    | _ -> Error "mount path ~ requires HOME"
+  else Ok path
+
+let parse_mount_list name =
+  match Sys.getenv_opt name with
+  | None | Some "" -> Ok []
+  | Some value -> (
+    let parsed =
+      try Ok (Yojson.Basic.from_string value) with
+      | Yojson.Json_error _ -> Error (name ^ " must be a JSON array of paths")
+    in
+    match parsed with
+    | Error error -> Error error
+    | Ok (`List values) ->
+      let rec loop acc = function
+        | [] -> Ok (List.rev acc)
+        | `String path :: rest ->
+          let* path = expand_mount_path path in
+          if path = "" || String.contains path '\000' || String.contains path '\n' then
+            Error (name ^ " contains an invalid mount path")
+          else if Filename.is_relative path then
+            Error (name ^ " mount paths must be absolute or start with ~/")
+          else
+            let* canonical =
+              try Ok (Unix.realpath path)
+              with Unix.Unix_error (error, _, _) ->
+                Error
+                  (Printf.sprintf "%s mount path %s: %s" name path
+                     (Unix.error_message error))
+            in
+            let* () =
+              if canonical = "/" then Error (name ^ " must not mount /")
+              else
+                try
+                  let kind = (Unix.stat canonical).Unix.st_kind in
+                  if kind = Unix.S_DIR || kind = Unix.S_REG then Ok ()
+                  else Error (name ^ " mount path must be a regular file or directory")
+                with Unix.Unix_error (error, _, _) ->
+                  Error
+                    (Printf.sprintf "%s mount path %s: %s" name canonical
+                       (Unix.error_message error))
+            in
+            loop (canonical :: acc) rest
+        | _ -> Error (name ^ " must be a JSON array of path strings")
+      in
+      loop [] values
+    | Ok _ -> Error (name ^ " must be a JSON array of path strings"))
+
+let overlaps left right =
+  Project.path_within left right || Project.path_within right left
+
+let system_mount_roots =
+  [ "/usr"; "/bin"; "/sbin"; "/lib"; "/lib64"; "/etc";
+    "/proc"; "/dev"; "/tmp" ]
+
+let validate_mount_policy ~project ~session_dir read_only read_write =
+  let all = read_only @ read_write in
+  let* () =
+    match
+      List.find_opt
+        (fun path -> List.exists (fun root -> overlaps path root) system_mount_roots)
+        all
+    with
+    | Some path -> Error ("sandbox mount overlaps a system mount: " ^ path)
+    | None -> Ok ()
+  in
+  let* () =
+    match
+      List.find_opt
+        (fun path ->
+          overlaps path session_dir
+          || match project with
+             | Some attachment -> overlaps path attachment.Project.directory
+             | None -> false)
+        all
+    with
+    | Some path ->
+      Error ("sandbox mount overlaps the project or session directory: " ^ path)
+    | None -> Ok ()
+  in
+  let rec unique = function
+    | [] -> Ok ()
+    | path :: rest ->
+      if List.exists (overlaps path) rest then
+        Error ("sandbox mounts overlap: " ^ path)
+      else unique rest
+  in
+  unique all
+
+let parse_path_prepend mounts =
+  match Sys.getenv_opt "OCAML_AGENT_SANDBOX_PATH_PREPEND" with
+  | None | Some "" -> Ok []
+  | Some value -> (
+    let parsed =
+      try Ok (Yojson.Basic.from_string value) with
+      | Yojson.Json_error _ ->
+        Error "OCAML_AGENT_SANDBOX_PATH_PREPEND must be a JSON array of paths"
+    in
+    match parsed with
+    | Error error -> Error error
+    | Ok (`List values) ->
+      let rec loop acc = function
+        | [] -> Ok (List.rev acc)
+        | `String path :: rest ->
+          let* path = expand_mount_path path in
+          if path = "" || String.contains path '\000' || String.contains path '\n' then
+            Error "OCAML_AGENT_SANDBOX_PATH_PREPEND contains an invalid path"
+          else if Filename.is_relative path then
+            Error "OCAML_AGENT_SANDBOX_PATH_PREPEND paths must be absolute or start with ~/"
+          else
+            let* canonical =
+              try Ok (Unix.realpath path)
+              with Unix.Unix_error (error, _, _) ->
+                Error
+                  (Printf.sprintf "path_prepend %s: %s" path
+                     (Unix.error_message error))
+            in
+            let* () =
+              if not (List.mem canonical mounts) then
+                Error ("path_prepend path is not a configured mount: " ^ canonical)
+              else if not (Sys.is_directory canonical) then
+                Error ("path_prepend path must be a directory: " ^ canonical)
+              else Ok ()
+            in
+            loop (canonical :: acc) rest
+        | _ -> Error "OCAML_AGENT_SANDBOX_PATH_PREPEND must be a JSON array of path strings"
+      in
+      loop [] values
+    | Ok _ -> Error "OCAML_AGENT_SANDBOX_PATH_PREPEND must be a JSON array of path strings")
+
 let run ~timeout_seconds ~session_dir ~id ~argv =
   if argv = [] then Error "no command supplied"
   else
@@ -105,6 +247,15 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
         Ok (session_dir, Filename.concat session_dir (id ^ ".workspace")))
       | None -> canonical_workspace session_dir id
     in
+    let* read_only_mounts = parse_mount_list "OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS" in
+    let* read_write_mounts = parse_mount_list "OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS" in
+    let* () =
+      validate_mount_policy ~project ~session_dir read_only_mounts
+        read_write_mounts
+    in
+    let* path_prepend =
+      parse_path_prepend (read_only_mounts @ read_write_mounts)
+    in
     let* sandbox =
       match Sys.getenv_opt "OCAML_AGENT_SANDBOX" with
       | Some sandbox -> validate_sandbox sandbox
@@ -122,8 +273,13 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
           @ argv
         in
         let stdout_accumulator = make_bounded_accumulator () in
+        let sandbox_env =
+          [ ("OCAML_AGENT_SANDBOX_READ_ONLY_MOUNTS", String.concat "\n" read_only_mounts);
+            ("OCAML_AGENT_SANDBOX_READ_WRITE_MOUNTS", String.concat "\n" read_write_mounts);
+            ("OCAML_AGENT_SANDBOX_PATH_PREPEND", String.concat "\n" path_prepend) ]
+        in
         let* status =
-          Process.run
+          Process.run ~env:sandbox_env
             ~on_stdout:(add_bounded stdout_accumulator)
             ~stderr:stderr_path command_args
         in

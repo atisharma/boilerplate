@@ -100,23 +100,6 @@ let contains text fragment =
   in
   loop 0
 
-let find_on_path name =
-  let path =
-    match Sys.getenv_opt "PATH" with
-    | Some value -> value
-    | None -> "/usr/bin:/bin"
-  in
-  let rec search = function
-    | [] -> failwith ("executable not found on PATH: " ^ name)
-    | directory :: rest ->
-      let candidate = Filename.concat directory name in
-      (try
-         Unix.access candidate [Unix.X_OK];
-         candidate
-       with Unix.Unix_error _ -> search rest)
-  in
-  search (String.split_on_char ':' path)
-
 let index_of text fragment =
   let length = String.length fragment in
   let rec loop index =
@@ -278,22 +261,11 @@ let test_rpc_tool_prompt () =
       write curl
         "#!/bin/sh\nout=\nargs=\"$@\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$args\" in\n  *\"/search\"*)\n    printf '%s' '{\"results\":[{\"title\":\"Search result\",\"url\":\"https://example.com\",\"content\":\"search content\"}]}' > \"$out\"\n    ;;\n  *)\n    count=0\n    if [ -f \"$CURL_MODEL_COUNT\" ]; then count=$(cat \"$CURL_MODEL_COUNT\"); fi\n    count=$((count + 1))\n    printf '%s' \"$count\" > \"$CURL_MODEL_COUNT\"\n    if [ \"$count\" -eq 1 ]; then\n      if [ -n \"${CURL_TWO_CALLS:-}\" ]; then\n        printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call-1\",\"function\":{\"name\":\"web_search\",\"arguments\":{\"query\":\"test\",\"provider\":\"searxng\"}}},{\"id\":\"call-2\",\"function\":{\"name\":\"web_search\",\"arguments\":{\"query\":\"test\",\"provider\":\"searxng\"}}}]}}]}' > \"$out\"\n      else\n        printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call-1\",\"function\":{\"name\":\"web_search\",\"arguments\":{\"query\":\"test\",\"provider\":\"searxng\"}}}]}}]}' > \"$out\"\n      fi\n    else\n      printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"final reply\"}}]}' > \"$out\"\n    fi\n    ;;\nesac\n";
       Unix.chmod curl 0o755;
-      let reranker = Filename.concat directory "fake_reranker.py" in
-      write reranker
-        "#!/usr/bin/env python3\nimport json, sys\nrequest = json.load(sys.stdin)\njson.dump({'scores': [{'position': result['position'], 'score': 0.0} for result in request['results']]}, sys.stdout)\n";
-      Unix.chmod reranker 0o755;
       Unix.putenv "CURL" curl;
       Unix.putenv "CURL_MODEL_COUNT" (Filename.concat directory "model-count");
       Unix.putenv "OCAML_AGENT_SEARCH_URL" "http://127.0.0.1:9/search";
       Unix.putenv "OCAML_AGENT_SEARCH_CACHE" (Filename.concat directory "cache");
-      Unix.putenv "OCAML_AGENT_RERANK" reranker;
-      let python = Test_support.configure_python directory in
-      Unix.putenv "OCAML_AGENT_PYTHON" python;
-      let model_dir = Filename.concat directory "model" in
-      Unix.mkdir model_dir 0o755;
-      write (Filename.concat model_dir "model.safetensors") "";
-      Unix.putenv "OCAML_AGENT_RERANKER_MODEL" model_dir;
-      Unix.putenv "OCAML_AGENT_RERANK_TIMEOUT" "5";
+      Unix.putenv "OCAML_AGENT_RERANK_URL" "";
       let _ = ok (Store.create ~session_dir:directory ~id:"rpc-tools" ~cwd:"/tmp/work") in
       let main_exe =
         Unix.realpath
@@ -1497,6 +1469,8 @@ let test_rpc_get_messages_details_serialization () =
       assert (contains output "\"command\":\"get_messages\",\"success\":true");
       assert (contains output "\"role\":\"user\",\"content\":\"hello\"");
       assert (contains output "\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]");
+      assert (contains output "\"toolCallId\":\"c1\"");
+      assert (contains output "\"toolName\":\"shell\"");
       assert (occurrences output "\"details\":" = 1);
       assert (contains output "\"details\":null"))
 
@@ -2804,27 +2778,6 @@ let test_default_turn_limit_ignores_ambient_setting () =
 let test_rpc_multi_content_details () =
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
-      let stubs = Filename.concat directory "python-stubs" in
-      Unix.mkdir stubs 0o755;
-      write (Filename.concat stubs "torch.py") "";
-      write (Filename.concat stubs "transformers.py") "";
-      let python =
-        match Sys.getenv_opt "OCAML_AGENT_PYTHON" with
-        | Some value when value <> "" -> value
-        | _ -> find_on_path "python3"
-      in
-      let pythonpath =
-        match Sys.getenv_opt "PYTHONPATH" with
-        | Some value when value <> "" -> stubs ^ ":" ^ value
-        | _ -> stubs
-      in
-      let reranker = Filename.concat directory "fake_reranker.py" in
-      write reranker
-        "#!/usr/bin/env python3\nimport json, sys\nrequest = json.load(sys.stdin)\njson.dump({'scores': [{'position': result['position'], 'score': 0.0} for result in request['results']]}, sys.stdout)\n";
-      Unix.chmod reranker 0o755;
-      let model_dir = Filename.concat directory "model" in
-      Unix.mkdir model_dir 0o755;
-      write (Filename.concat model_dir "model.safetensors") "";
       let curl = Filename.concat directory "fake-curl" in
       write curl
         "#!/bin/sh\nout=\nargs=\"$@\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncase \"$args\" in\n  *\"/v1/chat/completions\"*)\n    count=0\n    if [ -f \"$CURL_MODEL_COUNT\" ]; then count=$(cat \"$CURL_MODEL_COUNT\"); fi\n    count=$((count + 1))\n    printf '%s' \"$count\" > \"$CURL_MODEL_COUNT\"\n    if [ \"$count\" -eq 1 ]; then\n      printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call-1\",\"function\":{\"name\":\"web_search\",\"arguments\":{\"queries\":[\"first\",\"second\"],\"provider\":[\"searxng\",\"mwmbl\"],\"includeContent\":true}}}]}}]}' > \"$out\"\n    else\n      printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"final reply\"}}]}' > \"$out\"\n    fi\n    ;;\n  *mwmbl.org*)\n    case \"$args\" in\n      *q=second*) exit 7 ;;\n      *) printf '%s' '{\"results\":[{\"title\":\"First mwmbl\",\"url\":\"https://93.184.216.35/first-mwmbl\",\"content\":\"first mwmbl\"}]}' > \"$out\" ;;\n    esac\n    ;;\n  *\"/search\"*)\n    case \"$args\" in\n      *q=second*)\n        printf '%s' '{\"results\":[{\"title\":\"Second searxng\",\"url\":\"http://127.0.0.1/\",\"content\":\"second\"}]}' > \"$out\" ;;\n      *)\n        printf '%s' '{\"results\":[{\"title\":\"First searxng\",\"url\":\"https://93.184.216.34/first-searxng\",\"content\":\"first searxng\"}]}' > \"$out\" ;;\n    esac\n    ;;\n  *)\n    printf '%s' '<html><body><p>Fetched content</p></body></html>' > \"$out\" ;;\nesac\n";
@@ -2835,11 +2788,7 @@ let test_rpc_multi_content_details () =
          ("OCAML_AGENT_SEARCH_URL", Some "http://127.0.0.1:9/search");
          ("OCAML_AGENT_SEARCH_CACHE", Some (Filename.concat directory "cache"));
          ("SEARCH_STATS_PATH", Some (Filename.concat directory "stats.jsonl"));
-         ("OCAML_AGENT_RERANK", Some reranker);
-         ("OCAML_AGENT_PYTHON", Some python);
-         ("PYTHONPATH", Some pythonpath);
-         ("OCAML_AGENT_RERANKER_MODEL", Some model_dir);
-         ("OCAML_AGENT_RERANK_TIMEOUT", Some "5");
+         ("OCAML_AGENT_RERANK_URL", Some "");
          ("OCAML_AGENT_MAX_TURNS", Some "20")]
         (fun () ->
           let _ =

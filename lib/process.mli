@@ -13,6 +13,10 @@
     wait failures are returned as [Error]; callback exceptions are also
     converted to [Error]. Other exceptions propagate. *)
 
+(** [env] overrides named environment entries for the child. When it overrides
+    [PATH], a bare executable name in [argv] is resolved against that [PATH]
+    before exec. *)
 val run :
   ?stdin:string -> ?stdout:string -> ?stderr:string ->
-  ?on_stdout:(string -> unit) -> string list -> (int, string) result
+  ?on_stdout:(string -> unit) -> ?env:(string * string) list ->
+  string list -> (int, string) result

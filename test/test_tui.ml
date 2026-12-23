@@ -227,6 +227,51 @@ let test_state_tool_turn_separation () =
   assert ((List.hd assistants).text = "first");
   assert ((List.nth assistants 1).text = "second")
 
+let test_messages_replay_tool_results_concisely () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  let long_line = String.make 200 'x' in
+  let message ?details text =
+    `Assoc
+      (["role", `String "toolResult";
+        "toolName", `String "shell";
+        "content",
+        `List
+          [`Assoc
+             ["type", `String "text";
+              "text", `String text]]]
+       @ match details with
+         | Some details -> ["details", details]
+         | None -> [])
+  in
+  let summary =
+    `Assoc ["summary", `String ("details summary\n" ^ long_line)]
+  in
+  State.handle_record state
+    (`Assoc
+       ["type", `String "response"; "command", `String "get_messages";
+        "success", `Bool true;
+        "data",
+        `Assoc
+          ["messages",
+           `List
+             [message long_line;
+              message ~details:summary "fallback content"]]]);
+  let tools =
+    List.filter (fun entry -> entry.State.kind = State.Tool_result)
+      (State.entries state)
+  in
+  assert (List.length tools = 2);
+  List.iter
+    (fun entry ->
+      let text = entry.State.text in
+      assert (String.starts_with ~prefix:"shell: " text);
+      assert (not (String.contains text '\n'));
+      assert (String.length text <= 140);
+      assert (not (contains text "\"role\"")))
+    tools;
+  assert
+    (String.starts_with ~prefix:"shell: details summary" (List.nth tools 1).State.text)
+
 let test_messages_preserve_active_transcript () =
   let state = State.create ~session_id:"s" ~show_thinking:false in
   State.handle_record state
@@ -1630,6 +1675,7 @@ let () =
       test_markdown_wrap_and_clip;
       test_state_streaming_thinking_and_errors;
       test_state_tool_turn_separation;
+      test_messages_replay_tool_results_concisely;
       test_messages_preserve_active_transcript;
       test_state_state_and_queue_fields;
       test_state_nested_queue_precedes_flat_aliases;

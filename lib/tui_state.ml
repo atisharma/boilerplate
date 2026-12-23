@@ -336,6 +336,41 @@ let add_messages state data =
         (match role with
          | Some "user" -> add_entry state User text
          | Some "assistant" -> add_entry state Assistant text
+         | Some "toolResult" ->
+           let source =
+             match field "details" message with
+             | Some (`Assoc fields) -> (
+               match List.assoc_opt "summary" fields with
+               | Some (`String summary) when summary <> "" -> summary
+               | _ -> text)
+             | _ -> text
+           in
+           let preview =
+             let lines = String.split_on_char '\n' source in
+             let rec first = function
+               | [] -> ""
+               | line :: rest ->
+                 let trimmed = String.trim line in
+                 if trimmed = "" then first rest else trimmed
+             in
+             let line = first lines in
+             if String.length line <= 120 then line
+             else
+               let rec cut index =
+                 if index <= 0 then 0
+                 else if Char.code line.[index] land 0xC0 = 0x80 then
+                   cut (index - 1)
+                 else index
+               in
+               String.sub line 0 (cut 120) ^ "..."
+           in
+           let name =
+             Option.value (string_field "toolName" message) ~default:"tool"
+           in
+           let label =
+             if preview = "" then name else name ^ ": " ^ preview
+           in
+           add_entry state Tool_result label
          | _ -> add_entry state Notice (Yojson.Basic.to_string message));
         (match string_field "reasoning_content" message with
          | Some thinking when thinking <> "" -> add_entry state Thinking thinking
