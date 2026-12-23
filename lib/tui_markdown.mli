@@ -38,6 +38,10 @@ val render_with_style : style -> string -> line list
 
 (** [render] parses Markdown with [default_style]. *)
 val render : string -> line list
+
+(** [render_code_block style text] renders raw text as indented code lines
+    without interpreting Markdown. *)
+val render_code_block : style -> string -> line list
 val plain : line -> string
 
 (** [wrap] wraps a styled line to the requested display width. *)

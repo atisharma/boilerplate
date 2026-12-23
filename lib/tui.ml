@@ -45,7 +45,7 @@ type runtime = {
 let help_text =
   "Enter: prompt while idle, steer while generating; Ctrl-F: follow_up while generating\n\
    Ctrl-F while idle is ignored\n\
-   Alt-Enter, Ctrl-Enter, or Shift-Enter: insert a newline\n\
+   Alt-Enter or Ctrl-Enter: insert a newline\n\
    Up/Down: move in the editor; Ctrl-Up/Down or PageUp/PageDown: scroll transcript\n\
    Home/End: line; Ctrl-A/Ctrl-E: line; Ctrl-B: left; Ctrl-Home/Ctrl-End: buffer\n\
    Ctrl-K/Ctrl-U: kill line; Ctrl-W: delete word\n\
@@ -308,8 +308,10 @@ let submit runtime ~follow_up =
   else
     let text = Tui_editor.text runtime.editor in
     if String.trim text = "" then ()
-    else if not (String.contains text '\n') && String.length text > 0 && text.[0] = '/' then
-      handle_command runtime text
+    else if not (String.contains text '\n') && String.length text > 0 && text.[0] = '/' then (
+      handle_command runtime text;
+      Tui_editor.set_text runtime.editor "";
+      runtime.needs_draw <- true)
     else
       let id = request_id runtime in
       let kind =

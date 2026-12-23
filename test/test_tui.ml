@@ -431,7 +431,9 @@ let test_editor_and_keys () =
   assert (Keys.of_event (`Key (`Tab, [ `Ctrl ])) = Keys.Ignore);
   assert (Keys.of_event (`Key (`Tab, [ `Meta ])) = Keys.Ignore);
   assert (Keys.of_event (`Key (`Escape, [])) = Keys.Cancel);
-  assert (Keys.of_event (`Paste `Start) = Keys.Paste_start)
+  assert (Keys.of_event (`Paste `Start) = Keys.Paste_start);
+  assert (not (contains Tui.help_text "Shift-Enter"));
+  assert (contains Tui.help_text "Alt-Enter or Ctrl-Enter")
 
 let test_sessions_and_injected_reconnect () =
   with_temp_dir (fun directory ->
@@ -487,6 +489,7 @@ let test_view_layout () =
   Editor.insert_text editor "draft";
   let lines, cursor = View.editor_lines editor ~width:20 ~height:3 in
   assert (List.length lines = 3);
+  assert (plain [ List.hd lines ] = "draft");
   assert (cursor <> None);
   let padded = View.viewport ~top:0 ~height:3 [ span "one" ] in
   assert (List.length padded = 3);
@@ -665,11 +668,34 @@ let test_typing_requests_redraw () =
 let test_slash_command_requests_redraw () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
-          with_runtime directory "#!/bin/sh\nexit 0\n" (fun runtime ->
+          let requests = Filename.concat directory "requests.log" in
+          Unix.putenv "RPC_REQUEST_LOG" requests;
+          with_runtime directory
+            "#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"; done\n"
+            (fun runtime ->
               Tui.mark_drawn runtime;
               Editor.set_text (Tui.editor runtime) "/help";
               Tui.submit runtime ~follow_up:false;
-              assert (Tui.redraw_requested runtime))))
+              assert (Tui.redraw_requested runtime);
+              assert (Editor.text (Tui.editor runtime) = "");
+              Editor.set_text (Tui.editor runtime) "/state";
+              Tui.submit runtime ~follow_up:false;
+              assert (Editor.text (Tui.editor runtime) = "");
+              wait_for_lines requests 1;
+              assert (contains (read_file requests) "get_state"))))
+
+let test_multiline_submit () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory
+            "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              Tui.handle_action runtime (fun () -> ()) (Keys.Insert_text "line one");
+              Tui.handle_action runtime (fun () -> ()) Keys.Newline;
+              Tui.handle_action runtime (fun () -> ()) (Keys.Insert_text "line two");
+              assert (Editor.text (Tui.editor runtime) = "line one\nline two");
+              Tui.handle_action runtime (fun () -> ()) Keys.Submit;
+              assert (Editor.text (Tui.editor runtime) = ""))))
 
 let write_png directory =
   let path = Filename.concat directory "pixel.png" in
@@ -1462,6 +1488,7 @@ let test_tui_aesthetic_layout_helpers () =
   State.add_entry state State.User "hello";
   State.add_entry state State.Assistant "world";
   State.add_entry state State.Tool_result "tool ok";
+  State.add_entry state State.Tool_result "ls -l *improvement*.md";
   State.add_entry state State.Notice "notice text";
   State.add_entry state State.Thinking "hmm";
   State.add_entry state State.Error "boom";
@@ -1492,7 +1519,16 @@ let test_tui_aesthetic_layout_helpers () =
   assert (contains text "hello");
   assert (contains text "world");
   assert (contains text "tool ok");
+  assert (contains text "ls -l *improvement*.md");
   assert (contains text "notice text");
+  assert
+    (List.exists
+       (fun item ->
+         contains item.Markdown.text "improvement"
+         && item.Markdown.style.code
+         && not item.Markdown.style.italic
+         && not item.Markdown.style.bold)
+       all_spans);
   let has_tone tone fragment =
     List.exists
       (fun item ->
@@ -1503,6 +1539,7 @@ let test_tui_aesthetic_layout_helpers () =
   assert (has_tone Markdown.User "hello");
   assert (has_tone Markdown.Assistant "world");
   assert (has_tone Markdown.Tool "tool ok");
+  assert (has_tone Markdown.Tool "ls -l");
   assert (has_tone Markdown.Tool "notice text");
   assert (has_tone Markdown.Thinking "hmm");
   assert (has_tone Markdown.Error "boom");
@@ -1564,6 +1601,7 @@ let () =
       test_editor_and_keys;
       test_typing_requests_redraw;
       test_slash_command_requests_redraw;
+      test_multiline_submit;
       test_sessions_and_injected_reconnect;
       test_view_layout;
       test_nonblocking_rpc_and_cli_non_tty;

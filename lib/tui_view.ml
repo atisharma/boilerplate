@@ -31,8 +31,16 @@ let transcript_lines ?spinner state ~width =
       | None -> []
       | Some (text, style) -> [ [ span ~style text ] ]
     in
-    header_lines
-    @ Tui_markdown.render_with_style (content_style entry.kind) entry.Tui_state.text
+    let content_lines =
+      match entry.Tui_state.kind with
+      | Tool_result ->
+        Tui_markdown.render_code_block (content_style entry.kind)
+          entry.Tui_state.text
+      | _ ->
+        Tui_markdown.render_with_style (content_style entry.kind)
+          entry.Tui_state.text
+    in
+    header_lines @ content_lines
   in
   let rec join = function
     | [] -> []
@@ -225,21 +233,16 @@ let editor_lines ?(framed=false) editor ~width ~height =
   let rec build source_index row acc cursor = function
     | [] -> List.rev acc, cursor
     | line :: rest ->
-      let prefix = if source_index = 0 then "> " else "  " in
-      let prefix_width = Tui_markdown.display_width prefix in
-      let available = max 1 (width - prefix_width) in
+      let available = max 1 width in
       let offset =
         if source_index = cursor_line then max 0 (cursor_column - available + 1)
         else 0
       in
       let clipped = Tui_markdown.clip ~offset ~width:available line in
-      let output =
-        [ span ~style:{ Tui_markdown.default_style with bold = true; tone = User } prefix;
-          span clipped ]
-      in
+      let output = [ span clipped ] in
       let cursor =
         if source_index = cursor_line then
-          Some (max 0 (min (width - 1) (prefix_width + cursor_column - offset)), row)
+          Some (max 0 (min (width - 1) (cursor_column - offset)), row)
         else cursor
       in
       build (source_index + 1) (row + 1) (output :: acc) cursor rest

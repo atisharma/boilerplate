@@ -515,6 +515,13 @@ let render_with_style style text =
 
 let render text = render_with_style default_style text
 
+let render_code_block style text =
+  let code_style = { style with code = true } in
+  sanitize text |> String.split_on_char '\n'
+  |> List.map (fun line ->
+       [ { text = "  "; style = code_style };
+         { text = line; style = code_style } ])
+
 let plain line =
   List.fold_left (fun text span -> text ^ span.text) "" line
 

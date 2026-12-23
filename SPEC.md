@@ -923,8 +923,8 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   existing line `terminal` command keeps its simple input and output behavior.
 - The full-screen display uses notty 0.2.3 and zed 3.2.3. Enter submits a
   prompt while idle and sends `steer` while generation is active. Ctrl-F sends
-  `follow_up` while active and is ignored while idle. Alt-Enter, Ctrl-Enter, and
-  Shift-Enter insert a newline. Up/Down move within the editor;
+  `follow_up` while active and is ignored while idle. Alt-Enter or Ctrl-Enter
+  inserts a newline. Up/Down move within the editor;
   Ctrl-Up/Ctrl-Down and PageUp/PageDown scroll the transcript. Home/End and
   Ctrl-A/Ctrl-E move within a line, Ctrl-B moves left, and Ctrl-Home/Ctrl-End
   move to the buffer boundaries. Bracketed paste inserts a newline on Enter while
@@ -935,14 +935,17 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   Footer token totals, prompt tokens, and completion tokens show exact values
   below 1000 and compact `K` values rounded to one decimal with a trailing
   `.0` omitted from 1000 upward; `/state` keeps exact integers. Typing and
-  slash commands request a redraw.
+  slash commands request a redraw, and submitting a slash command clears the
+  editor.
 - The transcript renders headings, emphasis, strong text, inline code, fenced
   code blocks, lists, blockquotes, and readable links with restrained notty
-  attributes. Intraword underscores remain literal, so identifiers such as
-  `memory_delete` are not emphasized; underscore emphasis and strong
-  delimiters apply only at word boundaries. User, assistant, tool-result, and
-  notice entries omit header rows and rely on tone colours and blank entry
-  separators; thinking and error entries keep explicit labels. Heading
+  attributes. Tool-result entries render as indented code blocks without
+  Markdown interpretation. The editor renders without a prompt prefix. Intraword
+  underscores remain literal, so identifiers such as `memory_delete` are not
+  emphasized; underscore emphasis and strong delimiters apply only at word
+  boundaries. User, assistant, tool-result, and notice entries omit header rows
+  and rely on tone colours and blank entry separators; thinking and error
+  entries keep explicit labels. Heading
   markers, indented code, U+2500 box-drawing editor/footer dividers, an
   empty-state hint, an ASCII streaming hint, and a scrolled-transcript
   indicator provide non-colour cues. Narrow footers
@@ -1479,3 +1482,7 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
   text, page over ordered matches, report matched text with 0-based character
   positions and bounded escaped context, and distinguish no matches, exhausted
   pagination, and invalid parameters. Ctrl-D now quits the TUI.
+- 2026-12-23: Removed the TUI editor prompt prefix, cleared the editor after
+  slash commands so consecutive commands work, corrected help/docs to list only
+  Alt-Enter and Ctrl-Enter for newline insertion, and rendered TUI tool-result
+  entries as indented code blocks without Markdown interpretation.

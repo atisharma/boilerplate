@@ -261,9 +261,11 @@ summaries, optional thinking, errors, and notices. User, assistant, tool-result,
 and notice entries rely on tone colours and blank separators rather than header
 rows; thinking and error entries keep explicit labels. Headings retain their
 level markers, quotes and lists retain their markers, and fenced code is
-indented and styled. The editor has a prompt and U+2500 box-drawing divider,
-while the footer has the same divider on taller terminals and a compact status
-on narrow ones; footer token counts use compact `K` notation from 1000 upward.
+indented and styled. Tool-result output is rendered as an indented code block
+without Markdown interpretation. The editor has no prompt prefix and is
+separated from the transcript by a U+2500 box-drawing divider, while the footer
+has the same divider on taller terminals and a compact status on narrow ones;
+footer token counts use compact `K` notation from 1000 upward.
 An empty transcript explains how to send a prompt. Active generation uses an
 ASCII spinner and steering hint, and a scrolled transcript reserves a row for a
 `^ more above` indicator. Explicit labels, markers, dividers, and status cues
@@ -306,7 +308,7 @@ Keybindings:
 
 - Enter submits a prompt while idle and sends `steer` while generation is active.
 - Ctrl-F sends `follow_up` while generation is active and is ignored while idle.
-- Alt-Enter, Ctrl-Enter, or Shift-Enter inserts a newline.
+- Alt-Enter or Ctrl-Enter inserts a newline.
 - Up/Down moves within the editor. Ctrl-Up/Ctrl-Down and PageUp/PageDown scroll
   the transcript.
 - Ctrl-C or Esc cancels an active generation; while idle it clears the editor.
