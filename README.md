@@ -328,7 +328,8 @@ monitored.
 
 Slash commands are `/state`, `/messages`, `/compact [N]`, `/thinking on|off`,
 `/image`, `/image clear`, `/image PATH...`, `/new`, `/resume`, `/help`, and
-`/quit`. `/new` creates a fresh session and reconnects a new RPC server child.
+`/quit`. `/state` displays the full readable `get_state` fields using the same
+labels and value formatting as the terminal client. `/new` creates a fresh session and reconnects a new RPC server child.
 `/resume` opens a keyboard selector of existing session ids and readable
 metadata: Up/Down chooses, PageUp/PageDown scrolls, Enter reconnects, and Esc
 cancels. Switching during an active generation cancels and settles the old

@@ -62,9 +62,6 @@ val note_follow_up_submission : t -> unit
 (** [handle_record] applies one RPC event or response to the client state. *)
 val handle_record : t -> Yojson.Basic.t -> unit
 
-(** [state_summary] formats the current state for an explicit `/state` notice. *)
-val state_summary : t -> string
-
 (** [prompt_request] includes staged images when the buffer is non-empty. *)
 val prompt_request :
   streaming_behavior:string option -> id:string -> message:string -> images:Tui_images.t ->

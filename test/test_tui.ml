@@ -675,7 +675,7 @@ let test_slash_command_requests_redraw () =
           let requests = Filename.concat directory "requests.log" in
           Unix.putenv "RPC_REQUEST_LOG" requests;
           with_runtime directory
-            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"id\":\"tui-1\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"old\",\"model\":{\"provider\":\"local\",\"modelId\":\"model\"},\"totalTokens\":42,\"contextMessages\":3}}' ;;\n  esac\ndone\n"
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"id\":\"tui-1\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"old\",\"sessionFile\":\"/tmp/old.jsonl\",\"model\":{\"provider\":\"local\",\"modelId\":\"model\",\"profile\":\"routine\",\"thinking\":\"high\"},\"isStreaming\":false,\"tokenStreaming\":true,\"totalTokens\":42,\"cachedPromptTokens\":7,\"cacheHitRate\":0.5,\"modelCalls\":2,\"contextMessages\":3,\"sessionEntries\":5,\"usageRecords\":4,\"systemPromptSource\":\"embedded\"}}' ;;\n  esac\ndone\n"
             (fun runtime ->
               Tui.mark_drawn runtime;
               Editor.set_text (Tui.editor runtime) "/help";
@@ -709,8 +709,21 @@ let test_slash_command_requests_redraw () =
               let transcript =
                 plain (View.transcript_lines (Tui.state runtime) ~width:80)
               in
-              assert (contains transcript "tokens: total 42, prompt -, completion -");
-              assert (contains transcript "context messages: 3"))))
+              List.iter
+                (fun expected -> assert (contains transcript expected))
+                [ "session: old";
+                  "file: /tmp/old.jsonl";
+                  "model: local/model profile=routine thinking=high";
+                  "prompt active: false";
+                  "token streaming: enabled";
+                  "total tokens: 42";
+                  "cached prompt tokens: 7";
+                  "cache hit rate: 50.0%";
+                  "model calls: 2";
+                  "context messages: 3";
+                  "session entries: 5";
+                  "usage records: 4";
+                  "system prompt source: embedded" ])))
 
 let test_multiline_submit () =
   Test_support.run_isolated (fun () ->

@@ -1,0 +1,9 @@
+(** Readable projections of RPC get_state data shared by the terminal and TUI. *)
+
+(** [entries data] formats a non-empty state object's fields as readable
+    label/value pairs; returns [None] for other JSON values. *)
+val entries : Yojson.Basic.t -> (string * string) list option
+
+(** [text data] renders [entries data] as newline-separated
+    [label: value] lines, or pretty JSON when [entries] is [None]. *)
+val text : Yojson.Basic.t -> string

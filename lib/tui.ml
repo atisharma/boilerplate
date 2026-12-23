@@ -364,18 +364,25 @@ let handle_rpc_record runtime record =
       with
       | Some (`String "response"), Some (`String "get_state"),
         Some (`String id), Some (`Bool true) ->
-        Hashtbl.mem runtime.state_notices id
-        && (Hashtbl.remove runtime.state_notices id; true)
+        if Hashtbl.mem runtime.state_notices id then (
+          Hashtbl.remove runtime.state_notices id;
+          Some
+            (match List.assoc_opt "data" fields with
+             | Some data -> data
+             | None -> `Null))
+        else None
       | Some (`String "response"), Some (`String "get_state"),
         Some (`String id), Some (`Bool false) ->
         Hashtbl.remove runtime.state_notices id;
-        false
-      | _ -> false)
-    | _ -> false
+        None
+      | _ -> None)
+    | _ -> None
   in
   Tui_state.handle_record runtime.state record;
-  if state_notice then
-    Tui_state.add_notice runtime.state (Tui_state.state_summary runtime.state);
+  (match state_notice with
+   | Some data ->
+     Tui_state.add_notice runtime.state (State_report.text data)
+   | None -> ());
   handle_submission_response runtime record;
   runtime.needs_draw <- true;
   let clear_queue_response =

@@ -8,6 +8,7 @@ module Inputs = Ocaml_agent.Inputs
 module Web = Ocaml_agent.Web
 module Fetch = Ocaml_agent.Fetch
 module Search_store = Ocaml_agent.Search_store
+module State_report = Ocaml_agent.State_report
 module Rpc = Ocaml_agent.Rpc
 module Config = Ocaml_agent.Config
 module Project = Ocaml_agent.Project
@@ -325,83 +326,21 @@ let terminal_print_json json =
   print_endline (Yojson.Basic.pretty_to_string json);
   flush stdout
 
-let terminal_value_text json =
-  match json with
-  | `String value -> value
-  | `Bool value -> string_of_bool value
-  | `Int value -> string_of_int value
-  | `Float value -> string_of_float value
-  | `Null -> "null"
-  | _ -> Yojson.Basic.to_string json
-
-let terminal_state_label key =
-  match key with
-  | "sessionId" -> "session"
-  | "sessionFile" -> "file"
-  | "systemPromptSource" -> "system prompt source"
-  | "systemPromptDetails" -> "system prompt details"
-  | "isStreaming" -> "prompt active"
-  | "tokenStreaming" -> "token streaming"
-  | "promptTokens" -> "prompt tokens"
-  | "completionTokens" -> "completion tokens"
-  | "totalTokens" -> "total tokens"
-  | "cachedPromptTokens" -> "cached prompt tokens"
-  | "cacheCreationTokens" -> "cache creation tokens"
-  | "cacheHitRate" -> "cache hit rate"
-  | "modelCalls" -> "model calls"
-  | "contextMessages" -> "context messages"
-  | "sessionEntries" -> "session entries"
-  | "usageRecords" -> "usage records"
-  | "lastModel" -> "last model"
-  | "profile" -> "profile"
-  | "thinking" -> "thinking"
-  | _ -> key
-
-let terminal_model_text json =
-  match json with
-  | `Assoc fields -> (
-    match List.assoc_opt "provider" fields, List.assoc_opt "modelId" fields with
-    | Some (`String provider), Some (`String model_id) ->
-      let profile =
-        match List.assoc_opt "profile" fields with
-        | Some (`String profile) -> " profile=" ^ profile
-        | _ -> ""
-      in
-      let thinking =
-        match List.assoc_opt "thinking" fields with
-        | Some (`String thinking) -> " thinking=" ^ thinking
-        | _ -> ""
-      in
-      provider ^ "/" ^ model_id ^ profile ^ thinking
-    | _ -> Yojson.Basic.to_string json)
-  | _ -> terminal_value_text json
-
-let terminal_state_value key json =
-  match key, json with
-  | "tokenStreaming", `Bool enabled -> if enabled then "enabled" else "disabled"
-  | "cacheHitRate", `Float rate -> Printf.sprintf "%.1f%%" (rate *. 100.0)
-  | "cacheHitRate", `Null -> "n/a"
-  | _ -> terminal_value_text json
-
 let terminal_print_state data =
-  match data with
-  | `Assoc fields when fields <> [] ->
+  match State_report.entries data with
+  | Some entries ->
     List.iter
-      (fun (key, json) ->
-        let value =
-          if key = "model" || key = "lastModel" then terminal_model_text json
-          else terminal_state_value key json
-        in
+      (fun (label, value) ->
         if !terminal_styling then
-          let label = terminal_sanitize_notice (terminal_state_label key) in
+          let label = terminal_sanitize_notice label in
           let value = terminal_sanitize_notice value in
           print_endline (terminal_ansi "2" label ^ ": " ^ value)
         else
           print_endline
-            (terminal_sanitize_notice (terminal_state_label key ^ ": " ^ value)))
-      fields;
+            (terminal_sanitize_notice (label ^ ": " ^ value)))
+      entries;
     flush stdout
-  | _ -> terminal_print_json data
+  | None -> terminal_print_json data
 
 let terminal_content_block block =
   match block with

@@ -982,8 +982,9 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   closing its connection. The target connection is opened before the old
   connection is closed so an open failure leaves the current session connected.
 - `/state`, `/messages`, `/compact [N]`, `/thinking on|off`, `/image`,
-  `/image clear`, `/help`, and `/quit` are available. `/state` prints a compact
-  session/model/token/queue summary notice. `/image PATH...` stages
+  `/image clear`, `/help`, and `/quit` are available. `/state` prints all
+  readable `get_state` fields as a notice using the shared terminal state labels
+  and value formatting. `/image PATH...` stages
   regular PNG, JPEG, GIF, or WebP files, with at most 5 MiB per file, eight
   pending files, and 16 MiB total. `/image` lists pending files. Staged images
   are sent in the additive `images` array using objects with exactly `type`
@@ -1487,4 +1488,4 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
   slash commands so consecutive commands work, corrected help/docs to list only
   Alt-Enter for newline insertion, rendered TUI tool-result entries as indented
   code blocks without Markdown interpretation, removed Ctrl-Q, and made `/state`
-  display a state summary notice.
+  display the same full readable state fields as the terminal client.
