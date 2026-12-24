@@ -64,6 +64,8 @@ summary is `view_image path="pixel.png" (ok)` for that path.
 
 ## Automatic context compaction
 
+Design inspiration: vcc (pi-vcc) for extractive compaction and raw-entry recall.
+
 A model registry entry may declare `contextWindow` as a positive integer. It is
 the model's context limit used by automatic compaction; a missing or null value
 disables automatic compaction. A wrong JSON type, zero, or a negative value is
@@ -112,7 +114,16 @@ Terminal `/compact [N]` uses the same operation and prints the returned entry
 id. These are additive to the existing CLI `compact` and `compact-auto`
 commands.
 
+Compaction summaries keep their existing `[User Messages]` and `[Transcript]`
+sections and format, but each line appends ` (entry <id>)` when the source
+entry has an id. A non-empty summary ends with one recovery note telling the
+agent to use `session_search` and `session_read` for omitted raw entries and
+that entry ids identify raw session entries. Repeated compactions strip the
+trailing note from the previous summary before merging and append it once.
+
 ## Memory and session recall
+
+Design inspiration: pi-mem for the memory file layout and tool vocabulary.
 
 The model-facing `memory_read`, `memory_write`, `memory_edit`, `memory_forget`,
 `memory_delete`, `memory_search`, and `scratchpad` tools use `[inputs] memory` /
@@ -188,12 +199,46 @@ counters.
 
 `session_list`, `session_search`, and `session_read` provide read-only recall
 across session JSONL files and per-session workspace artifacts, including
-subagent sessions. Listing and search report corrupt or header-mismatched
-sessions with diagnostics and bound files, bytes, and results. `session_read`
-pages through active-context messages by zero-based offset with role labels and
-bounded output.
+subagent sessions.
+
+`session_list` lists at most 50 sessions, newest modification time first. For
+each valid session it counts raw entries via `Store.read`, regardless of file
+size. Corrupt or unreadable sessions still show `?` and add a diagnostic to
+`stderr`.
+
+`session_search` searches rendered raw session entries from every valid
+session JSONL file (valid sessions over 1 MiB are not skipped) plus bounded
+workspace artifacts. The required non-empty `query` is case-insensitive and
+whitespace-tokenised into OR terms ranked by summed occurrences; one hit is
+returned per entry, with a snippet centred on a match. `limit` is the page size
+(1..20, default 5) and `page` is 1-based (default 1). Every successful search
+output includes `Total matches: <n>` and the requested `Page <page>`. Normal
+result pages print those lines as a header before the results. A zero-match
+page 1 prints `No matches found.` when complete, or `No matches in searched
+sources; search was incomplete; see diagnostics.` when incomplete, followed by
+`Total matches: 0` and `Page 1`. Beyond-range and cap-unavailable pages keep
+explicit messages. Results are linked as `session:<id> entry=<id> offset=<n>`
+or `workspace:<id>/<relative>:<line>`. Search results retain at most 500
+highest-scoring candidates (ties by label), while the total count includes all
+genuine matches; snippets are about 240 bytes and centred. Artifact sources
+are bounded (at most 100 sources, 1 MiB per file, 16 MiB in total). Incomplete
+searches from corrupt, unreadable, or skipped sources, or from bounds or
+candidate caps, report diagnostics in `stderr`, set `truncated`, and do not
+print a bare `No matches found.` when no matches were found in the searched
+sources.
+
+`session_read` reads raw session JSONL entries via `Store.read`, not the
+compacted active context, and has no whole-file 16 MiB rejection. It takes a
+required valid `id`, an optional `entry_id` selecting exactly one entry, and
+optional `offset` (zero-based raw entry index, default 0) and `limit`
+(1..50, default 20); `entry_id` cannot be combined with `offset` or `limit`.
+Output includes the raw offset, entry id, kind, and rendered
+message/tool-call/tool-result content (thinking excluded), with per-entry
+(16 KiB) and total (1 MiB) output bounds.
 
 ## Subagent control
+
+Design inspiration: pi-subagents for the subagent lifecycle and named role model.
 
 The model-facing `subagent` tool accepts optional `action` values `run`, `start`,
 `status`, `steer`, and `cancel`; the default is `run`. `tasks` is required only

@@ -1268,7 +1268,7 @@ let test_memory_recall_dispatch () =
           (Tools.execute ~session_dir:directory ~id:"demo"
              ~call:(call "session_search" (`Assoc ["query", `String "absent"])))
       in
-      assert (searched.Tool.stdout = "No matches found.\n"))
+      assert (searched.Tool.stdout = "No matches found.\nTotal matches: 0\nPage 1\n"))
 
 let test_default_capability () =
   let { Tools.schemas = capability_schemas;

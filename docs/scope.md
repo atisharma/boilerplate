@@ -7,7 +7,9 @@ Implemented:
 - Context edits, branch summaries, custom messages, and v1 read-only/mutation-guard semantics.
 - Non-destructive rollback and deterministic extractive context compaction,
   including registry-threshold automatic compaction, the `compact_context` tool,
-  RPC `compact`, `context_compacted` events, and terminal `/compact`.
+  RPC `compact`, `context_compacted` events, terminal `/compact`, summary lines
+  carrying ` (entry <id>)` references, and a single recovery note pointing at
+  raw-entry recall for omitted entries.
 - Local model chat completion with compacted context messages, named
   model/thinking profiles, CLI/RPC/subagent selection, strict thinking validation,
   and effective usage/state metadata.
@@ -50,8 +52,10 @@ Implemented:
   `skill_list` and `skill_read` model tools. The stable catalogue is included in
   CLI, RPC, and subagent system prompts.
 - Confined model-facing memory read/write/edit/forget/delete/search and
-  stable-ID scratchpad CRUD tools, plus read-only session list/search/read recall
-  across earlier and subagent sessions.
+  stable-ID scratchpad CRUD tools, plus read-only raw-entry session
+  list/search/read recall across earlier and subagent sessions: raw entry
+  counts regardless of file size, case-insensitive OR-term search with paging
+  and total-match reporting, and raw-entry reads by offset or `entry_id`.
 - A JSONL RPC server and persistent client with correlated errors, frozen mutation commands, and streaming tool-result events. Model output streams incrementally as `message_update` text deltas; thinking has a separate additive `thinking_update` event, compaction has `context_compacted`, `message_end` carries only the final reply text, and `agent_settled` ends the prompt. The RPC client emits complete server lines through `Rpc.client_with_callback`, and `run-tools --stream` prints model deltas without duplicating the final reply.
 - Graceful Ctrl-C generation cancellation for the persistent RPC server and
   terminal, including model/tool/subagent tree termination, exact aborted

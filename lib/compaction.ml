@@ -3,6 +3,39 @@ let ( let* ) = Result.bind
 let nothing_to_compact = "nothing to compact"
 let is_nothing_to_compact error = error = nothing_to_compact
 
+let recovery_note =
+  "Recovery: use session_search and session_read to retrieve raw entries omitted by compaction; entry ids identify raw session entries."
+
+let entry_reference entry =
+  match entry.Session.id with
+  | Some id -> Printf.sprintf " (entry %s)" id
+  | None -> ""
+
+let rec strip_trailing_recovery_note summary =
+  let trimmed = String.trim summary in
+  if String.ends_with ~suffix:recovery_note trimmed then
+    strip_trailing_recovery_note
+      (String.sub trimmed 0 (String.length trimmed - String.length recovery_note))
+  else trimmed
+
+let scrub_recovery_note text =
+  let note_length = String.length recovery_note in
+  let buffer = Buffer.create (String.length text) in
+  let rec loop index =
+    if index >= String.length text then ()
+    else if
+      index + note_length <= String.length text
+      && String.sub text index note_length = recovery_note
+    then (
+      Buffer.add_string buffer "[recovery note omitted]";
+      loop (index + note_length))
+    else (
+      Buffer.add_char buffer text.[index];
+      loop (index + 1))
+  in
+  loop 0;
+  Buffer.contents buffer
+
 type plan = {
   first_kept_entry_id : string;
   summary : string;
@@ -85,21 +118,29 @@ let summarize messages previous =
     messages
     |> List.filter (fun (_, role, _) -> role = "user")
     |> take_last 15
-    |> List.map (fun (_, _, text) -> "- " ^ one_line text)
+    |> List.map (fun (entry, _, text) -> "- " ^ one_line text ^ entry_reference entry)
   in
   let transcript_lines =
     messages
     |> take_last 120
-    |> List.map (fun (_, role, text) -> Printf.sprintf "- [%s] %s" role (one_line text))
+    |> List.map (fun (entry, role, text) ->
+      Printf.sprintf "- [%s] %s%s" role (one_line text) (entry_reference entry))
   in
   let fresh =
     [section "[User Messages]" user_lines; section "[Transcript]" transcript_lines]
     |> List.filter (fun section -> section <> "")
     |> String.concat "\n\n"
+    |> scrub_recovery_note
   in
-  match previous with
-  | None | Some "" -> fresh
-  | Some previous -> previous ^ "\n\n" ^ fresh
+  let combined =
+    match previous with
+    | None | Some "" -> fresh
+    | Some previous ->
+      (match scrub_recovery_note (strip_trailing_recovery_note previous) with
+       | "" -> fresh
+       | stripped -> stripped ^ "\n\n" ^ fresh)
+  in
+  if combined = "" then "" else combined ^ "\n\n" ^ recovery_note
 
 let compact_all messages previous =
   Ok { first_kept_entry_id = ""; summary = summarize messages previous }

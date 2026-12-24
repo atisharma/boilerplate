@@ -1063,7 +1063,8 @@ let test_session_list_search_and_read () =
       let found =
         ok (Recall.execute_session_search ~session_dir:directory (arguments ["query", string "NEEDLE"; "limit", int 20]))
       in
-      assert (contains found.Tool.stdout "session:alpha:2");
+      assert (contains found.Tool.stdout "session:alpha entry=");
+      assert (contains found.Tool.stdout "offset=0");
       assert (contains found.Tool.stdout "workspace:alpha/note.txt:1");
       assert (contains found.Tool.stdout "workspace:sub-1/deep/artifact.md:1");
       assert (contains found.Tool.stderr "skipped session broken");
@@ -1073,13 +1074,15 @@ let test_session_list_search_and_read () =
         ok (Recall.execute_session_read ~session_dir:directory
               (arguments ["id", string "alpha"; "offset", int 1; "limit", int 1]))
       in
-      assert (contains one.Tool.stdout "## 1 assistant");
-      assert (not (contains one.Tool.stdout "## 0 user"));
+      assert (contains one.Tool.stdout "raw offset=1");
+      assert (contains one.Tool.stdout "kind=message");
+      assert (not (contains one.Tool.stdout "raw offset=0"));
       let beyond =
         ok (Recall.execute_session_read ~session_dir:directory
               (arguments ["id", string "alpha"; "offset", int 99]))
       in
-      assert (contains beyond.Tool.stdout "No messages.");
+      assert (contains beyond.Tool.stdout "No entries at raw offset 99");
+      assert (contains beyond.Tool.stdout "total raw entries: 2");
       expect_error "valid session id"
         (Recall.execute_session_read ~session_dir:directory (arguments ["id", string "../alpha"]));
       expect_error "between 1 and 50"
@@ -1170,10 +1173,265 @@ let test_session_search_no_matches_and_bounds () =
       let none =
         ok (Recall.execute_session_search ~session_dir:directory (arguments ["query", string "absent"]))
       in
-      assert (none.Tool.stdout = "No matches found.\n");
+      assert (none.Tool.stdout = "No matches found.\nTotal matches: 0\nPage 1\n");
       expect_error "between 1 and 20"
         (Recall.execute_session_search ~session_dir:directory
            (arguments ["query", string "one"; "limit", int 21])))
+
+let test_session_search_zero_matches_beyond_page_one () =
+  with_temp_dir (fun directory ->
+      let _ = make_session directory "empty" ["user", "safe"] in
+      let output =
+        ok
+          (Recall.execute_session_search ~session_dir:directory
+             (arguments ["query", string "absent"; "page", int 2]))
+      in
+      assert
+        (output.Tool.stdout =
+         "Total matches: 0\nPage 2 is beyond the available range; no pages are available.\n");
+      assert output.Tool.truncated)
+
+let test_session_search_candidate_cap_keeps_high_scores () =
+  with_temp_dir (fun directory ->
+      let _ = make_session directory "ranking" ["user", "safe"] in
+      write
+        (Filename.concat directory "ranking.workspace/a.txt")
+        (String.concat "\n" (List.init 500 (fun _ -> "needle")));
+      write (Filename.concat directory "ranking.workspace/z.txt")
+        "needle needle needle";
+      let output =
+        ok
+          (Recall.execute_session_search ~session_dir:directory
+             (arguments ["query", string "needle"; "limit", int 1]))
+      in
+      assert (contains output.Tool.stdout "workspace:ranking/z.txt:1");
+      assert (contains output.Tool.stdout "needle needle needle");
+      assert
+        (String.starts_with ~prefix:"Total matches: 501\nPage 1\n"
+           output.Tool.stdout);
+      assert (contains output.Tool.stderr "candidate cap");
+      assert output.Tool.truncated)
+
+let test_session_search_snippet_preserves_utf8 () =
+  with_temp_dir (fun directory ->
+      let valid_utf8 text =
+        let length = String.length text in
+        let rec loop index =
+          if index = length then true
+          else
+            let decoded = String.get_utf_8_uchar text index in
+            Uchar.utf_decode_is_valid decoded
+            && loop (index + Uchar.utf_decode_length decoded)
+        in
+        loop 0
+      in
+      let _ = make_session directory "unicode" ["user", "safe"] in
+      let emoji = "\xF0\x9F\x98\x80" in
+      let text =
+        String.concat "" (List.init 100 (fun _ -> emoji))
+        ^ "needle"
+        ^ String.concat "" (List.init 100 (fun _ -> emoji))
+      in
+      write (Filename.concat directory "unicode.workspace/note.txt") text;
+      let output =
+        ok
+          (Recall.execute_session_search ~session_dir:directory
+             (arguments ["query", string "needle"]))
+      in
+      assert (String.length output.Tool.stdout < String.length text);
+      assert (contains output.Tool.stdout "needle");
+      assert (valid_utf8 output.Tool.stdout))
+
+let test_session_read_raw_entries_before_compaction () =
+  with_temp_dir (fun directory ->
+      let store = make_session directory "raw" ["user", "before compaction"; "assistant", "after compaction"] in
+      let session = ok (store.read ~id:"raw") in
+      let first_id = Option.get (List.hd session.Session.entries).Session.id in
+      let second_id = Option.get (List.nth session.Session.entries 1).Session.id in
+      ignore
+        (ok
+           (store.compact ~id:"raw" ~first_kept_entry_id:second_id
+              ~summary:"compacted raw history"));
+      let compacted = ok (store.read ~id:"raw") in
+      let active_entries = ok (Session.context_entries compacted) in
+      assert
+        (not
+           (List.exists
+              (fun entry -> entry.Session.id = Some first_id) active_entries));
+      assert
+        (List.exists
+           (fun entry -> entry.Session.id = Some second_id) active_entries);
+      let by_offset =
+        ok
+          (Recall.execute_session_read ~session_dir:directory
+             (arguments ["id", string "raw"; "offset", int 0; "limit", int 1]))
+      in
+      assert (contains by_offset.Tool.stdout "before compaction");
+      assert (contains by_offset.Tool.stdout "raw offset=0");
+      let by_id =
+        ok
+          (Recall.execute_session_read ~session_dir:directory
+             (arguments ["id", string "raw"; "entry_id", string second_id]))
+      in
+      assert (contains by_id.Tool.stdout "after compaction");
+      assert (contains by_id.Tool.stdout ("entry=" ^ second_id));
+      assert (not (contains by_id.Tool.stdout "before compaction"));
+      expect_error "cannot be combined"
+        (Recall.execute_session_read ~session_dir:directory
+           (arguments ["id", string "raw"; "entry_id", string second_id;
+                       "offset", int 0]));
+      expect_error "cannot be combined"
+        (Recall.execute_session_read ~session_dir:directory
+           (arguments ["id", string "raw"; "entry_id", string second_id;
+                       "limit", int 1]));
+      expect_error "entry_id must be a string"
+        (Recall.execute_session_read ~session_dir:directory
+           (arguments ["id", string "raw"; "entry_id", int 1]));
+      expect_error "not found"
+        (Recall.execute_session_read ~session_dir:directory
+           (arguments ["id", string "raw"; "entry_id", string "missing"])))
+
+let test_session_large_file_search_and_list () =
+  with_temp_dir (fun directory ->
+      let _ =
+        make_session directory "huge"
+          ["user", String.make (1024 * 1024 + 32) 'x' ^ " huge-file-needle"]
+      in
+      let listed = ok (Recall.execute_session_list ~session_dir:directory (arguments [])) in
+      assert (contains listed.Tool.stdout "id=huge");
+      assert (contains listed.Tool.stdout "entries=1");
+      assert (not (contains listed.Tool.stdout "entries=?"));
+      let found =
+        ok
+          (Recall.execute_session_search ~session_dir:directory
+             (arguments ["query", string "huge-file-needle"]))
+      in
+      assert (contains found.Tool.stdout "session:huge entry=");
+      assert (contains found.Tool.stdout "huge-file-needle");
+      assert (not found.Tool.truncated))
+
+let test_session_search_or_and_paging () =
+  with_temp_dir (fun directory ->
+      let _ =
+        make_session directory "paging"
+          ["user", "alpha alpha"; "assistant", "beta only";
+           "user", "alpha beta beta"; "assistant", "unrelated"]
+      in
+      let page number =
+        ok
+          (Recall.execute_session_search ~session_dir:directory
+             (arguments ["query", string "alpha beta"; "limit", int 1;
+                         "page", int number]))
+      in
+      let first = page 1 in
+      let second = page 2 in
+      let third = page 3 in
+      List.iter2
+        (fun output number ->
+          let header = Printf.sprintf "Total matches: 3\nPage %d\n" number in
+          assert (String.starts_with ~prefix:header output.Tool.stdout))
+        [first; second; third] [1; 2; 3];
+      let result_label output =
+        match
+          List.filter
+            (fun line ->
+              String.starts_with ~prefix:"session:paging entry=" line)
+            (String.split_on_char '\n' output.Tool.stdout)
+        with
+        | [label] -> label
+        | _ -> failwith "expected one session result label"
+      in
+      let first_label = result_label first in
+      let second_label = result_label second in
+      let third_label = result_label third in
+      assert (first_label <> second_label);
+      assert (first_label <> third_label);
+      assert (second_label <> third_label);
+      assert (contains first.Tool.stdout "alpha beta beta");
+      assert (contains second.Tool.stdout "alpha alpha");
+      assert (contains third.Tool.stdout "beta only");
+      let beyond = page 4 in
+      assert (contains beyond.Tool.stdout "Total matches: 3");
+      assert (contains beyond.Tool.stdout "Page 4");
+      assert (contains beyond.Tool.stdout "available pages: 1..3");
+      expect_error "positive integer"
+        (Recall.execute_session_search ~session_dir:directory
+           (arguments ["query", string "alpha"; "page", int 0]));
+      expect_error "page must be an integer"
+        (Recall.execute_session_search ~session_dir:directory
+           (arguments ["query", string "alpha"; "page", string "one"])))
+
+let test_session_search_incomplete_when_source_is_corrupt () =
+  with_temp_dir (fun directory ->
+      let _ = make_session directory "valid" ["user", "safe"] in
+      write (Filename.concat directory "broken.jsonl") "not json\n";
+      let output =
+        ok
+          (Recall.execute_session_search ~session_dir:directory
+             (arguments ["query", string "absent"]))
+      in
+      assert
+        (output.Tool.stdout =
+         "No matches in searched sources; search was incomplete; see diagnostics.\nTotal matches: 0\nPage 1\n");
+      assert (contains output.Tool.stderr "broken");
+      assert output.Tool.truncated)
+
+let test_session_read_special_entry_rendering () =
+  with_temp_dir (fun directory ->
+      let store = make_session directory "special" ["user", "original text"] in
+      let session = ok (store.read ~id:"special") in
+      let target = Option.get (List.hd session.Session.entries).Session.id in
+      ignore (ok (store.append_branch_summary ~id:"special" ~summary:"branch summary needle"));
+      ignore
+        (ok
+           (store.append_custom_message ~id:"special"
+              ~content:(string "custom message needle")));
+      ignore
+        (ok
+           (store.append_context_edit ~id:"special" ~target_id:target
+              ~replacement:(`Assoc ["content", string "edited message needle"])));
+      let output =
+        ok
+          (Recall.execute_session_read ~session_dir:directory
+             (arguments ["id", string "special"]))
+      in
+      assert (contains output.Tool.stdout "branch summary needle");
+      assert (contains output.Tool.stdout "custom message needle");
+      assert (contains output.Tool.stdout "edited message needle");
+      assert (contains output.Tool.stdout "original text");
+      assert (contains output.Tool.stdout "kind=context_edit"))
+
+let test_session_raw_tool_payloads_are_searchable () =
+  with_temp_dir (fun directory ->
+      let _ = make_session directory "tools" ["user", "start"] in
+      ignore
+        (ok
+           (Store.append_tool_call_with_thinking_unlocked ~session_dir:directory
+              ~id:"tools" ~text:"calling a tool"
+              ~calls:["call-1", "lookup", `Assoc ["q", string "raw-tool-needle"]]
+              ~thinking:(Some "hidden-thinking")));
+      ignore
+        (ok
+           (Store.append_tool_result ~session_dir:directory ~id:"tools"
+              ~tool_call_id:"call-1" ~tool_name:"lookup"
+              ~text:"tool-result-needle" ~is_error:false));
+      let output =
+        ok
+          (Recall.execute_session_read ~session_dir:directory
+             (arguments ["id", string "tools"]))
+      in
+      assert (contains output.Tool.stdout "raw-tool-needle");
+      assert (contains output.Tool.stdout "tool-result-needle");
+      assert (not (contains output.Tool.stdout "hidden-thinking"));
+      let found =
+        ok
+          (Recall.execute_session_search ~session_dir:directory
+             (arguments ["query", string "raw-tool-needle tool-result-needle";
+                         "limit", int 20]))
+      in
+      assert (contains found.Tool.stdout "raw-tool-needle");
+      assert (contains found.Tool.stdout "tool-result-needle");
+      assert (contains found.Tool.stdout "Total matches: 2"))
 
 let call name fields = { Model.id = "call"; name; arguments = arguments fields }
 
@@ -1234,5 +1492,14 @@ let () =
   test_session_search_skips_unreadable_artifact ();
   test_session_search_nested_bounds_skip_later_workspaces ();
   test_session_search_no_matches_and_bounds ();
+  test_session_search_zero_matches_beyond_page_one ();
+  test_session_search_candidate_cap_keeps_high_scores ();
+  test_session_search_snippet_preserves_utf8 ();
+  test_session_read_raw_entries_before_compaction ();
+  test_session_large_file_search_and_list ();
+  test_session_search_or_and_paging ();
+  test_session_search_incomplete_when_source_is_corrupt ();
+  test_session_read_special_entry_rendering ();
+  test_session_raw_tool_payloads_are_searchable ();
   test_tool_dispatch_uses_memory_environment ();
   print_endline "test_memory_recall: ok"

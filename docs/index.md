@@ -2,6 +2,8 @@
 
 User documentation for boilerplate.
 
+Design inspiration: pi for session JSONL and agent-loop conventions.
+
 - [Configuration](configuration.md): configuration file, models and profiles,
   sandbox, search, rerank, prompts, skills, memory, and terminal settings.
 - [Security](security.md): filesystem and network boundaries, secrets mounts,

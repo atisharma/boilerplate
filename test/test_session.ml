@@ -60,6 +60,18 @@ let ok = function
   | Ok value -> value
   | Error error -> failwith error
 
+let recovery_note =
+  "Recovery: use session_search and session_read to retrieve raw entries omitted by compaction; entry ids identify raw session entries."
+
+let count_occurrences text fragment =
+  let length = String.length fragment in
+  let rec loop index count =
+    if index + length > String.length text then count
+    else if String.sub text index length = fragment then loop (index + length) (count + 1)
+    else loop (index + 1) count
+  in
+  loop 0 0
+
 let contains text fragment =
   let length = String.length fragment in
   let rec loop index =
@@ -331,6 +343,119 @@ let test_compaction_plan_previous_summary_and_caps () =
   in
   assert (contains plan.summary "...");
   assert (not (contains plan.summary long))
+
+let test_compaction_summary_entry_references () =
+  let plan =
+    ok
+      (Compaction.plan
+         (parse
+            [ header "s"; message_entry "a" None "user" "first";
+              message_entry "b" (Some "a") "assistant" "answer";
+              message_entry "c" (Some "b") "user" "last" ])
+         ~keep_user_turns:1)
+  in
+  assert (contains plan.summary "- first (entry a)");
+  assert (contains plan.summary "- [user] first (entry a)");
+  assert (contains plan.summary "- [assistant] answer (entry b)");
+  assert (String.ends_with ~suffix:recovery_note plan.summary);
+  assert (count_occurrences plan.summary recovery_note = 1);
+  assert (contains plan.summary "session_search");
+  assert (contains plan.summary "session_read");
+  (* Entries without an id omit the suffix. *)
+  let id_less =
+    value
+      (`Assoc
+        ["type", `String "message"; "parentId", `Null;
+         "timestamp", `String "2026-01-01T00:00:00Z";
+         "message", `Assoc ["role", `String "user"; "content", `String "idless";
+                            "timestamp", `Int 0]])
+  in
+  let plan =
+    ok
+      (Compaction.plan
+         (parse
+            [ header ~version:1 "s"; id_less;
+              message_entry "b" None "assistant" "answer";
+              message_entry "c" (Some "b") "user" "last" ])
+         ~keep_user_turns:1)
+  in
+  assert (contains plan.summary "- idless");
+  assert (not (contains plan.summary "(entry )"));
+  assert (count_occurrences plan.summary recovery_note = 1)
+
+let test_compaction_summary_previous_note_not_duplicated () =
+  let previous_compaction =
+    value
+      (`Assoc
+        ["type", `String "compaction"; "id", `String "k";
+         "parentId", `String "a";
+         "timestamp", `String "2026-01-01T00:00:00Z";
+         "summary", `String ("previous summary\n\n" ^ recovery_note);
+         "firstKeptEntryId", `String ""])
+  in
+  let plan =
+    ok
+      (Compaction.plan
+         (parse
+            [ header "s"; message_entry "a" None "user" "first";
+              previous_compaction;
+              message_entry "b" (Some "k") "assistant" "answer";
+              message_entry "c" (Some "b") "user" "last";
+              message_entry "d" (Some "c") "assistant" "again";
+              message_entry "e" (Some "d") "user" "final" ])
+         ~keep_user_turns:1)
+  in
+  assert (String.starts_with ~prefix:"previous summary\n\n" plan.summary);
+  assert (String.ends_with ~suffix:recovery_note plan.summary);
+  assert (count_occurrences plan.summary recovery_note = 1)
+
+let test_compaction_summary_scrubs_embedded_recovery_note () =
+  let plan =
+    ok
+      (Compaction.plan
+         (parse
+            [ header "s";
+              message_entry "a" None "user"
+                ("keep this before " ^ recovery_note ^ " and keep this after");
+              message_entry "b" (Some "a") "assistant"
+                ("assistant echo: " ^ recovery_note);
+              message_entry "c" (Some "b") "user" "last" ])
+         ~keep_user_turns:1)
+  in
+  assert (contains plan.summary "keep this before");
+  assert (contains plan.summary "and keep this after");
+  assert (contains plan.summary "assistant echo:");
+  assert (String.ends_with ~suffix:recovery_note plan.summary);
+  assert (count_occurrences plan.summary recovery_note = 1)
+
+let test_compaction_summary_previous_multiple_trailing_notes_not_duplicated () =
+  let previous_compaction =
+    value
+      (`Assoc
+        ["type", `String "compaction"; "id", `String "k";
+         "parentId", `String "a";
+         "timestamp", `String "2026-01-01T00:00:00Z";
+         "summary",
+         `String
+           ("previous summary\n\n" ^ recovery_note ^ "\n\n" ^ recovery_note
+           ^ " \n " ^ recovery_note);
+         "firstKeptEntryId", `String ""])
+  in
+  let plan =
+    ok
+      (Compaction.plan
+         (parse
+            [ header "s"; message_entry "a" None "user" "first";
+              previous_compaction;
+              message_entry "b" (Some "k") "assistant" "answer";
+              message_entry "c" (Some "b") "user" "last";
+              message_entry "d" (Some "c") "assistant" "again";
+              message_entry "e" (Some "d") "user" "final" ])
+         ~keep_user_turns:1)
+  in
+  assert (String.starts_with ~prefix:"previous summary\n\n" plan.summary);
+  assert (String.ends_with ~suffix:recovery_note plan.summary);
+  assert (count_occurrences plan.summary recovery_note = 1)
 
 let test_tool_call_text_preserves_name_and_arguments () =
   let message =
@@ -964,6 +1089,10 @@ let () =
   test_compaction_plan_keep_edges ();
   test_nothing_to_compact_contract ();
   test_compaction_plan_previous_summary_and_caps ();
+  test_compaction_summary_entry_references ();
+  test_compaction_summary_previous_note_not_duplicated ();
+  test_compaction_summary_scrubs_embedded_recovery_note ();
+  test_compaction_summary_previous_multiple_trailing_notes_not_duplicated ();
   test_session_constructors ();
   test_tool_message_constructors ();
   test_session_accessors ();

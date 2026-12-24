@@ -91,14 +91,78 @@ let without_provenance text =
        not (String.starts_with ~prefix:"<!-- entry " line))
   |> String.concat "\n"
 
+(* Independently generated legacy and capability sessions assign different
+   entry ids, so compaction summaries differ only in their
+   [ (entry <id>) ] references. Replace each such reference with a fixed
+   placeholder for projection-parity comparison; other text is unchanged. *)
+let normalize_entry_references text =
+  let prefix = " (entry " in
+  let prefix_length = String.length prefix in
+  let length = String.length text in
+  let buffer = Buffer.create length in
+  let rec scan index =
+    if index >= length then ()
+    else if
+      index + prefix_length <= length
+      && String.sub text index prefix_length = prefix
+    then (
+      match String.index_from_opt text (index + prefix_length) ')' with
+      | Some close
+        when close > index + prefix_length
+             && not
+                  (String.exists
+                     (fun character ->
+                       character = ' ' || character = '\t' || character = '\n'
+                       || character = '\r')
+                     (String.sub text (index + prefix_length)
+                        (close - index - prefix_length))) ->
+        Buffer.add_string buffer " (entry ID)";
+        scan (close + 1)
+      | _ ->
+        Buffer.add_char buffer text.[index];
+        scan (index + 1))
+    else (
+      Buffer.add_char buffer text.[index];
+      scan (index + 1))
+  in
+  scan 0;
+  Buffer.contents buffer
+
+let normalize_json json =
+  normalize_entry_references (Yojson.Basic.to_string json)
+
+let normalize_context_message message =
+  ( message.Context.role,
+    normalize_json message.Context.content,
+    message.Context.tool_call_id,
+    message.Context.tool_name,
+    List.map normalize_json message.Context.tool_calls,
+    Option.map normalize_json message.Context.details,
+    Option.map normalize_entry_references message.Context.thinking )
+
+let test_normalize_entry_references () =
+  assert (normalize_entry_references "hello (entry abc-123) world" = "hello (entry ID) world");
+  assert
+    (normalize_entry_references "(entry first) and (entry second)" = "(entry first) and (entry ID)");
+  assert
+    (normalize_entry_references "a (entry one) b (entry two) c" = "a (entry ID) b (entry ID) c");
+  assert (normalize_entry_references "(entry at-start)" = "(entry at-start)");
+  assert (normalize_entry_references "empty (entry )" = "empty (entry )");
+  assert (normalize_entry_references "spaced (entry a b)" = "spaced (entry a b)");
+  assert (normalize_entry_references "unclosed (entry abc" = "unclosed (entry abc")
+
 let assert_projection_parity legacy_dir id (capability : Store.capability) =
   let legacy = ok (Store.read ~session_dir:legacy_dir ~id) in
   let via_capability = ok (capability.read ~id) in
-  assert (ok (Context.messages legacy) = ok (Context.messages via_capability));
-  assert (without_provenance (ok (View.render_markdown legacy))
-          = without_provenance (ok (View.render_markdown via_capability)));
-  assert (without_provenance (ok (View.render_context legacy))
-          = without_provenance (ok (View.render_context via_capability)))
+  assert
+    (List.map normalize_context_message (ok (Context.messages legacy))
+     = List.map normalize_context_message (ok (Context.messages via_capability)));
+  assert
+    (normalize_entry_references (without_provenance (ok (View.render_markdown legacy)))
+     = normalize_entry_references (without_provenance (ok (View.render_markdown via_capability))));
+  assert
+    (normalize_entry_references (without_provenance (ok (View.render_context legacy)))
+     = normalize_entry_references (without_provenance (ok (View.render_context via_capability))))
 
 let make_capability_pair directory =
   let legacy_dir = Filename.concat directory "legacy" in
@@ -1883,6 +1947,7 @@ let test_session_names () =
          | Ok _ -> false))
 
 let () =
+  test_normalize_entry_references ();
   test_session_names ();
   test_usage_metadata ();
   test_create_append_and_view ();

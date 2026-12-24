@@ -242,23 +242,32 @@ let memory_search_schema =
 
 let session_list_schema =
   function_schema "session_list"
-    "List session JSONL files newest first, including subagent sessions"
+    "List session JSONL files newest first, including raw entry counts for valid sessions"
     (`Assoc []) []
 
 let session_search_schema =
   function_schema "session_search"
-    "Search session JSONL and text workspace artifacts read-only with case-insensitive substrings"
+    "Search rendered raw session entries and text workspace artifacts read-only with case-insensitive OR terms and paging"
     (`Assoc
        ["query", string_property;
-        "limit", bounded_int_property ~default:(Some 5) ~minimum:1 ~maximum:20])
+        "limit", bounded_int_property ~default:(Some 5) ~minimum:1 ~maximum:20;
+        "page",
+        described "1-based result page (default 1)"
+          (`Assoc
+             ["type", `String "integer"; "minimum", `Int 1; "default", `Int 1])])
     [`String "query"]
 
 let session_read_schema =
   function_schema "session_read"
-    "Read a bounded page of active-context messages by zero-based message offset"
+    "Read a bounded page of raw session entries by zero-based raw offset or entry_id"
     (`Assoc
        ["id", string_property;
-        "offset", `Assoc ["type", `String "integer"; "minimum", `Int 0];
+        "entry_id",
+        described "Select exactly one raw entry; cannot be combined with offset or limit"
+          string_property;
+        "offset",
+        described "Zero-based raw entry offset; cannot be combined with entry_id"
+          (`Assoc ["type", `String "integer"; "minimum", `Int 0]);
         "limit", bounded_int_property ~default:(Some 20) ~minimum:1 ~maximum:50])
     [`String "id"]
 
