@@ -47,7 +47,7 @@ max_identical_tool_failures = 0
 # auto_compact = true
 # auto_compact_percent = 85
 # auto_compact_keep_user_turns = 1
-# auto_compact_max_tokens = 256000
+# auto_compact_max_tokens = 0
 # Optional prompt files and early-context directory (environment equivalents:
 # BOILERPLATE_SYSTEM_PROMPT_FILE, BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE, and
 # BOILERPLATE_CONTEXT_DIR). Replacement takes precedence over the built-in base;

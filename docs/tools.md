@@ -137,9 +137,10 @@ decisions.
 `BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS` defaults to `1` and accepts a
 non-negative integer; zero permits compacting all retained user turns.
 `[agent] auto_compact_max_tokens` / `BOILERPLATE_AUTO_COMPACT_MAX_TOKENS`
-defaults to `256000` and accepts a non-negative integer; when positive, the
+defaults to `0` and accepts a non-negative integer; when positive, the
 threshold is capped at that many tokens (`min(percent/100 * contextWindow,
-auto_compact_max_tokens)`), and `0` disables the cap. Invalid values are errors.
+auto_compact_max_tokens)`), and `0` (the default) disables the cap. Invalid
+values are errors.
 
 When automatic compaction is enabled and `contextWindow` is known, the agent
 estimates usage before every chat or tool model call, including tool

@@ -147,7 +147,7 @@ let chat_compaction_case ~context_window ~auto_compact =
   chat_compaction_case_with_options ~system_prompt:"" ~keep:"1" ~context_window
     ~auto_compact
 
-(* A ~275k-token estimate sits above the 256000 default cap but below the
+(* A ~275k-token estimate sits above a 256000-token cap but below the
    uncapped 85% threshold (850000) for a 1,000,000-token window. *)
 let chat_compaction_case_with_max_tokens ~context_window ~max_tokens =
   with_temp_dir (fun directory ->
@@ -1163,10 +1163,20 @@ let test_auto_compact_chat_below_threshold () =
        (List.exists (fun entry -> entry.Session.kind = "compaction")
           session.Session.entries))
 
-let test_auto_compact_default_cap_compacts_at_256000 () =
+let test_auto_compact_default_max_tokens_zero_uses_percent () =
   let session, _ =
     chat_compaction_case_with_max_tokens ~context_window:(Some 1_000_000)
       ~max_tokens:None
+  in
+  assert
+    (not
+       (List.exists (fun entry -> entry.Session.kind = "compaction")
+          session.Session.entries))
+
+let test_auto_compact_positive_max_tokens_caps_threshold () =
+  let session, _ =
+    chat_compaction_case_with_max_tokens ~context_window:(Some 1_000_000)
+      ~max_tokens:(Some "256000")
   in
   assert
     (List.exists (fun entry -> entry.Session.kind = "compaction")
@@ -2780,7 +2790,8 @@ let () =
   test_tool_result_summary_status_and_safety ();
   test_auto_compact_chat_at_threshold ();
   test_auto_compact_chat_below_threshold ();
-  test_auto_compact_default_cap_compacts_at_256000 ();
+  test_auto_compact_default_max_tokens_zero_uses_percent ();
+  test_auto_compact_positive_max_tokens_caps_threshold ();
   test_auto_compact_max_tokens_zero_disables_cap ();
   test_auto_compact_max_tokens_invalid ();
   test_auto_compact_chat_disabled ();

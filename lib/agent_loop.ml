@@ -67,7 +67,7 @@ let auto_compact_settings () =
       (fun value -> value >= 0) "a non-negative integer"
   in
   let* max_tokens =
-    env_integer "BOILERPLATE_AUTO_COMPACT_MAX_TOKENS" 256000
+    env_integer "BOILERPLATE_AUTO_COMPACT_MAX_TOKENS" 0
       (fun value -> value >= 0) "a non-negative integer"
   in
   Ok { enabled; percent; keep_user_turns; max_tokens }
