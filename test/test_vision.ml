@@ -59,7 +59,7 @@ let config ?(context_window = None) supports_images =
     supports_images }
 
 let response ?(text = "") calls =
-  { Model.text; thinking = None; tool_calls = calls; usage = Model.empty_usage }
+  { Model.text; thinking = None; tool_calls = calls; usage = Model.empty_usage; finish_reason = None }
 
 let call ?arguments path =
   let arguments =

@@ -786,7 +786,22 @@ let test_complete_detailed_parses_responses () =
           let call = List.hd response.Model.tool_calls in
           assert (call.Model.id = "c1");
           assert (call.Model.name = "t");
-          assert (Yojson.Basic.to_string call.Model.arguments = "{\"a\":1}")))
+          assert (Yojson.Basic.to_string call.Model.arguments = "{\"a\":1}"));
+      expect_ok
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"length\"}]}"
+        (fun response -> assert (response.Model.finish_reason = Some "length"));
+      expect_ok
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":null}]}"
+        (fun response -> assert (response.Model.finish_reason = None));
+      expect_ok
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"\"}]}"
+        (fun response -> assert (response.Model.finish_reason = None));
+      expect_ok
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"
+        (fun response -> assert (response.Model.finish_reason = None));
+      expect_error
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":42}]}"
+        "finish_reason must be a string or null")
 
 let test_load_rejects_bad_provider_model () =
   with_temp_dir (fun directory ->
@@ -981,6 +996,7 @@ let test_complete_detailed_parses_streaming_responses () =
       let deltas = ref [] in
       let response = ok (complete stream_body deltas) in
       assert (response.Model.text = "Hello");
+      assert (response.Model.finish_reason = Some "tool_calls");
       assert (!deltas = ["lo"; "Hel"]);
       assert (response.Model.tool_calls = [
         { Model.id = "call-1"; name = "shell";
@@ -1040,6 +1056,20 @@ let test_complete_detailed_parses_streaming_responses () =
       in
       let response = ok (complete commented (ref [])) in
       assert (response.Model.text = "ok"))
+
+let test_stream_finish_reason_uses_last_nonempty_value () =
+  let body =
+    "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\n"
+    ^ "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"\"}]}\n\n"
+    ^ "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2}}\n\n"
+    ^ "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"max_tokens\"}]}\n\n"
+    ^ "data: {\"choices\":[{\"delta\":{},\"finish_reason\":null}]}\n\n"
+    ^ "data: [DONE]\n"
+  in
+  let response = ok (complete_streaming_body body) in
+  assert (response.Model.text = "partial");
+  assert (response.Model.finish_reason = Some "max_tokens");
+  assert (response.Model.usage.Model.prompt_tokens = Some 2)
 
 let test_stream_delivers_first_delta_before_process_exits () =
   with_temp_dir (fun directory ->
@@ -1309,7 +1339,7 @@ let test_runner_tool_capability_settles_success () =
               on_text_delta "injected delta";
               Ok
                 { Model.text = "injected reply"; thinking = None; tool_calls = [];
-                  usage = Model.empty_usage }) }
+                  usage = Model.empty_usage; finish_reason = None }) }
       in
       let session_dir = Filename.concat directory "runner-tools" in
       let _ = ok (Store.create ~session_dir ~id:"demo" ~cwd:"/tmp/work") in
@@ -1693,7 +1723,7 @@ let test_capability_system_prompt_variants_keep_usage_contract () =
               on_text_delta "capability delta";
               Ok
                 { Model.text = "capability tools reply"; thinking = None;
-                  tool_calls = []; usage = Model.empty_usage }) }
+                  tool_calls = []; usage = Model.empty_usage; finish_reason = None }) }
       in
       let chat_dir = Filename.concat directory "capability-chat" in
       let _ = ok (Store.create ~session_dir:chat_dir ~id:"demo" ~cwd:"/tmp/work") in
@@ -1862,6 +1892,7 @@ let () =
       test_stream_handles_split_chunks;
       test_stream_ignores_metadata_before_data;
       test_complete_detailed_parses_streaming_responses;
+      test_stream_finish_reason_uses_last_nonempty_value;
       test_stream_delivers_first_delta_before_process_exits;
       test_load_rejects_bad_provider_model;
       test_load_rejects_bad_config_shapes;

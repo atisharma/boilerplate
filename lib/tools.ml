@@ -45,8 +45,18 @@ let shell_schema =
 
 let read_schema =
   function_schema "read_file"
-    "Read a file from the attached project or session workspace, or from the read-only .boilerplate-docs documentation path"
-    (`Assoc ["path", string_property; "timeout_seconds", timeout_property])
+    "Read a file from the attached project or session workspace, from read-only .boilerplate-docs documentation, or from .boilerplate-results; optional offset/limit pages lines without line-number prefixes"
+    (`Assoc
+       ["path", string_property;
+        "offset",
+        described "Zero-based line offset; default 0"
+          (`Assoc ["type", `String "integer"; "minimum", `Int 0; "default", `Int 0]);
+        "limit",
+        described "Lines per page when offset or limit is supplied; 1..2000, default 400"
+          (`Assoc
+             ["type", `String "integer"; "minimum", `Int 1; "maximum", `Int 2000;
+              "default", `Int 400]);
+        "timeout_seconds", timeout_property])
     [`String "path"]
 
 let view_image_schema =
@@ -421,6 +431,9 @@ let valid_relative_path path =
     in
     check (String.split_on_char '/' path)
 
+let results_mount_name = ".boilerplate-results"
+let results_sandbox_mount = "/opt/boilerplate-results"
+
 let tool_path path =
   if path = Docs.mount_name then Docs.sandbox_mount
   else if String.starts_with ~prefix:(Docs.mount_name ^ "/") path then
@@ -435,6 +448,18 @@ let docs_tool_path path =
   | Ok None -> Ok path
   | Ok (Some _) -> Ok (tool_path path)
 
+let results_tool_path path =
+  if path = results_mount_name then results_sandbox_mount
+  else if String.starts_with ~prefix:(results_mount_name ^ "/") path then
+    results_sandbox_mount
+    ^ String.sub path (String.length results_mount_name)
+        (String.length path - String.length results_mount_name)
+  else path
+
+let file_tool_path path =
+  let* path = docs_tool_path path in
+  Ok (results_tool_path path)
+
 let optional_int name arguments =
   match Util.field name arguments with
   | None -> Ok None
@@ -446,6 +471,12 @@ let optional_positive_int name arguments =
   | None -> Ok None
   | Some (`Int value) when value > 0 -> Ok (Some value)
   | _ -> Error (name ^ " must be a positive integer")
+
+let optional_read_limit arguments =
+  match Util.field "limit" arguments with
+  | None -> Ok None
+  | Some (`Int value) when value >= 1 && value <= 2000 -> Ok (Some value)
+  | Some _ -> Error "limit must be an integer between 1 and 2000"
 
 let optional_string name arguments =
   match Util.field name arguments with
@@ -1062,6 +1093,196 @@ let execute_retained_content arguments =
   in
   Ok { Tool.stdout = output; stderr = ""; exit_code = 0; truncated = false }
 
+let output_text output =
+  let parts =
+    [output.Tool.stdout; output.Tool.stderr]
+    |> List.filter (fun part -> part <> "")
+  in
+  let text = String.concat "\n" parts in
+  if output.Tool.exit_code = 0 then text
+  else if text = "" then Printf.sprintf "[exit %d]" output.Tool.exit_code
+  else text ^ Printf.sprintf "\n[exit %d]" output.Tool.exit_code
+
+let inline_output_threshold = 16_000
+let excerpt_edge_characters = 4_000
+
+(* Count UTF-8 code points rather than bytes so the inline excerpt has the
+   documented character bounds even for non-ASCII tool output. *)
+let utf8_continuation text index =
+  Char.code text.[index] land 0xc0 = 0x80
+
+let utf8_length text =
+  let length = String.length text in
+  let rec loop index count =
+    if index >= length then count
+    else
+      loop (index + 1)
+        (count + if utf8_continuation text index then 0 else 1)
+  in
+  loop 0 0
+
+let utf8_prefix text count =
+  let length = String.length text in
+  if count <= 0 then ""
+  else
+    let rec loop index seen =
+      if index >= length then length
+      else if utf8_continuation text index then loop (index + 1) seen
+      else if seen = count then index
+      else loop (index + 1) (seen + 1)
+    in
+    String.sub text 0 (loop 0 0)
+
+let utf8_suffix text count =
+  let length = String.length text in
+  if count <= 0 then ""
+  else
+    let rec skip_continuations index =
+      if index >= 0 && utf8_continuation text index then
+        skip_continuations (index - 1)
+      else index
+    in
+    let rec loop index remaining =
+      if index < 0 then 0
+      else
+        let index = skip_continuations index in
+        if index < 0 then 0
+        else if remaining <= 1 then index
+        else loop (index - 1) (remaining - 1)
+    in
+    let start = loop (length - 1) count in
+    String.sub text start (length - start)
+
+let large_output_excerpt text =
+  let head = utf8_prefix text excerpt_edge_characters in
+  let tail = utf8_suffix text excerpt_edge_characters in
+  let omitted =
+    max 0 (utf8_length text - utf8_length head - utf8_length tail)
+  in
+  head
+  ^ Printf.sprintf "\n[... omitted middle: %d characters ...]\n" omitted
+  ^ tail
+
+let write_result_and_close fd text =
+  let write_result =
+    try write_all fd text with
+    | Unix.Unix_error (error, operation, argument) ->
+      Error (unix_error operation argument error)
+  in
+  let close_result =
+    try
+      Unix.close fd;
+      Ok ()
+    with Unix.Unix_error (error, operation, argument) ->
+      Error (unix_error operation argument error)
+  in
+  match write_result, close_result with
+  | Error error, _ -> Error error
+  | Ok (), Error error -> Error error
+  | Ok (), Ok () -> Ok ()
+
+(* The result directory is deliberately created only after a large result is
+   available. All validation failures are best-effort: the original output is
+   more useful than a failed offload. *)
+let save_large_result ~session_dir ~id text =
+  match canonical_directory session_dir with
+  | Error _ -> None
+  | Ok session_dir -> (
+    try
+      let directory_name = id ^ ".results" in
+      let path = Filename.concat session_dir directory_name in
+      if not (Sys.file_exists path) then Unix.mkdir path 0o700;
+      let resolved = Unix.realpath path in
+      let stats = Unix.stat resolved in
+      if stats.Unix.st_kind <> Unix.S_DIR
+         || Filename.dirname resolved <> session_dir
+         || Filename.basename resolved <> directory_name then None
+      else (
+        Unix.chmod resolved 0o700;
+        let temporary = Filename.temp_file ~temp_dir:resolved "result-" ".txt" in
+        let result =
+          try
+            let fd = Unix.openfile temporary [Unix.O_WRONLY; Unix.O_TRUNC] 0o600 in
+            let write_result = write_result_and_close fd text in
+            match write_result with
+            | Error error -> Error error
+            | Ok () -> (
+              try
+                Unix.chmod temporary 0o600;
+                Ok ()
+              with Unix.Unix_error (error, operation, argument) ->
+                Error (unix_error operation argument error))
+          with
+          | Unix.Unix_error (error, operation, argument) ->
+            Error (unix_error operation argument error)
+          | Sys_error message -> Error message
+        in
+        match result with
+        | Ok () -> Some (Filename.basename temporary)
+        | Error _ ->
+          remove_temp temporary;
+          None)
+    with Unix.Unix_error _ | Sys_error _ -> None)
+
+let offload_large_output ~session_dir ~id output =
+  let text = output_text output in
+  if utf8_length text <= inline_output_threshold then output
+  else
+    match save_large_result ~session_dir ~id text with
+    | None -> output
+    | Some filename ->
+      let relative_path = results_mount_name ^ "/" ^ filename in
+      let notice =
+        Printf.sprintf
+          "Full output saved to %s (original size: %d characters).\n%s"
+          relative_path (utf8_length text) (large_output_excerpt text)
+      in
+      { output with Tool.stdout = notice; stderr = ""; truncated = true }
+
+let offset_error_prefix = "__boilerplate_read_file_offset__: "
+
+let paged_read_script =
+  "offset=$1\n\
+   limit=$2\n\
+   path=$3\n\
+   total=$(/usr/bin/awk -- 'END { print NR }' \"$path\")\n\
+   status=$?\n\
+   if [ \"$status\" -ne 0 ]; then exit \"$status\"; fi\n\
+   if { [ \"$total\" -eq 0 ] && [ \"$offset\" -ne 0 ]; } || { [ \"$total\" -gt 0 ] && [ \"$offset\" -ge \"$total\" ]; }; then\n\
+     printf '%s offset %s is beyond end of file (total %d lines)\\n' '__boilerplate_read_file_offset__: ' \"$offset\" \"$total\" >&2\n\
+     exit 42\n\
+   fi\n\
+   start=$((offset + 1))\n\
+   end=$((offset + limit))\n\
+   if [ \"$total\" -gt \"$end\" ]; then\n\
+     /usr/bin/sed -n \"${start},${end}p\" -- \"$path\" || exit $?\n\
+     printf '[read_file truncated: total_lines=%d; next_offset=%d]\\n' \"$total\" \"$end\"\n\
+     exit 43\n\
+   fi\n\
+   /usr/bin/sed -n \"${start},${end}p\" -- \"$path\""
+
+let execute_paged_read ~timeout_seconds ~session_dir ~id ~offset ~limit path =
+  let offset_text = string_of_int offset in
+  let argv =
+    ["/bin/sh"; "-c"; paged_read_script; "sh"; offset_text;
+     string_of_int limit; path]
+  in
+  match execute_tool ~timeout_seconds ~session_dir ~id ~argv with
+  | Ok output
+    when output.Tool.exit_code = 42
+         && String.starts_with ~prefix:offset_error_prefix output.Tool.stderr ->
+    let message_length =
+      String.length output.Tool.stderr - String.length offset_error_prefix
+    in
+    let message =
+      String.sub output.Tool.stderr (String.length offset_error_prefix)
+        message_length
+    in
+    Error (String.trim message)
+  | Ok output when output.Tool.exit_code = 43 ->
+    Ok { output with Tool.exit_code = 0; truncated = true }
+  | result -> result
+
 (* technical-debt: this dispatcher and its web_search argument parser are
    large; upgrade path: extract a private parser only with focused tests. *)
 let rec execute_with_models_and_details ~details_out ~details_items ~details_fetch_items
@@ -1101,10 +1322,21 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
     let* timeout_seconds =
       optional_positive_int "timeout_seconds" call.Model.arguments
     in
+    let* offset = optional_int "offset" call.Model.arguments in
+    let* limit = optional_read_limit call.Model.arguments in
     let* () = valid_relative_path path in
-    let* path = docs_tool_path path in
-    execute_tool ~timeout_seconds ~session_dir ~id
-      ~argv:["/bin/cat"; "--"; path])
+    let* path = file_tool_path path in
+    let paging =
+      Util.field "offset" call.Model.arguments <> None
+      || Util.field "limit" call.Model.arguments <> None
+    in
+    if paging then
+      execute_paged_read ~timeout_seconds ~session_dir ~id
+        ~offset:(Option.value ~default:0 offset)
+        ~limit:(Option.value ~default:400 limit) path
+    else
+      execute_tool ~timeout_seconds ~session_dir ~id
+        ~argv:["/bin/cat"; "--"; path])
   | "view_image" -> Error "view_image requires agent-loop interception"
   | "write_file" -> (
     let* path = required_string "path" call.Model.arguments in
@@ -1132,7 +1364,7 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
       optional_positive_int "timeout_seconds" call.Model.arguments
     in
     let* () = valid_relative_path path in
-    let* path = docs_tool_path path in
+    let* path = file_tool_path path in
     execute_tool ~timeout_seconds ~session_dir ~id
       ~argv:["/usr/bin/rg"; "--fixed-strings"; "--line-number"; "--"; pattern; path])
   | "web_search" -> (
@@ -1564,6 +1796,7 @@ and execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~
     execute_with_models_and_details ~details_out ~details_items ~details_fetch_items
       ~provider_model ~models_path ~session_dir ~id ~call
   in
+  let output = offload_large_output ~session_dir ~id output in
   let details_out =
     match !details_out with
     | Some _ -> !details_out
@@ -1601,19 +1834,12 @@ and subagent_capability ~tools =
     ({ Agent_loop.schemas = filtered_schemas; execute_detailed; output_text }
        : Agent_loop.tool_capability)
 
-and output_text output =
-  let parts =
-    [output.Tool.stdout; output.Tool.stderr]
-    |> List.filter (fun part -> part <> "")
-  in
-  let text = String.concat "\n" parts in
-  if output.Tool.exit_code = 0 then text
-  else if text = "" then Printf.sprintf "[exit %d]" output.Tool.exit_code
-  else text ^ Printf.sprintf "\n[exit %d]" output.Tool.exit_code
-
 let execute_with_models ~provider_model ~models_path ~session_dir ~id ~call =
-  execute_with_models_and_details ~details_out:(ref None) ~details_items:(ref [])
-    ~details_fetch_items:(ref []) ~provider_model ~models_path ~session_dir ~id ~call
+  let* output =
+    execute_with_models_and_details ~details_out:(ref None) ~details_items:(ref [])
+      ~details_fetch_items:(ref []) ~provider_model ~models_path ~session_dir ~id ~call
+  in
+  Ok (offload_large_output ~session_dir ~id output)
 
 let execute ~session_dir ~id ~call =
   let default_profile =

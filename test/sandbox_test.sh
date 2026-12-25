@@ -8,7 +8,7 @@ session_dir="$workspace_root"
 workspace="$workspace_root/session.workspace"
 mkdir "$workspace"
 trap 'rm -rf "$workspace_root" "$mount_root"' EXIT
-unset BOILERPLATE_PROJECT_DIR BOILERPLATE_PROJECT_READ_ONLY BOILERPLATE_SANDBOX_NETWORK
+unset BOILERPLATE_PROJECT_DIR BOILERPLATE_PROJECT_READ_ONLY BOILERPLATE_SANDBOX_NETWORK BOILERPLATE_RESULTS_DIR
 
 run_sandbox() {
     "$project_dir/sandbox.sh" "$session_dir" "$workspace" "$@"
@@ -201,6 +201,34 @@ if BOILERPLATE_DOCS_DIR="$bad_docs" run_sandbox /bin/true >/dev/null 2>&1; then
 fi
 if BOILERPLATE_DOCS_DIR="$mount_root/missing-docs" run_sandbox /bin/true >/dev/null 2>&1; then
     echo 'sandbox accepted missing documentation directory' >&2
+    exit 1
+fi
+
+results_dir="$session_dir/session.results"
+mkdir -m 700 "$results_dir"
+printf 'saved result' > "$results_dir/saved.txt"
+BOILERPLATE_RESULTS_DIR="$results_dir" \
+    run_sandbox /bin/sh -c '
+        test "$(cat /opt/boilerplate-results/saved.txt)" = "saved result" || exit 1
+        if (printf blocked > /opt/boilerplate-results/saved.txt) 2>/dev/null; then exit 1; fi
+    '
+test "$(cat "$results_dir/saved.txt")" = "saved result"
+
+bad_results="$mount_root/outside.results"
+mkdir "$bad_results"
+if BOILERPLATE_RESULTS_DIR="$bad_results" run_sandbox /bin/true >/dev/null 2>&1; then
+    echo 'sandbox accepted a results directory outside the session directory' >&2
+    exit 1
+fi
+nested_results="$session_dir/nested/results.results"
+mkdir -p "$nested_results"
+if BOILERPLATE_RESULTS_DIR="$nested_results" run_sandbox /bin/true >/dev/null 2>&1; then
+    echo 'sandbox accepted a nested results directory' >&2
+    exit 1
+fi
+ln -s "$mount_root" "$session_dir/escape.results"
+if BOILERPLATE_RESULTS_DIR="$session_dir/escape.results" run_sandbox /bin/true >/dev/null 2>&1; then
+    echo 'sandbox accepted an escaping results symlink' >&2
     exit 1
 fi
 

@@ -475,12 +475,6 @@ let assert_clean_exit = function
   | Unix.WSTOPPED signal ->
     failwith (Printf.sprintf "rpc server stopped by signal %d" signal)
 
-let environment_without name =
-  let prefix = name ^ "=" in
-  Array.to_list (Unix.environment ())
-  |> List.filter (fun entry -> not (String.starts_with ~prefix entry))
-  |> Array.of_list
-
 let environment_with values =
   let prefixes = List.map (fun (name, _) -> name ^ "=") values in
   let base =
@@ -1786,7 +1780,7 @@ let test_run_tools_loop_exhaustion_exits_one () =
           in
           let server_out, server_in, server_err =
             Unix.open_process_args_full (main_exe ()) arguments
-              (environment_without "BOILERPLATE_MAX_TURNS")
+              (environment_with [ ("BOILERPLATE_MAX_TURNS", Some "20") ])
           in
           close_out server_in;
           let output = read_all server_out in
@@ -1915,9 +1909,9 @@ let test_run_tools_injected_capabilities () =
       let responses =
         ref
           [ { Model.text = ""; thinking = None; tool_calls = [tool_call];
-              usage = Model.empty_usage };
+              usage = Model.empty_usage; finish_reason = None };
             { Model.text = "final reply"; thinking = None; tool_calls = [];
-              usage = Model.empty_usage } ]
+              usage = Model.empty_usage; finish_reason = None } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -1982,9 +1976,9 @@ let test_run_tools_injected_tool_error_allows_retry () =
       let responses =
         ref
           [ { Model.text = ""; thinking = None; tool_calls = [tool_call];
-              usage = Model.empty_usage };
+              usage = Model.empty_usage; finish_reason = None };
             { Model.text = "recovered"; thinking = None; tool_calls = [];
-              usage = Model.empty_usage } ]
+              usage = Model.empty_usage; finish_reason = None } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -2261,7 +2255,9 @@ let test_rpc_tool_loop_partial_session () =
             ok (Store.create ~session_dir:directory ~id:"partial" ~cwd:"/tmp/work")
           in
           let output, errors, status =
-            run_rpc_commands ~id:"partial" ~directory ~config
+            run_rpc_commands_with_env
+              ~env:(environment_with [ ("BOILERPLATE_MAX_TURNS", Some "20") ])
+              ~id:"partial" ~directory ~config
               ~commands:
                 [ "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"search\"}" ]
           in
@@ -2716,7 +2712,7 @@ let test_rpc_prompt_tool_loop_exhaustion_resets_streaming () =
           in
           let output, errors, status =
             run_rpc_commands_with_env
-              ~env:(environment_without "BOILERPLATE_MAX_TURNS")
+              ~env:(environment_with [ ("BOILERPLATE_MAX_TURNS", Some "20") ])
               ~id:"loop" ~directory ~config
               ~commands:
                 [ "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"search\"}";

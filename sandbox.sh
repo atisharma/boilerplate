@@ -86,6 +86,22 @@ if [ "$#" -eq 0 ]; then
     exit 2
 fi
 session_dir=$(realpath "$session_dir")
+results_dir=""
+if [ -n "${BOILERPLATE_RESULTS_DIR:-}" ]; then
+    if [ ! -d "$BOILERPLATE_RESULTS_DIR" ]; then
+        echo "sandbox.sh: results directory does not exist: $BOILERPLATE_RESULTS_DIR" >&2
+        exit 1
+    fi
+    if ! results_dir=$(realpath "$BOILERPLATE_RESULTS_DIR"); then
+        echo "sandbox.sh: could not canonicalize results directory" >&2
+        exit 1
+    fi
+    if [ "$(dirname "$results_dir")" != "$session_dir" ] \
+        || [[ "$(basename "$results_dir")" != *.results ]]; then
+        echo "sandbox.sh: results directory must be a direct *.results child of the session directory" >&2
+        exit 1
+    fi
+fi
 home=/workspace
 if [ -z "$project_dir" ]; then
     workspace=$(realpath "$workspace")
@@ -209,6 +225,9 @@ for path in /etc/ssl/certs /etc/ssl/cert.pem; do
         args+=(--ro-bind "$path" "$path")
     fi
 done
+if [ -n "$results_dir" ]; then
+    args+=(--ro-bind "$results_dir" /opt/boilerplate-results)
+fi
 if [ -n "$project_dir" ]; then
     if [ "$project_read_only" = true ]; then
         args+=(--ro-bind "$project_dir" /workspace)

@@ -55,6 +55,10 @@ type capability = {
     id:string -> first_kept_entry_id:string -> summary:string -> (string, string) result;
   compact_auto : id:string -> keep_user_turns:int -> (string, string) result;
   compact_auto_unlocked : id:string -> keep_user_turns:int -> (string, string) result;
+  compact_auto_with_summary :
+    id:string -> keep_user_turns:int -> summary:string -> (string, string) result;
+  compact_auto_with_summary_unlocked :
+    id:string -> keep_user_turns:int -> summary:string -> (string, string) result;
   rollback : id:string -> target_id:string -> (string, string) result;
   append_context_edit :
     id:string -> target_id:string -> replacement:Yojson.Basic.t -> (string, string) result;
@@ -461,23 +465,45 @@ let compact_jsonl ~session_dir ~id ~first_kept_entry_id ~summary =
 let compact_unlocked_jsonl ~session_dir ~id ~first_kept_entry_id ~summary =
   compact_impl ~locked:true ~session_dir ~id ~first_kept_entry_id ~summary
 
-let compact_auto_impl ~locked ~session_dir ~id ~keep_user_turns =
+let compact_auto_impl ~summary_override ~locked ~session_dir ~id ~keep_user_turns =
   append_with ~locked ~session_dir ~id
     ~validate:(fun _ _ ->
       if keep_user_turns < 0 then Error "keep_user_turns must be non-negative"
-      else Ok ())
+      else
+        match summary_override with
+        | Some summary when String.trim summary = "" ->
+          Error "compaction summary is empty"
+        | _ -> Ok ())
     (fun session _active new_id parent_id timestamp ->
       let* plan = Compaction.plan session ~keep_user_turns in
-      Ok
-        (Session.compaction_json ~id:new_id ~parent_id ~timestamp
-           ~summary:plan.Compaction.summary
-           ~first_kept_entry_id:plan.Compaction.first_kept_entry_id))
+      let summary =
+        match summary_override with
+        | None -> plan.Compaction.summary
+        | Some summary -> Compaction.finalize_summary summary
+      in
+      if summary = "" then Error "compaction summary is empty"
+      else
+        Ok
+          (Session.compaction_json ~id:new_id ~parent_id ~timestamp
+             ~summary
+             ~first_kept_entry_id:plan.Compaction.first_kept_entry_id))
 
 let compact_auto_jsonl ~session_dir ~id ~keep_user_turns =
-  compact_auto_impl ~locked:false ~session_dir ~id ~keep_user_turns
+  compact_auto_impl ~summary_override:None ~locked:false ~session_dir ~id
+    ~keep_user_turns
 
 let compact_auto_unlocked_jsonl ~session_dir ~id ~keep_user_turns =
-  compact_auto_impl ~locked:true ~session_dir ~id ~keep_user_turns
+  compact_auto_impl ~summary_override:None ~locked:true ~session_dir ~id
+    ~keep_user_turns
+
+let compact_auto_with_summary_jsonl ~session_dir ~id ~keep_user_turns ~summary =
+  compact_auto_impl ~summary_override:(Some summary) ~locked:false ~session_dir ~id
+    ~keep_user_turns
+
+let compact_auto_with_summary_unlocked_jsonl ~session_dir ~id ~keep_user_turns
+    ~summary =
+  compact_auto_impl ~summary_override:(Some summary) ~locked:true ~session_dir ~id
+    ~keep_user_turns
 
 let rollback_jsonl ~session_dir ~id ~target_id =
   append_with ~session_dir ~id
@@ -801,6 +827,9 @@ let jsonl ~session_dir =
     compact_unlocked = compact_unlocked_jsonl ~session_dir;
     compact_auto = compact_auto_jsonl ~session_dir;
     compact_auto_unlocked = compact_auto_unlocked_jsonl ~session_dir;
+    compact_auto_with_summary = compact_auto_with_summary_jsonl ~session_dir;
+    compact_auto_with_summary_unlocked =
+      compact_auto_with_summary_unlocked_jsonl ~session_dir;
     rollback = rollback_jsonl ~session_dir;
     append_context_edit = append_context_edit_jsonl ~session_dir;
     append_branch_summary = append_branch_summary_jsonl ~session_dir;
@@ -881,6 +910,13 @@ let compact_auto ~session_dir ~id ~keep_user_turns =
 
 let compact_auto_unlocked ~session_dir ~id ~keep_user_turns =
   (jsonl ~session_dir).compact_auto_unlocked ~id ~keep_user_turns
+
+let compact_auto_with_summary ~session_dir ~id ~keep_user_turns ~summary =
+  (jsonl ~session_dir).compact_auto_with_summary ~id ~keep_user_turns ~summary
+
+let compact_auto_with_summary_unlocked ~session_dir ~id ~keep_user_turns ~summary =
+  (jsonl ~session_dir).compact_auto_with_summary_unlocked ~id ~keep_user_turns
+    ~summary
 
 let rollback ~session_dir ~id ~target_id =
   (jsonl ~session_dir).rollback ~id ~target_id

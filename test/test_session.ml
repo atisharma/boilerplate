@@ -457,6 +457,27 @@ let test_compaction_summary_previous_multiple_trailing_notes_not_duplicated () =
   assert (String.ends_with ~suffix:recovery_note plan.summary);
   assert (count_occurrences plan.summary recovery_note = 1)
 
+let test_compaction_finalize_and_handoff_prompt () =
+  let summary = Compaction.finalize_summary ("draft " ^ recovery_note) in
+  assert (String.starts_with ~prefix:"draft " summary);
+  assert (String.ends_with ~suffix:recovery_note summary);
+  assert (count_occurrences summary recovery_note = 1);
+  let plan =
+    ok
+      (Compaction.plan
+         (parse
+            [ header "s"; message_entry "a" None "user" "first";
+              message_entry "b" (Some "a") "assistant" "answer";
+              message_entry "c" (Some "b") "user" "last" ])
+         ~keep_user_turns:1)
+  in
+  let request = Compaction.handoff_request plan in
+  assert (contains request "<draft_summary>");
+  assert (contains request "## Goals");
+  assert (contains request "## Next Step");
+  assert (contains request "first");
+  assert (not (contains request recovery_note))
+
 let test_tool_call_text_preserves_name_and_arguments () =
   let message =
     `Assoc
@@ -1093,6 +1114,7 @@ let () =
   test_compaction_summary_previous_note_not_duplicated ();
   test_compaction_summary_scrubs_embedded_recovery_note ();
   test_compaction_summary_previous_multiple_trailing_notes_not_duplicated ();
+  test_compaction_finalize_and_handoff_prompt ();
   test_session_constructors ();
   test_tool_message_constructors ();
   test_session_accessors ();

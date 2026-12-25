@@ -176,6 +176,21 @@ let read_file path =
     ~finally:(fun () -> close_in channel)
     (fun () -> really_input_string channel (in_channel_length channel))
 
+let test_base_prompt_contract () =
+  let text = Prompt_runtime.base_prompt in
+  List.iter
+    (fun fragment -> assert (contains text fragment))
+    ["boilerplate"; "/workspace";
+     "with host-environment isolation and the configured network policy";
+     "skill_read"; "memory tools"; "truthful";
+     "Do not claim a task is complete without verification"; "Be concise";
+     "Read before editing"; "smallest coherent change";
+     "After two failed attempts"; "subagents"];
+  assert (not (contains text "do not restate prior reasoning"));
+  assert (String.length text <= 3500);
+  assert (List.length (String.split_on_char '\n' text) <= 55)
+
+
 let test_default_docs_from_path_executable () =
   with_temp_dir (fun directory ->
       clear_env ();
@@ -527,7 +542,7 @@ let () =
       exit 1
   else (
     Test_support.run_tests
-      [ test_base_prompt;
+      [ test_base_prompt; test_base_prompt_contract;
       test_docs_pointer_and_source;
       test_relative_prompt_path_uses_process_cwd;
       test_explicit_docs_errors;

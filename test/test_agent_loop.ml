@@ -61,18 +61,28 @@ let injected_model_config : Model.config =
     context_window = None;
     supports_images = true }
 
+let is_compaction_summary_request messages =
+  List.exists
+    (fun message ->
+      contains (Yojson.Basic.to_string message.Context.content)
+        "<draft_summary>")
+    messages
+
 let injected_model_capability ~responses ~completions ~received_schemas ~received_messages :
     Model.capability =
   let complete_detailed ~on_text_delta ~messages ~tools =
-    completions := !completions + 1;
-    received_schemas := tools :: !received_schemas;
-    received_messages := messages :: !received_messages;
-    match !responses with
-    | [] -> failwith "unexpected model turn"
-    | response :: rest ->
-      responses := rest;
-      if response.Model.text <> "" then on_text_delta response.Model.text;
-      Ok response
+    if is_compaction_summary_request messages then
+      Error "summary model not configured"
+    else (
+      completions := !completions + 1;
+      received_schemas := tools :: !received_schemas;
+      received_messages := messages :: !received_messages;
+      match !responses with
+      | [] -> failwith "unexpected model turn"
+      | response :: rest ->
+        responses := rest;
+        if response.Model.text <> "" then on_text_delta response.Model.text;
+        Ok response)
   in
   let complete_detailed_with_thinking ~on_thinking_delta ~on_text_delta ~messages ~tools =
     match complete_detailed ~on_text_delta ~messages ~tools with
@@ -136,6 +146,32 @@ let chat_compaction_case_with_options ~system_prompt ~keep ~context_window
 let chat_compaction_case ~context_window ~auto_compact =
   chat_compaction_case_with_options ~system_prompt:"" ~keep:"1" ~context_window
     ~auto_compact
+
+(* A ~275k-token estimate sits above the 256000 default cap but below the
+   uncapped 85% threshold (850000) for a 1,000,000-token window. *)
+let chat_compaction_case_with_max_tokens ~context_window ~max_tokens =
+  with_temp_dir (fun directory ->
+      with_env "BOILERPLATE_AUTO_COMPACT" (Some "true") (fun () ->
+        with_env "BOILERPLATE_AUTO_COMPACT_PERCENT" (Some "85") (fun () ->
+          with_env "BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS" (Some "1") (fun () ->
+            with_env "BOILERPLATE_AUTO_COMPACT_MAX_TOKENS" max_tokens (fun () ->
+                let id = "chat-compaction-cap" in
+                let store = Store.jsonl ~session_dir:directory in
+                let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+                seed_long_conversation store id;
+                let received = ref [] in
+                let config =
+                  { injected_model_config with Model.context_window }
+                in
+                let model = chat_capability config received in
+                let _ =
+                  ok
+                    (Agent_loop.run_chat_with_system_prompt
+                       ~system_prompt:(String.make 1_100_000 's') ~model ~store
+                       ~id ~prompt:"current")
+                in
+                let session = ok (store.read ~id) in
+                session, !received)))))
 
 let injected_tool_schema = `Assoc ["name", `String "injected"]
 
@@ -265,9 +301,9 @@ let test_run_tools_system_prompt_is_first_on_every_turn () =
       let responses =
         ref
           [ { Model.text = ""; thinking = None; tool_calls = [call];
-              usage = Model.empty_usage };
+              usage = Model.empty_usage; finish_reason = None };
             { Model.text = "done"; thinking = None; tool_calls = [];
-              usage = Model.empty_usage } ]
+              usage = Model.empty_usage; finish_reason = None } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -337,12 +373,12 @@ let test_run_tools_injected_capabilities_success () =
               usage =
                 { Model.prompt_tokens = Some 10; completion_tokens = Some 2;
                   total_tokens = Some 12; cached_prompt_tokens = Some 1;
-                  cache_creation_tokens = Some 0 } };
+                  cache_creation_tokens = Some 0 }; finish_reason = None };
             { Model.text = "final reply"; thinking = None; tool_calls = [];
               usage =
                 { Model.prompt_tokens = Some 5; completion_tokens = Some 3;
                   total_tokens = Some 8; cached_prompt_tokens = Some 2;
-                  cache_creation_tokens = Some 1 } } ]
+                  cache_creation_tokens = Some 1 }; finish_reason = None } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -451,12 +487,12 @@ let test_run_tools_tool_error_allows_retry () =
               usage =
                 { Model.prompt_tokens = Some 4; completion_tokens = Some 1;
                   total_tokens = Some 5; cached_prompt_tokens = None;
-                  cache_creation_tokens = None } };
+                  cache_creation_tokens = None }; finish_reason = None };
             { Model.text = "recovered"; thinking = None; tool_calls = [];
               usage =
                 { Model.prompt_tokens = Some 6; completion_tokens = Some 2;
                   total_tokens = Some 8; cached_prompt_tokens = None;
-                  cache_creation_tokens = None } } ]
+                  cache_creation_tokens = None }; finish_reason = None } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -520,7 +556,7 @@ let test_run_tools_reports_usage_append_failure () =
       let responses =
         ref
           [ { Model.text = "done"; thinking = None; tool_calls = [];
-              usage = Model.empty_usage } ]
+              usage = Model.empty_usage; finish_reason = None } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -562,7 +598,7 @@ let test_run_chat_metadata_usage_append_failure () =
       let responses =
         ref
           [ { Model.text = "done"; thinking = None; tool_calls = [];
-              usage = Model.empty_usage } ]
+              usage = Model.empty_usage; finish_reason = None } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -602,7 +638,7 @@ let test_run_tools_max_turns_guard () =
               total_tokens = None; cached_prompt_tokens = None;
               cache_creation_tokens = None };
           tool_calls =
-            [{ Model.id = id; name = "injected"; arguments = `Assoc [] }] }
+            [{ Model.id = id; name = "injected"; arguments = `Assoc [] }]; finish_reason = None }
       in
       let responses = ref [response "call-1"; response "call-2"; response "call-3"] in
       let completions = ref 0 in
@@ -934,9 +970,9 @@ let test_run_tools_system_prompt_metadata_replaces_persisted_system () =
       let responses =
         ref
           [ { Model.text = ""; thinking = None; tool_calls = [call];
-              usage = Model.empty_usage };
+              usage = Model.empty_usage; finish_reason = None };
             { Model.text = "done"; thinking = None; tool_calls = [];
-              usage = Model.empty_usage } ]
+              usage = Model.empty_usage; finish_reason = None } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -1036,9 +1072,9 @@ let test_run_tools_empty_prompt_filters_persisted_system () =
         let responses =
           ref
             [ { Model.text = ""; thinking = None; tool_calls = [call];
-                usage = Model.empty_usage };
+                usage = Model.empty_usage; finish_reason = None };
               { Model.text = "done"; thinking = None; tool_calls = [];
-                usage = Model.empty_usage } ]
+                usage = Model.empty_usage; finish_reason = None } ]
         in
         let completions = ref 0 in
         let received_schemas = ref [] in
@@ -1127,6 +1163,41 @@ let test_auto_compact_chat_below_threshold () =
        (List.exists (fun entry -> entry.Session.kind = "compaction")
           session.Session.entries))
 
+let test_auto_compact_default_cap_compacts_at_256000 () =
+  let session, _ =
+    chat_compaction_case_with_max_tokens ~context_window:(Some 1_000_000)
+      ~max_tokens:None
+  in
+  assert
+    (List.exists (fun entry -> entry.Session.kind = "compaction")
+       session.Session.entries)
+
+let test_auto_compact_max_tokens_zero_disables_cap () =
+  let session, _ =
+    chat_compaction_case_with_max_tokens ~context_window:(Some 1_000_000)
+      ~max_tokens:(Some "0")
+  in
+  assert
+    (not
+       (List.exists (fun entry -> entry.Session.kind = "compaction")
+          session.Session.entries))
+
+let test_auto_compact_max_tokens_invalid () =
+  with_temp_dir (fun directory ->
+      with_env "BOILERPLATE_AUTO_COMPACT" (Some "true") (fun () ->
+        with_env "BOILERPLATE_AUTO_COMPACT_MAX_TOKENS" (Some "-1") (fun () ->
+            let id = "auto-max-tokens-invalid" in
+            let store = Store.jsonl ~session_dir:directory in
+            let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+            let received = ref [] in
+            let config =
+              { injected_model_config with Model.context_window = Some 100 }
+            in
+            let model = chat_capability config received in
+            match Agent_loop.run_chat ~model ~store ~id ~prompt:"hello" with
+            | Error error -> assert (contains error "non-negative integer")
+            | Ok _ -> failwith "invalid auto_compact_max_tokens was accepted")))
+
 let test_auto_compact_chat_disabled () =
   let session, _ =
     chat_compaction_case ~context_window:(Some 100) ~auto_compact:"false"
@@ -1212,8 +1283,8 @@ let test_auto_compact_uses_provider_prompt_tokens () =
           let responses =
             ref
               [ { Model.text = ""; thinking = None; tool_calls = [call];
-                  usage = { Model.empty_usage with Model.prompt_tokens = Some 600 } };
-                { Model.text = "done"; thinking = None; tool_calls = []; usage = Model.empty_usage } ]
+                  usage = { Model.empty_usage with Model.prompt_tokens = Some 600 }; finish_reason = None };
+                { Model.text = "done"; thinking = None; tool_calls = []; usage = Model.empty_usage; finish_reason = None } ]
           in
           let completions = ref 0 in
           let received_schemas = ref [] in
@@ -1308,7 +1379,10 @@ let test_auto_compact_store_nothing_is_noop () =
           let store =
             { base with
               Store.compact_auto_unlocked =
-                (fun ~id:_ ~keep_user_turns:_ -> Error "nothing to compact") }
+                (fun ~id:_ ~keep_user_turns:_ -> Error "nothing to compact");
+              Store.compact_auto_with_summary_unlocked =
+                (fun ~id:_ ~keep_user_turns:_ ~summary:_ ->
+                  Error "nothing to compact") }
           in
           let received = ref [] in
           let config =
@@ -1338,9 +1412,9 @@ let test_auto_compact_tool_run_has_one_attempt () =
           in
           let responses =
             ref
-              [ { Model.text = ""; thinking = None; tool_calls = [call_1]; usage = Model.empty_usage };
-                { Model.text = ""; thinking = None; tool_calls = [call_2]; usage = Model.empty_usage };
-                { Model.text = "done"; thinking = None; tool_calls = []; usage = Model.empty_usage } ]
+              [ { Model.text = ""; thinking = None; tool_calls = [call_1]; usage = Model.empty_usage; finish_reason = None };
+                { Model.text = ""; thinking = None; tool_calls = [call_2]; usage = Model.empty_usage; finish_reason = None };
+                { Model.text = "done"; thinking = None; tool_calls = []; usage = Model.empty_usage; finish_reason = None } ]
           in
           let completions = ref 0 in
           let received_schemas = ref [] in
@@ -1410,9 +1484,9 @@ let test_manual_compaction_consumes_auto_attempt () =
           let responses =
             ref
               [ { Model.text = ""; thinking = None;
-                  tool_calls = [call; ordinary_call]; usage = Model.empty_usage };
+                  tool_calls = [call; ordinary_call]; usage = Model.empty_usage; finish_reason = None };
                 { Model.text = "done"; thinking = None; tool_calls = [];
-                  usage = Model.empty_usage } ]
+                  usage = Model.empty_usage; finish_reason = None } ]
           in
           let completions = ref 0 in
           let received_schemas = ref [] in
@@ -1471,8 +1545,8 @@ let test_compact_context_runs_after_current_appends () =
           in
           let responses =
             ref
-              [ { Model.text = ""; thinking = None; tool_calls = [call]; usage = Model.empty_usage };
-                { Model.text = "done"; thinking = None; tool_calls = []; usage = Model.empty_usage } ]
+              [ { Model.text = ""; thinking = None; tool_calls = [call]; usage = Model.empty_usage; finish_reason = None };
+                { Model.text = "done"; thinking = None; tool_calls = []; usage = Model.empty_usage; finish_reason = None } ]
           in
           let completions = ref 0 in
           let received_schemas = ref [] in
@@ -1542,7 +1616,7 @@ let test_compact_context_duplicate_ids_rejected_before_execution () =
             ref
               [ { Model.text = ""; thinking = None;
                   tool_calls = [call "duplicate"; call "duplicate"];
-                  usage = Model.empty_usage } ]
+                  usage = Model.empty_usage; finish_reason = None } ]
           in
           let completions = ref 0 in
           let received_schemas = ref [] in
@@ -1595,8 +1669,8 @@ let test_compact_context_batch_order_is_preserved () =
           let responses =
             ref
               [ { Model.text = ""; thinking = None; tool_calls = [first; second];
-                  usage = Model.empty_usage };
-                { Model.text = "done"; thinking = None; tool_calls = []; usage = Model.empty_usage } ]
+                  usage = Model.empty_usage; finish_reason = None };
+                { Model.text = "done"; thinking = None; tool_calls = []; usage = Model.empty_usage; finish_reason = None } ]
           in
           let completions = ref 0 in
           let received_schemas = ref [] in
@@ -1643,8 +1717,8 @@ let test_model_compact_context_tool () =
           in
           let responses =
             ref
-              [ { Model.text = ""; thinking = Some "compact reasoning"; tool_calls = [call]; usage = Model.empty_usage };
-                { Model.text = "done"; thinking = None; tool_calls = []; usage = Model.empty_usage } ]
+              [ { Model.text = ""; thinking = Some "compact reasoning"; tool_calls = [call]; usage = Model.empty_usage; finish_reason = None };
+                { Model.text = "done"; thinking = None; tool_calls = []; usage = Model.empty_usage; finish_reason = None } ]
           in
           let completions = ref 0 in
           let received_schemas = ref [] in
@@ -1725,9 +1799,9 @@ let test_model_compact_context_rejects_invalid_keep_counts () =
             let responses =
               ref
                 [ { Model.text = ""; thinking = None; tool_calls = [call];
-                    usage = Model.empty_usage };
+                    usage = Model.empty_usage; finish_reason = None };
                   { Model.text = "recovered"; thinking = None; tool_calls = [];
-                    usage = Model.empty_usage } ]
+                    usage = Model.empty_usage; finish_reason = None } ]
             in
             let completions = ref 0 in
             let received_schemas = ref [] in
@@ -1785,8 +1859,8 @@ let test_model_compact_context_failure_allows_retry () =
           in
           let responses =
             ref
-              [ { Model.text = ""; thinking = None; tool_calls = [call]; usage = Model.empty_usage };
-                { Model.text = "recovered"; thinking = None; tool_calls = []; usage = Model.empty_usage } ]
+              [ { Model.text = ""; thinking = None; tool_calls = [call]; usage = Model.empty_usage; finish_reason = None };
+                { Model.text = "recovered"; thinking = None; tool_calls = []; usage = Model.empty_usage; finish_reason = None } ]
           in
           let completions = ref 0 in
           let received_schemas = ref [] in
@@ -1840,6 +1914,9 @@ let test_model_compact_context_store_failure_is_fatal () =
             { base with
               Store.compact_auto_unlocked =
                 (fun ~id:_ ~keep_user_turns:_ ->
+                  Error "injected compaction failure");
+              Store.compact_auto_with_summary_unlocked =
+                (fun ~id:_ ~keep_user_turns:_ ~summary:_ ->
                   Error "injected compaction failure") }
           in
           let call =
@@ -1848,7 +1925,7 @@ let test_model_compact_context_store_failure_is_fatal () =
           in
           let responses =
             ref
-              [ { Model.text = ""; thinking = None; tool_calls = [call]; usage = Model.empty_usage } ]
+              [ { Model.text = ""; thinking = None; tool_calls = [call]; usage = Model.empty_usage; finish_reason = None } ]
           in
           let completions = ref 0 in
           let received_schemas = ref [] in
@@ -1928,6 +2005,265 @@ let test_auto_compact_ignores_thinking_for_estimate_and_summary () =
             assert (contains summary "answer one")
           | _ -> failwith "compaction summary is missing"))
 
+let test_compaction_uses_model_summary () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "true" "50" "1" (fun () ->
+          let id = "model-summary" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          seed_long_conversation store id;
+          let summary_requests = ref [] in
+          let calls = ref 0 in
+          let config =
+            { injected_model_config with Model.context_window = Some 100 }
+          in
+          let model : Model.capability =
+            { Model.config;
+              complete = (fun ~messages:_ -> Error "unexpected complete");
+              complete_detailed =
+                (fun ~on_text_delta:_ ~messages ~tools:_ ->
+                  incr calls;
+                  if is_compaction_summary_request messages then (
+                    summary_requests := messages :: !summary_requests;
+                    Ok
+                      { Model.text = "## Goals\n- preserve exact value 42";
+                        thinking = None; tool_calls = [];
+                        usage =
+                          { Model.empty_usage with
+                            Model.completion_tokens = Some 7 }; finish_reason = None })
+                  else
+                    Ok
+                      { Model.text = "reply"; thinking = None; tool_calls = [];
+                        usage =
+                          { Model.empty_usage with
+                            Model.prompt_tokens = Some 10 }; finish_reason = None });
+              complete_detailed_with_thinking =
+                (fun ~on_thinking_delta:_ ~on_text_delta:_ ~messages:_ ~tools:_ ->
+                  Error "unexpected thinking completion") }
+          in
+          let metadata : Boilerplate.Model_profile.metadata =
+            { provider = "injected"; model_id = "model"; profile = None;
+              thinking = "off" }
+          in
+          let reply =
+            ok
+              (Agent_loop.run_chat_with_system_prompt_and_metadata
+                 ~system_prompt:"" ~metadata ~model ~store ~id
+                 ~prompt:"current")
+          in
+          assert (reply = "reply");
+          assert (!calls = 2);
+          assert (List.length !summary_requests = 1);
+          let session = ok (store.read ~id) in
+          let compaction =
+            List.find (fun entry -> entry.Session.kind = "compaction")
+              session.Session.entries
+          in
+          let summary =
+            match Boilerplate.Util.field "summary" (Session.json compaction) with
+            | Some (`String summary) -> summary
+            | _ -> failwith "compaction summary is missing"
+          in
+          assert (contains summary "## Goals");
+          assert (contains summary "preserve exact value 42");
+          assert (contains summary Boilerplate.Compaction.recovery_note);
+          let usage_entries =
+            List.filter (fun entry -> entry.Session.kind = "usage")
+              session.Session.entries
+          in
+          let usage = List.hd (List.rev usage_entries) in
+          let usage_json = Session.json usage in
+          assert (Boilerplate.Util.field "modelCalls" usage_json = Some (`Int 2));
+          assert (contains (Yojson.Basic.to_string usage_json) "\"completionTokens\":7")))
+
+let test_compaction_empty_model_summary_counts_usage () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "true" "50" "1" (fun () ->
+          let id = "empty-model-summary" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          seed_long_conversation store id;
+          let calls = ref 0 in
+          let config =
+            { injected_model_config with Model.context_window = Some 100 }
+          in
+          let model : Model.capability =
+            { Model.config;
+              complete = (fun ~messages:_ -> Error "unexpected complete");
+              complete_detailed =
+                (fun ~on_text_delta:_ ~messages ~tools:_ ->
+                  incr calls;
+                  if is_compaction_summary_request messages then
+                    Ok
+                      { Model.text = "   "; thinking = None; tool_calls = [];
+                        usage =
+                          { Model.empty_usage with
+                            Model.completion_tokens = Some 5 };
+                        finish_reason = None }
+                  else
+                    Ok
+                      { Model.text = "reply"; thinking = None; tool_calls = [];
+                        usage =
+                          { Model.empty_usage with
+                            Model.prompt_tokens = Some 10 };
+                        finish_reason = None });
+              complete_detailed_with_thinking =
+                (fun ~on_thinking_delta:_ ~on_text_delta:_ ~messages:_ ~tools:_ ->
+                  Error "unexpected thinking completion") }
+          in
+          let metadata : Boilerplate.Model_profile.metadata =
+            { provider = "injected"; model_id = "model"; profile = None;
+              thinking = "off" }
+          in
+          let reply =
+            ok
+              (Agent_loop.run_chat_with_system_prompt_and_metadata
+                 ~system_prompt:"" ~metadata ~model ~store ~id
+                 ~prompt:"current")
+          in
+          assert (reply = "reply");
+          assert (!calls = 2);
+          let session = ok (store.read ~id) in
+          let compaction =
+            List.find (fun entry -> entry.Session.kind = "compaction")
+              session.Session.entries
+          in
+          let summary =
+            match Boilerplate.Util.field "summary" (Session.json compaction) with
+            | Some (`String summary) -> summary
+            | _ -> failwith "compaction summary is missing"
+          in
+          assert (contains summary "answer one");
+          assert (contains summary Boilerplate.Compaction.recovery_note);
+          let usage_entries =
+            List.filter (fun entry -> entry.Session.kind = "usage")
+              session.Session.entries
+          in
+          let usage = List.hd (List.rev usage_entries) in
+          let usage_json = Session.json usage in
+          assert (Boilerplate.Util.field "modelCalls" usage_json = Some (`Int 2));
+          assert (contains (Yojson.Basic.to_string usage_json) "\"completionTokens\":5")))
+
+let test_tool_run_compaction_uses_model_summary () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "true" "50" "1" (fun () ->
+          let id = "tool-model-summary" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          seed_long_conversation store id;
+          let calls = ref 0 in
+          let config =
+            { injected_model_config with Model.context_window = Some 100 }
+          in
+          let model : Model.capability =
+            { Model.config;
+              complete = (fun ~messages:_ -> Error "unexpected complete");
+              complete_detailed =
+                (fun ~on_text_delta:_ ~messages ~tools:_ ->
+                  incr calls;
+                  if is_compaction_summary_request messages then
+                    Ok
+                      { Model.text = "## Findings\n- exact tool value";
+                        thinking = None; tool_calls = [];
+                        usage =
+                          { Model.empty_usage with
+                            Model.completion_tokens = Some 3 };
+                        finish_reason = None }
+                  else
+                    Ok
+                      { Model.text = "done"; thinking = None; tool_calls = [];
+                        usage =
+                          { Model.empty_usage with
+                            Model.prompt_tokens = Some 5 };
+                        finish_reason = None });
+              complete_detailed_with_thinking =
+                (fun ~on_thinking_delta:_ ~on_text_delta:_ ~messages:_ ~tools:_ ->
+                  Error "unexpected thinking completion") }
+          in
+          let tools =
+            injected_tools_capability
+              ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                Error "unexpected tool execution")
+          in
+          let run =
+            ok
+              (Agent_loop.run_tools ~model ~store ~tools
+                 ~provider_model:"injected/provider" ~models_path:"models.json"
+                 ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+                 ~id ~prompt:"current" ~max_turns:5)
+          in
+          assert (run.Agent_loop.error = None);
+          assert (run.Agent_loop.reply = Some "done");
+          assert (!calls = 2);
+          assert (run.Agent_loop.model_calls = 2);
+          assert (run.Agent_loop.usage.Model.prompt_tokens = Some 5);
+          assert (run.Agent_loop.usage.Model.completion_tokens = Some 3);
+          let session = ok (store.read ~id) in
+          let compaction =
+            List.find (fun entry -> entry.Session.kind = "compaction")
+              session.Session.entries
+          in
+          let summary =
+            match Boilerplate.Util.field "summary" (Session.json compaction) with
+            | Some (`String summary) -> summary
+            | _ -> failwith "compaction summary is missing"
+          in
+          assert (contains summary "exact tool value");
+          let usage_entries =
+            List.filter (fun entry -> entry.Session.kind = "usage")
+              session.Session.entries
+          in
+          let usage_json = Session.json (List.hd (List.rev usage_entries)) in
+          assert (Boilerplate.Util.field "modelCalls" usage_json = Some (`Int 2))))
+
+let test_output_limit_retry_preserves_provider_prompt_tokens () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "true" "50" "1" (fun () ->
+          let id = "retry-provider-usage" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          seed_long_conversation store id;
+          let config =
+            { injected_model_config with Model.context_window = Some 1_000 }
+          in
+          let responses =
+            ref
+              [ { Model.text = "partial"; thinking = None; tool_calls = [];
+                  usage =
+                    { Model.empty_usage with
+                      Model.prompt_tokens = Some 600 };
+                  finish_reason = Some "length" };
+                { Model.text = "done"; thinking = None; tool_calls = [];
+                  usage = Model.empty_usage; finish_reason = None } ]
+          in
+          let completions = ref 0 in
+          let received_schemas = ref [] in
+          let received_messages = ref [] in
+          let model =
+            { (injected_model_capability ~responses ~completions
+                 ~received_schemas ~received_messages) with
+              Model.config = config }
+          in
+          let tools =
+            injected_tools_capability
+              ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                Error "unexpected tool execution")
+          in
+          let run =
+            ok
+              (Agent_loop.run_tools ~model ~store ~tools
+                 ~provider_model:"injected/provider" ~models_path:"models.json"
+                 ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+                 ~id ~prompt:"current" ~max_turns:5)
+          in
+          assert (run.Agent_loop.error = None);
+          assert (run.Agent_loop.reply = Some "done");
+          assert (run.Agent_loop.model_calls = 2);
+          let session = ok (store.read ~id) in
+          assert
+            (List.exists (fun entry -> entry.Session.kind = "compaction")
+               session.Session.entries)))
+
 let run_steering_case ~responses ~steering_texts ~follow_up_texts ~max_turns =
   with_temp_dir (fun directory ->
       let id = "steering" in
@@ -1977,9 +2313,9 @@ let test_steering_after_tool_results () =
   in
   let responses =
     [ { Model.text = ""; thinking = None; tool_calls = [call];
-        usage = Model.empty_usage };
+        usage = Model.empty_usage; finish_reason = None };
       { Model.text = "done"; thinking = None; tool_calls = [];
-        usage = Model.empty_usage } ]
+        usage = Model.empty_usage; finish_reason = None } ]
   in
   let run, turns, durable, delivered, completions =
     run_steering_case ~responses ~steering_texts:["one"; "two"]
@@ -1996,9 +2332,9 @@ let test_steering_after_tool_results () =
 let test_steering_after_no_tool_response () =
   let responses =
     [ { Model.text = "interim"; thinking = None; tool_calls = [];
-        usage = Model.empty_usage };
+        usage = Model.empty_usage; finish_reason = None };
       { Model.text = "final"; thinking = None; tool_calls = [];
-        usage = Model.empty_usage } ]
+        usage = Model.empty_usage; finish_reason = None } ]
   in
   let run, turns, durable, delivered, completions =
     run_steering_case ~responses ~steering_texts:["redirect"] ~follow_up_texts:[]
@@ -2016,11 +2352,11 @@ let test_follow_up_waits_for_tool_work () =
   in
   let responses =
     [ { Model.text = ""; thinking = None; tool_calls = [call];
-        usage = Model.empty_usage };
+        usage = Model.empty_usage; finish_reason = None };
       { Model.text = "interim"; thinking = None; tool_calls = [];
-        usage = Model.empty_usage };
+        usage = Model.empty_usage; finish_reason = None };
       { Model.text = "final"; thinking = None; tool_calls = [];
-        usage = Model.empty_usage } ]
+        usage = Model.empty_usage; finish_reason = None } ]
   in
   let run, turns, durable, delivered, completions =
     run_steering_case ~responses ~steering_texts:[] ~follow_up_texts:["later"]
@@ -2038,7 +2374,7 @@ let test_follow_up_waits_for_tool_work () =
 let test_final_turn_with_steering_reports_max_turns () =
   let responses =
     [ { Model.text = "final"; thinking = None; tool_calls = [];
-        usage = Model.empty_usage } ]
+        usage = Model.empty_usage; finish_reason = None } ]
   in
   let run, _, durable, delivered, completions =
     run_steering_case ~responses ~steering_texts:["redirect"]
@@ -2053,7 +2389,7 @@ let test_final_turn_with_steering_reports_max_turns () =
 let test_final_turn_without_steering_succeeds () =
   let responses =
     [ { Model.text = "final"; thinking = None; tool_calls = [];
-        usage = Model.empty_usage } ]
+        usage = Model.empty_usage; finish_reason = None } ]
   in
   let run, _, durable, delivered, completions =
     run_steering_case ~responses ~steering_texts:[] ~follow_up_texts:[]
@@ -2081,9 +2417,9 @@ let test_state_tool_uses_effective_metadata () =
       let responses =
         ref
           [ { Model.text = ""; thinking = None; tool_calls = [call];
-              usage };
+              usage; finish_reason = None };
             { Model.text = "done"; thinking = None; tool_calls = [];
-              usage = Model.empty_usage } ]
+              usage = Model.empty_usage; finish_reason = None } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -2128,7 +2464,305 @@ let test_state_tool_uses_effective_metadata () =
       assert (contains text "totalTokens");
       assert (contains text "12"))
 
+let recovery_response ?(text = "") ?(calls = []) ?(finish_reason = None)
+    ?(usage = Model.empty_usage) () =
+  { Model.text = text; thinking = None; tool_calls = calls; usage; finish_reason }
+
+let recovery_usage prompt completion total =
+  { Model.prompt_tokens = Some prompt; completion_tokens = Some completion;
+    total_tokens = Some total; cached_prompt_tokens = None;
+    cache_creation_tokens = None }
+
+let recovery_call id arguments =
+  { Model.id = id; name = "injected"; arguments }
+
+let run_recovery_case ?(max_turns = 8) ?(output_limit_retries = "6")
+    ?(max_identical_tool_failures = "0") directory ~responses ~execute_detailed =
+  with_env "BOILERPLATE_OUTPUT_LIMIT_RETRIES" (Some output_limit_retries) (fun () ->
+    with_env "BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES"
+      (Some max_identical_tool_failures) (fun () ->
+        let id = "recovery" in
+        let store = Store.jsonl ~session_dir:directory in
+        let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+        let responses = ref responses in
+        let completions = ref 0 in
+        let received_schemas = ref [] in
+        let received_messages = ref [] in
+        let model =
+          injected_model_capability ~responses ~completions ~received_schemas
+            ~received_messages
+        in
+        let tools = injected_tools_capability ~execute_detailed in
+        let run =
+          ok
+            (Agent_loop.run_tools ~model ~store ~tools
+               ~provider_model:"injected/provider" ~models_path:"models.json"
+               ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+               ~id ~prompt:"go" ~max_turns)
+        in
+        run, List.rev !received_messages, !completions))
+
+let test_output_limit_retries_discard_tool_call () =
+  with_temp_dir (fun directory ->
+      let executions = ref 0 in
+      let call = recovery_call "cut-off-call" (`Assoc []) in
+      let responses =
+        [ recovery_response ~text:"partial" ~calls:[call]
+            ~finish_reason:(Some "LeNgTh") ~usage:(recovery_usage 4 2 6) ();
+          recovery_response ~text:"done" ~usage:(recovery_usage 3 1 4) () ]
+      in
+      let run, turns, completions =
+        run_recovery_case directory ~responses
+          ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            executions := !executions + 1;
+            Ok ({ Tool.stdout = "unexpected"; stderr = ""; exit_code = 0;
+                  truncated = false }, None))
+      in
+      assert (completions = 2);
+      assert (!executions = 0);
+      assert (run.Agent_loop.reply = Some "done");
+      assert (run.Agent_loop.model_calls = 2);
+      assert (run.Agent_loop.usage.Model.prompt_tokens = Some 7);
+      assert (run.Agent_loop.usage.Model.completion_tokens = Some 3);
+      assert (run.Agent_loop.usage.Model.total_tokens = Some 10);
+      assert (run.Agent_loop.tool_results = []);
+      let feedback = List.hd (List.rev (List.nth turns 1)) in
+      assert
+        (feedback.Context.content
+         = `String
+             "Your previous response was discarded because it reached the output token limit. It stopped inside a tool call; split long content or edits into smaller tool calls.");
+      let session = ok (Store.read ~session_dir:directory ~id:"recovery") in
+      let messages = ok (Context.messages session) in
+      assert (roles messages = ["user"; "assistant"]);
+      assert
+        (not
+           (List.exists
+              (fun message ->
+                contains (Yojson.Basic.to_string message.Context.content) "partial"
+                || contains (Yojson.Basic.to_string message.Context.content)
+                     "discarded because")
+              messages)))
+
+let test_output_limit_feedback_variants () =
+  let feedback_for ~text ~calls =
+    with_temp_dir (fun directory ->
+        let responses =
+          [ recovery_response ~text ~calls ~finish_reason:(Some "max_tokens") ();
+            recovery_response ~text:"done" () ]
+        in
+        let _, turns, _ =
+          run_recovery_case ~output_limit_retries:"1" directory ~responses
+            ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+              Error "unexpected tool execution")
+        in
+        let feedback = List.hd (List.rev (List.nth turns 1)) in
+        Yojson.Basic.to_string feedback.Context.content)
+  in
+  let visible = feedback_for ~text:"partial answer" ~calls:[] in
+  assert (contains visible "shorter answer");
+  assert (contains visible "file with a tool call");
+  let empty = feedback_for ~text:"" ~calls:[] in
+  assert (contains empty "one concrete next step");
+  assert (contains empty "do not restart the analysis")
+
+let test_output_limit_retries_are_bounded () =
+  with_temp_dir (fun directory ->
+      let executions = ref 0 in
+      let first = recovery_call "cut-off-1" (`Assoc []) in
+      let second = recovery_call "cut-off-2" (`Assoc []) in
+      let responses =
+        [ recovery_response ~calls:[first] ~finish_reason:(Some "length") ();
+          recovery_response ~calls:[second] ~finish_reason:(Some "max_tokens") ();
+          recovery_response ~text:"done" () ]
+      in
+      let run, turns, completions =
+        run_recovery_case ~output_limit_retries:"1" directory ~responses
+          ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            executions := !executions + 1;
+            Ok ({ Tool.stdout = "ok"; stderr = ""; exit_code = 0;
+                  truncated = false }, None))
+      in
+      assert (completions = 3);
+      assert (!executions = 1);
+      assert (run.Agent_loop.reply = Some "done");
+      assert (run.Agent_loop.model_calls = 3);
+      assert (List.map (fun (id, _, _) -> id) run.Agent_loop.tool_results = ["cut-off-2"]);
+      let final_request = List.nth turns 2 in
+      assert
+        (List.for_all
+           (fun message ->
+             not (contains (Yojson.Basic.to_string message.Context.content)
+                    "discarded because"))
+           final_request);
+      let session = ok (Store.read ~session_dir:directory ~id:"recovery") in
+      let messages = ok (Context.messages session) in
+      assert (roles messages = ["user"; "assistant"; "toolResult"; "assistant"]))
+
+let test_text_tool_call_recovery () =
+  let expected =
+    "Your previous response was discarded because it contained a tool call written as text, which could not be read, so no tool ran. If you meant to call a tool, call it with its arguments as one valid JSON object that matches its input schema. If you meant to show tool-call syntax, put it in a code block."
+  in
+  List.iter
+    (fun text ->
+      with_temp_dir (fun directory ->
+          let executions = ref 0 in
+          let responses =
+            [ recovery_response ~text (); recovery_response ~text:"done" () ]
+          in
+          let run, turns, completions =
+            run_recovery_case directory ~responses
+              ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                executions := !executions + 1;
+                Ok ({ Tool.stdout = "unexpected"; stderr = ""; exit_code = 0;
+                      truncated = false }, None))
+          in
+          assert (completions = 2);
+          assert (!executions = 0);
+          assert (run.Agent_loop.reply = Some "done");
+          let feedback = List.hd (List.rev (List.nth turns 1)) in
+          assert (feedback.Context.content = `String expected)))
+    [ "<tool_call>{\"query\":\"x\"}</tool_call>";
+      "injected {\"query\":\"x\"}";
+      "｜tool_call｜" ]
+
+let test_text_tool_call_code_blocks_do_not_retry () =
+  with_temp_dir (fun directory ->
+      let text =
+        "```text\n<tool_call>{\"query\":\"x\"}</tool_call>\n```\nUse `injected {\"query\":\"x\"}` as syntax.\n`injected\n{\"query\":\"y\"}`"
+      in
+      let responses = [recovery_response ~text ()] in
+      let run, _, completions =
+        run_recovery_case directory ~responses
+          ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            Error "unexpected tool execution")
+      in
+      assert (completions = 1);
+      assert (run.Agent_loop.reply = Some text))
+
+let test_text_tool_call_retries_are_bounded () =
+  with_temp_dir (fun directory ->
+      let responses =
+        List.init 4 (fun index ->
+            recovery_response
+              ~text:(Printf.sprintf "text-%d <tool_call>" index) ())
+        @ [recovery_response ~text:"unused" ()]
+      in
+      let run, _, completions =
+        run_recovery_case directory ~responses
+          ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            Error "unexpected tool execution")
+      in
+      assert (completions = 4);
+      assert (run.Agent_loop.reply = Some "text-3 <tool_call>");
+      assert (run.Agent_loop.model_calls = 4))
+
+let test_repeated_identical_tool_failures_stop () =
+  with_temp_dir (fun directory ->
+      let executions = ref 0 in
+      let args_1 = `Assoc ["a", `Int 1; "b", `Int 2] in
+      let args_2 = `Assoc ["b", `Int 2; "a", `Int 1] in
+      let response id arguments =
+        recovery_response ~calls:[recovery_call id arguments] ()
+      in
+      let responses =
+        [ response "failure-1" args_1; response "failure-2" args_2;
+          response "failure-3" args_1; recovery_response ~text:"unused" () ]
+      in
+      let run, _, completions =
+        run_recovery_case ~max_identical_tool_failures:"3"
+          ~output_limit_retries:"0" directory ~responses
+          ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            executions := !executions + 1;
+            Ok ({ Tool.stdout = "same failure"; stderr = ""; exit_code = 1;
+                  truncated = false }, None))
+      in
+      assert (completions = 3);
+      assert (!executions = 3);
+      assert (run.Agent_loop.reply = None);
+      assert
+        (run.Agent_loop.error
+         = Some
+             "Stopped this turn because the same tool call failed repeatedly. Send a new message to try a different approach.");
+      assert (List.length run.Agent_loop.tool_results = 3);
+      assert (run.Agent_loop.model_calls = 3))
+
+let test_different_tool_failures_and_success_reset_guard () =
+  with_temp_dir (fun directory ->
+      let executions = ref 0 in
+      let response id arguments =
+        recovery_response ~calls:[recovery_call id arguments] ()
+      in
+      let one = `Assoc ["value", `Int 1] in
+      let two = `Assoc ["value", `Int 2] in
+      let responses =
+        [ response "failure-1" one; response "failure-2" one;
+          response "different-1" two; response "different-2" two;
+          response "success" two; response "failure-3" two;
+          recovery_response ~text:"done" () ]
+      in
+      let run, _, completions =
+        run_recovery_case ~max_identical_tool_failures:"3"
+          ~output_limit_retries:"0" directory ~responses
+          ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call ->
+            executions := !executions + 1;
+            if call.Model.id = "success" then
+              Ok ({ Tool.stdout = "ok"; stderr = ""; exit_code = 0;
+                    truncated = false }, None)
+            else
+              Ok ({ Tool.stdout = "same failure"; stderr = ""; exit_code = 1;
+                    truncated = false }, None))
+      in
+      assert (completions = 7);
+      assert (!executions = 6);
+      assert (run.Agent_loop.reply = Some "done");
+      assert (run.Agent_loop.error = None))
+
+let test_tool_recovery_env_validation () =
+  let check name =
+    with_temp_dir (fun directory ->
+        let id = "recovery-env" in
+        let store = Store.jsonl ~session_dir:directory in
+        let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+        let responses = ref [] in
+        let completions = ref 0 in
+        let received_schemas = ref [] in
+        let received_messages = ref [] in
+        let model =
+          injected_model_capability ~responses ~completions ~received_schemas
+            ~received_messages
+        in
+        let tools =
+          injected_tools_capability
+            ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+              Error "unexpected tool execution")
+        in
+        with_env "BOILERPLATE_OUTPUT_LIMIT_RETRIES" (Some "6") (fun () ->
+          with_env "BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES" (Some "0") (fun () ->
+            with_env name (Some "-1") (fun () ->
+              match
+                Agent_loop.run_tools ~model ~store ~tools
+                  ~provider_model:"injected/provider" ~models_path:"models.json"
+                  ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+                  ~id ~prompt:"go" ~max_turns:3
+              with
+              | Error error ->
+                assert (contains error (name ^ " must be a non-negative integer"));
+                assert (!completions = 0)
+              | Ok _ -> failwith ("invalid " ^ name ^ " was accepted")))))
+  in
+  check "BOILERPLATE_OUTPUT_LIMIT_RETRIES";
+  check "BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES"
+
 let () =
+  test_tool_recovery_env_validation ();
+  test_output_limit_retries_discard_tool_call ();
+  test_output_limit_feedback_variants ();
+  test_output_limit_retries_are_bounded ();
+  test_text_tool_call_recovery ();
+  test_text_tool_call_code_blocks_do_not_retry ();
+  test_text_tool_call_retries_are_bounded ();
+  test_repeated_identical_tool_failures_stop ();
+  test_different_tool_failures_and_success_reset_guard ();
   test_state_tool_uses_effective_metadata ();
   test_run_chat_success ();
   test_run_chat_system_prompt_is_first_and_not_durable ();
@@ -2146,6 +2780,9 @@ let () =
   test_tool_result_summary_status_and_safety ();
   test_auto_compact_chat_at_threshold ();
   test_auto_compact_chat_below_threshold ();
+  test_auto_compact_default_cap_compacts_at_256000 ();
+  test_auto_compact_max_tokens_zero_disables_cap ();
+  test_auto_compact_max_tokens_invalid ();
   test_auto_compact_chat_disabled ();
   test_auto_compact_chat_without_context_window ();
   test_auto_compact_chat_includes_system_prompt ();
@@ -2155,6 +2792,10 @@ let () =
   test_auto_compact_usage_fallback_requires_single_call ();
   test_auto_compact_store_nothing_is_noop ();
   test_auto_compact_ignores_thinking_for_estimate_and_summary ();
+  test_compaction_uses_model_summary ();
+  test_compaction_empty_model_summary_counts_usage ();
+  test_tool_run_compaction_uses_model_summary ();
+  test_output_limit_retry_preserves_provider_prompt_tokens ();
   test_auto_compact_tool_run_has_one_attempt ();
   test_manual_compaction_consumes_auto_attempt ();
   test_compact_context_runs_after_current_appends ();

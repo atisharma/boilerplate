@@ -39,7 +39,7 @@ let run ~session_dir ~id ~provider_model ~models_path ~prompt =
 
 let max_turns () =
   match Sys.getenv_opt "BOILERPLATE_MAX_TURNS" with
-  | None -> Ok 20
+  | None -> Ok 1000
   | Some value -> (
     match int_of_string_opt value with
     | Some turns when turns > 0 -> Ok turns

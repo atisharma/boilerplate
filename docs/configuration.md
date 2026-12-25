@@ -27,7 +27,7 @@ absent or empty, so non-empty explicit environment variables keep precedence.
 An absent or empty environment value does not override a TOML mapping. Unknown keys,
 duplicate keys, invalid TOML, and invalid value types fail closed. See the file for
 `[agent]` (`session_dir`, `project_dir`, `project_read_only`, `max_turns`,
-`auto_compact`, `auto_compact_percent`, `auto_compact_keep_user_turns`,
+`output_limit_retries`, `max_identical_tool_failures`, `auto_compact`, `auto_compact_percent`, `auto_compact_keep_user_turns`, `auto_compact_max_tokens`,
 `system_prompt_file`, `append_system_prompt_file`, `context_dir`, `docs_dir`), `[models]` (`registry`, `default`,
 `profile`, timeout settings), named `[profiles.<name>]` (`provider`, `model`,
 `thinking`), named `[validation.<name>]` (`stdin`, `block`,
@@ -40,6 +40,12 @@ duplicate keys, invalid TOML, and invalid value types fail closed. See the file 
 `[inputs]` (`skills`, `memory`), `[subagent]`, named
 `[subagents.<name>]` (`profile`, `thinking`, `tools`, `system_prompt_file`),
 `[rpc]`, and `[terminal]` (`color`, `input_prompt`, `agent_prefix`, `show_thinking`) keys.
+
+`[agent] max_turns` / `BOILERPLATE_MAX_TURNS` defaults to `1000` and must be a positive integer.
+`[agent] output_limit_retries` / `BOILERPLATE_OUTPUT_LIMIT_RETRIES` defaults to `6` and must be a non-negative integer; it bounds output-limit recovery retries in each tool run. `[agent] max_identical_tool_failures` / `BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES` defaults to `0` (disabled) and must be a non-negative integer; positive values enable the repeated-identical-failure guard. See [Tools, images, and context](tools.md#model-response-recovery-in-tool-runs) for recovery behavior.
+`[agent] auto_compact_max_tokens` / `BOILERPLATE_AUTO_COMPACT_MAX_TOKENS` defaults to `256000` and must be a non-negative integer. When positive, the auto-compaction threshold is `min(percent/100 * contextWindow, auto_compact_max_tokens)`; `0` disables the cap and uses only the percent threshold.
+
+Recommended Nemochonk / Mistral 5 registry profile (local vLLM): set `contextWindow` to `1048576`, `reasoning` to `true`, `thinkingLevelMap` to map `low`/`high`/`max` (with `off` mapping to `low` if a minimum is required), `compat.supportsReasoningEffort` to `true`, and `compat.requiresReasoningContentOnAssistantMessages` to `true`. For local vLLM, use `samplingParams` `temperature: 1.0`, `top_p: 1.0`, and `min_p: 0.005`; on Mistral's API, omit `temperature`/`top_p` so the API picks its own. Mistral 5/Nemochonk is trained to preserve earlier thinking, so keep reasoning replay enabled; dropping reasoning history is not recommended for it.
 
 `[subagent] max_depth` / `BOILERPLATE_SUBAGENT_MAX_DEPTH` is a positive
 integer and defaults to `1`. The root has depth `0`, and the internal

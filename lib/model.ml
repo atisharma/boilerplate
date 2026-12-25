@@ -154,6 +154,7 @@ type response = {
   thinking : string option;
   tool_calls : tool_call list;
   usage : usage;
+  finish_reason : string option;
 }
 
 type capability = {
@@ -894,6 +895,12 @@ let validate_tool_calls calls =
   in
   loop [] calls
 
+let parse_finish_reason choice =
+  match Util.field "finish_reason" choice with
+  | None | Some `Null -> Ok None
+  | Some (`String value) -> Ok (if value = "" then None else Some value)
+  | Some _ -> Error "model response finish_reason must be a string or null"
+
 let parse_response response =
   let* document = parse_document response in
   let usage =
@@ -903,6 +910,7 @@ let parse_response response =
   in
   match Util.field "choices" document with
   | Some (`List (choice :: _)) -> (
+    let* finish_reason = parse_finish_reason choice in
     match Util.field "message" choice with
     | Some message -> (
       let* text =
@@ -917,7 +925,9 @@ let parse_response response =
         | _ -> Error "model response tool_calls must be an array"
       in
       let* () = validate_tool_calls tool_calls in
-      Ok { text; thinking = Content.thinking_of_message message; tool_calls; usage })
+      Ok
+        { text; thinking = Content.thinking_of_message message; tool_calls; usage;
+          finish_reason })
     | None -> Error "model response choice has no message")
   | _ -> Error "model response has no choices"
 
@@ -971,6 +981,7 @@ let make_stream_parser ~on_thinking_delta ~on_text_delta =
   in
   let fragments_ref = ref [] in
   let usage_ref = ref empty_usage in
+  let finish_reason_ref = ref None in
   let done_seen = ref false in
   let data_lines = ref [] in
   let pending_line = Buffer.create 256 in
@@ -995,6 +1006,15 @@ let make_stream_parser ~on_thinking_delta ~on_text_delta =
         if has_usage event_usage then usage_ref := merge_usage !usage_ref event_usage;
         match Util.field "choices" document with
         | Some (`List (choice :: _)) -> (
+          let* () =
+            match Util.field "finish_reason" choice with
+            | None | Some `Null -> Ok ()
+            | Some (`String value) ->
+              if value <> "" then finish_reason_ref := Some value;
+              Ok ()
+            | Some _ ->
+              Error "streaming chunk finish_reason must be a string or null"
+          in
           match Util.field "delta" choice with
           | Some delta -> (
             let thinking_chunks =
@@ -1154,7 +1174,7 @@ let make_stream_parser ~on_thinking_delta ~on_text_delta =
     in
     Ok
       { text = Buffer.contents text; thinking; tool_calls = calls;
-        usage = !usage_ref }
+        usage = !usage_ref; finish_reason = !finish_reason_ref }
   in
   { feed_chunk; finish }
 

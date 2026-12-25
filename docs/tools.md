@@ -1,5 +1,32 @@
 # Tools, images, and context
 
+## Paged reads and large results
+
+`read_file` accepts optional `offset` (a zero-based, non-negative line index,
+default `0`) and `limit` (an integer from 1 through 2000). When either option is
+supplied, `limit` defaults to 400 and the tool returns that line window without
+line-number prefixes. If later lines remain, the final line is
+`[read_file truncated: total_lines=N; next_offset=M]` and `truncated` is true.
+An offset at or beyond EOF returns `offset N is beyond end of file (total M
+lines)`; an empty file succeeds at offset 0 and rejects positive offsets.
+Wrong types and out-of-range values are explicit errors. Omitting both options
+retains the ordinary whole-file read.
+
+When a tool's combined `output_text` exceeds 16000 characters, the full text is
+saved beneath `<session_dir>/<id>.results/` in a unique mode-0600 file; the
+lazily created directory has mode 0700. The inline stdout is a notice naming
+`.boilerplate-results/<filename>`, the original size, and a UTF-8-safe excerpt
+of 8000 characters (4000 from the head and 4000 from the tail, with the omitted
+middle marked). The exit code is preserved, `truncated` is true, and stderr is
+empty after the text is folded into the saved file and notice. If saving fails,
+the original output is returned unchanged. Small outputs are unchanged.
+
+The virtual `.boilerplate-results/` prefix translates to the read-only
+`/opt/boilerplate-results/` mount for `read_file` and `search_files`, just as
+`.boilerplate-docs/` translates to its documentation mount. The mount is added
+only for an existing, validated direct `<id>.results` child of the session
+directory.
+
 ## Pre-write and pre-edit validation
 
 The `write_file` and `edit_file` tools validate proposed content against named
@@ -62,6 +89,37 @@ result followed by a durable user image message, so the next request contains
 text and an `image_url` part. Failures return a failed tool result. Its success
 summary is `view_image path="pixel.png" (ok)` for that path.
 
+## Model response recovery in tool runs
+
+`Model.response.finish_reason` retains a non-empty non-streaming choice
+`finish_reason`; null, absent, and empty values produce `None`. Streaming
+responses retain the last non-empty choice value, while usage-only events do
+not clear it. Tool runs use this metadata for bounded recovery.
+
+When the reason is `length` or `max_tokens` (case-insensitive), a response is
+discarded instead of persisted or executed when the per-run output-limit retry
+budget remains and more than one loop turn remains. Its usage and model call
+still count. The next request receives an ephemeral user feedback message,
+not a durable session entry, tailored to a cut-off inside a tool call, visible
+text, or no visible output. `[agent] output_limit_retries` /
+`BOILERPLATE_OUTPUT_LIMIT_RETRIES` defaults to `6`; zero disables these retries.
+An exhausted budget or the last turn accepts the response through the existing
+loop behavior, and accepted responses clear the ephemeral feedback.
+
+If a response has no structured tool calls, tool-call syntax in visible prose
+outside fenced or inline code, or an offered tool name followed by a JSON
+object/array, is discarded and retried with instructions to use one valid JSON
+object matching the tool schema (or put syntax in a code block). There are at
+most three consecutive such retries; accepted responses reset the count. Code
+examples and ordinary answer text do not trigger recovery.
+
+`[agent] max_identical_tool_failures` /
+`BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES` defaults to `0` (disabled). When
+positive, consecutive failures with the same tool name, canonical JSON
+arguments, and result text stop the run at the configured limit with: `Stopped
+this turn because the same tool call failed repeatedly. Send a new message to
+try a different approach.` Success or any different failure resets the count.
+
 ## Automatic context compaction
 
 Design inspiration: vcc (pi-vcc) for extractive compaction and raw-entry recall.
@@ -77,8 +135,11 @@ decisions.
 `85` and accepts integers from 1 through 99.
 `[agent] auto_compact_keep_user_turns` /
 `BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS` defaults to `1` and accepts a
-non-negative integer; zero permits compacting all retained user turns. Invalid
-values are errors.
+non-negative integer; zero permits compacting all retained user turns.
+`[agent] auto_compact_max_tokens` / `BOILERPLATE_AUTO_COMPACT_MAX_TOKENS`
+defaults to `256000` and accepts a non-negative integer; when positive, the
+threshold is capped at that many tokens (`min(percent/100 * contextWindow,
+auto_compact_max_tokens)`), and `0` disables the cap. Invalid values are errors.
 
 When automatic compaction is enabled and `contextWindow` is known, the agent
 estimates usage before every chat or tool model call, including tool
@@ -114,12 +175,17 @@ Terminal `/compact [N]` uses the same operation and prints the returned entry
 id. These are additive to the existing CLI `compact` and `compact-auto`
 commands.
 
-Compaction summaries keep their existing `[User Messages]` and `[Transcript]`
-sections and format, but each line appends ` (entry <id>)` when the source
-entry has an id. A non-empty summary ends with one recovery note telling the
-agent to use `session_search` and `session_read` for omitted raw entries and
-that entry ids identify raw session entries. Repeated compactions strip the
-trailing note from the previous summary before merging and append it once.
+Automatic compaction and the model-facing `compact_context` tool ask the active
+model to rewrite the draft summary into a concise structured handoff brief
+covering Goals, Done and Working (Do Not Redo), Tried and Rejected (Do Not
+Retry), Findings with exact values, Files and State, and Next Step. If the
+summary model call fails, returns empty text, or is cancelled, compaction falls
+back to the deterministic extractive summary. The draft summary keeps the
+`[User Messages]` and `[Transcript]` sections with ` (entry <id>)` references.
+A non-empty final summary ends with one recovery note telling the agent to use
+`session_search` and `session_read` for omitted raw entries and that entry ids
+identify raw session entries. Repeated compactions strip the trailing note from
+the previous summary before merging and append it once.
 
 ## Memory and session recall
 

@@ -229,6 +229,17 @@ let entry_exists path =
   with
   | Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) -> false
 
+let canonical_results_directory ~session_dir ~id =
+  let directory_name = id ^ ".results" in
+  let path = Filename.concat session_dir directory_name in
+  if not (entry_exists path) then Ok None
+  else
+    let* resolved = canonical_directory path in
+    if Filename.dirname resolved <> session_dir
+       || Filename.basename resolved <> directory_name then
+      Error "results directory must be a direct *.results child of the session directory"
+    else Ok (Some resolved)
+
 let parse_path_prepend mounts =
   match Sys.getenv_opt "BOILERPLATE_SANDBOX_PATH_PREPEND" with
   | None | Some "" -> Ok []
@@ -316,6 +327,7 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
         Ok (session_dir, Filename.concat session_dir (id ^ ".workspace")))
       | None -> canonical_workspace session_dir id
     in
+    let* results_dir = canonical_results_directory ~session_dir ~id in
     let* network = Network_policy.of_env () in
     let* docs_dir =
       match Docs.resolve () with
@@ -374,7 +386,9 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
              Yojson.Basic.to_string
                (`List (List.map (fun path -> `String path) secrets_mounts)));
             ("BOILERPLATE_SANDBOX_NETWORK", Network_policy.to_string network);
-            ("BOILERPLATE_SANDBOX_PATH_PREPEND", String.concat "\n" path_prepend) ]
+            ("BOILERPLATE_SANDBOX_PATH_PREPEND", String.concat "\n" path_prepend);
+            ("BOILERPLATE_RESULTS_DIR",
+             match results_dir with Some path -> path | None -> "") ]
           @
           match docs_dir with
           | Some root -> [ ("BOILERPLATE_DOCS_DIR", root) ]

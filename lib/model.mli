@@ -61,6 +61,7 @@ type response = {
   thinking : string option;
   tool_calls : tool_call list;
   usage : usage;
+  finish_reason : string option;
 }
 
 type capability = {
@@ -119,7 +120,8 @@ val complete : config -> messages:Context.message list -> (string, string) resul
 
 (** Both detailed completion variants return the latest cumulative usage value
     per field; absent fields retain the previous value. Streaming usage chunks
-    are not added together. *)
+    are not added together. [finish_reason] is the last non-empty streaming
+    choice finish reason, or the non-streaming choice finish reason. *)
 val complete_detailed :
   ?on_thinking_delta:(string -> unit) ->
   on_text_delta:(string -> unit) ->

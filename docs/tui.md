@@ -144,7 +144,7 @@ Stored reasoning is replayed as OpenAI `reasoning_content` only when the selecte
 model registry has
 `compat.requiresReasoningContentOnAssistantMessages = true`. The flag applies to
 plain assistant messages and tool-call continuation turns. When it is false or
-absent, reasoning is not sent back, although it remains durable.
+absent, reasoning is not sent back, although it remains durable. Mistral 5/Nemochonk is trained to preserve earlier thinking, so set this flag to `true` for it; dropping reasoning history is not recommended for it despite one small anecdotal report suggesting otherwise.
 `chatTemplateKwargs.preserve_thinking` does not independently enable replay.
 Redacted/opaque `redacted_thinking` blocks are excluded from answer text, string
 reasoning, callbacks, and replay rather than flattened into plain

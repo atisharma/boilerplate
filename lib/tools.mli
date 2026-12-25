@@ -63,14 +63,19 @@ val combined_search_details :
   query:string -> (string * (Web.search_output, string) result) list ->
   Fetch.detailed_result list -> Yojson.Basic.t
 
-(** Execute with explicit model configuration and optional detail metadata. *)
+(** Execute with explicit model configuration and optional detail metadata.
+    Combined output over 16000 characters is offloaded to the session's results
+    directory (read-only inside the sandbox) and replaced by a bounded excerpt
+    notice. *)
 val execute_with_models_detailed :
   provider_model:string -> models_path:string -> session_dir:string -> id:string ->
   call:Model.tool_call -> (Tool.output * Yojson.Basic.t option, string) result
 
-(** Execute using BOILERPLATE_MODEL and BOILERPLATE_MODELS defaults. *)
+(** Execute using BOILERPLATE_MODEL and BOILERPLATE_MODELS defaults, with the
+    same large-output offload contract as [execute_with_models_detailed]. *)
 val execute :
   session_dir:string -> id:string -> call:Model.tool_call -> (Tool.output, string) result
 
-(** Combine stdout and stderr and append a nonzero exit marker. *)
+(** Combine stdout and stderr and append a nonzero exit marker. This pure
+    formatter does not perform large-output offload. *)
 val output_text : Tool.output -> string

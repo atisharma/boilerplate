@@ -29,16 +29,25 @@ session_dir = "./sessions"
 # per-session workspace.
 # project_dir = "./project"
 # project_read_only = false
-max_turns = 20
+max_turns = 1000
+# Output-limit recovery retries are bounded per tool run; zero disables them.
+# Textual tool-call recovery allows three consecutive retries. The environment
+# equivalents are BOILERPLATE_OUTPUT_LIMIT_RETRIES and
+# BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES; the latter defaults to 0 (off).
+output_limit_retries = 6
+max_identical_tool_failures = 0
 # Automatic context compaction is enabled by default when the selected model
 # registry entry declares a positive contextWindow. The threshold is the
-# estimated context size as a percentage of that window. keep_user_turns may
+# estimated context size as a percentage of that window, capped at
+# auto_compact_max_tokens tokens (0 disables the cap). keep_user_turns may
 # be 0 to compact all retained user turns. Environment equivalents are
-# BOILERPLATE_AUTO_COMPACT, BOILERPLATE_AUTO_COMPACT_PERCENT, and
-# BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS.
+# BOILERPLATE_AUTO_COMPACT, BOILERPLATE_AUTO_COMPACT_PERCENT,
+# BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS, and
+# BOILERPLATE_AUTO_COMPACT_MAX_TOKENS.
 # auto_compact = true
 # auto_compact_percent = 85
 # auto_compact_keep_user_turns = 1
+# auto_compact_max_tokens = 256000
 # Optional prompt files and early-context directory (environment equivalents:
 # BOILERPLATE_SYSTEM_PROMPT_FILE, BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE, and
 # BOILERPLATE_CONTEXT_DIR). Replacement takes precedence over the built-in base;

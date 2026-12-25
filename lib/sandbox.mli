@@ -45,9 +45,11 @@ val default_capability : capability
     inside the project; the CLI default invocation-directory project is the
     exception and masks a nested session directory. The workspace path is
     passed through without requiring or canonicalizing it in project mode; this
-    permits project edits without a session workspace. Stdout and stderr each
-    have the bound above. Validation, process, and capture failures return
-    [Error]; nonzero command statuses remain output. *)
+    permits project edits without a session workspace. An existing direct
+    [<id>.results] child is passed to the wrapper and read-only bound at
+    [/opt/boilerplate-results]. Stdout and stderr each have the bound above.
+    Validation, process, and capture failures return [Error]; nonzero command
+    statuses remain output. *)
 val execute : session_dir:string -> id:string -> argv:string list -> (output, string) result
 
 (** Like [execute], with a positive [timeout_seconds] overriding

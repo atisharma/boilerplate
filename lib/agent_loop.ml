@@ -36,6 +36,7 @@ type auto_compact_settings = {
   enabled : bool;
   percent : int;
   keep_user_turns : int;
+  max_tokens : int;
 }
 
 let env_boolean name default =
@@ -65,7 +66,27 @@ let auto_compact_settings () =
     env_integer "BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS" 1
       (fun value -> value >= 0) "a non-negative integer"
   in
-  Ok { enabled; percent; keep_user_turns }
+  let* max_tokens =
+    env_integer "BOILERPLATE_AUTO_COMPACT_MAX_TOKENS" 256000
+      (fun value -> value >= 0) "a non-negative integer"
+  in
+  Ok { enabled; percent; keep_user_turns; max_tokens }
+
+type tool_recovery_settings = {
+  output_limit_retries : int;
+  max_identical_tool_failures : int;
+}
+
+let tool_recovery_settings () =
+  let* output_limit_retries =
+    env_integer "BOILERPLATE_OUTPUT_LIMIT_RETRIES" 6
+      (fun value -> value >= 0) "a non-negative integer"
+  in
+  let* max_identical_tool_failures =
+    env_integer "BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES" 0
+      (fun value -> value >= 0) "a non-negative integer"
+  in
+  Ok { output_limit_retries; max_identical_tool_failures }
 
 let max_estimate_chars = 16_777_216
 
@@ -700,9 +721,272 @@ let with_system_prompt system_prompt messages =
     in
     system_message :: messages
 
+let make_user_message text =
+  { Context.role = "user"; content = `String text;
+    tool_call_id = None; tool_name = None; tool_calls = []; details = None;
+    thinking = None }
+
+let output_limit_prefix =
+  "Your previous response was discarded because it reached the output token limit."
+
+let text_tool_call_feedback =
+  "Your previous response was discarded because it contained a tool call written as text, which could not be read, so no tool ran. If you meant to call a tool, call it with its arguments as one valid JSON object that matches its input schema. If you meant to show tool-call syntax, put it in a code block."
+
+let repeated_tool_failure_message =
+  "Stopped this turn because the same tool call failed repeatedly. Send a new message to try a different approach."
+
+let output_limit_finish_reason (response : Model.response) =
+  match response.Model.finish_reason with
+  | None -> false
+  | Some reason ->
+    let reason = String.lowercase_ascii (String.trim reason) in
+    reason = "length" || reason = "max_tokens"
+
+let output_limit_feedback (response : Model.response) =
+  let detail =
+    if response.Model.tool_calls <> [] then
+      "It stopped inside a tool call; split long content or edits into smaller tool calls."
+    else if String.trim response.Model.text <> "" then
+      "Give a shorter answer, or put long content in a file with a tool call."
+    else
+      "Choose one concrete next step and do not restart the analysis."
+  in
+  output_limit_prefix ^ " " ^ detail
+
+let rec canonical_json = function
+  | `Assoc fields ->
+    let fields =
+      List.map (fun (name, value) -> name, canonical_json value) fields
+      |> List.sort (fun (left, _) (right, _) -> String.compare left right)
+    in
+    `Assoc fields
+  | `List values -> `List (List.map canonical_json values)
+  | value -> value
+
+let canonical_tool_arguments (call : Model.tool_call) =
+  Yojson.Basic.to_string (canonical_json call.Model.arguments)
+
+let fence_run line =
+  let trimmed = String.trim line in
+  let length = String.length trimmed in
+  if length < 3 || (trimmed.[0] <> '`' && trimmed.[0] <> '~') then None
+  else
+    let marker = trimmed.[0] in
+    let rec count index =
+      if index < length && trimmed.[index] = marker then count (index + 1)
+      else index
+    in
+    let count = count 0 in
+    if count >= 3 then Some (marker, count) else None
+
+let closing_fence line (marker, minimum) =
+  match fence_run line with
+  | Some (actual, count) when actual = marker && count >= minimum ->
+    let trimmed = String.trim line in
+    let rest = String.sub trimmed count (String.length trimmed - count) in
+    String.trim rest = ""
+  | _ -> false
+
+let strip_inline_code line =
+  let length = String.length line in
+  let buffer = Buffer.create length in
+  let rec run_end index =
+    if index < length && line.[index] = '`' then run_end (index + 1) else index
+  in
+  let find_closing start delimiter =
+    let rec search index =
+      if index >= length then None
+      else if line.[index] <> '`' then search (index + 1)
+      else
+        let finish = run_end index in
+        let count = finish - index in
+        if count = delimiter then Some index else search finish
+    in
+    search start
+  in
+  let rec loop index =
+    if index >= length then ()
+    else if line.[index] <> '`' then (
+      Buffer.add_char buffer line.[index];
+      loop (index + 1))
+    else
+      let finish = run_end index in
+      let delimiter = finish - index in
+      match find_closing finish delimiter with
+      | Some closing -> loop (closing + delimiter)
+      | None ->
+        Buffer.add_substring buffer line index delimiter;
+        loop finish
+  in
+  loop 0;
+  Buffer.contents buffer
+
+(* Only prose outside Markdown code is inspected for textual tool calls. *)
+let prose_outside_code text =
+  let flush buffer segments =
+    let value = Buffer.contents buffer in
+    Buffer.clear buffer;
+    if value = "" then segments else value :: segments
+  in
+  let rec loop fence buffer segments = function
+    | [] ->
+      let segments = flush buffer segments in
+      List.rev segments |> List.map strip_inline_code |> String.concat "\n"
+    | line :: rest -> (
+      match fence with
+      | Some marker when closing_fence line marker -> loop None buffer segments rest
+      | Some _ -> loop fence buffer segments rest
+      | None -> (
+        match fence_run line with
+        | Some marker ->
+          let segments = flush buffer segments in
+          loop (Some marker) buffer segments rest
+        | None ->
+          Buffer.add_string buffer line;
+          Buffer.add_char buffer '\n';
+          loop None buffer segments rest))
+  in
+  loop None (Buffer.create 256) [] (String.split_on_char '\n' text)
+
+let string_contains_from text fragment start =
+  let length = String.length text in
+  let fragment_length = String.length fragment in
+  let rec loop index =
+    if index + fragment_length > length then false
+    else if String.sub text index fragment_length = fragment then true
+    else loop (index + 1)
+  in
+  if fragment_length = 0 then true else loop start
+
+let string_contains text fragment = string_contains_from text fragment 0
+
+let textual_tool_syntax prose =
+  List.exists
+    (fun marker -> string_contains prose marker)
+    ["<tool_call>"; "</tool_call>"; "<function="; "[TOOL_CALLS]";
+     "<|tool_call"; "<function_calls>"; "<invoke name=";
+     "｜tool_call"; "tool_call｜"]
+
+let json_container_end text start =
+  let length = String.length text in
+  let rec scan index stack in_string escaped =
+    if index >= length then None
+    else
+      let character = text.[index] in
+      if in_string then
+        if escaped then scan (index + 1) stack true false
+        else if character = '\\' then scan (index + 1) stack true true
+        else if character = '"' then scan (index + 1) stack false false
+        else scan (index + 1) stack true false
+      else
+        match character with
+        | '"' -> scan (index + 1) stack true false
+        | '{' -> scan (index + 1) ('}' :: stack) false false
+        | '[' -> scan (index + 1) (']' :: stack) false false
+        | '}' | ']' -> (
+          match stack with
+          | expected :: rest when character = expected ->
+            if rest = [] then Some (index + 1)
+            else scan (index + 1) rest false false
+          | _ -> None)
+        | _ -> scan (index + 1) stack false false
+  in
+  if start >= length || (text.[start] <> '{' && text.[start] <> '[') then None
+  else
+    let expected = if text.[start] = '{' then '}' else ']' in
+    scan (start + 1) [expected] false false
+
+let json_object_or_array_at text start =
+  match json_container_end text start with
+  | None -> false
+  | Some finish -> (
+    try
+      match Yojson.Basic.from_string (String.sub text start (finish - start)) with
+      | `Assoc _ | `List _ -> true
+      | _ -> false
+    with Yojson.Json_error _ -> false)
+
+let skip_json_separator text index =
+  let length = String.length text in
+  let rec whitespace index =
+    if index < length && (text.[index] = ' ' || text.[index] = '\t'
+                          || text.[index] = '\r' || text.[index] = '\n')
+    then whitespace (index + 1)
+    else index
+  in
+  let index = whitespace index in
+  if index < length && (text.[index] = ':' || text.[index] = '=') then
+    whitespace (index + 1)
+  else index
+
+let tool_name_character character =
+  match character with
+  | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' | '-' -> true
+  | _ -> Char.code character >= 128
+
+let offered_tool_name schema =
+  match Util.field "function" schema with
+  | Some function_ -> Util.string_field "name" function_
+  | None -> Util.string_field "name" schema
+
+let known_tool_name_followed_by_json prose schemas =
+  let names = List.filter_map offered_tool_name schemas in
+  let rec any_name = function
+    | [] -> false
+    | name :: rest ->
+      if name = "" then any_name rest
+      else
+        let name_length = String.length name in
+        let length = String.length prose in
+        let rec occurrences index =
+          if index + name_length > length then false
+          else
+            let matches = String.sub prose index name_length = name in
+            let left_ok =
+              index = 0 || not (tool_name_character prose.[index - 1])
+            in
+            let finish = index + name_length in
+            let right_ok =
+              finish = length || not (tool_name_character prose.[finish])
+            in
+            let json =
+              let start = skip_json_separator prose finish in
+              start < length && json_object_or_array_at prose start
+            in
+            if matches && left_ok && right_ok && json then true
+            else occurrences (index + 1)
+        in
+        occurrences 0 || any_name rest
+  in
+  any_name names
+
+let response_has_text_tool_call ~tools (response : Model.response) =
+  response.Model.tool_calls = []
+  &&
+  let prose = prose_outside_code response.Model.text in
+  textual_tool_syntax prose
+  || known_tool_name_followed_by_json prose tools.schemas
+
+let compaction_model_summary ~model plan =
+  let request = make_user_message (Compaction.handoff_request plan) in
+  if Cancel.cancel_requested () then plan.Compaction.summary, None
+  else
+    match
+      model.Model.complete_detailed ~on_text_delta:(fun _ -> ())
+        ~messages:[request] ~tools:[]
+    with
+    | Ok response ->
+      let summary = String.trim response.Model.text in
+      let summary =
+        if summary = "" then plan.Compaction.summary
+        else Compaction.finalize_summary summary
+      in
+      summary, Some response
+    | Error _ -> plan.Compaction.summary, None
+
 let maybe_auto_compact ~store ~model ~id ~settings ~session ~estimate_messages
     ~before_message_count ~last_prompt_tokens ~auto_compact_attempted
-    ~on_context_compacted =
+    ~on_context_compacted ~on_summary_call =
   match settings.enabled, (model.Model.config).Model.context_window,
         !auto_compact_attempted with
   | true, Some context_window, false ->
@@ -712,43 +996,47 @@ let maybe_auto_compact ~store ~model ~id ~settings ~session ~estimate_messages
       | Some value -> max value estimated
       | None -> estimated
     in
-    let threshold =
+    let percent_threshold =
       (float_of_int context_window *. float_of_int settings.percent) /. 100.
+    in
+    let threshold =
+      if settings.max_tokens > 0 then
+        min percent_threshold (float_of_int settings.max_tokens)
+      else percent_threshold
     in
     if float_of_int usage < threshold then Ok (session, false)
     else
       (match Compaction.plan session ~keep_user_turns:settings.keep_user_turns with
        | Error error when Compaction.is_nothing_to_compact error -> Ok (session, false)
        | Error error -> Error error
-       | Ok _ -> (
-         match
-           store.Store.compact_auto_unlocked ~id
-             ~keep_user_turns:settings.keep_user_turns
-         with
-         | Error error when Compaction.is_nothing_to_compact error -> Ok (session, false)
-         | Error error -> Error error
-         | Ok entry_id ->
-           auto_compact_attempted := true;
-           last_prompt_tokens := None;
-           let* after_session = store.Store.read ~id in
-           let* after_messages = Context.messages after_session in
-           on_context_compacted
-             { entry_id;
-               keep_user_turns = settings.keep_user_turns;
-               before_messages = before_message_count;
-               after_messages = List.length after_messages };
-           Ok (after_session, true)))
+       | Ok plan ->
+         let summary, summary_response = compaction_model_summary ~model plan in
+         (match summary_response with
+          | Some response -> on_summary_call response
+          | None -> ());
+         (match
+            store.Store.compact_auto_with_summary_unlocked ~id
+              ~keep_user_turns:settings.keep_user_turns ~summary
+          with
+          | Error error when Compaction.is_nothing_to_compact error -> Ok (session, false)
+          | Error error -> Error error
+          | Ok entry_id ->
+            auto_compact_attempted := true;
+            last_prompt_tokens := None;
+            let* after_session = store.Store.read ~id in
+            let* after_messages = Context.messages after_session in
+            on_context_compacted
+              { entry_id;
+                keep_user_turns = settings.keep_user_turns;
+                before_messages = before_message_count;
+                after_messages = List.length after_messages };
+            Ok (after_session, true)))
   | true, Some _, true
   | true, None, _
   | false, _, _ -> Ok (session, false)
 
-let make_user_message text =
-  { Context.role = "user"; content = `String text;
-    tool_call_id = None; tool_name = None; tool_calls = []; details = None;
-    thinking = None }
-
-let prepare_chat_messages ~system_prompt ~model ~store ~id ~prompt ~settings
-    ~on_context_compacted =
+let prepare_chat_messages ~on_summary_call ~system_prompt ~model
+    ~store ~id ~prompt ~settings ~on_context_compacted =
   let* session = store.Store.read ~id in
   let* durable_messages = Context.messages session in
   let user_message = make_user_message prompt in
@@ -767,7 +1055,7 @@ let prepare_chat_messages ~system_prompt ~model ~store ~id ~prompt ~settings
   let* session, compacted =
     maybe_auto_compact ~store ~model ~id ~settings ~session ~estimate_messages
       ~before_message_count:(List.length durable_messages) ~last_prompt_tokens
-      ~auto_compact_attempted ~on_context_compacted
+      ~auto_compact_attempted ~on_context_compacted ~on_summary_call
   in
   let* durable_messages =
     if compacted then Context.messages session else Ok durable_messages
@@ -786,8 +1074,8 @@ let run_chat_with_system_prompt ~system_prompt ~model ~store ~id ~prompt =
   let* settings = auto_compact_settings () in
   Store.with_capability_run_lock store ~id (fun () ->
       let* messages =
-        prepare_chat_messages ~system_prompt ~model ~store ~id ~prompt ~settings
-          ~on_context_compacted:(fun _ -> ())
+        prepare_chat_messages ~on_summary_call:(fun _ -> ()) ~system_prompt ~model
+          ~store ~id ~prompt ~settings ~on_context_compacted:(fun _ -> ())
       in
       let* reply = model.Model.complete ~messages in
       let* _ = store.append_turn_unlocked ~id ~prompt ~reply in
@@ -800,9 +1088,15 @@ let run_chat_with_system_prompt_and_metadata ~system_prompt ~metadata ~model ~st
     ~prompt =
   let* settings = auto_compact_settings () in
   Store.with_capability_run_lock store ~id (fun () ->
+      let summary_usage = ref Model.empty_usage in
+      let summary_calls = ref 0 in
+      let on_summary_call response =
+        summary_calls := !summary_calls + 1;
+        summary_usage := Model.add_usage !summary_usage response.Model.usage
+      in
       let* messages =
-        prepare_chat_messages ~system_prompt ~model ~store ~id ~prompt ~settings
-          ~on_context_compacted:(fun _ -> ())
+        prepare_chat_messages ~on_summary_call ~system_prompt ~model ~store ~id
+          ~prompt ~settings ~on_context_compacted:(fun _ -> ())
       in
       let* response =
         model.Model.complete_detailed ~on_text_delta:(fun _ -> ()) ~messages ~tools:[]
@@ -812,8 +1106,9 @@ let run_chat_with_system_prompt_and_metadata ~system_prompt ~metadata ~model ~st
           ~thinking:response.Model.thinking
       in
       let* _ =
-        store.append_usage_with_metadata_unlocked ~id ~model_calls:1
-          ~usage:response.Model.usage ~metadata
+        store.append_usage_with_metadata_unlocked ~id
+          ~model_calls:(1 + !summary_calls)
+          ~usage:(Model.add_usage !summary_usage response.Model.usage) ~metadata
       in
       Ok response.Model.text)
 
@@ -836,7 +1131,7 @@ let compact_context_keep_user_turns call =
 let compact_context_error error =
   { Tool.stdout = ""; stderr = error; exit_code = 1; truncated = false }
 
-let compact_context_result ~store ~id ~call =
+let compact_context_result ~store ~model ~id ~on_summary_call ~call =
   match compact_context_keep_user_turns call with
   | Error error ->
     Ok
@@ -846,15 +1141,27 @@ let compact_context_result ~store ~id ~call =
     let result =
       let* before_session = store.Store.read ~id in
       let* before_messages = Context.messages before_session in
-      match store.Store.compact_auto_unlocked ~id ~keep_user_turns with
+      match Compaction.plan before_session ~keep_user_turns with
       | Error error when Compaction.is_nothing_to_compact error -> Ok None
       | Error error -> Error error
-      | Ok entry_id ->
-        let* after_session = store.Store.read ~id in
-        let* after_messages = Context.messages after_session in
-        Ok
-          (Some
-             (entry_id, List.length before_messages, List.length after_messages))
+      | Ok plan ->
+        let summary, summary_response = compaction_model_summary ~model plan in
+        (match summary_response with
+         | Some response -> on_summary_call response
+         | None -> ());
+        (match
+           store.Store.compact_auto_with_summary_unlocked ~id ~keep_user_turns
+             ~summary
+         with
+         | Error error when Compaction.is_nothing_to_compact error -> Ok None
+         | Error error -> Error error
+         | Ok entry_id ->
+           let* after_session = store.Store.read ~id in
+           let* after_messages = Context.messages after_session in
+           Ok
+             (Some
+                (entry_id, List.length before_messages,
+                 List.length after_messages)))
     in
     match result with
     | Error error -> Error error
@@ -954,6 +1261,7 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
     ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id
     ~prompt_content ~max_turns ~drain_queues =
   let* settings = auto_compact_settings () in
+  let* recovery_settings = tool_recovery_settings () in
   Store.with_capability_run_lock store ~id (fun () ->
       let* () = cancellation_check () in
       let user_message =
@@ -964,8 +1272,13 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
       let tool_results = ref [] in
       let usage = ref Model.empty_usage in
       let model_calls = ref 0 in
+      let ephemeral_feedback = ref [] in
+      let output_limit_retries = ref 0 in
+      let text_tool_call_retries = ref 0 in
+      let last_tool_failure = ref None in
       let auto_compact_attempted = ref false in
       let last_prompt_tokens = ref None in
+      let last_prompt_tokens_initialised = ref false in
       let mark_attempted () = auto_compact_attempted := true in
       let note_compaction event =
         last_prompt_tokens := None;
@@ -982,6 +1295,7 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
       let drain_queues ~final_turn include_follow_up =
         drain_queues ~include_follow_up ~final_turn ~append:append_queued ()
       in
+      let with_ephemeral_feedback messages = messages @ !ephemeral_feedback in
       let rec run_calls = function
         | [] -> Ok ()
         | call :: rest -> (
@@ -1002,7 +1316,11 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
                    ({ Tool.stdout = ""; stderr = error; exit_code = 125;
                       truncated = false }, None, None))
             else if call.Model.name = "compact_context" && tool_allowed tools call.Model.name then
-              compact_context_result ~store ~id ~call
+              let on_summary_call response =
+                usage := Model.add_usage !usage response.Model.usage;
+                model_calls := !model_calls + 1
+              in
+              compact_context_result ~store ~model ~id ~on_summary_call ~call
             else if call.Model.name = "view_image" && tool_allowed tools call.Model.name then (
               let output, content = view_image_intercept ~store ~model ~id call in
               viewed_image_content := content;
@@ -1022,10 +1340,11 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
           let* () = cancellation_check () in
           tool_results := (call.Model.id, call.Model.name, details) :: !tool_results;
           let summary = tool_result_summary call output in
+          let result_text = tools.output_text output in
           match
             store.append_tool_result_with_details_unlocked ~id
               ~tool_call_id:call.Model.id ~tool_name:call.Model.name
-              ~text:(tools.output_text output)
+              ~text:result_text
               ~is_error:(output.Tool.exit_code <> 0) ~details
           with
           | Ok _ ->
@@ -1042,7 +1361,26 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
                note_compaction event
              | None -> ());
             on_tool_result (call.Model.id, call.Model.name, details, summary);
-            run_calls rest
+            let failure_count =
+              if output.Tool.exit_code = 0 then (
+                last_tool_failure := None;
+                0)
+              else
+                let identity =
+                  (call.Model.name, canonical_tool_arguments call, result_text)
+                in
+                let count =
+                  match !last_tool_failure with
+                  | Some (previous, count) when previous = identity -> count + 1
+                  | _ -> 1
+                in
+                last_tool_failure := Some (identity, count);
+                count
+            in
+            if recovery_settings.max_identical_tool_failures > 0
+               && failure_count >= recovery_settings.max_identical_tool_failures
+            then Error repeated_tool_failure_message
+            else run_calls rest
           | Error error ->
             let details =
               match details with
@@ -1059,13 +1397,16 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
         else
           let* () = cancellation_check () in
           let* session = store.read ~id in
-          if first then last_prompt_tokens := last_prompt_tokens_from_session session;
+          if first && not !last_prompt_tokens_initialised then (
+            last_prompt_tokens := last_prompt_tokens_from_session session;
+            last_prompt_tokens_initialised := true);
           let* durable_messages = Context.messages session in
           let estimate_messages =
             let messages =
               if first then durable_messages @ [user_message] else durable_messages
             in
-            with_system_prompt system_prompt messages
+            let messages = with_system_prompt system_prompt messages in
+            with_ephemeral_feedback messages
           in
           let* () =
             Image.validate_request
@@ -1074,11 +1415,15 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
                  (fun message -> message.Context.role, message.Context.content)
                  estimate_messages)
           in
+          let on_summary_call response =
+            usage := Model.add_usage !usage response.Model.usage;
+            model_calls := !model_calls + 1
+          in
           let* session, compacted =
             maybe_auto_compact ~store ~model ~id ~settings ~session
               ~estimate_messages ~before_message_count:(List.length durable_messages)
               ~last_prompt_tokens ~auto_compact_attempted
-              ~on_context_compacted:note_compaction
+              ~on_context_compacted:note_compaction ~on_summary_call
           in
           let* durable_messages =
             if compacted then Context.messages session else Ok durable_messages
@@ -1087,6 +1432,7 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
             if first then durable_messages @ [user_message] else durable_messages
           in
           let messages = with_system_prompt system_prompt messages in
+          let messages = with_ephemeral_feedback messages in
           let* () =
             Image.validate_request
               ~supports_images:model.Model.config.Model.supports_images
@@ -1104,62 +1450,87 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
           in
           let* () = cancellation_check () in
           usage := Model.add_usage !usage response.Model.usage;
-          last_prompt_tokens := response.Model.usage.Model.prompt_tokens;
+          (match response.Model.usage.Model.prompt_tokens with
+           | Some value -> last_prompt_tokens := Some value
+           | None -> ());
           model_calls := !model_calls + 1;
-          let persist_response () =
-            if first then (
-              let* _ =
-                append_turn_content_with_thinking store ~id ~prompt:prompt_content
-                  ~reply:response.Model.text ~thinking:response.Model.thinking
-              in
-              Ok ())
-            else (
-              let* _ =
-                append_message_with_thinking store ~id ~role:"assistant"
-                  ~text:response.Model.text ~thinking:response.Model.thinking
-              in
-              Ok ())
+          let output_retry =
+            output_limit_finish_reason response && remaining > 1
+            && !output_limit_retries < recovery_settings.output_limit_retries
           in
-          if response.Model.tool_calls = [] then (
-            if remaining <= 1 then (
-              (* Probe before persisting the last response: pending work would
-                 require another model turn and must produce the max-turn error. *)
-              let* pending = drain_queues ~final_turn:true true in
-              if pending then
-                Error (Printf.sprintf "tool loop exceeded %d model turns" max_turns)
-              else (
-                let* () = persist_response () in
-                Ok (current_run (Some response.Model.text) None)))
-            else (
-              let* () = persist_response () in
-              let* drained = drain_queues ~final_turn:false true in
-              if drained then loop false (remaining - 1)
-              else Ok (current_run (Some response.Model.text) None)))
-          else if remaining <= 1 then
-            Error (Printf.sprintf "tool loop exceeded %d model turns" max_turns)
+          let text_retry =
+            not (output_limit_finish_reason response)
+            && response_has_text_tool_call ~tools response && remaining > 1
+            && !text_tool_call_retries < 3
+          in
+          if output_retry then (
+            output_limit_retries := !output_limit_retries + 1;
+            ephemeral_feedback :=
+              !ephemeral_feedback
+              @ [make_user_message (output_limit_feedback response)];
+            loop first (remaining - 1))
+          else if text_retry then (
+            text_tool_call_retries := !text_tool_call_retries + 1;
+            ephemeral_feedback :=
+              !ephemeral_feedback @ [make_user_message text_tool_call_feedback];
+            loop first (remaining - 1))
           else (
-            let* () =
+            ephemeral_feedback := [];
+            text_tool_call_retries := 0;
+            let persist_response () =
               if first then (
                 let* _ =
-                  store.append_message_content_unlocked ~id ~role:"user"
-                    ~content:prompt_content
+                  append_turn_content_with_thinking store ~id ~prompt:prompt_content
+                    ~reply:response.Model.text ~thinking:response.Model.thinking
                 in
                 Ok ())
-              else Ok ()
+              else (
+                let* _ =
+                  append_message_with_thinking store ~id ~role:"assistant"
+                    ~text:response.Model.text ~thinking:response.Model.thinking
+                in
+                Ok ())
             in
-            let calls =
-              List.map
-                (fun call ->
-                  call.Model.id, call.Model.name, call.Model.arguments)
-                response.Model.tool_calls
-            in
-            let* _ =
-              append_tool_call_with_thinking store ~id
-                ~text:response.Model.text ~calls ~thinking:response.Model.thinking
-            in
-            let* () = run_calls response.Model.tool_calls in
-            let* _ = drain_queues ~final_turn:false false in
-            loop false (remaining - 1))
+            if response.Model.tool_calls = [] then (
+              if remaining <= 1 then (
+                (* Probe before persisting the last response: pending work would
+                   require another model turn and must produce the max-turn error. *)
+                let* pending = drain_queues ~final_turn:true true in
+                if pending then
+                  Error (Printf.sprintf "tool loop exceeded %d model turns" max_turns)
+                else (
+                  let* () = persist_response () in
+                  Ok (current_run (Some response.Model.text) None)))
+              else (
+                let* () = persist_response () in
+                let* drained = drain_queues ~final_turn:false true in
+                if drained then loop false (remaining - 1)
+                else Ok (current_run (Some response.Model.text) None)))
+            else if remaining <= 1 then
+              Error (Printf.sprintf "tool loop exceeded %d model turns" max_turns)
+            else (
+              let* () =
+                if first then (
+                  let* _ =
+                    store.append_message_content_unlocked ~id ~role:"user"
+                      ~content:prompt_content
+                  in
+                  Ok ())
+                else Ok ()
+              in
+              let calls =
+                List.map
+                  (fun call ->
+                    call.Model.id, call.Model.name, call.Model.arguments)
+                  response.Model.tool_calls
+              in
+              let* _ =
+                append_tool_call_with_thinking store ~id
+                  ~text:response.Model.text ~calls ~thinking:response.Model.thinking
+              in
+              let* () = run_calls response.Model.tool_calls in
+              let* _ = drain_queues ~final_turn:false false in
+              loop false (remaining - 1)))
       in
       let cancelled_run run =
         { run with reply = None; error = Some Cancel.cancellation_message }

@@ -95,6 +95,13 @@ let with_fake_sandbox session_dir f =
       | None -> Unix.putenv "BOILERPLATE_SANDBOX" "")
     f
 
+let use_results_fake_sandbox session_dir =
+  let sandbox = Filename.concat session_dir "fake-results-sandbox" in
+  write sandbox
+    "#!/bin/bash\nsession_dir=$1\nworkspace=$2\nshift 2\ncd \"$workspace\"\nprintf '%s\\n' \"$@\" > \"$session_dir/argv.log\"\nargs=()\nfor arg in \"$@\"; do\n  if [[ \"$arg\" == /opt/boilerplate-results/* ]]; then\n    arg=\"$BOILERPLATE_RESULTS_DIR/${arg#/opt/boilerplate-results/}\"\n  fi\n  args+=(\"$arg\")\ndone\nexec \"${args[@]}\"\n";
+  Unix.chmod sandbox 0o755;
+  Unix.putenv "BOILERPLATE_SANDBOX" sandbox
+
 let expect_error fragment result =
   match result with
   | Error error -> assert (contains error fragment)
@@ -266,6 +273,251 @@ let test_file_tools () =
       with
       | Error _ -> ()
       | Ok _ -> failwith "file-tool traversal was accepted")
+
+let test_read_file_paging () =
+  with_temp_dir (fun directory ->
+      let id = "paging" in
+      let workspace = make_workspace directory id in
+      write (Filename.concat workspace "lines.txt") "zero\none\ntwo\nthree\n";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let read_file fields =
+            Tools.execute ~session_dir:directory ~id
+              ~call:(call "read_file" (`Assoc (("path", `String "lines.txt") :: fields)))
+          in
+          let page =
+            ok (read_file ["offset", `Int 1; "limit", `Int 2])
+          in
+          assert
+            (page.Tool.stdout =
+             "one\ntwo\n[read_file truncated: total_lines=4; next_offset=3]\n");
+          assert page.Tool.truncated;
+          let last_page = ok (read_file ["offset", `Int 2; "limit", `Int 2]) in
+          assert (last_page.Tool.stdout = "two\nthree\n");
+          assert (not last_page.Tool.truncated);
+          let default_page = ok (read_file ["offset", `Int 0]) in
+          assert (contains default_page.Tool.stdout "zero\none\ntwo\nthree\n");
+          assert (not default_page.Tool.truncated);
+          let many_lines =
+            String.concat "\n"
+              (List.init 401 (fun index -> Printf.sprintf "line-%d" index))
+            ^ "\n"
+          in
+          write (Filename.concat workspace "many.txt") many_lines;
+          let default_limit =
+            ok
+              (Tools.execute ~session_dir:directory ~id
+                 ~call:
+                   (call "read_file"
+                      (`Assoc ["path", `String "many.txt"; "offset", `Int 0])))
+          in
+          assert (contains default_limit.Tool.stdout "line-399\n");
+          assert (not (contains default_limit.Tool.stdout "line-400\n"));
+          assert
+            (contains default_limit.Tool.stdout
+               "[read_file truncated: total_lines=401; next_offset=400]");
+          assert default_limit.Tool.truncated)))
+
+let test_read_file_paging_errors () =
+  with_temp_dir (fun directory ->
+      let id = "paging-errors" in
+      let workspace = make_workspace directory id in
+      write (Filename.concat workspace "lines.txt") "zero\none\n";
+      write (Filename.concat workspace "empty.txt") "";
+      write (Filename.concat workspace "unterminated.txt") "zero\none";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let read_file path fields =
+            Tools.execute ~session_dir:directory ~id
+              ~call:
+                (call "read_file"
+                   (`Assoc (("path", `String path) :: fields)))
+          in
+          expect_error_exact "offset 2 is beyond end of file (total 2 lines)"
+            (read_file "lines.txt" ["offset", `Int 2]);
+          expect_error_exact "offset 1 is beyond end of file (total 0 lines)"
+            (read_file "empty.txt" ["offset", `Int 1]);
+          let empty = ok (read_file "empty.txt" ["offset", `Int 0]) in
+          assert (empty.Tool.stdout = "");
+          assert (not empty.Tool.truncated);
+          List.iter
+            (fun value ->
+              expect_error_exact "offset must be a non-negative integer"
+                (read_file "lines.txt" ["offset", value]))
+            [`Int (-1); `String "0"; `Bool true];
+          List.iter
+            (fun value ->
+              expect_error_exact "limit must be an integer between 1 and 2000"
+                (read_file "lines.txt" ["limit", value]))
+            [`Int 0; `Int 2001; `Int (-1); `String "1"; `Bool true];
+          let first = ok (read_file "lines.txt" ["limit", `Int 1]) in
+          assert
+            (first.Tool.stdout =
+             "zero\n[read_file truncated: total_lines=2; next_offset=1]\n");
+          assert first.Tool.truncated;
+          let all = ok (read_file "lines.txt" ["limit", `Int 2000]) in
+          assert (all.Tool.stdout = "zero\none\n");
+          assert (not all.Tool.truncated);
+          let unterminated =
+            ok (read_file "unterminated.txt" ["offset", `Int 1; "limit", `Int 1])
+          in
+          assert (unterminated.Tool.stdout = "one");
+          assert (not unterminated.Tool.truncated))))
+
+let test_read_file_schema_paging () =
+  let schema =
+    List.find
+      (fun schema ->
+        match json_field "function" schema with
+        | Some function_json ->
+          json_field "name" function_json = Some (`String "read_file")
+        | None -> false)
+      Tools.schemas
+  in
+  let text = Yojson.Basic.to_string schema in
+  List.iter
+    (fun fragment -> assert (contains text fragment))
+    ["offset"; "limit"; "2000"; "400"; "Zero-based line offset"]
+
+let test_results_path_alias () =
+  with_temp_dir (fun directory ->
+      let id = "results-alias" in
+      ignore (make_workspace directory id);
+      let results = Filename.concat directory (id ^ ".results") in
+      Unix.mkdir results 0o700;
+      write (Filename.concat results "saved.txt") "saved needle\n";
+      let previous_sandbox = Sys.getenv_opt "BOILERPLATE_SANDBOX" in
+      use_results_fake_sandbox directory;
+      Fun.protect
+        ~finally:(fun () ->
+          match previous_sandbox with
+          | Some value -> Unix.putenv "BOILERPLATE_SANDBOX" value
+          | None -> Unix.putenv "BOILERPLATE_SANDBOX" "")
+        (fun () ->
+          with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+            let read_output =
+              ok
+                (Tools.execute ~session_dir:directory ~id
+                   ~call:
+                     (call "read_file"
+                        (`Assoc
+                           ["path", `String ".boilerplate-results/saved.txt"])))
+            in
+            assert (read_output.Tool.stdout = "saved needle\n");
+            assert
+              (contains (read (Filename.concat directory "argv.log"))
+                 "/opt/boilerplate-results/saved.txt");
+            let search =
+              ok
+                (Tools.execute ~session_dir:directory ~id
+                   ~call:
+                     (call "search_files"
+                        (`Assoc
+                           ["pattern", `String "needle";
+                            "path", `String ".boilerplate-results/saved.txt"])))
+            in
+            assert (contains search.Tool.stdout "saved needle");
+            assert
+              (contains (read (Filename.concat directory "argv.log"))
+                 "/opt/boilerplate-results/saved.txt"))))
+
+let test_large_output_offload () =
+  with_temp_dir (fun directory ->
+      let id = "large-output" in
+      let workspace = make_workspace directory id in
+      let large =
+        String.make 4000 'h' ^ String.make 9000 'm' ^ String.make 4000 't'
+      in
+      write (Filename.concat workspace "large.txt") large;
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let output =
+            ok
+              (Tools.execute ~session_dir:directory ~id
+                 ~call:
+                   (call "shell"
+                      (`Assoc ["command", `String "cat large.txt"])))
+          in
+          assert output.Tool.truncated;
+          assert (output.Tool.exit_code = 0);
+          assert (output.Tool.stderr = "");
+          assert (contains output.Tool.stdout ".boilerplate-results/");
+          assert (contains output.Tool.stdout "original size: 17000 characters");
+          assert (contains output.Tool.stdout "omitted middle: 9000 characters");
+          assert (contains output.Tool.stdout (String.make 4000 'h'));
+          assert (contains output.Tool.stdout (String.make 4000 't'));
+          assert (not (contains output.Tool.stdout (String.make 4000 'm')));
+          assert (not (contains output.Tool.stdout directory));
+          let results = Filename.concat directory (id ^ ".results") in
+          assert ((Unix.lstat results).Unix.st_kind = Unix.S_DIR);
+          assert ((Unix.lstat results).Unix.st_perm = 0o700);
+          let names = Array.to_list (Sys.readdir results) in
+          assert (List.length names = 1);
+          let filename = List.hd names in
+          assert (Filename.basename filename = filename);
+          let saved = Filename.concat results filename in
+          assert ((Unix.lstat saved).Unix.st_perm = 0o600);
+          assert (read saved = large))))
+
+let test_large_output_offload_detailed () =
+  with_temp_dir (fun directory ->
+      let id = "detailed-large-output" in
+      ignore (make_workspace directory id);
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let output, _ =
+            ok
+              (Tools.execute_with_models_detailed ~provider_model:"" ~models_path:""
+                 ~session_dir:directory ~id
+                 ~call:
+                   (call "shell"
+                      (`Assoc
+                         ["command",
+                          `String
+                            "printf '%17000s' '' | tr ' ' x"])))
+          in
+          assert output.Tool.truncated;
+          assert (contains output.Tool.stdout ".boilerplate-results/");
+          assert (output.Tool.stderr = ""))))
+
+let test_large_output_save_failure () =
+  with_temp_dir (fun directory ->
+      let id = "save-failure" in
+      ignore (make_workspace directory id);
+      with_fake_sandbox directory (fun () ->
+        let sandbox = Filename.concat directory "fake-sandbox" in
+        write sandbox
+          "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\nprintf '%17000s' '' | tr ' ' x\nprintf 'not a directory' > \"$session_dir/save-failure.results\"\n";
+        Unix.chmod sandbox 0o755;
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let output =
+            ok
+              (Tools.execute ~session_dir:directory ~id
+                 ~call:(call "shell" (`Assoc ["command", `String "ignored"])))
+          in
+          assert (output.Tool.stdout = String.make 17000 'x');
+          assert (output.Tool.stderr = "");
+          assert (output.Tool.exit_code = 0);
+          assert (not output.Tool.truncated);
+          assert
+            ((Unix.lstat (Filename.concat directory (id ^ ".results")))
+               .Unix.st_kind = Unix.S_REG))))
+
+let test_small_output_unchanged () =
+  with_temp_dir (fun directory ->
+      let id = "small-output" in
+      ignore (make_workspace directory id);
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let output =
+            ok
+              (Tools.execute ~session_dir:directory ~id
+                 ~call:(call "shell" (`Assoc ["command", `String "printf small"])))
+          in
+          assert (output.Tool.stdout = "small");
+          assert (output.Tool.stderr = "");
+          assert (not output.Tool.truncated);
+          assert (not (Sys.file_exists (Filename.concat directory (id ^ ".results")))))))
 
 let test_project_file_tools () =
   with_temp_dir (fun directory ->
@@ -2054,6 +2306,14 @@ let () =
   test_output_text ();
   test_path_and_array_validation ();
   test_docs_path_alias ();
+  test_results_path_alias ();
+  test_read_file_schema_paging ();
+  test_read_file_paging ();
+  test_read_file_paging_errors ();
+  test_large_output_offload ();
+  test_large_output_offload_detailed ();
+  test_large_output_save_failure ();
+  test_small_output_unchanged ();
   test_dot_path_components ();
   test_file_tools ();
   test_project_file_tools ();

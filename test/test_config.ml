@@ -22,8 +22,10 @@ let config_env_names =
     "BOILERPLATE_PROJECT_DIR"; "BOILERPLATE_PROJECT_READ_ONLY";
     "BOILERPLATE_PROJECT_DEFAULT";
     "BOILERPLATE_MAX_TURNS";
+    "BOILERPLATE_OUTPUT_LIMIT_RETRIES";
+    "BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES";
     "BOILERPLATE_AUTO_COMPACT"; "BOILERPLATE_AUTO_COMPACT_PERCENT";
-    "BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS";
+    "BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS"; "BOILERPLATE_AUTO_COMPACT_MAX_TOKENS";
     "BOILERPLATE_SYSTEM_PROMPT_FILE"; "BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE";
     "BOILERPLATE_CONTEXT_DIR"; "BOILERPLATE_DOCS_DIR";
     "BOILERPLATE_MODELS"; "BOILERPLATE_MODEL"; "BOILERPLATE_PROFILE";
@@ -181,6 +183,8 @@ session_dir = "./sessions"
 project_dir = "/tmp/project"
 project_read_only = true
 max_turns = 5
+output_limit_retries = 3
+max_identical_tool_failures = 2
 system_prompt_file = "./prompts/system.md"
 append_system_prompt_file = "./prompts/append.md"
 context_dir = "./prompts/context"
@@ -243,6 +247,8 @@ thinking = "medium"
   check "BOILERPLATE_PROJECT_DIR" "/tmp/project";
   check "BOILERPLATE_PROJECT_READ_ONLY" "true";
   check "BOILERPLATE_MAX_TURNS" "5";
+  check "BOILERPLATE_OUTPUT_LIMIT_RETRIES" "3";
+  check "BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES" "2";
   check "BOILERPLATE_SYSTEM_PROMPT_FILE" "./prompts/system.md";
   check "BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE" "./prompts/append.md";
   check "BOILERPLATE_INPUT_PROMPT" "you> ";
@@ -317,6 +323,18 @@ thinking = "medium"
     (match Config.mappings [ ("agent.max_turns", Config.Integer 0) ] with
     | Error error -> contains error "must be a positive integer"
     | Ok _ -> false);
+  assert
+    (match Config.mappings [ ("agent.output_limit_retries", Config.Integer (-1)) ] with
+    | Error error -> contains error "must be a non-negative integer"
+    | Ok _ -> false);
+  assert
+    (match Config.mappings [ ("agent.max_identical_tool_failures", Config.Boolean true) ] with
+    | Error error -> contains error "must be an integer"
+    | Ok _ -> false);
+  assert
+    (match Config.mappings [ ("agent.output_limit_retries", Config.Integer 0) ] with
+    | Ok mappings -> List.assoc_opt "BOILERPLATE_OUTPUT_LIMIT_RETRIES" mappings = Some "0"
+    | Error _ -> false);
   assert
     (match Config.mappings [ ("subagent.max_depth", Config.Integer 0) ] with
     | Error error -> contains error "subagent.max_depth must be a positive integer"
@@ -486,13 +504,15 @@ let test_auto_compact_mappings () =
   let document =
     ok
       (Config.parse
-         "[agent]\nauto_compact = false\nauto_compact_percent = 72\nauto_compact_keep_user_turns = 0\n")
+         "[agent]\nauto_compact = false\nauto_compact_percent = 72\nauto_compact_keep_user_turns = 0\nauto_compact_max_tokens = 12345\n")
   in
   let mappings = ok (Config.mappings document) in
   assert (List.assoc_opt "BOILERPLATE_AUTO_COMPACT" mappings = Some "false");
   assert (List.assoc_opt "BOILERPLATE_AUTO_COMPACT_PERCENT" mappings = Some "72");
   assert
     (List.assoc_opt "BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS" mappings = Some "0");
+  assert
+    (List.assoc_opt "BOILERPLATE_AUTO_COMPACT_MAX_TOKENS" mappings = Some "12345");
   let expect_error key value fragment =
     match Config.mappings [key, value] with
     | Error error -> assert (contains error fragment)
@@ -508,6 +528,10 @@ let test_auto_compact_mappings () =
   expect_error "agent.auto_compact_keep_user_turns" (Config.Integer (-1))
     "non-negative integer";
   expect_error "agent.auto_compact_keep_user_turns" (Config.Boolean true)
+    "must be an integer";
+  expect_error "agent.auto_compact_max_tokens" (Config.Integer (-1))
+    "non-negative integer";
+  expect_error "agent.auto_compact_max_tokens" (Config.Boolean true)
     "must be an integer"
 
 let test_default_profile_selection () =

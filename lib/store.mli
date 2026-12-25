@@ -59,6 +59,10 @@ type capability = {
     id:string -> first_kept_entry_id:string -> summary:string -> (string, string) result;
   compact_auto : id:string -> keep_user_turns:int -> (string, string) result;
   compact_auto_unlocked : id:string -> keep_user_turns:int -> (string, string) result;
+  compact_auto_with_summary :
+    id:string -> keep_user_turns:int -> summary:string -> (string, string) result;
+  compact_auto_with_summary_unlocked :
+    id:string -> keep_user_turns:int -> summary:string -> (string, string) result;
   rollback : id:string -> target_id:string -> (string, string) result;
   append_context_edit :
     id:string -> target_id:string -> replacement:Yojson.Basic.t -> (string, string) result;
@@ -188,6 +192,17 @@ val compact_auto :
 
 val compact_auto_unlocked :
   session_dir:string -> id:string -> keep_user_turns:int -> (string, string) result
+
+(** Plan and append automatic compaction using a caller-provided summary. The
+    store finalises the summary with one recovery note; [Error
+    Compaction.nothing_to_compact] remains the no-op result. *)
+val compact_auto_with_summary :
+  session_dir:string -> id:string -> keep_user_turns:int -> summary:string ->
+  (string, string) result
+
+val compact_auto_with_summary_unlocked :
+  session_dir:string -> id:string -> keep_user_turns:int -> summary:string ->
+  (string, string) result
 
 (** Append a rollback marker using the per-append lock. Do not call this under
     [with_run_lock]. *)

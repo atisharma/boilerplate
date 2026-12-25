@@ -20,7 +20,7 @@
           },
           "compat": {
             "supportsReasoningEffort": true,
-            "requiresReasoningContentOnAssistantMessages": false
+            "requiresReasoningContentOnAssistantMessages": true
           }
         }
       ]

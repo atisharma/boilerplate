@@ -333,9 +333,12 @@ let schema =
     ("agent.project_dir", "BOILERPLATE_PROJECT_DIR", `String);
     ("agent.project_read_only", "BOILERPLATE_PROJECT_READ_ONLY", `Boolean);
     ("agent.max_turns", "BOILERPLATE_MAX_TURNS", `Positive_int);
+    ("agent.output_limit_retries", "BOILERPLATE_OUTPUT_LIMIT_RETRIES", `Non_negative_int);
+    ("agent.max_identical_tool_failures", "BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES", `Non_negative_int);
     ("agent.auto_compact", "BOILERPLATE_AUTO_COMPACT", `Boolean);
     ("agent.auto_compact_percent", "BOILERPLATE_AUTO_COMPACT_PERCENT", `Percent);
     ("agent.auto_compact_keep_user_turns", "BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS", `Non_negative_int);
+    ("agent.auto_compact_max_tokens", "BOILERPLATE_AUTO_COMPACT_MAX_TOKENS", `Non_negative_int);
     ("agent.system_prompt_file", "BOILERPLATE_SYSTEM_PROMPT_FILE", `String);
     ("agent.append_system_prompt_file", "BOILERPLATE_APPEND_SYSTEM_PROMPT_FILE", `String);
     ("agent.context_dir", "BOILERPLATE_CONTEXT_DIR", `String);

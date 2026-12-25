@@ -36,10 +36,31 @@ let scrub_recovery_note text =
   loop 0;
   Buffer.contents buffer
 
+let finalize_summary summary =
+  let summary = String.trim (scrub_recovery_note summary) in
+  if summary = "" then "" else summary ^ "\n\n" ^ recovery_note
+
+let handoff_prompt =
+  "Rewrite the draft conversation summary below as a concise handoff brief for the agent continuing this work.\n\n\
+   Keep exact paths, commands, identifiers, errors, and numbers. Preserve unfinished goals and the concrete next step. Do not invent facts, do not call tools, and return only the brief.\n\n\
+   Use these headings when they have content:\n\
+   ## Goals\n\
+   ## Done and Working (Do Not Redo)\n\
+   ## Tried and Rejected (Do Not Retry)\n\
+   ## Findings\n\
+   ## Files and State\n\
+   ## Next Step"
+
 type plan = {
   first_kept_entry_id : string;
   summary : string;
 }
+
+let handoff_request plan =
+  let draft =
+    strip_trailing_recovery_note plan.summary |> scrub_recovery_note |> String.trim
+  in
+  handoff_prompt ^ "\n\n<draft_summary>\n" ^ draft ^ "\n</draft_summary>"
 
 
 let message_info entry =
@@ -140,7 +161,7 @@ let summarize messages previous =
        | "" -> fresh
        | stripped -> stripped ^ "\n\n" ^ fresh)
   in
-  if combined = "" then "" else combined ^ "\n\n" ^ recovery_note
+  finalize_summary combined
 
 let compact_all messages previous =
   Ok { first_kept_entry_id = ""; summary = summarize messages previous }
