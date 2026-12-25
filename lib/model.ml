@@ -14,6 +14,7 @@ type effective = {
   metadata : Model_profile.metadata;
   request_fields : (string * Yojson.Basic.t) list;
   replay_thinking : bool;
+  empty_reasoning_content : bool;
   developer_role : bool;
   stream_usage : bool;
 }
@@ -677,8 +678,11 @@ let make_effective config info ~profile ~thinking =
     let* mapped = mapped_thinking_level config info thinking in
     let* thinking_fields = thinking_request_fields info thinking mapped in
     let* fields = compat_fields info in
-    let* replay_thinking =
-      compat_bool fields "requiresReasoningContentOnAssistantMessages"
+    let* requires_reasoning_content =
+      compat_bool_default fields "requiresReasoningContentOnAssistantMessages"
+        (config.provider = "deepseek"
+        || contains_substring "deepseek.com"
+             (String.lowercase_ascii config.base_url))
     in
     let* supports_developer_role =
       compat_bool_default fields "supportsDeveloperRole"
@@ -706,7 +710,9 @@ let make_effective config info ~profile ~thinking =
       { metadata =
           { Model_profile.provider = config.provider; model_id = config.model_id;
             profile; thinking };
-        request_fields; replay_thinking;
+        request_fields;
+        replay_thinking = info.reasoning;
+        empty_reasoning_content = info.reasoning && requires_reasoning_content;
         developer_role = info.reasoning && supports_developer_role;
         stream_usage }
 
@@ -761,12 +767,15 @@ let message_thinking (message : Context.message) =
     Content.thinking_of_message
       (`Assoc ["content", message.Context.content])
 
-let reasoning_fields ~replay_thinking (message : Context.message) =
+let reasoning_fields ~replay_thinking ~empty_reasoning_content
+    (message : Context.message) =
   if not replay_thinking || message.Context.role <> "assistant" then []
   else
     match message_thinking message with
-    | Some thinking -> ["reasoning_content", `String thinking]
-    | None -> []
+    | Some thinking when String.trim thinking <> "" ->
+      ["reasoning_content", `String thinking]
+    | _ ->
+      if empty_reasoning_content then ["reasoning_content", `String ""] else []
 
 let validate_tool_call_blocks blocks =
   let rec loop seen = function
@@ -802,7 +811,8 @@ let validate_request_images config messages =
          config.provider config.model_id)
   else Ok ()
 
-let api_message ?(developer_role = false) ~replay_thinking (message : Context.message) =
+let api_message ?(developer_role = false) ~replay_thinking
+    ~empty_reasoning_content (message : Context.message) =
   if message.Context.tool_call_id <> None && message.Context.tool_calls <> [] then
     Error "message has both a tool result id and tool calls"
   else
@@ -831,7 +841,7 @@ let api_message ?(developer_role = false) ~replay_thinking (message : Context.me
         (`Assoc
           (["role", `String "assistant"; "content", content;
             "tool_calls", `List calls]
-           @ reasoning_fields ~replay_thinking message))
+           @ reasoning_fields ~replay_thinking ~empty_reasoning_content message))
     | None -> (
       let content =
         if message.Context.role = "user" then
@@ -847,13 +857,16 @@ let api_message ?(developer_role = false) ~replay_thinking (message : Context.me
         (`Assoc
           (["role", `String role;
             "content", content]
-           @ reasoning_fields ~replay_thinking message)))
+           @ reasoning_fields ~replay_thinking ~empty_reasoning_content message)))
 
-let request_json ?(request_fields = []) ?(replay_thinking = false)
-    ?(developer_role = false) ?(stream_usage = true) config messages tools =
+let request_json ?(request_fields = []) ?(replay_thinking = true)
+    ?(empty_reasoning_content = false) ?(developer_role = false)
+    ?(stream_usage = true) config messages tools =
   let* () = validate_request_images config messages in
   let* messages =
-    map_result (api_message ~developer_role ~replay_thinking) messages
+    map_result
+      (api_message ~developer_role ~replay_thinking ~empty_reasoning_content)
+      messages
   in
   let fields =
     ["model", `String config.model_id; "messages", `List messages; "stream", `Bool true]
@@ -1237,7 +1250,8 @@ let resolve_api_key = function
 
 
 let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
-    ?(replay_thinking = false) ?(developer_role = false) ?(stream_usage = true)
+    ?(replay_thinking = true) ?(empty_reasoning_content = false)
+    ?(developer_role = false) ?(stream_usage = true)
     ~on_text_delta config ~messages ~tools =
   let on_thinking_delta = Option.value ~default:(fun _ -> ()) on_thinking_delta in
   let request_path = Filename.temp_file "boilerplate-request" ".json" in
@@ -1270,8 +1284,8 @@ let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
             feed_parser parser body)
       in
       let* request =
-        request_json ~request_fields ~replay_thinking ~developer_role ~stream_usage
-          config messages tools
+        request_json ~request_fields ~replay_thinking ~empty_reasoning_content
+          ~developer_role ~stream_usage config messages tools
       in
       let* () = Util.write_text ~chmod:0o600 request_path (Yojson.Basic.to_string request) in
       let* api_key = resolve_api_key config.api_key in
@@ -1353,57 +1367,61 @@ let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
                | _ -> ());
               Ok response))
 
-let complete_with_config ?(request_fields = []) ?(replay_thinking = false)
-    ?(developer_role = false) ?(stream_usage = true) config ~messages =
+let complete_with_config ?(request_fields = []) ?(replay_thinking = true)
+    ?(empty_reasoning_content = false) ?(developer_role = false)
+    ?(stream_usage = true) config ~messages =
   let* response =
     complete_detailed_with_config ~request_fields ~replay_thinking
-      ~developer_role ~stream_usage ~on_text_delta:(fun _ -> ()) config
-      ~messages ~tools:[]
+      ~empty_reasoning_content ~developer_role ~stream_usage
+      ~on_text_delta:(fun _ -> ()) config ~messages ~tools:[]
   in
   Ok response.text
 
 let complete_detailed_with_options ?on_thinking_delta ?(request_fields = [])
-    ?(replay_thinking = false) ?(developer_role = false) ?(stream_usage = true)
+    ?(replay_thinking = true) ?(empty_reasoning_content = false)
+    ?(developer_role = false) ?(stream_usage = true)
     ~on_text_delta config ~messages ~tools =
   complete_detailed_with_config ?on_thinking_delta ~request_fields ~replay_thinking
-    ~developer_role ~stream_usage ~on_text_delta config ~messages ~tools
+    ~empty_reasoning_content ~developer_role ~stream_usage ~on_text_delta config
+    ~messages ~tools
 
 let complete_detailed ?on_thinking_delta ~on_text_delta config ~messages ~tools =
   complete_detailed_with_options ?on_thinking_delta ~on_text_delta config ~messages ~tools
 
 let make_openai_compatible config =
   { config;
-    complete =
-      (fun ~messages -> complete_with_config ~replay_thinking:false config ~messages);
+    complete = (fun ~messages -> complete_with_config config ~messages);
     complete_detailed =
       (fun ~on_text_delta ~messages ~tools ->
         complete_detailed_with_config ~on_thinking_delta:(fun _ -> ())
-          ~replay_thinking:false ~on_text_delta config ~messages ~tools);
+          ~on_text_delta config ~messages ~tools);
     complete_detailed_with_thinking =
       (fun ~on_thinking_delta ~on_text_delta ~messages ~tools ->
-        complete_detailed_with_config ~on_thinking_delta ~replay_thinking:false
+        complete_detailed_with_config ~on_thinking_delta
           ~on_text_delta config ~messages ~tools) }
 
 let make_loaded_capability config effective =
   let request_fields = effective.request_fields in
   let replay_thinking = effective.replay_thinking in
+  let empty_reasoning_content = effective.empty_reasoning_content in
   let developer_role = effective.developer_role in
   let stream_usage = effective.stream_usage in
   { config;
     complete =
       (fun ~messages ->
-        complete_with_config ~request_fields ~replay_thinking ~developer_role
-          ~stream_usage config ~messages);
+        complete_with_config ~request_fields ~replay_thinking
+          ~empty_reasoning_content ~developer_role ~stream_usage config
+          ~messages);
     complete_detailed =
       (fun ~on_text_delta ~messages ~tools ->
         complete_detailed_with_config ~on_thinking_delta:(fun _ -> ())
-          ~request_fields ~replay_thinking ~developer_role ~stream_usage
-          ~on_text_delta config ~messages ~tools);
+          ~request_fields ~replay_thinking ~empty_reasoning_content
+          ~developer_role ~stream_usage ~on_text_delta config ~messages ~tools);
     complete_detailed_with_thinking =
       (fun ~on_thinking_delta ~on_text_delta ~messages ~tools ->
         complete_detailed_with_config ~on_thinking_delta ~request_fields
-          ~replay_thinking ~developer_role ~stream_usage ~on_text_delta config
-          ~messages ~tools) }
+          ~replay_thinking ~empty_reasoning_content ~developer_role
+          ~stream_usage ~on_text_delta config ~messages ~tools) }
 
 let complete config ~messages = complete_with_config config ~messages
 

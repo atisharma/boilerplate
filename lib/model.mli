@@ -29,6 +29,7 @@ type effective = {
   metadata : Model_profile.metadata;
   request_fields : (string * Yojson.Basic.t) list;
   replay_thinking : bool;
+  empty_reasoning_content : bool;
   developer_role : bool;
   stream_usage : bool;
 }
@@ -132,6 +133,7 @@ val complete_detailed :
     provider process is started. *)
 val request_json :
   ?request_fields:(string * Yojson.Basic.t) list ->
-  ?replay_thinking:bool -> ?developer_role:bool -> ?stream_usage:bool ->
+  ?replay_thinking:bool -> ?empty_reasoning_content:bool ->
+  ?developer_role:bool -> ?stream_usage:bool ->
   config -> Context.message list -> Yojson.Basic.t list ->
   (Yojson.Basic.t, string) result

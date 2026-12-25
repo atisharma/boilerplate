@@ -61,23 +61,27 @@ let response message =
   Yojson.Basic.to_string
     (`Assoc ["choices", `List [`Assoc ["message", message]]])
 
-let write_registry directory required =
+let write_registry ?(reasoning = true) ?(provider_name = "local")
+    ?(base_url = "http://127.0.0.1:9/v1") ?(include_compat = true) directory
+    required =
   let path = Filename.concat directory "models.json" in
-  let compat =
-    `Assoc ["requiresReasoningContentOnAssistantMessages", `Bool required]
+  let compat_fields =
+    if include_compat then
+      ["compat",
+       `Assoc ["requiresReasoningContentOnAssistantMessages", `Bool required]]
+    else []
   in
   let model =
     `Assoc
-      ["id", `String "model"; "reasoning", `Bool true; "compat", compat]
+      (["id", `String "model"; "reasoning", `Bool reasoning]
+       @ compat_fields)
   in
   let provider =
-    `Assoc
-      ["baseUrl", `String "http://127.0.0.1:9/v1";
-       "models", `List [model]]
+    `Assoc ["baseUrl", `String base_url; "models", `List [model]]
   in
   write path
     (Yojson.Basic.to_string
-       (`Assoc ["providers", `Assoc ["local", provider]]));
+       (`Assoc ["providers", `Assoc [provider_name, provider]]));
   path
 
 let install_sequence directory responses =
@@ -280,11 +284,8 @@ let run_replay_case required =
       let second_request =
         read (Filename.concat request_dir "request-2.json")
       in
-      if required then
-        assert (contains second_request "\"reasoning_content\":\"tool thought\"")
-      else (
-        assert (not (contains second_request "reasoning_content"));
-        assert (not (contains second_request "tool thought")));
+      assert (contains second_request "\"reasoning_content\":\"tool thought\"");
+      ignore required;
       let durable = read (Store.session_path directory "demo") in
       assert (contains durable "\"reasoning_content\":\"tool thought\"");
       assert (contains durable "\"reasoning_content\":\"final thought\"");
@@ -300,6 +301,75 @@ let run_replay_case required =
 let test_model_dependent_replay () =
   run_replay_case true;
   run_replay_case false
+
+let request_with_loaded loaded messages =
+  ok
+    (Model.request_json
+       ~request_fields:loaded.Model.effective.request_fields
+       ~replay_thinking:loaded.Model.effective.replay_thinking
+       ~empty_reasoning_content:loaded.Model.effective.empty_reasoning_content
+       loaded.Model.capability.Model.config messages [])
+
+let test_reasoning_replay_and_empty_field () =
+  with_temp_dir (fun directory ->
+      let assistant ?(thinking = None) text =
+        { Context.role = "assistant";
+          content = `List [text_block text];
+          tool_call_id = None; tool_name = None; tool_calls = [];
+          details = None; thinking }
+      in
+      let request ~required ?(provider_name = "local")
+          ?(base_url = "http://127.0.0.1:9/v1") ?(include_compat = true)
+          ?(reasoning = true) msg =
+        let path =
+          write_registry ~reasoning ~provider_name ~base_url ~include_compat
+            directory required
+        in
+        let loaded =
+          ok
+            (Model.load_selected ~path
+               ~provider_model:(provider_name ^ "/model") ())
+        in
+        Yojson.Basic.to_string (request_with_loaded loaded [msg])
+      in
+      let no_thinking = assistant "answer" in
+      let thought = assistant ~thinking:(Some "old thought") "answer" in
+      let without_replay = request ~required:false no_thinking in
+      assert (not (contains without_replay "reasoning_content"));
+      assert
+        (contains (request ~required:false thought)
+           "\"reasoning_content\":\"old thought\"");
+      assert
+        (contains (request ~required:true no_thinking)
+           "\"reasoning_content\":\"\"");
+      assert
+        (contains (request ~required:true thought)
+           "\"reasoning_content\":\"old thought\"");
+      assert
+        (contains
+           (request ~required:false ~provider_name:"deepseek"
+              ~include_compat:false no_thinking)
+           "\"reasoning_content\":\"\"");
+      assert
+        (not
+           (contains
+              (request ~required:false ~provider_name:"deepseek" no_thinking)
+              "reasoning_content"));
+      assert
+        (contains
+           (request ~required:false ~base_url:"http://127.0.0.1/deepseek.com/v1"
+              ~include_compat:false no_thinking)
+           "\"reasoning_content\":\"\"");
+      assert
+        (not
+           (contains
+              (request ~required:false ~reasoning:false thought)
+              "reasoning_content"));
+      assert
+        (not
+           (contains
+              (request ~required:true ~reasoning:false no_thinking)
+              "reasoning_content")))
 
 let main_exe () =
   Unix.realpath
@@ -411,7 +481,8 @@ let test_context_edit_drops_reasoning () =
       in
       assert (contains request "edited answer");
       assert (not (contains request "old thought"));
-      assert (not (contains request "reasoning_content")))
+      assert (not (contains request "replacement thought"));
+      assert (contains request "\"reasoning_content\":\"\""))
 
 let test_opaque_blocks_are_not_replayed () =
   with_temp_dir (fun directory ->
@@ -443,7 +514,7 @@ let test_opaque_blocks_are_not_replayed () =
       assert (contains request "answer");
       assert (not (contains request "opaque"));
       assert (not (contains request "redacted_thinking"));
-      assert (not (contains request "reasoning_content")))
+      assert (contains request "\"reasoning_content\":\"\""))
 
 let test_store_reasoning_consistency () =
   with_temp_dir (fun directory ->
@@ -628,7 +699,8 @@ let test_terminal_config_mapping () =
 let () =
   Test_support.run_tests
     [test_non_streaming_reasoning_parsing; test_streaming_reasoning_callbacks;
-     test_model_dependent_replay; test_context_edit_drops_reasoning;
+     test_model_dependent_replay; test_reasoning_replay_and_empty_field;
+     test_context_edit_drops_reasoning;
      test_opaque_blocks_are_not_replayed; test_store_reasoning_consistency;
      test_rpc_non_assistant_reasoning_is_hidden; test_rpc_thinking_events_and_messages;
      test_terminal_thinking_display; test_terminal_cli_flags_and_style;

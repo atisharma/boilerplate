@@ -140,12 +140,19 @@ includes assistant `reasoning_content` when present. Context edits remove stale
 answers are not paired with old reasoning; raw history remains append-only and
 compaction uses answer-only content.
 
-Stored reasoning is replayed as OpenAI `reasoning_content` only when the selected
-model registry has
-`compat.requiresReasoningContentOnAssistantMessages = true`. The flag applies to
-plain assistant messages and tool-call continuation turns. When it is false or
-absent, reasoning is not sent back, although it remains durable. Mistral 5/Nemochonk is trained to preserve earlier thinking, so set this flag to `true` for it; dropping reasoning history is not recommended for it despite one small anecdotal report suggesting otherwise.
-`chatTemplateKwargs.preserve_thinking` does not independently enable replay.
+Stored reasoning is replayed as OpenAI `reasoning_content` for assistant
+messages whenever the selected model has `reasoning: true`, including plain
+assistant messages and tool-call continuation turns, matching Pi's default
+replay behaviour. Non-reasoning models do not receive stored reasoning. The
+Pi-compatible `compat.requiresReasoningContentOnAssistantMessages` flag
+controls only the empty-field case: when true, or when omitted for provider
+`deepseek` or a base URL containing `deepseek.com`, assistant messages without
+reasoning also receive `"reasoning_content":""`; explicit false omits that
+empty field. The flag does not gate replay of non-empty reasoning. Boilerplate
+assistant entries do not record per-message model identity, so replay follows
+the current model; switching between reasoning models can replay earlier
+reasoning. `chatTemplateKwargs.preserve_thinking` does not independently enable
+replay.
 Redacted/opaque `redacted_thinking` blocks are excluded from answer text, string
 reasoning, callbacks, and replay rather than flattened into plain
 `reasoning_content`; imported raw JSON remains unchanged, but newly generated
