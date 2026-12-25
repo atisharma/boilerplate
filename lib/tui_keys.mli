@@ -26,6 +26,7 @@ type action =
   | Page_up
   | Page_down
   | Toggle_thinking
+  | Toggle_theme
   | Help
   | Quit
   | Cancel

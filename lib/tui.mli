@@ -17,6 +17,7 @@ type runtime
     themselves; the CLI validates it before startup. *)
 val create_runtime : options -> Rpc.connection -> runtime
 val state : runtime -> Tui_state.t
+val theme : runtime -> Terminal_style.theme
 val editor : runtime -> Tui_editor.t
 val images : runtime -> Tui_images.t
 val connection : runtime -> Rpc.connection

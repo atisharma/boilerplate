@@ -24,6 +24,7 @@ type action =
   | Page_up
   | Page_down
   | Toggle_thinking
+  | Toggle_theme
   | Help
   | Quit
   | Cancel
@@ -55,6 +56,7 @@ let of_event event =
     | `ASCII 'C', _ when ctrl_only -> Cancel
     | `ASCII 'D', _ when ctrl_only -> Quit
     | `ASCII 'T', _ when ctrl_only -> Toggle_thinking
+    | `ASCII 'Y', _ when ctrl_only -> Toggle_theme
     | `ASCII 'L', _ when ctrl_only -> Redraw
     | `ASCII 'Z', _ when ctrl_only -> Undo
     | `ASCII 'A', _ when ctrl_only -> Home

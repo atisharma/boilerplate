@@ -285,7 +285,30 @@ let terminal_error_text record =
   | Some error -> error
   | None -> "RPC command failed"
 
-let terminal_ansi code text = "\027[" ^ code ^ "m" ^ text ^ "\027[0m"
+let terminal_theme = ref Terminal_style.default_theme
+
+let terminal_ansi_code code =
+  match !terminal_theme, code with
+  | Terminal_style.Dark, _ -> code
+  | Light, "2" -> "1"
+  | Light, "2;35" -> "35"
+  | Light, "1;36" -> "1;34"
+  | Light, "1;32" -> "1;34"
+  | Light, "36" -> "34"
+  | Light, _ -> code
+
+let terminal_ansi code text =
+  "\027[" ^ terminal_ansi_code code ^ "m" ^ text ^ "\027[0m"
+
+let terminal_prompt_ansi continuing text =
+  let code =
+    match !terminal_theme, continuing with
+    | Terminal_style.Dark, true -> "2"
+    | Dark, false -> "1;32"
+    | Light, true -> "34"
+    | Light, false -> "1;34"
+  in
+  terminal_ansi code text
 
 let parse_terminal_color_mode value =
   match String.lowercase_ascii (String.trim value) with
@@ -730,6 +753,7 @@ let terminal_help () =
   print_endline "/context-edit TARGET FILE - replace message content";
   print_endline "/context-edit --delete TARGET - delete message content";
   print_endline "/thinking on|off - show or hide model reasoning";
+  print_endline "/theme [light|dark] - show or set the colour theme";
   print_endline "/compact [N] - compact older context, keeping N user turns (default 1)";
   print_endline "/image [PATH... | clear] - stage, list, or clear prompt images";
   print_endline "/help - show this help";
@@ -838,6 +862,20 @@ let terminal_handle_slash ~session_dir connection ~pending line =
     print_endline "thinking: off";
     flush stdout;
     Terminal_continue
+  | ["/theme"] ->
+    print_endline ("theme: " ^ Terminal_style.theme_name !terminal_theme);
+    flush stdout;
+    Terminal_continue
+  | ["/theme"; value] -> (
+    match Terminal_style.parse_theme value with
+    | Some theme ->
+      terminal_theme := theme;
+      print_endline ("theme: " ^ Terminal_style.theme_name theme);
+      flush stdout;
+      Terminal_continue
+    | None ->
+      terminal_print_error "invalid arguments for /theme";
+      Terminal_continue)
   | ["/compact"] ->
     terminal_continue_request connection ~entry_id:true
       (`Assoc ["type", `String "compact"])
@@ -868,8 +906,8 @@ let terminal_handle_slash ~session_dir connection ~pending line =
                  "replacement", replacement]))
   | command :: _
     when List.mem command
-           ["/quit"; "/help"; "/state"; "/messages"; "/thinking"; "/rollback";
-            "/context-edit"; "/compact"; "/image"] ->
+           ["/quit"; "/help"; "/state"; "/messages"; "/thinking"; "/theme";
+            "/rollback"; "/context-edit"; "/compact"; "/image"] ->
     terminal_print_error ("invalid arguments for " ^ command);
     Terminal_continue
   | command :: _ ->
@@ -881,9 +919,7 @@ let terminal_read_input ~stdin_is_tty () =
   let rec loop continuing acc =
     if stdin_is_tty then (
       let prompt = if continuing then "... " else terminal_input_prompt () in
-      if !terminal_styling then
-        print_string
-          (terminal_ansi (if continuing then "2" else "1;32") prompt)
+      if !terminal_styling then print_string (terminal_prompt_ansi continuing prompt)
       else print_string prompt;
       flush stdout);
     match (try Some (input_line stdin) with End_of_file -> None) with
@@ -1397,6 +1433,7 @@ let execute session_dir = function
       match configured_terminal_color_mode (), configured_terminal_show_thinking () with
       | Error error, _ | _, Error error -> Error error
       | Ok mode, Ok configured_show_thinking ->
+        terminal_theme := Terminal_style.default_theme;
         terminal_styling := terminal_mode_enables_color mode;
         terminal_show_thinking :=
           (match selected_show_thinking with

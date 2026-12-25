@@ -41,6 +41,7 @@ type command =
   | Messages
   | Compact of int option
   | Thinking of bool
+  | Theme of Terminal_style.theme option
   | Image_list
   | Image_clear
   | Image_add of string list
@@ -586,6 +587,11 @@ let parse_slash line =
     | _ -> Invalid "keep count must be a non-negative integer")
   | ["/thinking"; "on"] -> Thinking true
   | ["/thinking"; "off"] -> Thinking false
+  | ["/theme"] -> Theme None
+  | ["/theme"; value] -> (
+    match Terminal_style.parse_theme value with
+    | Some theme -> Theme (Some theme)
+    | None -> Invalid "invalid arguments for /theme")
   | ["/image"] -> Image_list
   | ["/image"; "clear"] -> Image_clear
   | "/image" :: "clear" :: _ -> Invalid "invalid arguments for /image"
@@ -597,8 +603,8 @@ let parse_slash line =
   | ["/help"] -> Help
   | ["/quit"] -> Quit
   | command :: _ when List.mem command
-                        ["/state"; "/messages"; "/compact"; "/thinking"; "/image";
-                         "/new"; "/resume"; "/name"; "/help"; "/quit"] ->
+                        ["/state"; "/messages"; "/compact"; "/thinking"; "/theme";
+                         "/image"; "/new"; "/resume"; "/name"; "/help"; "/quit"] ->
     Invalid ("invalid arguments for " ^ command)
   | command :: _ -> Invalid ("unknown tui command: " ^ command)
   | [] -> Invalid "empty command"

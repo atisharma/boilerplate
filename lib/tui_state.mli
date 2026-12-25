@@ -43,6 +43,7 @@ type command =
   | Messages
   | Compact of int option
   | Thinking of bool
+  | Theme of Terminal_style.theme option
   | Image_list
   | Image_clear
   | Image_add of string list

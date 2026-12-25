@@ -70,6 +70,27 @@ as `terminal`. Direct embedders of `Tui.create_runtime` must validate the
 variable themselves; that low-level constructor defaults invalid values to
 `auto`. Layout, labels, markers, and other non-colour cues remain in plain mode.
 
+Both interactive clients start in the **dark** theme. In the full-screen TUI,
+Ctrl-Y toggles the theme. The slash command `/theme` reports the current theme,
+`/theme light` selects light, and `/theme dark` selects dark; reports and updates
+use `theme: light` or `theme: dark`. Invalid arguments are ordinary slash-command
+errors. The line `terminal` command supports the same `/theme`,
+`/theme light`, and `/theme dark` forms and prints reports and updates in plain
+form. Theme selection is in-memory only: there is no automatic terminal/theme
+detection, persistence, configuration option, or environment variable for it.
+`[terminal] color` / `BOILERPLATE_COLOR` controls only whether ANSI styling is
+emitted.
+
+The dark TUI palette is unchanged. The light TUI palette uses blue headings and
+links, red errors, cyan tools, magenta thinking, math, and code, green user text,
+and the default foreground for assistant text; quotes use base black. It avoids
+yellow and the other bright colour slots, while bold
+and italic handling is unchanged. The line terminal's dark ANSI output is also
+unchanged. Its light output avoids bright/light ANSI slots and dim: base blue is
+used for tool labels, notices, headers, agent prefixes, and prompt accents, red
+for errors, green for ok, magenta for thinking, and bold instead of dim for state
+labels.
+
 Keybindings:
 
 - Enter submits a prompt while idle and sends `steer` while generation is active.
@@ -79,8 +100,9 @@ Keybindings:
   the transcript.
 - Ctrl-C or Esc cancels an active generation; while idle it clears the editor.
   Cancellation sends `clear_queue` before signalling the RPC server with SIGINT.
-- Ctrl-D quits. Ctrl-T toggles thinking, F1 shows help, Ctrl-L redraws, and
-  Ctrl-Z undoes an editor action. Typing and slash commands request a redraw.
+- Ctrl-D quits. Ctrl-T toggles thinking, Ctrl-Y toggles the theme, F1 shows help,
+  Ctrl-L redraws, and Ctrl-Z undoes an editor action. Typing and slash commands
+  request a redraw.
 - Home/End and Ctrl-A/Ctrl-E move within a line; Ctrl-B moves left.
   Ctrl-Home/Ctrl-End move to the buffer boundaries. Ctrl-K/Ctrl-U kill to the
   line end/beginning, and Ctrl-W deletes the previous word.
@@ -93,8 +115,10 @@ available bursts, and stderr EOF stops further stderr polling while stdout remai
 monitored.
 
 Slash commands are `/state`, `/messages`, `/compact [N]`, `/thinking on|off`,
-`/image`, `/image clear`, `/image PATH...`, `/new`, `/resume`, `/name [NAME]`,
-`/help`, and `/quit`. `/state` displays the full readable `get_state` fields
+`/theme [light|dark]`, `/image`, `/image clear`, `/image PATH...`, `/new`,
+`/resume`, `/name [NAME]`, `/help`, and `/quit`. `/theme` without an argument
+reports the current theme; `/theme light` and `/theme dark` select a theme.
+`/state` displays the full readable `get_state` fields
 using the same labels and value formatting as the terminal client. `/new`
 creates a fresh session and reconnects a new RPC server child.
 `/name` shows the current session name; `/name NAME` stores a normalized
@@ -335,7 +359,8 @@ default signal behaviour.
 to `false`. The terminal command also accepts `--show-thinking` and
 `--hide-thinking`; `/thinking on` and `/thinking off` toggle the current client,
 and `/help` lists the toggle. When enabled, streamed reasoning is printed with a
-distinct `thinking> ` prefix, dim/magenta when colour is enabled. Terminal display
-does not control RPC delivery. The `tui` command accepts the same
+distinct `thinking> ` prefix. Dark mode uses dim/magenta when colour is enabled;
+light mode uses magenta and avoids dim and bright/light ANSI slots. Terminal
+display does not control RPC delivery. The `tui` command accepts the same
 `--show-thinking`/`--hide-thinking` overrides and uses this setting for its
 initial reasoning display.

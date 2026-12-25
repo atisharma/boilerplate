@@ -47,6 +47,10 @@ val plan_viewport :
   viewport_plan
 
 (** Image rendering is pure. [color:false] suppresses ANSI style attributes
-    while retaining the same text and layout. *)
-val lines_image : ?color:bool -> width:int -> Tui_markdown.line list -> Notty.image
-val line_image : ?color:bool -> width:int -> Tui_markdown.line -> Notty.image
+    while retaining the same text and layout. [theme] defaults to [Dark]. *)
+val lines_image :
+  ?color:bool -> ?theme:Terminal_style.theme -> width:int ->
+  Tui_markdown.line list -> Notty.image
+val line_image :
+  ?color:bool -> ?theme:Terminal_style.theme -> width:int ->
+  Tui_markdown.line -> Notty.image

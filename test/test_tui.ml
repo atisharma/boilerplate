@@ -9,6 +9,7 @@ module Rpc = Boilerplate.Rpc
 module Tui = Boilerplate.Tui
 module Store = Boilerplate.Store
 module Latex = Boilerplate.Tui_latex
+module Style = Boilerplate.Terminal_style
 
 let ok = function Ok value -> value | Error error -> failwith error
 let contains text fragment =
@@ -56,6 +57,12 @@ let with_temp_dir f =
 
 let plain lines = Markdown.lines_text lines |> String.concat "\n"
 let span text = [ { Markdown.text; style = Markdown.default_style } ]
+
+let render_ansi image =
+  let buffer = Buffer.create 256 in
+  Notty.Render.to_buffer buffer Notty.Cap.ansi (0, 0)
+    (Notty.I.width image, Notty.I.height image) image;
+  Buffer.contents buffer
 
 let test_markdown_blocks_and_inlines () =
   let rendered =
@@ -422,11 +429,16 @@ let test_slash_dispatch () =
   assert (State.parse_slash "/name rename me" = State.Name (Some "rename me"));
   assert (State.parse_slash "/compact 2" = State.Compact (Some 2));
   assert (State.parse_slash "/thinking off" = State.Thinking false);
+  assert (State.parse_slash "/theme" = State.Theme None);
+  assert (State.parse_slash "/theme light" = State.Theme (Some Style.Light));
+  assert (State.parse_slash "/theme dark" = State.Theme (Some Style.Dark));
   assert (State.parse_slash "/image a.png b.jpg" = State.Image_add ["a.png"; "b.jpg"]);
   assert (State.parse_slash "/image" = State.Image_list);
   assert (State.parse_slash "/image clear" = State.Image_clear);
   assert (match State.parse_slash "/image clear extra" with State.Invalid _ -> true | _ -> false);
   assert (match State.parse_slash "/compact -1" with State.Invalid _ -> true | _ -> false);
+  assert (State.parse_slash "/theme sepia" = State.Invalid "invalid arguments for /theme");
+  assert (State.parse_slash "/theme light extra" = State.Invalid "invalid arguments for /theme");
   assert (match State.parse_slash "/unknown" with State.Invalid _ -> true | _ -> false)
 
 let test_image_staging () =
@@ -475,6 +487,8 @@ let test_editor_and_keys () =
   assert (Keys.of_event (`Key (`Arrow `Up, [ `Ctrl ])) = Keys.Scroll_up);
   assert (Keys.of_event (`Key (`ASCII 'B', [ `Ctrl ])) = Keys.Left);
   assert (Keys.of_event (`Key (`ASCII 'D', [ `Ctrl ])) = Keys.Quit);
+  assert (Keys.of_event (`Key (`ASCII 'Y', [ `Ctrl ])) = Keys.Toggle_theme);
+  assert (Keys.of_event (`Key (`ASCII 'Y', [ `Ctrl; `Meta ])) = Keys.Ignore);
   assert (Keys.of_event (`Key (`ASCII 'D', [ `Ctrl; `Meta ])) = Keys.Ignore);
   assert (Keys.of_event (`Key (`ASCII 'Q', [ `Ctrl ])) = Keys.Ignore);
   assert (Keys.of_event (`Key (`Enter, [ `Ctrl ])) = Keys.Ignore);
@@ -488,7 +502,19 @@ let test_editor_and_keys () =
   assert (not (contains Tui.help_text "Shift-Enter"));
   assert (not (contains Tui.help_text "Ctrl-Enter"));
   assert (not (contains Tui.help_text "Ctrl-Q"));
-  assert (contains Tui.help_text "Alt-Enter: insert a newline")
+  assert (contains Tui.help_text "Alt-Enter: insert a newline");
+  assert (contains Tui.help_text "Ctrl-Y: toggle theme");
+  assert (contains Tui.help_text "/theme [light|dark]")
+
+let test_theme_helpers () =
+  assert (Style.default_theme = Style.Dark);
+  assert (Style.opposite_theme Style.Dark = Style.Light);
+  assert (Style.opposite_theme Style.Light = Style.Dark);
+  assert (Style.theme_name Style.Dark = "dark");
+  assert (Style.theme_name Style.Light = "light");
+  assert (Style.parse_theme "dark" = Some Style.Dark);
+  assert (Style.parse_theme "light" = Some Style.Light);
+  assert (Style.parse_theme "sepia" = None)
 
 let test_sessions_and_injected_reconnect () =
   with_temp_dir (fun directory ->
@@ -640,6 +666,33 @@ let test_view_layout () =
   let padded = View.viewport ~top:0 ~height:3 [ span "one" ] in
   assert (List.length padded = 3);
   assert (View.scroll_offset ~total_lines:10 ~height:4 ~offset:99 = 6)
+
+let test_tui_theme_ansi () =
+  let styled tone code text =
+    [ { Markdown.text = text;
+        style = { Markdown.default_style with tone; code } } ]
+  in
+  let heading = styled Markdown.Heading false "heading" in
+  let code = styled Markdown.Tool true "code" in
+  let dark =
+    render_ansi (View.lines_image ~width:40 [ heading; code ])
+  in
+  let light =
+    render_ansi (View.lines_image ~theme:Style.Light ~width:40 [ heading; code ])
+  in
+  assert (contains dark "\027[0;96m");
+  assert (contains dark "\027[0;33m");
+  assert (contains light "\027[0;34m");
+  assert (contains light "\027[0;35m");
+  assert (not (contains light "\027[0;96m"));
+  assert (not (contains light "\027[0;33m"));
+  let default_dark =
+    render_ansi (View.lines_image ~width:40 [ heading ])
+  in
+  let explicit_dark =
+    render_ansi (View.lines_image ~theme:Style.Dark ~width:40 [ heading ])
+  in
+  assert (default_dark = explicit_dark)
 
 let write_fake_server directory script =
   let path = Filename.concat directory "fake-rpc-server" in
@@ -810,6 +863,33 @@ let test_typing_requests_redraw () =
               Tui.handle_action runtime (fun () -> ()) (Keys.Insert_text "b");
               assert (Editor.text (Tui.editor runtime) = "ab");
               assert (Tui.redraw_requested runtime))))
+
+let test_theme_runtime_commands () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              let last_entry () =
+                List.hd (List.rev (State.entries (Tui.state runtime)))
+              in
+              assert (Tui.theme runtime = Style.Dark);
+              Tui.mark_drawn runtime;
+              Tui.handle_action runtime (fun () -> ()) Keys.Toggle_theme;
+              assert (Tui.theme runtime = Style.Light);
+              assert (Tui.redraw_requested runtime);
+              assert ((last_entry ()).State.text = "theme: light");
+              Editor.set_text (Tui.editor runtime) "/theme";
+              Tui.submit runtime ~follow_up:false;
+              assert ((last_entry ()).State.text = "theme: light");
+              Editor.set_text (Tui.editor runtime) "/theme dark";
+              Tui.submit runtime ~follow_up:false;
+              assert (Tui.theme runtime = Style.Dark);
+              assert ((last_entry ()).State.text = "theme: dark");
+              Editor.set_text (Tui.editor runtime) "/theme sepia";
+              Tui.submit runtime ~follow_up:false;
+              assert (Tui.theme runtime = Style.Dark);
+              assert ((last_entry ()).State.kind = State.Error);
+              assert ((last_entry ()).State.text = "invalid arguments for /theme"))))
 
 let test_slash_command_requests_redraw () =
   Test_support.run_isolated (fun () ->
@@ -1839,10 +1919,12 @@ let () =
       test_state_queue_response_ordering;
       test_request_shapes;
       test_slash_dispatch;
+      test_theme_helpers;
       test_image_staging;
       test_tui_image_project_root;
       test_editor_and_keys;
       test_typing_requests_redraw;
+      test_theme_runtime_commands;
       test_slash_command_requests_redraw;
       test_multiline_submit;
       test_bracketed_paste_batches_inserts;
@@ -1852,6 +1934,7 @@ let () =
       test_sessions_and_injected_reconnect;
       test_resume_names;
       test_view_layout;
+      test_tui_theme_ansi;
       test_nonblocking_rpc_and_cli_non_tty;
       test_fake_rpc_cancellation;
       test_rejected_prompt_restores_input;

@@ -351,37 +351,53 @@ let selector_lines selector ~current_id ~width =
   in
   title :: rows
 
-let attribute ?(color=true) style =
+let attribute ?(color=true) ?(theme=Terminal_style.default_theme) style =
   if not color then Notty.A.empty
   else
     let open Notty.A in
     let color =
-      match style.Tui_markdown.tone with
-      | Default -> empty
-      | Heading -> fg lightcyan
-      | Quote -> fg lightblack
-      | Link -> fg lightblue
-      | Error -> fg lightred
-      | Tool -> fg cyan
-      | Thinking -> fg lightmagenta
-      | User -> fg lightgreen
-      | Assistant -> fg lightwhite
-      | Math -> fg lightmagenta
+      match theme, style.Tui_markdown.tone with
+      | Terminal_style.Dark, Default -> empty
+      | Dark, Heading -> fg lightcyan
+      | Dark, Quote -> fg lightblack
+      | Dark, Link -> fg lightblue
+      | Dark, Error -> fg lightred
+      | Dark, Tool -> fg cyan
+      | Dark, Thinking -> fg lightmagenta
+      | Dark, User -> fg lightgreen
+      | Dark, Assistant -> fg lightwhite
+      | Dark, Math -> fg lightmagenta
+      | Light, Default -> empty
+      | Light, Heading -> fg blue
+      | Light, Quote -> fg black
+      | Light, Link -> fg blue
+      | Light, Error -> fg red
+      | Light, Tool -> fg cyan
+      | Light, Thinking -> fg magenta
+      | Light, User -> fg green
+      | Light, Assistant -> empty
+      | Light, Math -> fg magenta
     in
-    let color = if style.code then fg yellow else color in
+    let color =
+      if style.code then
+        match theme with
+        | Terminal_style.Dark -> fg yellow
+        | Light -> fg magenta
+      else color
+    in
     let color = if style.bold then st bold ++ color else color in
     if style.italic then st italic ++ color else color
 
-let line_image ?(color=true) ~width line =
+let line_image ?(color=true) ?(theme=Terminal_style.default_theme) ~width line =
   let width = max 1 width in
   if line = [] then I.void width 1
   else
     List.map
       (fun (span : Tui_markdown.span) ->
-        try I.string (attribute ~color span.style) (safe_text span.text)
+        try I.string (attribute ~color ~theme span.style) (safe_text span.text)
         with _ -> I.string Notty.A.empty "[invalid text]")
       line
     |> I.hcat |> I.hsnap ~align:`Left width
 
-let lines_image ?(color=true) ~width lines =
-  List.map (line_image ~color ~width) lines |> I.vcat
+let lines_image ?(color=true) ?(theme=Terminal_style.default_theme) ~width lines =
+  List.map (line_image ~color ~theme ~width) lines |> I.vcat

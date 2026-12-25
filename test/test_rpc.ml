@@ -3598,6 +3598,65 @@ let test_terminal_color_state_and_messages () =
        ^ "\027[1;36m[1] user\027[0m\nhello\n"
        ^ "\027[1;36m[2] assistant\027[0m\nHi\n")
 
+let test_terminal_theme_commands () =
+  let status, output, errors =
+    run_terminal_color_script "always"
+      "/theme\n/theme light\n/theme\n/theme dark\n/theme\n/theme sepia\n/theme light extra\n/quit\n"
+      "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+  in
+  assert_clean_exit status;
+  assert
+    (output
+     = "theme: dark\ntheme: light\ntheme: light\ntheme: dark\ntheme: dark\n");
+  assert
+    (errors
+     = "\027[31minvalid arguments for /theme\027[0m\n"
+       ^ "\027[31minvalid arguments for /theme\027[0m\n")
+
+let test_terminal_light_state_and_message_ansi () =
+  let status, output, errors =
+    run_terminal_color_script "always" "/theme light\n/state\n/messages\n/quit\n"
+      "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"demo\",\"cacheHitRate\":0.176,\"tokenStreaming\":true,\"isStreaming\":false}}'\n      ;;\n    *get_messages*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_messages\",\"success\":true,\"data\":{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"Hi\"}]}}'\n      ;;\n  esac\ndone\n"
+  in
+  assert_clean_exit status;
+  assert (errors = "");
+  assert
+    (output
+     = "theme: light\n"
+       ^ "\027[1msession\027[0m: demo\n"
+       ^ "\027[1mcache hit rate\027[0m: 17.6%\n"
+       ^ "\027[1mtoken streaming\027[0m: enabled\n"
+       ^ "\027[1mprompt active\027[0m: false\n"
+       ^ "\027[1;34m[1] user\027[0m\nhello\n"
+       ^ "\027[1;34m[2] assistant\027[0m\nHi\n");
+  assert (not (contains output "\027[2"));
+  assert (not (contains output "\027[1;36"));
+  assert (not (contains output "\027[36"));
+  assert (not (contains output "\027[33"))
+
+let test_terminal_light_event_ansi () =
+  let script =
+    "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"thinking_update\",\"text\":\"reason\"}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\",\"summary\":\"shell command=\\\"printf hello\\\" (ok)\"}'\n      printf '%s\\n' '{\"type\":\"context_compacted\",\"entryId\":\"compact-id\",\"keepUserTurns\":1,\"beforeMessages\":2,\"afterMessages\":1}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+  in
+  let status, output, errors =
+    run_terminal_color_script
+      ~extra_env:
+        [ ("BOILERPLATE_SHOW_THINKING", Some "true");
+          ("BOILERPLATE_AGENT_PREFIX", Some "agent> ") ]
+      "always" "/theme light\nhello\n/quit\n" script
+  in
+  assert_clean_exit status;
+  assert (errors = "");
+  assert (contains output "\027[35mthinking> reason\027[0m\n");
+  assert (contains output "\027[34mtool_result:\027[0m");
+  assert (contains output "\027[32m(ok)\027[0m");
+  assert (contains output "\027[34mcontext_compacted: compact-id");
+  assert (contains output "\027[1;34magent> \027[0manswer");
+  assert (not (contains output "\027[2"));
+  assert (not (contains output "\027[1;36"));
+  assert (not (contains output "\027[36"));
+  assert (not (contains output "\027[33"))
+
 let test_terminal_color_state_null () =
   let status, output, errors =
     run_terminal_color_script "always" "/state\n/quit\n"
@@ -4366,6 +4425,9 @@ let () =
       test_terminal_color_never;
       test_terminal_color_tool_exit;
       test_terminal_color_state_and_messages;
+      test_terminal_theme_commands;
+      test_terminal_light_state_and_message_ansi;
+      test_terminal_light_event_ansi;
       test_terminal_color_state_null;
       test_terminal_color_error;
       test_terminal_special_events_respect_agent_prefix;

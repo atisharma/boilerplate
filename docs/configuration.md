@@ -315,12 +315,21 @@ the detailed result and includes the warning.
 and `never`, with `true`/`on`/`yes` and `false`/`off`/`no` aliases. `always`
 enables ANSI styling and `never` disables it. In `auto`, styling requires a
 TTY on stdout, a `TERM` other than `dumb`, and no non-empty `NO_COLOR`; output
-piped to a file or test harness remains plain.
+piped to a file or test harness remains plain. This setting controls colour
+emission only; it does not select a light or dark theme.
+
+Both interactive clients start in the dark theme. `/theme` reports the current
+theme, `/theme light` selects light, and `/theme dark` selects dark. The line
+terminal prints these reports and updates in plain form. Theme selection is
+in-memory only, with no automatic detection, persistence, configuration option,
+or environment variable. Light line-terminal output avoids bright/light ANSI
+slots, yellow, and dim; state labels use bold instead of dim.
 
 `[terminal] input_prompt` / `BOILERPLATE_INPUT_PROMPT` defaults to `> ` including
 the trailing space. `[terminal] agent_prefix` / `BOILERPLATE_AGENT_PREFIX` defaults
 to empty, so replies have no `agent> ` prefix. An interactive TTY entry prompt is
-green/bold when styling is enabled; a custom assistant prefix is cyan. Tool-result
+green/bold in the dark theme and blue/bold in the light theme when styling is
+enabled; a custom assistant prefix is cyan in dark and blue in light. Tool-result
 labels, statuses, and errors retain their styling. No input prompt is printed for
 piped stdin. To restore the previous presentation, use:
 

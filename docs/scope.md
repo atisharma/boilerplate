@@ -63,10 +63,11 @@ Implemented:
 - A separate full-screen TUI using notty and zed, with safe Markdown, asynchronous
   RPC events, steering/follow-up/clear-queue requests, bounded image staging,
   cancellation, and `/new`/`/resume` session switching. The line terminal remains
-  simple and unchanged.
+  simple, with explicit light/dark theme selection but no Markdown rendering.
 - A terminal client using the persistent JSONL RPC surface, with configurable
   entry and assistant prompts, multiline input, optional reasoning display off
-  by default, and `/thinking` plus CLI toggles. Tool-result notices
+  by default, and `/thinking` plus CLI toggles. Both clients support explicit
+  `/theme` selection. Tool-result notices
   show compact one-line summaries when available and retain the tool-name
   fallback for legacy events. `/compact [N]` and `context_compacted` notices are
   supported. `/state` renders readable state fields and

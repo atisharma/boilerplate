@@ -40,6 +40,7 @@ type runtime = {
   mutable transcript_height : int;
   mutable needs_draw : bool;
   color : bool;
+  mutable theme : Terminal_style.theme;
   mutable spinner_frame : int;
 }
 
@@ -51,10 +52,11 @@ let help_text =
    Home/End: line; Ctrl-A/Ctrl-E: line; Ctrl-B: left; Ctrl-Home/Ctrl-End: buffer\n\
    Ctrl-K/Ctrl-U: kill line; Ctrl-W: delete word\n\
    Ctrl-C or Esc: cancel generation, or clear the editor while idle; Ctrl-D: quit\n\
-   Ctrl-T: toggle thinking; F1: help; Ctrl-L: redraw; Ctrl-Z: undo\n\
+   Ctrl-T: toggle thinking; Ctrl-Y: toggle theme; F1: help; Ctrl-L: redraw; Ctrl-Z: undo\n\
    Bracketed paste: Enter inserts a newline until the paste ends\n\
    /resume selector: Up/Down choose, PageUp/PageDown scroll, Enter reconnect, Esc cancel\n\
-   /state /messages /compact [N] /thinking on|off /image [PATH...|clear]\n\
+   /state /messages /compact [N] /thinking on|off /theme [light|dark]\n\
+   /image [PATH...|clear]\n\
    /new /resume /name [NAME] /help /quit"
 
 let terminal_color () =
@@ -80,9 +82,11 @@ let create_runtime (options : options) (connection : Rpc.connection) =
     submissions = Hashtbl.create 16; state_notices = Hashtbl.create 4;
     cancel_requested = false;
     quit_after_settlement = false; transcript_height = 0;
-    needs_draw = true; color = terminal_color (); spinner_frame = 0 }
+    needs_draw = true; color = terminal_color ();
+    theme = Terminal_style.default_theme; spinner_frame = 0 }
 
 let state runtime = runtime.state
+let theme runtime = runtime.theme
 let editor runtime = runtime.editor
 let images runtime = runtime.images
 let connection runtime = runtime.connection
@@ -165,6 +169,15 @@ let set_thinking runtime enabled =
   Tui_state.add_notice runtime.state
     ("thinking display: " ^ (if enabled then "on" else "off"));
   runtime.needs_draw <- true
+
+let report_theme runtime =
+  Tui_state.add_notice runtime.state
+    ("theme: " ^ Terminal_style.theme_name runtime.theme);
+  runtime.needs_draw <- true
+
+let set_theme runtime theme =
+  runtime.theme <- theme;
+  report_theme runtime
 
 let open_connection options ~id =
   Rpc.open_connection_with_options ~session_dir:options.session_dir ~id
@@ -293,6 +306,8 @@ let handle_command runtime line =
       (send runtime
          (Tui_state.compact_request ~id:(request_id runtime) ~keep_user_turns:keep))
   | Thinking enabled -> set_thinking runtime enabled
+  | Theme None -> report_theme runtime
+  | Theme (Some theme) -> set_theme runtime theme
   | Image_list -> Tui_state.add_notice runtime.state (Tui_images.list_text runtime.images)
   | Image_clear ->
     runtime.images <- Tui_images.clear;
@@ -504,6 +519,7 @@ let handle_selector_action runtime action =
       runtime.selector <- Some (Tui_sessions.move ~height:selector.height selector.height selector)
     | Submit -> select_resume runtime
     | Cancel -> runtime.selector <- None
+    | Toggle_theme -> set_theme runtime (Terminal_style.opposite_theme runtime.theme)
     | Quit -> force_quit runtime
     | _ -> ());
     runtime.needs_draw <- true;
@@ -541,6 +557,7 @@ let handle_action runtime redraw action =
     | Page_up -> adjust_scroll runtime (max 1 runtime.transcript_height)
     | Page_down -> adjust_scroll runtime (-max 1 runtime.transcript_height)
     | Toggle_thinking -> set_thinking runtime (not runtime.state.show_thinking)
+    | Toggle_theme -> set_theme runtime (Terminal_style.opposite_theme runtime.theme)
     | Help -> Tui_state.add_notice runtime.state help_text
     | Quit -> force_quit runtime
     | Cancel -> if runtime.state.active then cancel_generation runtime else Tui_editor.set_text editor ""
@@ -685,9 +702,9 @@ let draw runtime term =
   in
   let image_width = width in
   let image =
-    Tui_view.lines_image ~color:runtime.color ~width visible
+    Tui_view.lines_image ~color:runtime.color ~theme:runtime.theme ~width visible
     |> fun transcript ->
-    Notty.I.(transcript <-> Tui_view.lines_image ~color:runtime.color ~width:image_width input_lines <-> Tui_view.lines_image ~color:runtime.color ~width:image_width footer)
+    Notty.I.(transcript <-> Tui_view.lines_image ~color:runtime.color ~theme:runtime.theme ~width:image_width input_lines <-> Tui_view.lines_image ~color:runtime.color ~theme:runtime.theme ~width:image_width footer)
   in
   let image =
     let missing = max 0 (height - Notty.I.height image) in
