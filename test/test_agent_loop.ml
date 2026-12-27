@@ -532,7 +532,7 @@ let test_run_tools_tool_error_allows_retry () =
       assert
         (List.rev !callbacks
          = [("call-1", "shell", None,
-             Some "shell command=\"false\" (exit 125)")]);
+             Some "shell \"false\" (exit 125)")]);
       let session = ok (store.read ~id) in
       let messages = ok (Context.messages session) in
       assert (roles messages = ["user"; "assistant"; "toolResult"; "assistant"]);
@@ -702,7 +702,9 @@ let test_tool_result_summary_arguments () =
     assert (Agent_loop.tool_result_summary (call name fields) output = Some expected)
   in
   check "shell" ["command", `String "printf hello"] (output ())
-    "shell command=\"printf hello\" (ok)";
+    "shell \"printf hello\" (ok)";
+  check "view_image" ["path", `String "pixel.png"] (output ())
+    "view_image \"pixel.png\" (ok)";
   check "read_file" ["path", `String "note.txt"] (output ~stdout:"hello" ())
     "read_file path=\"note.txt\" bytes=5 (ok)";
   check "read_file" ["path", `String "note.txt"]
@@ -711,15 +713,23 @@ let test_tool_result_summary_arguments () =
   check "write_file"
     ["path", `String "note.txt"; "content", `String "hello world"] (output ())
     "write_file path=\"note.txt\" bytes=11 (ok)";
+  check "write_file"
+    ["path", `String "note.txt"; "content", `String "hello"]
+    (output ~stdout:"wrote note.txt: +1/0\n" ())
+    "write_file path=\"note.txt\" bytes=5 +1/-0 (ok)";
+  check "write_file"
+    ["path", `String "note.txt"; "content", `String "hello\nworld"]
+    (output ~stdout:"wrote note.txt: +2/1\n" ())
+    "write_file path=\"note.txt\" bytes=11 +2/-1 (ok)";
   check "search_files"
     ["pattern", `String "hello"; "path", `String "."] (output ())
     "search_files pattern=\"hello\" path=\".\" (ok)";
   check "web_search" ["query", `String "OCaml JSONL"] (output ())
-    "web_search query=\"OCaml JSONL\" (ok)";
+    "web_search \"OCaml JSONL\" (ok)";
   check "fetch_content" ["url", `String "https://example.com"] (output ())
-    "fetch_content url=\"https://example.com\" (ok)";
+    "fetch_content \"https://example.com\" (ok)";
   check "fetch_content" ["responseId", `String "response-1"] (output ())
-    "fetch_content responseId=\"response-1\" (ok)";
+    "fetch_content \"response-1\" (ok)";
   check "subagent"
     ["tasks", `List [`String "one"; `String "two"]] (output ())
     "subagent tasks=2 depth=0 max_depth=1 (ok)";
@@ -746,14 +756,16 @@ let test_tool_result_summary_arguments () =
     (output ~stdout:"## Skills\n- one: First\n- two: Second\nDiagnostics:\nbad: invalid\n" ())
     "skill_list count=2 (ok)";
   check "skill_read" ["name", `String "demo"] (output ())
-    "skill_read name=\"demo\" path=\"SKILL.md\" (ok)";
+    "skill_read \"demo:SKILL.md\" (ok)";
   check "skill_read"
     ["name", `String "demo"; "path", `String "references/ref.txt"] (output ())
-    "skill_read name=\"demo\" path=\"references/ref.txt\" (ok)";
+    "skill_read \"demo:references/ref.txt\" (ok)";
   assert
     (Agent_loop.tool_result_summary
        (call "skill_read" ["name", `String "demo"; "path", `Int 1]) (output ())
      = None);
+  check "memory_read" ["target", `String "daily"] (output ())
+    "memory_read \"daily\" (ok)";
   check "memory_read" ["target", `String "daily"; "date", `String "2026-12-22"] (output ())
     "memory_read target=\"daily\" date=\"2026-12-22\" (ok)";
   check "memory_write"
@@ -837,21 +849,35 @@ let test_tool_result_summary_arguments () =
   check "web_search" ["queries", `List []] (output ())
     "web_search queries=0 (ok)";
   check "edit_file"
-    ["path", `String "note.txt"; "oldText", `String "old";
-     "newText", `String "new"]
+    ["path", `String "note.txt"; "oldText", `String "old\nline";
+     "newText", `String "new\nline"]
     (output ~stdout:"edited note.txt: replaced 2 occurrence(s); first at line 1\n" ())
-    "edit_file path=\"note.txt\" replaced=2 (ok)";
+    "edit_file path=\"note.txt\" +4/-4 (ok)";
   check "edit_file"
     ["path", `String "note.txt"; "oldText", `String "old";
      "newText", `String "new"; "replaceAll", `Bool true]
     (output ~stdout:"edited note.txt: replaced 3 occurrence(s); first at line 1\n" ())
-    "edit_file path=\"note.txt\" replaceAll=true replaced=3 (ok)";
+    "edit_file path=\"note.txt\" replaceAll=true +3/-3 (ok)";
   check "edit_file"
     ["path", `String "note.txt"; "oldText", `String "old";
      "newText", `String "new"; "lint", `String "false"]
     (output ~stdout:"edited note.txt: replaced 1 occurrence(s); first at line 1\n"
        ~exit_code:4 ())
-    "edit_file path=\"note.txt\" lint=\"false\" replaced=1 (exit 4)";
+    "edit_file path=\"note.txt\" lint=\"false\" +1/-1 (exit 4)";
+  check "edit_file"
+    ["path", `String "note.txt"; "oldText", `String "old\nline";
+     "newText", `String ""]
+    (output ~stdout:"edited note.txt: replaced 2 occurrence(s); first at line 1\n" ())
+    "edit_file path=\"note.txt\" +0/-4 (ok)";
+  check "edit_file" ["path", `String "note.txt"] (output ())
+    "edit_file \"note.txt\" (ok)";
+  check "edit_file" ["path", `String "note.txt"]
+    (output ~stdout:"edited note.txt: replaced 2 occurrence(s); first at line 1\n" ())
+    "edit_file \"note.txt\" (ok)";
+  check "edit_file"
+    ["path", `String "note.txt"; "oldText", `Int 1; "newText", `String "new"]
+    (output ~stdout:"edited note.txt: replaced 1 occurrence(s); first at line 1\n" ())
+    "edit_file \"note.txt\" (ok)";
   assert
     (Agent_loop.tool_result_summary
        (call "edit_file" ["oldText", `String "old"]) (output ())
@@ -872,19 +898,19 @@ let test_tool_result_summary_status_and_safety () =
     (Agent_loop.tool_result_summary
        (call "shell" ["command", `String "printf hello"])
        (output ~exit_code:125 ())
-     = Some "shell command=\"printf hello\" (exit 125)");
+     = Some "shell \"printf hello\" (exit 125)");
   let long = String.make 80 'x' in
   assert
     (Agent_loop.tool_result_summary
        (call "shell" ["command", `String long]) (output ())
      = Some
-         ("shell command=\"" ^ String.make 60 'x' ^ "...\" (ok)"));
+         ("shell \"" ^ String.make 60 'x' ^ "...\" (ok)"));
   assert
     (Agent_loop.tool_result_summary
        (call "shell"
           ["command", `String "printf hello\nworld\t\001"])
        (output ())
-     = Some "shell command=\"printf hello\\nworld\\t\\x01\" (ok)");
+     = Some "shell \"printf hello\\nworld\\t\\x01\" (ok)");
   assert
     (Agent_loop.tool_result_summary
        (call "shell" ["command", `Int 1]) (output ())
@@ -905,6 +931,32 @@ let test_tool_result_summary_status_and_safety () =
     (Agent_loop.tool_result_summary
        (call "write_file" ["path", `String "note.txt"]) (output ())
      = None);
+  (match
+    Agent_loop.tool_result_summary
+      (call "write_file"
+         ["path", `String "note.txt"; "content", `String "secret-content\nline"])
+      (output ~stdout:"wrote note.txt: +2/0\n" ())
+  with
+  | Some summary ->
+    assert (summary = "write_file path=\"note.txt\" bytes=19 +2/-0 (ok)");
+    assert (not (contains summary "secret-content"))
+  | None -> failwith "write_file summary is missing");
+  (match
+    Agent_loop.tool_result_summary
+      (call "edit_file"
+         ["path", `String "note.txt"; "oldText", `String "secret-old\nline";
+          "newText", `String "secret-new\nline"; "lint", `String "false"])
+      (output
+         ~stdout:"edited note.txt: replaced 2 occurrence(s); first at line 1\nlint: secret-lint-output\n"
+         ())
+  with
+  | Some summary ->
+    assert
+      (summary = "edit_file path=\"note.txt\" lint=\"false\" +4/-4 (ok)");
+    assert (not (contains summary "secret-old"));
+    assert (not (contains summary "secret-new"));
+    assert (not (contains summary "secret-lint-output"))
+  | None -> failwith "edit_file summary is missing");
   match
     Agent_loop.tool_result_summary
       (call "memory_edit"

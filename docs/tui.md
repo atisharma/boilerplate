@@ -9,8 +9,14 @@ TTY on stdin and stdout and an ANSI `TERM`; a non-TTY invocation exits with a
 clear error. The separate `terminal` command remains the simple line REPL and
 does not gain Markdown rendering or full-screen behavior.
 
-The TUI uses notty for full-screen display and zed for the undoable multiline
-editor. Its transcript includes user and assistant messages, tool-result
+Both interactive clients set the terminal window title to the session's display
+name (or its id when unnamed) using OSC 2 when stdout is a TTY and `TERM` is
+not `dumb`. The TUI updates the title when `/name` changes it or `/new` and
+`/resume` switch sessions; the line terminal sets the session id at startup
+and updates it to the session name from its initial `get_state` response.
+
+The TUI uses notty-community for full-screen display and zed for the undoable
+multiline editor. Its transcript includes user and assistant messages, tool-result
 summaries, optional thinking, errors, and notices. Historical tool results
 replayed from the session appear as one-line `<tool name>: <first line>`
 summaries truncated to 120 bytes, not full JSON payloads. User, assistant, tool-result,
@@ -23,11 +29,13 @@ separated from the transcript by a U+2500 box-drawing divider, while the footer
 has the same divider on taller terminals and a compact status on narrow ones;
 footer token counts use compact `K` notation from 1000 upward and switch to
 `M` from 1,000,000 (`1M` for one million, `1.5M` for one and a half million).
-The first status line shows `session:<id>`, then the attached project directory
+The first status line shows the session id, then the attached project directory
 (agent's working path, with `HOME` shortened to `~` and long paths clipped to a
 trailing `...` fragment), then the profile, model, and thinking values joined
-with ` • `; the values themselves carry no `project:`, `profile:`, `model:`, or
-`thinking:` labels. The second status line shows cumulative input/output tokens
+with ` • `; the line carries no `session:`, `project:`, `profile:`, `model:`, or
+`thinking:` labels. The thinking value carries a ` (show)` or ` (hide)` suffix
+showing the current reasoning display state; the indicator is shown when the
+status line is wide enough to include the thinking value. The second status line shows cumulative input/output tokens
 as `↑`/`↓`, current estimated context usage as `context:<current>/<window>`,
 pending work, and image count. The editor shows one input row when idle and
 grows to two rows for multiline input without trailing blank padding.
@@ -38,29 +46,37 @@ indicator, and a scrolled transcript reserves a row for a
 remain available without colour, and resize redraws the layout within the
 available rows.
 
-Markdown headings, emphasis, strong text, inline code, fenced code, lists,
-blockquotes, and readable links are rendered with restrained styling.
-Intraword underscores remain literal, so identifiers such as `memory_delete` are
-not parsed as emphasis; underscore emphasis and strong delimiters apply only at
-word boundaries. Control characters and malformed UTF-8 are escaped or clipped
+Markdown is parsed with cmarkit and rendered with restrained styling. The
+renderer supports CommonMark headings, emphasis, strong text, inline code,
+fenced and indented code blocks, nested and ordered lists, task items,
+blockquotes, links, autolinks, strikethrough, footnotes, and pipe tables with
+column alignment. Raw HTML is displayed literally rather than interpreted.
+Intraword underscores remain literal, so identifiers such as `memory_delete`
+are not parsed as emphasis. Pipe tables require leading and trailing `|` on
+each row; when the TUI renders them with a terminal width, cell contents wrap
+within columns and preserve column alignment. Widths too narrow for table
+padding and separators fall back to ordinary line wrapping and lose column
+alignment. Control characters and malformed UTF-8 are escaped or clipped
 rather than emitted to the terminal.
 
-The full-screen transcript also renders inline math `$...$` and `\(...\)` and
-display math `$$...$$` and `\[...\]`. The offline fallback covers common Greek
-letters, operators, relations, arrows, sets, logic, fractions, roots, Unicode
-superscripts and subscripts where safe, accents, delimiters, spacing commands,
-and simple matrix/array rows. Display math is indented and its delimiters are
-removed. Unknown commands remain visible, and malformed or mismatched input is
-returned as source text. Fenced code, inline code, and escaped `\$` are not
-interpreted as math. Single-dollar math requires a non-empty single-line body
-with non-whitespace boundaries and at least one letter, command, or operator;
-purely numeric dollar pairs such as `$5$` remain source text to avoid treating
-currency prose as equations. Unicode output depends on the terminal font;
-unsupported scripts use readable `^{...}` or `_{...}` notation. Nested group
-parsing is capped at 64 levels and deeper input remains source text. Direct
-callers of the pure LaTeX API must sanitise terminal controls and malformed
-UTF-8 before use; the TUI sanitises before rendering. The line `terminal`
-command remains source text and does not render Markdown or math.
+The full-screen transcript renders inline math `$...$` and display math
+`$$...$$` or fenced `math` code blocks. The offline fallback covers common
+Greek letters, operators, relations, arrows, sets, logic, fractions, roots,
+Unicode superscripts and subscripts where safe, accents, delimiters, spacing
+commands, and simple matrix/array rows. Display math is indented and its
+delimiters are removed. Unknown commands remain visible, and malformed or
+mismatched math is returned as source text. Single-dollar bodies without a
+letter, command, or operator, such as `$5$`, remain source text. Fenced code,
+inline code, and escaped `\$` are not interpreted as math. The pure LaTeX API
+also accepts
+`\(...\)` and `\[...\]`, but the TUI Markdown parser treats those forms as
+ordinary text because cmarkit recognises dollar math only. Unicode output
+depends on the terminal font; unsupported scripts use readable `^{...}` or
+`_{...}` notation. Nested group parsing is capped at 64 levels and deeper
+input remains source text. Direct callers of the pure LaTeX API must sanitise
+terminal controls and malformed UTF-8 before use; the TUI sanitises before
+rendering. The line `terminal` command remains source text and does not render
+Markdown or math.
 
 The TUI follows the existing `[terminal] color` / `BOILERPLATE_COLOR` policy.
 In `auto`, a non-empty `NO_COLOR` suppresses colour and text-style attributes;
@@ -70,9 +86,9 @@ as `terminal`. Direct embedders of `Tui.create_runtime` must validate the
 variable themselves; that low-level constructor defaults invalid values to
 `auto`. Layout, labels, markers, and other non-colour cues remain in plain mode.
 
-Both interactive clients start in the **dark** theme. In the full-screen TUI,
-Ctrl-Y toggles the theme. The slash command `/theme` reports the current theme,
-`/theme light` selects light, and `/theme dark` selects dark; reports and updates
+Both interactive clients start in the **dark** theme. The slash command
+`/theme` reports the current theme, `/theme light` selects light, and
+`/theme dark` selects dark; reports and updates
 use `theme: light` or `theme: dark`. Invalid arguments are ordinary slash-command
 errors. The line `terminal` command supports the same `/theme`,
 `/theme light`, and `/theme dark` forms and prints reports and updates in plain
@@ -82,7 +98,7 @@ detection, persistence, configuration option, or environment variable for it.
 emitted.
 
 The dark TUI palette is unchanged. The light TUI palette uses blue headings and
-links, red errors, cyan tools, magenta thinking, math, and code, green user text,
+links, red errors, cyan tools, magenta thinking, math, and code, blue user text,
 and the default foreground for assistant text; quotes use base black. It avoids
 yellow and the other bright colour slots, while bold
 and italic handling is unchanged. The line terminal's dark ANSI output is also
@@ -100,12 +116,14 @@ Keybindings:
   the transcript.
 - Ctrl-C or Esc cancels an active generation; while idle it clears the editor.
   Cancellation sends `clear_queue` before signalling the RPC server with SIGINT.
-- Ctrl-D quits. Ctrl-T toggles thinking, Ctrl-Y toggles the theme, F1 shows help,
-  Ctrl-L redraws, and Ctrl-Z undoes an editor action. Typing and slash commands
-  request a redraw.
+- Ctrl-D quits. Ctrl-T toggles thinking, F1 shows help, Ctrl-L redraws, and
+  Ctrl-Z undoes an editor action. Typing and slash commands request a redraw.
+  Toggling thinking updates the footer indicator without adding a transcript
+  entry.
 - Home/End and Ctrl-A/Ctrl-E move within a line; Ctrl-B moves left.
   Ctrl-Home/Ctrl-End move to the buffer boundaries. Ctrl-K/Ctrl-U kill to the
-  line end/beginning, and Ctrl-W deletes the previous word.
+  line end/beginning, Ctrl-Y pastes the killed text, and Ctrl-W deletes the
+  previous word.
 - Bracketed paste is enabled; Enter inserts a newline while a paste is active.
 
 Rejected prompt, steer, and follow-up requests restore their submitted text and
@@ -131,6 +149,11 @@ chooses, PageUp/PageDown scrolls, Enter reconnects, and Esc cancels. Switching d
 active generation cancels and settles the old generation before closing its
 connection; the target connection is opened first so an open failure leaves the
 current session connected.
+
+Without `--id`, the TUI opens the session id derived from the canonical working
+directory. If another process holds that session's run lock, the prompt is
+rejected with an error advising `/new` or a different `--id`, and the editor
+text is restored.
 
 The TUI staging buffer accepts regular PNG, JPEG, GIF, or WebP files of at most
 5 MiB, with eight pending files and 16 MiB total. `/image` lists staged files and
@@ -363,4 +386,6 @@ distinct `thinking> ` prefix. Dark mode uses dim/magenta when colour is enabled;
 light mode uses magenta and avoids dim and bright/light ANSI slots. Terminal
 display does not control RPC delivery. The `tui` command accepts the same
 `--show-thinking`/`--hide-thinking` overrides and uses this setting for its
-initial reasoning display.
+initial reasoning display. In the TUI, Ctrl-T and `/thinking on|off` toggle
+this display through the footer indicator without adding a notice to the
+transcript.

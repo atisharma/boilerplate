@@ -56,6 +56,12 @@ let test_canonical_directory_accepts_relative_directory () =
           Unix.chdir directory;
           assert (ok (Project.canonical_directory "project") = Unix.realpath project)))
 
+let test_canonical_directory_rejects_empty_and_missing_paths () =
+  expect_error "must not be empty" (Project.canonical_directory " ");
+  with_temp_dir (fun directory ->
+      let missing = Filename.concat directory "missing" in
+      expect_error "missing" (Project.canonical_directory missing))
+
 let test_canonical_directory_rejects_file () =
   with_temp_dir (fun directory ->
       let path = Filename.concat directory "file" in
@@ -70,11 +76,12 @@ let test_canonical_directory_rejects_symlink_to_file () =
       Unix.symlink target link;
       expect_error "is not a directory" (Project.canonical_directory link))
 
-let test_canonical_directory_rejects_symlink_to_root () =
+let test_canonical_directory_accepts_root () =
+  assert (ok (Project.canonical_directory "/") = "/");
   with_temp_dir (fun directory ->
       let link = Filename.concat directory "root-link" in
       Unix.symlink "/" link;
-      expect_error "filesystem root" (Project.canonical_directory link))
+      assert (ok (Project.canonical_directory link) = "/"))
 
 let test_parse_read_only_trims_and_folds_case () =
   assert (ok (Project.parse_read_only " TrUe ") = true);
@@ -90,33 +97,12 @@ let test_invalid_read_only_without_project_is_an_error () =
     with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "invalid") (fun () ->
       expect_error "BOILERPLATE_PROJECT_READ_ONLY" (Project.of_env ())))
 
-let test_validate_session_dir_rejects_equal_and_ancestor () =
-  with_temp_dir (fun directory ->
-      let sessions = Filename.concat directory "sessions" in
-      let project = Filename.concat directory "project" in
-      Unix.mkdir sessions 0o755;
-      Unix.mkdir project 0o755;
-      let ancestor = { Project.directory = directory; read_only = false; default = false } in
-      expect_error "outside the attached project"
-        (Project.validate_session_dir ancestor ~session_dir:sessions);
-      let default_ancestor =
-        { Project.directory = directory; read_only = false; default = true }
-      in
-      assert (ok (Project.validate_session_dir default_ancestor ~session_dir:sessions) = ());
-      let equal = { Project.directory = sessions; read_only = false; default = false } in
-      expect_error "outside the attached project"
-        (Project.validate_session_dir equal ~session_dir:sessions);
-      let descendant = Filename.concat sessions "attached" in
-      Unix.mkdir descendant 0o755;
-      let child = { Project.directory = descendant; read_only = false; default = false } in
-      assert (ok (Project.validate_session_dir child ~session_dir:sessions) = ()))
-
 let () =
   test_canonical_directory_accepts_relative_directory ();
+  test_canonical_directory_rejects_empty_and_missing_paths ();
   test_canonical_directory_rejects_file ();
   test_canonical_directory_rejects_symlink_to_file ();
-  test_canonical_directory_rejects_symlink_to_root ();
+  test_canonical_directory_accepts_root ();
   test_parse_read_only_trims_and_folds_case ();
   test_invalid_read_only_without_project_is_an_error ();
-  test_validate_session_dir_rejects_equal_and_ancestor ();
   print_endline "test_project: ok"

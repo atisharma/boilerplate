@@ -10,6 +10,16 @@ let string_field name json =
   | Some (`String value) -> Some value
   | _ -> None
 
+let line_count text =
+  if text = "" then 0
+  else
+    let newlines =
+      String.fold_left
+        (fun count character -> if character = '\n' then count + 1 else count)
+        0 text
+    in
+    newlines + if text.[String.length text - 1] = '\n' then 0 else 1
+
 let read_text ?max_bytes ?max_message path =
   try
     let channel = open_in_bin path in
@@ -46,6 +56,10 @@ let timeout_seconds ~env ~default =
     match int_of_string_opt value with
     | Some seconds when seconds > 0 -> Ok seconds
     | _ -> Error (env ^ " must be a positive integer"))
+
+let bash_argv command =
+  ["/usr/bin/env"; "-u"; "BASH_ENV"; "/bin/bash"; "--noprofile";
+   "--norc"; "-c"; command]
 
 let validate_executable ~label path =
   if Filename.is_relative path || not (Sys.file_exists path) then

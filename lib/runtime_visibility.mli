@@ -3,9 +3,8 @@
 type t
 
 (** Build a total status snapshot. Configuration and filesystem errors are
-    represented in the snapshot rather than raised. [session_dir] enables the
-    same session overlap checks used by sandbox execution. [session_network]
-    is the optional network value recorded in the session header. *)
+    represented in the snapshot rather than raised. [session_network] is the
+    optional network value recorded in the session header. *)
 val status :
   ?session_dir:string -> ?session_network:string -> unit -> t
 

@@ -27,6 +27,7 @@ val bot : t -> unit
 val eot : t -> unit
 val kill_next_line : t -> unit
 val kill_prev_line : t -> unit
+val yank : t -> unit
 val delete_word_left : t -> unit
 val delete_word_right : t -> unit
 val undo : t -> unit

@@ -31,6 +31,11 @@
  (libraries boilerplate yojson unix))
 
 (test
+ (name test_session_id)
+ (modules test_session_id)
+ (libraries boilerplate unix))
+
+(test
  (name test_migration)
  (modules test_migration)
  (libraries boilerplate yojson unix)
@@ -175,4 +180,4 @@
 (test
  (name test_tui)
  (modules test_tui)
- (libraries boilerplate yojson unix test_support notty.unix zed))
+ (libraries boilerplate yojson unix test_support notty-community.unix zed))

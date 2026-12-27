@@ -12,8 +12,7 @@ let configured () =
 let validate label path =
   try
     let root = Unix.realpath path in
-    if root = "/" then Error (label ^ " must not be /")
-    else if (Unix.stat root).Unix.st_kind <> Unix.S_DIR then
+    if (Unix.stat root).Unix.st_kind <> Unix.S_DIR then
       Error (Printf.sprintf "%s %s is not a directory" label path)
     else (
       Unix.access root [Unix.R_OK; Unix.X_OK];

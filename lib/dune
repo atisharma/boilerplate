@@ -1,3 +1,10 @@
+(rule
+ (target version.ml)
+ (deps ../VERSION)
+ (action
+  (with-stdout-to %{target}
+   (run sed "s/.*/let version = \"&\"/" %{deps}))))
+
 (library
  (name boilerplate)
- (libraries yojson unix uri threads zed uucp notty.unix))
+ (libraries yojson unix uri threads zed uucp notty-community.unix cmarkit))

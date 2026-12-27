@@ -45,7 +45,7 @@ let shell_schema =
 
 let read_schema =
   function_schema "read_file"
-    "Read a file from the attached project or session workspace, from read-only .boilerplate-docs documentation, or from .boilerplate-results; optional offset/limit pages lines without line-number prefixes"
+    "Read a file from the attached project or session workspace, a granted sandbox mount, read-only .boilerplate-docs documentation, or .boilerplate-results; optional offset/limit pages lines without line-number prefixes"
     (`Assoc
        ["path", string_property;
         "offset",
@@ -65,7 +65,7 @@ let view_image_schema =
     (`Assoc ["path", string_property]) [`String "path"]
 
 let write_schema =
-  function_schema "write_file" "Write a file in the attached project or session workspace"
+  function_schema "write_file" "Write a file in the attached project, session workspace, or a granted read-write sandbox mount"
     (`Assoc
        ["path", string_property; "content", string_property;
         "timeout_seconds", timeout_property])
@@ -73,7 +73,7 @@ let write_schema =
 
 let edit_schema =
   function_schema "edit_file"
-    "Replace exact text in an attached project or workspace file; optionally run a lint command after editing"
+    "Replace exact text in an attached project, workspace, or granted read-write sandbox mount file; optionally run a lint command after editing"
     (`Assoc
        ["path", string_property;
         "oldText", string_property;
@@ -86,9 +86,38 @@ let edit_schema =
 
 let search_schema =
   function_schema "search_files"
-    "Search files in the attached project or session workspace, or in the read-only .boilerplate-docs documentation path"
+    "Search files in the attached project or session workspace, a granted sandbox mount, or the read-only .boilerplate-docs documentation path"
     (`Assoc
        ["pattern", string_property; "path", string_property;
+        "regex",
+        described "Treat pattern as an rg regex instead of a fixed string (default false)"
+          (`Assoc ["type", `String "boolean"; "default", `Bool false]);
+        "mode",
+        described "Result mode: content, files_with_matches, or count (default content)"
+          (`Assoc
+             ["type", `String "string";
+              "enum", `List [`String "content"; `String "files_with_matches"; `String "count"];
+              "default", `String "content"]);
+        "contextLines",
+        described "Content-mode context lines around each match, from 0 through 5 (default 0)"
+          (`Assoc
+             ["type", `String "integer"; "minimum", `Int 0; "maximum", `Int 5;
+              "default", `Int 0]);
+        "glob",
+        described "Optional non-empty rg glob without NUL"
+          (`Assoc ["type", `String "string"; "minLength", `Int 1]);
+        "limit",
+        described "Maximum result lines returned, from 1 through 200 (default 100)"
+          (`Assoc
+             ["type", `String "integer"; "minimum", `Int 1; "maximum", `Int 200;
+              "default", `Int 100]);
+        "offset",
+        described "Non-negative number of result lines to skip (default 0)"
+          (`Assoc ["type", `String "integer"; "minimum", `Int 0; "default", `Int 0]);
+        "maxColumns",
+        described "Optional maximum columns per line, from 1 through 500"
+          (`Assoc
+             ["type", `String "integer"; "minimum", `Int 1; "maximum", `Int 500]);
         "timeout_seconds", timeout_property])
     [`String "pattern"]
 
@@ -323,7 +352,7 @@ let subagent_schema =
         `Assoc
           ["type", `String "array"; "items", string_property;
            "description",
-           `String "Optional allowlist for run/start; omitted inherits an agent role when present, otherwise omitted or empty means no tools; explicit empty grants no tools"];
+           `String "Optional allowlist for run/start; omitted uses the agent role allowlist when present, otherwise all standard tools except subagent; explicit empty grants no tools"];
         "agent",
         described
           "Optional named subagent role for run/start; explicit tools, profile, and thinking override role defaults"
@@ -524,7 +553,7 @@ let canonical_workspace session_dir id =
   else Ok (session_dir, workspace)
 
 let path_within root path =
-  let prefix = root ^ "/" in
+  let prefix = if root = "/" then "/" else root ^ "/" in
   let length = String.length prefix in
   path = root
   || (String.length path >= length && String.sub path 0 length = prefix)
@@ -532,33 +561,103 @@ let path_within root path =
 let unix_error operation argument error =
   Printf.sprintf "%s %s: %s" operation argument (Unix.error_message error)
 
+let canonical_path path =
+  try Ok (Unix.realpath path) with
+  | Unix.Unix_error (error, operation, argument) ->
+    Error
+      (Printf.sprintf "%s: %s" path (unix_error operation argument error))
+  | Sys_error message -> Error message
+
+let valid_absolute_mount_path ~writable path =
+  let* () =
+    if path = "" || Filename.is_relative path || String.contains path '\000'
+       || String.contains path '\\' then
+      Error "tool path must be a non-empty absolute path without backslashes"
+    else Ok ()
+  in
+  let components =
+    String.split_on_char '/' (String.sub path 1 (String.length path - 1))
+  in
+  let rec check = function
+    | [] -> Ok ()
+    | ".." :: _ -> Error "tool path contains traversal"
+    | "" :: _ -> Error "tool path contains an empty component"
+    | _ :: rest -> check rest
+  in
+  let* () = check components in
+  let* mounts = Sandbox.visible_mounts () in
+  let* canonical =
+    match canonical_path path with
+    | Ok resolved -> Ok resolved
+    | Error _ -> (
+      let* () =
+        match
+          try Ok ((Unix.lstat path).Unix.st_kind) with
+          | Unix.Unix_error (Unix.ENOENT, _, _) -> Ok Unix.S_REG
+          | Unix.Unix_error (error, operation, argument) ->
+            Error (unix_error operation argument error)
+          | Sys_error message -> Error message
+        with
+        | Ok Unix.S_LNK -> Error (path ^ " is a symlink escape")
+        | Ok _ -> Ok ()
+        | Error error -> Error (path ^ ": " ^ error)
+      in
+      let* parent = canonical_path (Filename.dirname path) in
+      Ok (Filename.concat parent (Filename.basename path)))
+  in
+  let effective =
+    List.fold_left
+      (fun best mount ->
+        if path_within mount.Sandbox.path canonical then
+          match best with
+          | None -> Some mount
+          | Some current ->
+            let current_len = String.length current.Sandbox.path in
+            let mount_len = String.length mount.Sandbox.path in
+            if mount_len > current_len
+               || (mount_len = current_len
+                   && mount.Sandbox.access = "read-write")
+            then Some mount
+            else best
+        else best)
+      None mounts
+  in
+  match effective with
+  | Some mount
+    when mount.Sandbox.access = "read-write"
+         || (not writable && mount.Sandbox.access <> "read-write") ->
+    Ok canonical
+  | Some _ -> Error "tool path is not in a read-write mount"
+  | None -> Error "tool path is outside the granted mounts"
+
+let valid_tool_path ~writable path =
+  if Filename.is_relative path then valid_relative_path path
+  else Result.map (fun _ -> ()) (valid_absolute_mount_path ~writable path)
+
+let check_edit_file path resolved =
+  try
+    let stats = Unix.lstat resolved in
+    if stats.Unix.st_kind <> Unix.S_REG then
+      Error (path ^ " is not a regular file")
+    else if stats.Unix.st_size > edit_max_bytes then
+      Error
+        (Printf.sprintf "%s exceeds %d bytes" path edit_max_bytes)
+    else Ok (resolved, stats.Unix.st_perm)
+  with
+  | Unix.Unix_error (error, operation, argument) ->
+    Error
+      (Printf.sprintf "%s: %s" path (unix_error operation argument error))
+  | Sys_error message -> Error message
+
 let resolve_edit_path ~root ~root_label path =
   let candidate = Filename.concat root path in
   let parent = Filename.dirname candidate in
-  let* resolved_parent =
-    try Ok (Unix.realpath parent) with
-    | Unix.Unix_error (error, operation, argument) ->
-      Error
-        (Printf.sprintf "%s: %s" parent (unix_error operation argument error))
-    | Sys_error message -> Error message
-  in
+  let* resolved_parent = canonical_path parent in
   if not (path_within root resolved_parent) then
     Error ("tool path escapes the " ^ root_label)
   else
     let resolved = Filename.concat resolved_parent (Filename.basename candidate) in
-    try
-      let stats = Unix.lstat resolved in
-      if stats.Unix.st_kind <> Unix.S_REG then
-        Error (path ^ " is not a regular file")
-      else if stats.Unix.st_size > edit_max_bytes then
-        Error
-          (Printf.sprintf "%s exceeds %d bytes" path edit_max_bytes)
-      else Ok (resolved, stats.Unix.st_perm)
-    with
-    | Unix.Unix_error (error, operation, argument) ->
-      Error
-        (Printf.sprintf "%s: %s" path (unix_error operation argument error))
-    | Sys_error message -> Error message
+    check_edit_file path resolved
 
 let find_substring text pattern start =
   if pattern = "" then None
@@ -678,6 +777,184 @@ let execute_tool ~timeout_seconds ~session_dir ~id ~argv =
   | Some timeout_seconds ->
     Tool.execute_with_timeout ~session_dir ~id ~timeout_seconds ~argv
 
+type search_mode =
+  | Search_content
+  | Search_files_with_matches
+  | Search_count
+
+type search_options = {
+  regex : bool;
+  mode : search_mode;
+  context_lines : int;
+  glob : string option;
+  limit : int;
+  offset : int;
+  max_columns : int option;
+}
+
+let search_integer name ~minimum ~maximum ~default arguments =
+  match Util.field name arguments with
+  | None -> Ok default
+  | Some (`Int value) when value >= minimum && value <= maximum -> Ok value
+  | Some _ ->
+    Error
+      (Printf.sprintf "%s must be an integer between %d and %d" name minimum maximum)
+
+let parse_search_options arguments =
+  let* regex =
+    match Util.field "regex" arguments with
+    | None -> Ok false
+    | Some (`Bool value) -> Ok value
+    | Some _ -> Error "regex must be a boolean"
+  in
+  let* mode =
+    match Util.field "mode" arguments with
+    | None | Some (`String "content") -> Ok Search_content
+    | Some (`String "files_with_matches") -> Ok Search_files_with_matches
+    | Some (`String "count") -> Ok Search_count
+    | Some _ ->
+      Error "mode must be one of content, files_with_matches, count"
+  in
+  let* context_lines =
+    search_integer "contextLines" ~minimum:0 ~maximum:5 ~default:0 arguments
+  in
+  let* () =
+    if mode <> Search_content && Util.field "contextLines" arguments <> None then
+      Error "contextLines is only valid in content mode"
+    else Ok ()
+  in
+  let* glob = optional_string "glob" arguments in
+  let* () =
+    match glob with
+    | Some value when value = "" || String.contains value '\000' ->
+      Error "glob must be a non-empty string without NUL"
+    | _ -> Ok ()
+  in
+  let* limit =
+    search_integer "limit" ~minimum:1 ~maximum:200 ~default:100 arguments
+  in
+  let* offset_value = optional_int "offset" arguments in
+  let offset = Option.value ~default:0 offset_value in
+  let* max_columns =
+    match Util.field "maxColumns" arguments with
+    | None -> Ok None
+    | Some (`Int value) when value >= 1 && value <= 500 -> Ok (Some value)
+    | Some _ -> Error "maxColumns must be an integer between 1 and 500"
+  in
+  let* () =
+    if offset > max_int - limit then Error "offset is too large for limit" else Ok ()
+  in
+  let options =
+    { regex; mode; context_lines; glob; limit; offset; max_columns }
+  in
+  Ok options
+
+let search_argv ~pattern ~path options =
+  let fixed_strings = if options.regex then [] else ["--fixed-strings"] in
+  let mode =
+    match options.mode with
+    | Search_content -> ["--line-number"]
+    | Search_files_with_matches -> ["-l"]
+    | Search_count -> ["-c"]
+  in
+  let context =
+    if options.mode = Search_content && options.context_lines > 0 then
+      ["-C"; string_of_int options.context_lines]
+    else []
+  in
+  let glob =
+    match options.glob with
+    | None -> []
+    | Some value -> ["-g"; value]
+  in
+  let max_columns =
+    match options.max_columns with
+    | None -> []
+    | Some value ->
+      ["--max-columns"; string_of_int value; "--max-columns-preview"]
+  in
+  ["/usr/bin/rg"]
+  @ fixed_strings @ mode @ context @ glob @ max_columns @ ["--"; pattern; path]
+
+let split_output_lines text =
+  let length = String.length text in
+  let rec loop start index lines =
+    if index = length then
+      if start = length then List.rev lines
+      else List.rev (String.sub text start (length - start) :: lines)
+    else if text.[index] = '\n' then
+      let line = String.sub text start (index - start + 1) in
+      loop (index + 1) (index + 1) (line :: lines)
+    else loop start (index + 1) lines
+  in
+  loop 0 0 []
+
+let drop_output_lines count lines =
+  let rec drop count lines =
+    if count <= 0 then lines
+    else
+      match lines with
+      | [] -> []
+      | _ :: rest -> drop (count - 1) rest
+  in
+  drop count lines
+
+let take_output_lines count lines =
+  let rec take count acc lines =
+    if count <= 0 then List.rev acc
+    else
+      match lines with
+      | [] -> List.rev acc
+      | line :: rest -> take (count - 1) (line :: acc) rest
+  in
+  take count [] lines
+
+let paginate_search_output ~offset ~limit output =
+  let lines = split_output_lines output.Tool.stdout in
+  let remaining = drop_output_lines offset lines in
+  let page = take_output_lines limit remaining in
+  let after_page = drop_output_lines limit remaining in
+  let has_more = after_page <> [] in
+  let stdout = String.concat "" page in
+  let stdout =
+    if not has_more then stdout
+    else
+      let next_offset = offset + List.length page in
+      let separator =
+        if stdout = "" || stdout.[String.length stdout - 1] = '\n' then ""
+        else "\n"
+      in
+      stdout
+      ^ separator
+      ^ Printf.sprintf
+          "... truncated after %d results; use offset %d to continue.\n"
+          (List.length page) next_offset
+  in
+  { output with
+    Tool.stdout = stdout;
+    Tool.truncated = output.Tool.truncated || has_more }
+
+let execute_search_files ~session_dir ~id arguments =
+  let* pattern = required_string "pattern" arguments in
+  let* path =
+    match Util.field "path" arguments with
+    | None -> Ok "."
+    | Some (`String path) -> Ok path
+    | Some _ -> Error "path must be a string"
+  in
+  let* timeout_seconds =
+    optional_positive_int "timeout_seconds" arguments
+  in
+  let* options = parse_search_options arguments in
+  let* () = valid_tool_path ~writable:false path in
+  let* path = file_tool_path path in
+  let argv = search_argv ~pattern ~path options in
+  match execute_tool ~timeout_seconds ~session_dir ~id ~argv with
+  | Error error -> Error error
+  | Ok output ->
+    Ok
+      (paginate_search_output ~offset:options.offset ~limit:options.limit output)
+
 let append_warning_lines text warnings =
   List.fold_left
     (fun text warning ->
@@ -692,6 +969,106 @@ let append_output_warnings (output : Tool.output) warnings =
     { output with stdout = append_warning_lines output.stdout warnings }
   else output
 
+let regular_file_line_count path =
+  let missing_file () =
+    try
+      let stats = Unix.stat (Filename.dirname path) in
+      if stats.Unix.st_kind = Unix.S_DIR then Some 0 else None
+    with Unix.Unix_error _ | Sys_error _ -> None
+  in
+  let opened =
+    try
+      let stats = Unix.lstat path in
+      if stats.Unix.st_kind <> Unix.S_REG then Error `Unreadable
+      else Ok (Unix.openfile path [Unix.O_RDONLY] 0)
+    with
+    | Unix.Unix_error (Unix.ENOENT, _, _) -> Error `Missing
+    | Unix.Unix_error _ | Sys_error _ -> Error `Unreadable
+  in
+  match opened with
+  | Error `Missing -> missing_file ()
+  | Error `Unreadable -> None
+  | Ok fd ->
+    (try
+       Fun.protect
+         ~finally:(fun () -> Unix.close fd)
+         (fun () ->
+           if (Unix.fstat fd).Unix.st_kind <> Unix.S_REG then None
+           else
+             let buffer = Bytes.create (64 * 1024) in
+             let rec scan offset count newlines last =
+               if offset = count then read_chunk newlines last
+               else
+                 let character = Bytes.get buffer offset in
+                 scan (offset + 1) count
+                   (newlines + if character = '\n' then 1 else 0)
+                   (Some character)
+             and read_chunk newlines last =
+               let count = Unix.read fd buffer 0 (Bytes.length buffer) in
+               if count = 0 then
+                 let finished =
+                   match last with
+                   | None | Some '\n' -> newlines
+                   | Some _ -> newlines + 1
+                 in
+                 Some finished
+               else scan 0 count newlines last
+             in
+             read_chunk 0 None)
+     with Unix.Unix_error _ | Sys_error _ -> None)
+
+let resolve_relative_write_path ~root path =
+  let candidate = Filename.concat root path in
+  let* parent = canonical_path (Filename.dirname candidate) in
+  if not (path_within root parent) then Error "tool path escapes the write root"
+  else
+    let resolved = Filename.concat parent (Filename.basename candidate) in
+    try
+      let stats = Unix.lstat resolved in
+      if stats.Unix.st_kind = Unix.S_LNK then (
+        let* target = canonical_path resolved in
+        if path_within root target then Ok target
+        else Error "tool path escapes the write root")
+      else Ok resolved
+    with
+    | Unix.Unix_error (Unix.ENOENT, _, _) -> Ok resolved
+    | Unix.Unix_error _ | Sys_error _ -> Error "could not inspect write path"
+
+let existing_write_line_count ~session_dir ~id path =
+  let resolved =
+    if not (Filename.is_relative path) then
+      valid_absolute_mount_path ~writable:true path
+    else
+      let* root =
+        match Project.of_env () with
+        | Ok (Some project) -> Ok project.Project.directory
+        | Ok None -> Result.map snd (canonical_workspace session_dir id)
+        | Error error -> Error error
+      in
+      let* path = resolve_relative_write_path ~root path in
+      match valid_absolute_mount_path ~writable:true path with
+      | Ok resolved -> Ok resolved
+      | Error error
+        when error = "tool path is outside the granted mounts"
+             && path_within root path ->
+        (* The project or workspace is a built-in writable root when no
+           configured mount shadows it. *)
+        Ok path
+      | Error error -> Error error
+  in
+  match resolved with
+  | Ok path -> regular_file_line_count path
+  | Error _ -> None
+
+let append_write_confirmation (output : Tool.output) path content old_lines =
+  match old_lines with
+  | Some removed when output.Tool.exit_code = 0 ->
+    { output with
+      Tool.stdout =
+        append_warning_lines output.Tool.stdout
+          [Printf.sprintf "wrote %s: +%d/%d" path (Util.line_count content) removed] }
+  | _ -> output
+
 let finish_edit ~session_dir ~id ~timeout_seconds ~lint confirmation =
   match lint with
   | None | Some "" ->
@@ -699,7 +1076,7 @@ let finish_edit ~session_dir ~id ~timeout_seconds ~lint confirmation =
   | Some command -> (
     match
       execute_tool ~timeout_seconds ~session_dir ~id
-        ~argv:["/bin/sh"; "-c"; command]
+        ~argv:(Util.bash_argv command)
     with
     | Error error ->
       Ok
@@ -732,35 +1109,45 @@ let execute_edit_file ~session_dir ~id arguments =
   let* replace_all = optional_replace_all arguments in
   let* lint = optional_string "lint" arguments in
   let* timeout_seconds = optional_positive_int "timeout_seconds" arguments in
-  let* () = valid_relative_path path in
+  let* () =
+    if Filename.is_relative path then valid_relative_path path else Ok ()
+  in
   let* () =
     if old_text = "" then Error "oldText must be a non-empty string" else Ok ()
   in
   let* project = Project.of_env () in
-  let* () =
-    match project with
-    | Some attachment when attachment.Project.read_only ->
-      Error "project is read-only"
-    | _ -> Ok ()
-  in
-  let* session_dir, root, root_label =
-    match project with
-    | None -> (
-      let* session_dir, workspace = canonical_workspace session_dir id in
-      Ok (session_dir, workspace, "workspace"))
-    | Some attachment -> (
-      let* session_dir = canonical_directory session_dir in
-      let* () = Project.validate_session_dir attachment ~session_dir in
-      Ok (session_dir, attachment.Project.directory, "project"))
-  in
-  let* resolved_path, mode = resolve_edit_path ~root ~root_label path in
-  let* () =
-    match project with
-    | Some attachment
-      when path_within attachment.Project.directory session_dir
-           && path_within session_dir resolved_path ->
-      Error "tool path is inside the session directory"
-    | _ -> Ok ()
+  let* resolved_path, mode =
+    if Filename.is_relative path then (
+      let* () =
+        match project with
+        | Some attachment when attachment.Project.read_only ->
+          Error "project is read-only"
+        | _ -> Ok ()
+      in
+      let* root, root_label =
+        match project with
+        | None -> (
+          let* _, workspace = canonical_workspace session_dir id in
+          Ok (workspace, "workspace"))
+        | Some attachment -> (
+          let* () = Result.map (fun _ -> ()) (canonical_directory session_dir) in
+          Ok (attachment.Project.directory, "project"))
+      in
+      resolve_edit_path ~root ~root_label path)
+    else (
+      let* canonical = valid_absolute_mount_path ~writable:true path in
+      let* () =
+        match canonical_path path with
+        | Ok resolved when resolved = canonical -> (
+          match
+            try Ok ((Unix.lstat path).Unix.st_kind)
+            with Unix.Unix_error _ | Sys_error _ -> Error ()
+          with
+          | Ok Unix.S_REG -> Ok ()
+          | _ -> Error (path ^ " is not a regular file"))
+        | _ -> Error (path ^ " is not a regular file")
+      in
+      check_edit_file path canonical)
   in
   let* original =
     Util.read_text ~max_bytes:edit_max_bytes
@@ -1103,8 +1490,8 @@ let output_text output =
   else if text = "" then Printf.sprintf "[exit %d]" output.Tool.exit_code
   else text ^ Printf.sprintf "\n[exit %d]" output.Tool.exit_code
 
-let inline_output_threshold = 16_000
-let excerpt_edge_characters = 4_000
+let inline_output_threshold = 4_000
+let excerpt_edge_characters = 1_000
 
 (* Count UTF-8 code points rather than bytes so the inline excerpt has the
    documented character bounds even for non-ASCII tool output. *)
@@ -1224,20 +1611,29 @@ let save_large_result ~session_dir ~id text =
           None)
     with Unix.Unix_error _ | Sys_error _ -> None)
 
-let offload_large_output ~session_dir ~id output =
-  let text = output_text output in
-  if utf8_length text <= inline_output_threshold then output
+let exempt_from_offload (call : Model.tool_call) =
+  call.Model.name = "fetch_content"
+  && (match Util.field "responseId" call.Model.arguments with
+      | Some (`String id) -> id <> ""
+      | _ -> false)
+
+let offload_large_output ~session_dir ~id ~call output =
+  if exempt_from_offload call then
+    output
   else
-    match save_large_result ~session_dir ~id text with
-    | None -> output
-    | Some filename ->
-      let relative_path = results_mount_name ^ "/" ^ filename in
-      let notice =
-        Printf.sprintf
-          "Full output saved to %s (original size: %d characters).\n%s"
-          relative_path (utf8_length text) (large_output_excerpt text)
-      in
-      { output with Tool.stdout = notice; stderr = ""; truncated = true }
+    let text = output_text output in
+    if utf8_length text <= inline_output_threshold then output
+    else
+      match save_large_result ~session_dir ~id text with
+      | None -> output
+      | Some filename ->
+        let relative_path = results_mount_name ^ "/" ^ filename in
+        let notice =
+          Printf.sprintf
+            "Full output saved to %s (original size: %d characters).\n%s"
+            relative_path (utf8_length text) (large_output_excerpt text)
+        in
+        { output with Tool.stdout = notice; stderr = ""; truncated = true }
 
 let offset_error_prefix = "__boilerplate_read_file_offset__: "
 
@@ -1316,7 +1712,7 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
       optional_positive_int "timeout_seconds" call.Model.arguments
     in
     execute_tool ~timeout_seconds ~session_dir ~id
-      ~argv:["/bin/sh"; "-c"; command])
+      ~argv:(Util.bash_argv command))
   | "read_file" -> (
     let* path = required_string "path" call.Model.arguments in
     let* timeout_seconds =
@@ -1324,7 +1720,7 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
     in
     let* offset = optional_int "offset" call.Model.arguments in
     let* limit = optional_read_limit call.Model.arguments in
-    let* () = valid_relative_path path in
+    let* () = valid_tool_path ~writable:false path in
     let* path = file_tool_path path in
     let paging =
       Util.field "offset" call.Model.arguments <> None
@@ -1344,29 +1740,20 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
     let* timeout_seconds =
       optional_positive_int "timeout_seconds" call.Model.arguments
     in
-    let* () = valid_relative_path path in
+    let* () = valid_tool_path ~writable:true path in
     let* warnings = Validation.validate_content ~path ~content in
+    let old_lines = existing_write_line_count ~session_dir ~id path in
     (match
        execute_tool ~timeout_seconds ~session_dir ~id
          ~argv:["/bin/sh"; "-c"; "printf %s \"$1\" > \"$2\""; "sh"; content; path]
      with
     | Error error -> Error error
-    | Ok output -> Ok (append_output_warnings output warnings)))
+    | Ok output ->
+      let output = append_write_confirmation output path content old_lines in
+      Ok (append_output_warnings output warnings)))
   | "edit_file" -> execute_edit_file ~session_dir ~id call.Model.arguments
-  | "search_files" -> (
-    let* pattern = required_string "pattern" call.Model.arguments in
-    let path =
-      match Util.field "path" call.Model.arguments with
-      | Some (`String path) -> path
-      | _ -> "."
-    in
-    let* timeout_seconds =
-      optional_positive_int "timeout_seconds" call.Model.arguments
-    in
-    let* () = valid_relative_path path in
-    let* path = file_tool_path path in
-    execute_tool ~timeout_seconds ~session_dir ~id
-      ~argv:["/usr/bin/rg"; "--fixed-strings"; "--line-number"; "--"; pattern; path])
+  | "search_files" ->
+    execute_search_files ~session_dir ~id call.Model.arguments
   | "web_search" -> (
     let* () =
       if Util.field "query" call.Model.arguments <> None
@@ -1760,8 +2147,9 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
         | Some tools -> tools
         | None -> (
           match role_config with
-          | Some role -> Option.value ~default:[] role.Subagent_role.tools
-          | None -> [])
+          | Some role ->
+            Option.value ~default:subagent_tool_names role.Subagent_role.tools
+          | None -> subagent_tool_names)
       in
       let* capability = subagent_capability ~tools in
       let configured_default =
@@ -1796,7 +2184,7 @@ and execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~
     execute_with_models_and_details ~details_out ~details_items ~details_fetch_items
       ~provider_model ~models_path ~session_dir ~id ~call
   in
-  let output = offload_large_output ~session_dir ~id output in
+  let output = offload_large_output ~session_dir ~id ~call output in
   let details_out =
     match !details_out with
     | Some _ -> !details_out
@@ -1839,7 +2227,7 @@ let execute_with_models ~provider_model ~models_path ~session_dir ~id ~call =
     execute_with_models_and_details ~details_out:(ref None) ~details_items:(ref [])
       ~details_fetch_items:(ref []) ~provider_model ~models_path ~session_dir ~id ~call
   in
-  Ok (offload_large_output ~session_dir ~id output)
+  Ok (offload_large_output ~session_dir ~id ~call output)
 
 let execute ~session_dir ~id ~call =
   let default_profile =

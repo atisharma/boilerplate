@@ -18,6 +18,23 @@ a path-replacement TOCTOU residual. Fatal store, model, usage-record, or
 tool-loop failures can leave partial turns. Review mounts and project paths
 before granting access to sensitive trees.
 
+Project/session path relationships, documentation/system paths, configured
+mounts overlapping the project, session, documentation, system paths, or one
+another, session-directory exposure, and `/` mounts are not automatically
+refused. Structural validation still requires existing canonical
+paths of the expected type, and the `.boilerplate-docs` workspace alias
+collision check remains. Configured read-only, secrets, and read-write mounts
+are applied after built-in mounts and sorted together by canonical destination
+depth, ancestors first; read-only mounts precede read-write mounts at identical
+paths, so writable wins deterministically. A configured mount at a built-in
+destination takes precedence. These are trusted operator choices, not a security
+boundary.
+
+The built-in `/opt/boilerplate-docs` mount is a read-only view. Use the writable
+project path `/workspace` or a writable configured mount at the documentation
+host path for edits. A configured mount at `/opt/boilerplate-docs` can
+intentionally take precedence over that view.
+
 ## Network policy
 
 `[sandbox] network` and `--network` select the sandbox network policy:
@@ -71,6 +88,9 @@ registries and local configuration out of published repositories.
 - Keep `network = "off"` unless a task requires networking.
 - Prefer `public` or `lan` over `all` when filtering is sufficient.
 - Mount only the project, documentation, and tools required for the task.
+- Review mounts that overlap the project, session, documentation, system paths,
+  or one another, as well as `/` mounts and session-directory exposure; they are
+  operator policy, not guarded by automatic refusals.
 - Avoid secrets mounts; if used, keep networking off and protect the host
   account and session files.
 - Review generated shell commands and file edits before relying on them.

@@ -37,7 +37,7 @@ let transcript_lines ?spinner state ~width =
         Tui_markdown.render_code_block (content_style entry.kind)
           entry.Tui_state.text
       | _ ->
-        Tui_markdown.render_with_style (content_style entry.kind)
+        Tui_markdown.render_with_style ~width (content_style entry.kind)
           entry.Tui_state.text
     in
     header_lines @ content_lines
@@ -125,8 +125,7 @@ let footer_lines ?(separator=false) state ~image_count ~width =
     | None -> state.pending_steer + state.pending_follow_up + state.pending_clear
   in
   let first_full =
-    [ span ~style:{ Tui_markdown.default_style with bold = true } "session:";
-      span state.session_id;
+    [ span ~style:{ Tui_markdown.default_style with bold = true } state.session_id;
       span "  ";
       span (project_path state);
       span "  ";
@@ -134,7 +133,7 @@ let footer_lines ?(separator=false) state ~image_count ~width =
       span " • ";
       span state.model;
       span " • ";
-      span state.thinking ]
+      span (state.thinking ^ (if state.show_thinking then " (show)" else " (hide)")) ]
   in
   let second_full =
     [ span "↑";
@@ -150,8 +149,7 @@ let footer_lines ?(separator=false) state ~image_count ~width =
   in
   let first, second =
     if width < 40 then
-      ( [ span ~style:{ Tui_markdown.default_style with bold = true } "s:";
-          span state.session_id;
+      ( [ span ~style:{ Tui_markdown.default_style with bold = true } state.session_id;
           span "  ";
           span (project_path state) ],
         [ span "q:";
@@ -159,8 +157,7 @@ let footer_lines ?(separator=false) state ~image_count ~width =
           span "  i:";
           span (string_of_int image_count) ] )
     else if width < 100 then
-      ( [ span ~style:{ Tui_markdown.default_style with bold = true } "session:";
-          span state.session_id;
+      ( [ span ~style:{ Tui_markdown.default_style with bold = true } state.session_id;
           span "  ";
           span (project_path state);
           span "  ";
@@ -374,7 +371,7 @@ let attribute ?(color=true) ?(theme=Terminal_style.default_theme) style =
       | Light, Error -> fg red
       | Light, Tool -> fg cyan
       | Light, Thinking -> fg magenta
-      | Light, User -> fg green
+      | Light, User -> fg blue
       | Light, Assistant -> empty
       | Light, Math -> fg magenta
     in

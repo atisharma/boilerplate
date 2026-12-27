@@ -4,10 +4,6 @@ type theme = Light | Dark
 
 let default_theme = Dark
 
-let opposite_theme = function
-  | Light -> Dark
-  | Dark -> Light
-
 let theme_name = function
   | Light -> "light"
   | Dark -> "dark"

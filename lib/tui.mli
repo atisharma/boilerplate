@@ -47,9 +47,12 @@ val read_errors : runtime -> unit
 
 val help_text : string
 
-(** [spinner_step] returns the next frame and whether an active generation
-    requires a redraw. Inactive generations reset to frame zero. *)
-val spinner_step : active:bool -> frame:int -> int * bool
+(** [spinner_step] returns the next frame, whether an active generation
+    requires a redraw, and the next deadline. The frame advances only when
+    [now] reaches [deadline]; inactive generations reset to frame zero and
+    deadline zero. *)
+val spinner_step :
+  now:float -> deadline:float -> active:bool -> frame:int -> int * bool * float
 
 (** [require_tty ()] checks both terminal input and output. *)
 val require_tty : unit -> (unit, string) result

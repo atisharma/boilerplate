@@ -94,7 +94,7 @@ let rec remove_tree path =
     else Sys.remove path
   with Unix.Unix_error (Unix.ENOENT, _, _) -> ()
 
-let test_mount_policy_validation () =
+let test_mount_structural_validation () =
   let root = Filename.concat (Sys.getcwd ()) ".sandbox-mount-test" in
   remove_tree root;
   Unix.mkdir root 0o755;
@@ -114,12 +114,11 @@ let test_mount_policy_validation () =
       Unix.chmod sandbox 0o755;
       let names =
         [ "BOILERPLATE_SANDBOX"; "BOILERPLATE_PROJECT_DIR";
-          "BOILERPLATE_PROJECT_READ_ONLY"; "BOILERPLATE_PROJECT_DEFAULT";
+          "BOILERPLATE_PROJECT_READ_ONLY";
           "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS";
           "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS";
           "BOILERPLATE_SANDBOX_PATH_PREPEND";
-          "BOILERPLATE_DOCS_DIR";
-          "BOILERPLATE_TOOL_TIMEOUT" ]
+          "BOILERPLATE_DOCS_DIR"; "BOILERPLATE_TOOL_TIMEOUT" ]
       in
       let previous = List.map (fun name -> name, Sys.getenv_opt name) names in
       Fun.protect
@@ -133,7 +132,7 @@ let test_mount_policy_validation () =
           List.iter
             (fun name -> Unix.putenv name "")
             [ "BOILERPLATE_PROJECT_DIR"; "BOILERPLATE_PROJECT_READ_ONLY";
-              "BOILERPLATE_PROJECT_DEFAULT"; "BOILERPLATE_DOCS_DIR" ];
+              "BOILERPLATE_DOCS_DIR" ];
           Unix.putenv "BOILERPLATE_TOOL_TIMEOUT" "30";
           let json paths =
             Yojson.Basic.to_string (`List (List.map (fun path -> `String path) paths))
@@ -151,14 +150,21 @@ let test_mount_policy_validation () =
                 failwith
                   (Printf.sprintf "expected error containing %S, got %S" fragment
                      error)
-            | Ok _ -> failwith ("invalid mount policy accepted: " ^ fragment)
+            | Ok _ -> failwith ("invalid mount accepted: " ^ fragment)
           in
-          expect_error "must not mount /"
-            (run ~read_only:["/"] ~read_write:[] ~prepend:[]);
-          expect_error "overlap"
-            (run ~read_only:[ro] ~read_write:[ro] ~prepend:[]);
+          let expect_success result =
+            match result with
+            | Ok output -> assert (output.Sandbox.exit_code = 0)
+            | Error error -> failwith error
+          in
+          expect_success (run ~read_only:["/"] ~read_write:[] ~prepend:[]);
+          expect_success (run ~read_only:[ro] ~read_write:[ro] ~prepend:[]);
           expect_error "not a configured mount"
             (run ~read_only:[] ~read_write:[] ~prepend:[ro]);
+          let ro_evil = ro ^ "-evil" in
+          Unix.mkdir ro_evil 0o755;
+          expect_error "not a configured mount"
+            (run ~read_only:[ro] ~read_write:[] ~prepend:[ro_evil]);
           assert
             (match run ~read_only:[ro] ~read_write:[rw] ~prepend:[ro] with
              | Ok output -> output.Sandbox.exit_code = 0
@@ -174,8 +180,11 @@ let test_mount_policy_validation () =
             (match run ~read_only:[] ~read_write:[] ~prepend:[] with
              | Ok output -> output.Sandbox.exit_code = 0
              | Error _ -> false);
-          expect_error "overlaps documentation path"
-            (run ~read_only:[docs] ~read_write:[] ~prepend:[]);
+          expect_success (run ~read_only:[docs] ~read_write:[] ~prepend:[]);
+          Unix.putenv "BOILERPLATE_DOCS_DIR" workspace;
+          write_text (Filename.concat workspace "index.md") "# Workspace docs\n";
+          expect_success (run ~read_only:[] ~read_write:[] ~prepend:[]);
+          Unix.putenv "BOILERPLATE_DOCS_DIR" docs;
           Unix.mkdir (Filename.concat workspace Docs.mount_name) 0o755;
           expect_error "collides" (run ~read_only:[] ~read_write:[] ~prepend:[]);
           Unix.putenv "BOILERPLATE_DOCS_DIR" "";
@@ -205,7 +214,7 @@ let test_secrets_mounts_are_read_only_and_visible () =
       Unix.chmod sandbox 0o755;
       let names =
         [ "BOILERPLATE_SANDBOX"; "BOILERPLATE_PROJECT_DIR";
-          "BOILERPLATE_PROJECT_READ_ONLY"; "BOILERPLATE_PROJECT_DEFAULT";
+          "BOILERPLATE_PROJECT_READ_ONLY";
           "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS";
           "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS";
           "BOILERPLATE_SANDBOX_SECRETS_MOUNTS";
@@ -266,10 +275,10 @@ let test_secrets_mounts_are_read_only_and_visible () =
           Unix.putenv "BOILERPLATE_SANDBOX_PATH_PREPEND" "[]";
           Unix.putenv "BOILERPLATE_SANDBOX_SECRETS_MOUNTS" (json [read_only]);
           match Sandbox.execute ~session_dir ~id:"demo" ~argv:["/bin/true"] with
-          | Error error -> assert (contains error "overlap")
-          | Ok _ -> failwith "overlapping secrets mount was accepted"))
+          | Ok output -> assert (output.Sandbox.exit_code = 0)
+          | Error error -> failwith error))
 
-let test_runtime_visibility_canonicalizes_session_dir () =
+let test_runtime_visibility_allows_session_mount () =
   let root = Filename.concat (Sys.getcwd ()) ".sandbox-visibility-test" in
   remove_tree root;
   Unix.mkdir root 0o755;
@@ -280,8 +289,8 @@ let test_runtime_visibility_canonicalizes_session_dir () =
   let relative = Filename.concat (Filename.basename root) "sessions" in
   let names =
     [ "BOILERPLATE_PROJECT_DIR"; "BOILERPLATE_PROJECT_READ_ONLY";
-      "BOILERPLATE_PROJECT_DEFAULT"; "BOILERPLATE_DOCS_DIR";
-      "BOILERPLATE_SKILLS"; "BOILERPLATE_SANDBOX_NETWORK";
+      "BOILERPLATE_DOCS_DIR"; "BOILERPLATE_SKILLS";
+      "BOILERPLATE_SANDBOX_NETWORK";
       "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS";
       "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS";
       "BOILERPLATE_SANDBOX_SECRETS_MOUNTS";
@@ -307,21 +316,78 @@ let test_runtime_visibility_canonicalizes_session_dir () =
       let fields =
         match json with `Assoc fields -> fields | _ -> failwith "status not an object"
       in
-      assert (List.assoc_opt "valid" fields = Some (`Bool false));
-      (match List.assoc_opt "error" fields with
-       | Some (`String error) -> assert (contains error "overlap")
-       | _ -> failwith "relative session overlap error missing");
+      assert (List.assoc_opt "valid" fields = Some (`Bool true));
+      assert (List.assoc_opt "error" fields = Some `Null);
       let loaded =
         match Prompt_runtime.load_detailed ~session_dir:relative () with
         | Ok loaded -> loaded
         | Error error -> failwith error
       in
-      assert (contains loaded.Prompt_runtime.prompt "overlap"))
+      assert (contains loaded.Prompt_runtime.prompt (Unix.realpath mount_dir));
+      assert (not (contains loaded.Prompt_runtime.prompt "Runtime error:")))
+
+let test_env_file_forwarding () =
+  let root = Filename.concat (Sys.getcwd ()) ".sandbox-env-forward-test" in
+  remove_tree root;
+  Unix.mkdir root 0o755;
+  Fun.protect
+    ~finally:(fun () -> remove_tree root)
+    (fun () ->
+      let session_dir = Filename.concat root "sessions" in
+      let workspace = Filename.concat session_dir "demo.workspace" in
+      List.iter (fun path -> Unix.mkdir path 0o755) [session_dir; workspace];
+      let env_file = Filename.concat root "sandbox.env" in
+      write_text env_file "FROM_ENV_FILE=yes\n";
+      let log = Filename.concat root "wrapper-env.log" in
+      let sandbox = Filename.concat root "fake-sandbox" in
+      write_text sandbox
+        "#!/bin/sh\nprintf '%s\\n' \"$BOILERPLATE_SANDBOX_ENV_FILE\" > \"$SANDBOX_TEST_LOG\"\nexit 0\n";
+      Unix.chmod sandbox 0o755;
+      let names =
+        [ "BOILERPLATE_SANDBOX"; "BOILERPLATE_PROJECT_DIR";
+          "BOILERPLATE_PROJECT_READ_ONLY"; "BOILERPLATE_DOCS_DIR";
+          "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS";
+          "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS";
+          "BOILERPLATE_SANDBOX_SECRETS_MOUNTS";
+          "BOILERPLATE_SANDBOX_PATH_PREPEND";
+          "BOILERPLATE_SANDBOX_NETWORK"; "BOILERPLATE_TOOL_TIMEOUT";
+          "BOILERPLATE_SANDBOX_ENV_FILE"; "SANDBOX_TEST_LOG" ]
+      in
+      let previous = List.map (fun name -> name, Sys.getenv_opt name) names in
+      Fun.protect
+        ~finally:(fun () ->
+          List.iter
+            (fun (name, value) ->
+              Unix.putenv name (match value with Some value -> value | None -> ""))
+            previous)
+        (fun () ->
+          List.iter (fun name -> Unix.putenv name "") names;
+          Unix.putenv "BOILERPLATE_SANDBOX" sandbox;
+          Unix.putenv "BOILERPLATE_SANDBOX_NETWORK" "off";
+          Unix.putenv "BOILERPLATE_TOOL_TIMEOUT" "30";
+          Unix.putenv "BOILERPLATE_SANDBOX_ENV_FILE" env_file;
+          Unix.putenv "SANDBOX_TEST_LOG" log;
+          let output =
+            match Sandbox.execute ~session_dir ~id:"demo" ~argv:["/bin/true"] with
+            | Ok output -> output
+            | Error error -> failwith error
+          in
+          assert (output.Sandbox.exit_code = 0);
+          assert (read_text log = env_file ^ "\n");
+          Unix.putenv "BOILERPLATE_SANDBOX_ENV_FILE" "";
+          let output =
+            match Sandbox.execute ~session_dir ~id:"demo" ~argv:["/bin/true"] with
+            | Ok output -> output
+            | Error error -> failwith error
+          in
+          assert (output.Sandbox.exit_code = 0);
+          assert (read_text log = "\n")))
 
 let () =
-  test_runtime_visibility_canonicalizes_session_dir ();
+  test_env_file_forwarding ();
+  test_runtime_visibility_allows_session_mount ();
   test_secrets_mounts_are_read_only_and_visible ();
-  test_mount_policy_validation ();
+  test_mount_structural_validation ();
   test_default_capability_uses_execute ();
   test_tool_execute_delegates_to_default_capability ();
   test_tool_output_limit_matches_sandbox ();

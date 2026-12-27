@@ -190,17 +190,29 @@ let append_file path text =
   with Unix.Unix_error (error, operation, argument) ->
     errorf "%s: %s %s: %s" path operation argument (Unix.error_message error)
 
-let with_lock path f =
+let with_lock ?(blocking = true) ?busy path f =
   let lock_path = path ^ ".lock" in
   try
     let fd = Unix.openfile lock_path [Unix.O_RDWR; Unix.O_CREAT] 0o600 in
     Fun.protect
       ~finally:(fun () -> Unix.close fd)
       (fun () ->
-        Unix.lockf fd Unix.F_LOCK 0;
-        Fun.protect
-          ~finally:(fun () -> Unix.lockf fd Unix.F_ULOCK 0)
-          f)
+        let acquired =
+          try
+            Unix.lockf fd (if blocking then Unix.F_LOCK else Unix.F_TLOCK) 0;
+            true
+          with
+          | Unix.Unix_error ((Unix.EAGAIN | Unix.EACCES), _, _) when not blocking ->
+            false
+        in
+        if not acquired then (
+          match busy with
+          | Some message -> Error message
+          | None -> errorf "%s is already locked" lock_path)
+        else
+          Fun.protect
+            ~finally:(fun () -> Unix.lockf fd Unix.F_ULOCK 0)
+            f)
   with Unix.Unix_error (error, operation, argument) ->
     errorf "%s: %s %s: %s" lock_path operation argument (Unix.error_message error)
 
@@ -269,7 +281,13 @@ let create_jsonl ~session_dir ~id ~cwd =
 
 let with_run_lock_jsonl ~session_dir ~id f =
   if not (valid_id id) then errorf "invalid session id %s" id
-  else with_lock (session_path session_dir id) f
+  else
+    let busy =
+      Printf.sprintf
+        "session %s is already active in another process; launch a new session with /new or a different --id"
+        id
+    in
+    with_lock ~blocking:false ~busy (session_path session_dir id) f
 
 let read_checked ~session_dir ~id =
   if not (valid_id id) then errorf "invalid session id %s" id

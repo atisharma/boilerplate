@@ -15,11 +15,15 @@ module Network_policy = Boilerplate.Network_policy
 module Project = Boilerplate.Project
 module Model_profile = Boilerplate.Model_profile
 module Terminal_style = Boilerplate.Terminal_style
+module Terminal_title = Boilerplate.Terminal_title
 module Image = Boilerplate.Image
 module Tui = Boilerplate.Tui
+module Util = Boilerplate.Util
+module Version = Boilerplate.Version
 
 exception Usage of string
 exception Help
+exception Show_version
 
 type project_selection = {
   directory : string;
@@ -38,9 +42,10 @@ let usage_text =
       "  --network MODE                set sandbox network policy";
       "  --secrets-mount DIR           add a read-only secrets mount (repeatable)";
       "  --help, -h                  show top-level help (pre-command only)";
+      "  --version                   print the version (pre-command only)";
       "";
       "RPC and model options:";
-      "  --id ID                       select the session id";
+      "  --id ID                       select the session id (default: derived from the working directory)";
       "  --provider-model PROVIDER/MODEL";
       "  --models-path FILE            select the model registry";
       "  --profile NAME                select a named profile";
@@ -178,6 +183,7 @@ let rec parse_global selection = function
   | "--secrets-mount" :: [] ->
     raise (Usage "--secrets-mount requires a directory")
   | ("--help" | "-h") :: [] -> raise Help
+  | "--version" :: [] -> raise Show_version
   | first :: rest ->
     let selection, arguments = parse_command_globals first selection rest in
     (selection, first :: arguments)
@@ -524,6 +530,26 @@ let rec terminal_read_response connection =
        | Some (`String "response") -> Ok record
        | _ -> terminal_read_response connection))
 
+let terminal_apply_state_title ~id response =
+  if terminal_string_field "command" response = Some "get_state" then
+    match terminal_field "success" response with
+    | Some (`Bool true) -> (
+      match terminal_field "data" response with
+      | Some data -> (
+        match terminal_string_field "sessionName" data with
+        | Some name -> Terminal_title.set name
+        | None -> Terminal_title.set id)
+      | None -> ())
+    | _ -> ()
+
+let terminal_read_title connection ~id =
+  match Rpc.send_request connection (`Assoc ["type", `String "get_state"]) with
+  | Error _ -> ()
+  | Ok () -> (
+    match terminal_read_response connection with
+    | Error _ -> ()
+    | Ok response -> terminal_apply_state_title ~id response)
+
 let terminal_request connection ~entry_id request =
   match Rpc.send_request connection request with
   | Error error -> Error error
@@ -771,20 +797,11 @@ let terminal_continue_request connection ~entry_id request =
   | Ok () -> Terminal_continue
   | Error error -> Terminal_error error
 
-let terminal_image_root ~session_dir () =
+let terminal_image_root () =
   match Project.of_env () with
   | Error error -> Error error
-  | Ok (Some attachment) ->
-    let exclude =
-      try
-        let session_dir = Unix.realpath session_dir in
-        if Project.path_within attachment.Project.directory session_dir then
-          Some session_dir
-        else None
-      with Unix.Unix_error _ | Sys_error _ -> None
-    in
-    Ok (attachment.Project.directory, exclude)
-  | Ok None -> Ok (Sys.getcwd (), None)
+  | Ok (Some attachment) -> Ok attachment.Project.directory
+  | Ok None -> Ok (Sys.getcwd ())
 
 let terminal_list_images pending =
   if !pending = [] then print_endline "No pending images."
@@ -795,7 +812,7 @@ let terminal_list_images pending =
       !pending;
   flush stdout
 
-let terminal_image_command ~session_dir ~pending paths =
+let terminal_image_command ~pending paths =
   match paths with
   | [] ->
     terminal_list_images pending;
@@ -811,15 +828,15 @@ let terminal_image_command ~session_dir ~pending paths =
         (Printf.sprintf "a message exceeds %d images" Image.max_images_per_message);
       Terminal_continue)
     else
-      match terminal_image_root ~session_dir () with
+      match terminal_image_root () with
       | Error error ->
         terminal_print_error error;
         Terminal_continue
-      | Ok (root, exclude) -> (
+      | Ok root -> (
         let rec load acc = function
           | [] -> Ok (List.rev acc)
           | path :: rest -> (
-            match Image.load_path ?exclude ~root ~relative_only:false path with
+            match Image.load_path ~root ~relative_only:false path with
             | Error error -> Error error
             | Ok image -> load ((path, image) :: acc) rest)
         in
@@ -834,14 +851,14 @@ let terminal_image_command ~session_dir ~pending paths =
           flush stdout;
           Terminal_continue)
 
-let terminal_handle_slash ~session_dir connection ~pending line =
+let terminal_handle_slash connection ~pending line =
   match terminal_words line with
-  | ["/image"] -> terminal_image_command ~session_dir ~pending []
-  | ["/image"; "clear"] -> terminal_image_command ~session_dir ~pending ["clear"]
+  | ["/image"] -> terminal_image_command ~pending []
+  | ["/image"; "clear"] -> terminal_image_command ~pending ["clear"]
   | "/image" :: "clear" :: _ ->
     terminal_print_error "invalid arguments for /image";
     Terminal_continue
-  | "/image" :: paths -> terminal_image_command ~session_dir ~pending paths
+  | "/image" :: paths -> terminal_image_command ~pending paths
   | ["/quit"] -> Terminal_quit
   | ["/help"] ->
     terminal_help ();
@@ -952,6 +969,8 @@ let run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinkin
   with
   | Error error -> Error error
   | Ok connection ->
+    Terminal_title.set id;
+    terminal_read_title connection ~id;
     let next_prompt = ref 0 in
     let pending = ref [] in
     let stdin_is_tty = try Unix.isatty Unix.stdin with _ -> false in
@@ -964,7 +983,7 @@ let run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinkin
       | Ok (Some line)
         when not (String.contains line '\n') && String.length line > 0
              && line.[0] = '/' -> (
-        match terminal_handle_slash ~session_dir connection ~pending line with
+        match terminal_handle_slash connection ~pending line with
         | Terminal_quit -> Rpc.close_connection connection
         | Terminal_continue -> loop ()
         | Terminal_error error -> Error error)
@@ -1153,6 +1172,11 @@ let parse_rpc_options arguments =
   in
   let rec loop id provider_model models_path profile thinking = function
     | [] ->
+      let* id =
+        match id with
+        | Some id -> Ok id
+        | None -> Boilerplate.Session_id.of_directory (Sys.getcwd ())
+      in
       let* provider_model =
         match provider_model with
         | Some model -> Ok model
@@ -1174,7 +1198,7 @@ let parse_rpc_options arguments =
       Ok (id, provider_model, models_path, profile, thinking)
     | "--id" :: value :: rest ->
       let* () = require_non_empty "--id" value in
-      loop value provider_model models_path profile thinking rest
+      loop (Some value) provider_model models_path profile thinking rest
     | "--provider-model" :: value :: rest ->
       let* () = require_non_empty "--provider-model" value in
       loop id (Some value) models_path profile thinking rest
@@ -1191,7 +1215,7 @@ let parse_rpc_options arguments =
       loop id provider_model models_path profile (Some value) rest
     | _ -> Error "invalid RPC options"
   in
-  loop "default" None default_models_path default_profile None arguments
+  loop None None default_models_path default_profile None arguments
 
 let split_rpc_options arguments =
   let rec loop acc = function
@@ -1326,23 +1350,18 @@ let validate_read_only_env () =
   | None | Some "" -> Ok ()
   | Some value -> Result.map (fun _ -> ()) (Project.parse_read_only value)
 
-let configure_project ~session_dir ~command selection =
+let configure_project ~command selection =
   let is_session =
     match command with
     | command :: _ -> List.mem command session_commands
     | [] -> false
   in
-  let validate attachment =
-    if is_session then Project.validate_session_dir attachment ~session_dir
-    else Ok ()
-  in
   match selection with
   | Some selection -> (
     let* directory = Project.canonical_directory selection.directory in
     let attachment =
-      { Project.directory = directory; read_only = selection.read_only; default = false }
+      { Project.directory = directory; read_only = selection.read_only }
     in
-    let* () = validate attachment in
     Project.set_env attachment;
     Ok ())
   | None -> (
@@ -1352,7 +1371,7 @@ let configure_project ~session_dir ~command selection =
       let* project = Project.of_env () in
       let* attachment =
         match project with
-        | Some attachment -> Ok { attachment with Project.default = false }
+        | Some attachment -> Ok attachment
         | None ->
           let* directory = Project.canonical_directory (Sys.getcwd ()) in
           let* read_only =
@@ -1360,9 +1379,8 @@ let configure_project ~session_dir ~command selection =
             | None | Some "" -> Ok false
             | Some value -> Project.parse_read_only value
           in
-          Ok { Project.directory; read_only; default = true }
+          Ok { Project.directory; read_only }
       in
-      let* () = validate attachment in
       Project.set_env attachment;
       Ok ())
 
@@ -1513,7 +1531,7 @@ let execute session_dir = function
     Ok ()
   | "shell" :: id :: words when words <> [] ->
     let* result =
-      Tool.execute ~session_dir ~id ~argv:["/bin/sh"; "-c"; join_words words]
+      Tool.execute ~session_dir ~id ~argv:(Util.bash_argv (join_words words))
     in
     print_string result.Tool.stdout;
     prerr_string result.Tool.stderr;
@@ -1663,7 +1681,7 @@ let () =
          prerr_endline error;
          exit 1
        | Ok () -> (
-         match configure_project ~session_dir ~command selection.project with
+         match configure_project ~command selection.project with
          | Error error ->
            prerr_endline error;
            exit 1
@@ -1677,6 +1695,7 @@ let () =
              exit 1)))
   with
   | Help -> help ()
+  | Show_version -> print_endline Version.version
   | Usage message ->
     prerr_endline message;
     usage ();

@@ -15,6 +15,8 @@ Design inspiration: pi for session JSONL and agent-loop conventions.
 - [CLI and sessions](cli.md): session layout, project attachment, command
   examples, and model request failures.
 - [Current scope](scope.md): implemented features, deferred work, and limits.
+- [Versioning](versioning.md): version scheme, compatibility surfaces, and
+  release procedure.
 
 The agent reads these files on demand from `.boilerplate-docs/` inside
 its sandbox. Start at `.boilerplate-docs/index.md` when answering questions

@@ -590,11 +590,14 @@ let run_terminal ~color ~show_thinking ~arguments ~input =
       write server
         "#!/bin/sh\n\
          while IFS= read -r line; do\n\
-           printf '%s\\n' \
-           '{\"type\":\"thinking_update\",\"text\":\"secret\"}' \
-           '{\"type\":\"message_update\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}' \
-           '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}' \
-           '{\"type\":\"agent_settled\",\"aborted\":false}'\n\
+           case \"$line\" in\n\
+             *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionName\":\"demo\"}}' ;;\n\
+             *prompt*) printf '%s\\n' \
+             '{\"type\":\"thinking_update\",\"text\":\"secret\"}' \
+             '{\"type\":\"message_update\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}' \
+             '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}' \
+             '{\"type\":\"agent_settled\",\"aborted\":false}' ;;\n\
+           esac\n\
          done\n";
       Unix.chmod server 0o755;
       let config = Filename.concat directory "models.json" in

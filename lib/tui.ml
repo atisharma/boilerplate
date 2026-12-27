@@ -42,6 +42,7 @@ type runtime = {
   color : bool;
   mutable theme : Terminal_style.theme;
   mutable spinner_frame : int;
+  mutable spinner_deadline : float;
 }
 
 let help_text =
@@ -50,9 +51,9 @@ let help_text =
    Alt-Enter: insert a newline\n\
    Up/Down: move in the editor; Ctrl-Up/Down or PageUp/PageDown: scroll transcript\n\
    Home/End: line; Ctrl-A/Ctrl-E: line; Ctrl-B: left; Ctrl-Home/Ctrl-End: buffer\n\
-   Ctrl-K/Ctrl-U: kill line; Ctrl-W: delete word\n\
+   Ctrl-K/Ctrl-U: kill line; Ctrl-Y: paste killed text; Ctrl-W: delete word\n\
    Ctrl-C or Esc: cancel generation, or clear the editor while idle; Ctrl-D: quit\n\
-   Ctrl-T: toggle thinking; Ctrl-Y: toggle theme; F1: help; Ctrl-L: redraw; Ctrl-Z: undo\n\
+   Ctrl-T: toggle thinking; F1: help; Ctrl-L: redraw; Ctrl-Z: undo\n\
    Bracketed paste: Enter inserts a newline until the paste ends\n\
    /resume selector: Up/Down choose, PageUp/PageDown scroll, Enter reconnect, Esc cancel\n\
    /state /messages /compact [N] /thinking on|off /theme [light|dark]\n\
@@ -83,7 +84,8 @@ let create_runtime (options : options) (connection : Rpc.connection) =
     cancel_requested = false;
     quit_after_settlement = false; transcript_height = 0;
     needs_draw = true; color = terminal_color ();
-    theme = Terminal_style.default_theme; spinner_frame = 0 }
+    theme = Terminal_style.default_theme; spinner_frame = 0;
+    spinner_deadline = 0.0 }
 
 let state runtime = runtime.state
 let theme runtime = runtime.theme
@@ -150,8 +152,13 @@ let handle_submission_response runtime record =
     match id, command, success with
     | Some id, Some ("prompt" | "steer" | "follow_up"), Some false ->
       restore_submission runtime id
-    | Some id, Some ("prompt" | "steer" | "follow_up"), Some true ->
+    | Some id, Some ("steer" | "follow_up"), Some true ->
+      (match Hashtbl.find_opt runtime.submissions id with
+       | Some submission ->
+         Tui_state.add_entry runtime.state Tui_state.User submission.text
+       | None -> ());
       resolve_submission runtime id
+    | Some id, Some "prompt", Some true -> resolve_submission runtime id
     | _ -> ())
   | _ -> ()
 
@@ -166,8 +173,6 @@ let send_messages runtime =
 
 let set_thinking runtime enabled =
   if runtime.state.show_thinking <> enabled then Tui_state.toggle_thinking runtime.state;
-  Tui_state.add_notice runtime.state
-    ("thinking display: " ^ (if enabled then "on" else "off"));
   runtime.needs_draw <- true
 
 let report_theme runtime =
@@ -403,6 +408,8 @@ let handle_rpc_record runtime record =
     | _ -> None
   in
   Tui_state.handle_record runtime.state record;
+  Terminal_title.set
+    (Option.value runtime.state.session_name ~default:runtime.state.session_id);
   (match state_notice with
    | Some data ->
      Tui_state.add_notice runtime.state (State_report.text data)
@@ -519,7 +526,6 @@ let handle_selector_action runtime action =
       runtime.selector <- Some (Tui_sessions.move ~height:selector.height selector.height selector)
     | Submit -> select_resume runtime
     | Cancel -> runtime.selector <- None
-    | Toggle_theme -> set_theme runtime (Terminal_style.opposite_theme runtime.theme)
     | Quit -> force_quit runtime
     | _ -> ());
     runtime.needs_draw <- true;
@@ -551,13 +557,13 @@ let handle_action runtime redraw action =
     | Eot -> Tui_editor.eot editor
     | Kill_next_line -> Tui_editor.kill_next_line editor
     | Kill_prev_line -> Tui_editor.kill_prev_line editor
+    | Yank -> Tui_editor.yank editor
     | Undo -> Tui_editor.undo editor
     | Scroll_up -> adjust_scroll runtime 3
     | Scroll_down -> adjust_scroll runtime (-3)
     | Page_up -> adjust_scroll runtime (max 1 runtime.transcript_height)
     | Page_down -> adjust_scroll runtime (-max 1 runtime.transcript_height)
     | Toggle_thinking -> set_thinking runtime (not runtime.state.show_thinking)
-    | Toggle_theme -> set_theme runtime (Terminal_style.opposite_theme runtime.theme)
     | Help -> Tui_state.add_notice runtime.state help_text
     | Quit -> force_quit runtime
     | Cancel -> if runtime.state.active then cancel_generation runtime else Tui_editor.set_text editor ""
@@ -637,8 +643,13 @@ let normalize_spinner_frame frame = ((frame mod 4) + 4) mod 4
 let spinner_marker frame =
   [| "|"; "/"; "-"; "\\" |].(normalize_spinner_frame frame)
 
-let spinner_step ~active ~frame =
-  if active then normalize_spinner_frame (frame + 1), true else 0, false
+let spinner_interval = 0.12
+
+let spinner_step ~now ~deadline ~active ~frame =
+  if not active then 0, false, 0.0
+  else if now >= deadline then
+    normalize_spinner_frame (frame + 1), true, now +. spinner_interval
+  else frame, false, deadline
 
 let draw runtime term =
   let width, height = Notty_unix.Term.size term in
@@ -735,9 +746,15 @@ let event_loop runtime term stop_requested =
       let descriptors =
         input_fd :: output_fd :: (if runtime.error_eof then [] else [ error_fd ])
       in
+      let before_select = Unix.gettimeofday () in
+      let wait =
+        if runtime.state.active then
+          max 0.01 (min 0.2 (runtime.spinner_deadline -. before_select))
+        else 0.2
+      in
       let ready =
         try
-          let ready, _, _ = Unix.select descriptors [] [] 0.2 in
+          let ready, _, _ = Unix.select descriptors [] [] wait in
           ready
         with
         | Unix.Unix_error (Unix.EINTR, _, _) -> []
@@ -754,10 +771,13 @@ let event_loop runtime term stop_requested =
         if not runtime.quit
            && (Notty_unix.Term.pending term || List.mem input_fd ready)
         then drain_input runtime term;
-        let next_frame, redraw =
-          spinner_step ~active:runtime.state.active ~frame:runtime.spinner_frame
+        let now = Unix.gettimeofday () in
+        let next_frame, redraw, deadline =
+          spinner_step ~now ~deadline:runtime.spinner_deadline
+            ~active:runtime.state.active ~frame:runtime.spinner_frame
         in
         runtime.spinner_frame <- next_frame;
+        runtime.spinner_deadline <- deadline;
         if redraw then runtime.needs_draw <- true;
         loop ()))
   in
@@ -803,6 +823,7 @@ let run options =
            ignore (Rpc.close_connection connection);
            Error "could not initialize the full-screen terminal"
          | Some term ->
+           Terminal_title.set options.id;
            let result =
              try
                send_state runtime;

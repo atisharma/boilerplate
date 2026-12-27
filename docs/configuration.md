@@ -31,7 +31,7 @@ duplicate keys, invalid TOML, and invalid value types fail closed. See the file 
 `system_prompt_file`, `append_system_prompt_file`, `context_dir`, `docs_dir`), `[models]` (`registry`, `default`,
 `profile`, timeout settings), named `[profiles.<name>]` (`provider`, `model`,
 `thinking`), named `[validation.<name>]` (`stdin`, `block`,
-`timeout_seconds`, `extensions`, `command`), `[sandbox]` (`wrapper`,
+`timeout_seconds`, `extensions`, `command`), `[sandbox]` (`wrapper`, `env_file`,
 `tool_timeout_seconds`, `network`,
 `read_only_mounts`, `read_write_mounts`, `secrets_mounts`, `path_prepend`), `[search]` (`url`,
 `cache_dir`, `stats_path`, `command`, `command_timeout_seconds`, `kagi_api_key`,
@@ -57,6 +57,11 @@ lineage in `BOILERPLATE_SUBAGENT_LINEAGE`. The root has an empty lineage; at
 positive depth it contains exactly `depth + 1` ids and ends at the current
 parent. Malformed or cyclic lineages are rejected before forking.
 
+`BOILERPLATE_SUBAGENT_MAX_TURNS` sets the subagent tool-loop turn limit. When
+both it and `BOILERPLATE_MAX_TURNS` are unset, the limit is `100`; otherwise
+`BOILERPLATE_SUBAGENT_MAX_TURNS` takes precedence over `BOILERPLATE_MAX_TURNS`.
+It must be a positive integer.
+
 The configured subagent timeout is a fresh per-invocation bound at each nesting
 level, not a global budget shared with ancestors. The `subagent` tool accepts an
 optional positive integer `timeout_seconds` argument. It overrides
@@ -81,7 +86,7 @@ a successful result.
 Path-valued configuration entries expand a leading `~` using `HOME` (missing
 `HOME` is an error); this applies consistently to prompt files, context and
 documentation roots, session/project/model/input paths, sandbox mounts,
-secrets mounts and `path_prepend`, search paths, and the search command
+env files, secrets mounts and `path_prepend`, search paths, and the search command
 executable. Environment overrides of path entries receive the same expansion. Relative paths remain
 relative to the process working directory unless a setting states otherwise.
 
@@ -113,12 +118,14 @@ effective value again.
 
 For `run` and `start`, the optional `agent` argument selects a role. Explicit
 `tools`, `profile`, and `thinking` call fields override role defaults
-field by field. An omitted call field uses the role value; without a role the
-existing defaults remain unchanged. Presence matters for `tools`: an explicit
-`tools=[]` overrides a role allowlist and grants no tools, while an omitted
-field inherits the role allowlist. Unknown roles, malformed role environment
-JSON, unknown role profiles, and invalid prompt files fail before a child is
-spawned.
+field by field. An omitted call field uses the role value when the role sets
+one. Presence matters for `tools`: an explicit `tools=[]` overrides a role
+allowlist and grants no tools, while an omitted field inherits the role
+allowlist when present and otherwise defaults to all standard model-facing
+tools except `subagent`. Without a role, `profile` and `thinking` retain their
+existing defaults, omitted `tools` grants that standard tool set, and explicit
+`tools=[]` remains tool-less. Unknown roles, malformed role environment JSON,
+unknown role profiles, and invalid prompt files fail before a child is spawned.
 
 The Tools dispatcher resolves the role and loads its optional prompt once,
 then passes the effective fields and loaded text to Subagent. Subagent does
@@ -190,21 +197,80 @@ is no aggregate limit on the assembled prompt.
 
 `[agent] docs_dir` / `BOILERPLATE_DOCS_DIR` selects the documentation
 directory. When unset, the sibling `docs/` directory of the executable is used
-if it contains `index.md`. When available, the directory is mounted read-only
-at `/opt/boilerplate-docs` inside every sandbox, and the system prompt points
-the agent at `.boilerplate-docs/index.md` for on-demand reading. The `read_file`
-and `search_files` tools resolve the `.boilerplate-docs/` prefix to the mounted
-directory; shell commands use `/opt/boilerplate-docs/`. The pointer is added
-even when a replacement system prompt is configured. An explicitly configured
-missing, unreadable, or invalid directory (including an unreadable or missing
-`index.md`) is an error; if no valid default directory exists, the pointer is
-omitted. The docs directory must not be `/`, overlap `/etc`, `/proc`, `/dev`,
-the session directory, or `/opt/boilerplate-docs`; configured sandbox mounts
-must not overlap the docs directory or `/opt/boilerplate-docs`. When documentation is resolved,
-a project or workspace entry named `.boilerplate-docs` collides with the virtual
-path and tool execution returns an explicit error; without resolved
-documentation the path is not translated and remains an ordinary workspace
-path.
+if it contains a readable regular `index.md`. The directory is canonicalized
+with `realpath`; it must exist, be a readable directory, and contain a regular,
+readable `index.md`. An explicitly configured missing, unreadable, non-directory,
+or invalid path (including a missing, unreadable, or non-regular `index.md`) is
+an error; if no valid default directory exists, the pointer is omitted. The
+documentation root may be `/` and may overlap the project, session directory,
+system paths, or `/opt/boilerplate-docs`; no documentation or mount
+path-relationship refusal applies. When available, the built-in directory is
+mounted read-only at `/opt/boilerplate-docs` inside every sandbox, and the system prompt
+points the agent at `.boilerplate-docs/index.md` for on-demand reading. The
+`read_file` and `search_files` tools resolve the `.boilerplate-docs/` prefix to
+the mounted directory; shell commands use `/opt/boilerplate-docs/`. The pointer
+is added even when a replacement system prompt is configured. Documentation can
+be edited through the writable project path `/workspace` or a writable configured
+mount at its host path. The built-in `/opt/boilerplate-docs` bind is a read-only
+view; a configured mount at that destination takes precedence as described below.
+When documentation is resolved, a project or workspace entry named
+`.boilerplate-docs` collides with the virtual path and tool execution returns an
+explicit error; without resolved documentation the path is not translated and
+remains an ordinary workspace path.
+
+### Sandbox mounts
+
+`[sandbox] read_only_mounts`, `read_write_mounts`, and `secrets_mounts` expose
+host files or directories at the same absolute path inside the sandbox. Paths
+expand a leading `~/` using `HOME`, must be absolute, and are canonicalized with
+`realpath` to existing regular files or directories; `/` is allowed.
+`path_prepend` must name configured mounted directories and is prepended to
+`PATH` in order.
+
+Built-in system, project/workspace, results, and documentation mounts are
+applied first. Configured read-only, secrets, and read-write mounts follow
+in canonical destination depth order, ancestors first. An optional environment
+file bind is appended after the configured mounts. Among configured
+mounts only, deeper paths win; at identical canonical paths, read-only mounts
+precede read-write mounts, so the writable mount wins deterministically.
+Configured ancestors can shadow deeper built-in destinations: `/` or `/opt`
+can hide `/workspace`, `/opt/boilerplate-docs`, `/opt/boilerplate-results`,
+or `/tmp`. A `/` mount can leave `/workspace` absent, so `--chdir /workspace`
+may fail.
+
+Configured mounts may overlap the project, session directory, documentation,
+system paths, or one another. Session-directory exposure and `/` mounts are
+trusted operator choices, not automatic refusals. Configuration and sandbox
+mounts are trusted operator policy, not a security boundary.
+
+The file tools use the configured mount list as their path boundary. Relative
+paths stay relative to the attached project or session workspace. Absolute
+paths are canonicalized with `realpath` and accepted only inside a granted
+mount: `read_file` and `search_files` accept configured read-only, secrets,
+and read-write mounts; `write_file` and `edit_file` accept configured
+read-write mounts. Traversal, backslashes, NUL, symlink escapes, and paths
+outside the granted mounts are rejected. A read-only project attachment still
+rejects relative project edits; absolute paths inside granted read-write mounts
+are unaffected.
+
+### Sandbox environment files
+
+`[sandbox] env_file` / `BOILERPLATE_SANDBOX_ENV_FILE` optionally selects a
+shell environment file. Missing or empty values disable it. The value must be
+a string and name an existing regular file. Leading `~` or `~/` expands using
+`HOME`; relative paths remain relative to the process working directory. The
+wrapper canonicalizes the path with `realpath` and adds a read-only bind at
+`/opt/boilerplate-env` after the configured mounts. This is an internal
+execution mount and is not added to the visible mount list.
+
+When enabled, the file is sourced inside the sandbox after `--clearenv`, with
+`set -a` so all its variables are exported to the requested sandboxed command.
+The requested argv and quoting are preserved. A missing or non-regular file is
+rejected, and a non-zero final status from sourcing fails the command; commands
+inside the file retain normal shell semantics. The file can override wrapper
+defaults such as HOME, PATH, and LANG. Without an environment file, command
+execution is unchanged. The file is trusted operator shell input; sourcing it
+does not make it a confidentiality boundary.
 
 ### Sandbox network and secrets mounts
 

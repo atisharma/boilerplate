@@ -1234,6 +1234,51 @@ let test_capability_run_lock_and_unlocked_operations () =
       assert (Sys.file_exists (capability.session_path "demo" ^ ".lock"));
       assert_projection_parity legacy_dir "demo" capability)
 
+let test_run_lock_busy_fails_fast () =
+  with_temp_dir (fun directory ->
+      let _ = ok (Store.create ~session_dir:directory ~id:"locked" ~cwd:"/tmp") in
+      let marker = Filename.concat directory "held" in
+      let pid = Unix.fork () in
+      if pid = 0 then (
+        let status =
+          match
+            Store.with_run_lock ~session_dir:directory ~id:"locked" (fun () ->
+                let channel = open_out marker in
+                output_string channel "held";
+                close_out channel;
+                Unix.sleepf 5.0;
+                Ok ())
+          with
+          | Ok () -> 0
+          | Error _ -> 2
+        in
+        Unix._exit status)
+      else
+        Fun.protect
+          ~finally:(fun () ->
+            (try Unix.kill pid Sys.sigkill with Unix.Unix_error _ -> ());
+            try ignore (Unix.waitpid [] pid) with Unix.Unix_error _ -> ())
+          (fun () ->
+            let deadline = Unix.gettimeofday () +. 5.0 in
+            while
+              (not (Sys.file_exists marker)) && Unix.gettimeofday () < deadline
+            do
+              ignore (Unix.select [] [] [] 0.02)
+            done;
+            assert (Sys.file_exists marker);
+            let started = Unix.gettimeofday () in
+            let result =
+              Store.with_run_lock ~session_dir:directory ~id:"locked" (fun () ->
+                  failwith "busy run lock invoked its callback")
+            in
+            let elapsed = Unix.gettimeofday () -. started in
+            assert (elapsed < 1.0);
+            match result with
+            | Error message ->
+              assert (contains message "already active in another process");
+              assert (contains message "/new")
+            | Ok _ -> failwith "busy run lock unexpectedly succeeded"))
+
 let test_capability_compact_rollback_parity () =
   with_temp_dir (fun directory ->
       let legacy_dir, _, capability = make_capability_pair directory in
@@ -1984,6 +2029,7 @@ let () =
   test_jsonl_constructor_is_pure ();
   test_capability_projection_parity ();
   test_capability_run_lock_and_unlocked_operations ();
+  test_run_lock_busy_fails_fast ();
   test_capability_compact_rollback_parity ();
   test_capability_compact_auto_context_parity ();
   test_capability_unlocked_compaction_parity ();

@@ -206,6 +206,14 @@ let summary_argument value =
   Buffer.add_char buffer '"';
   Buffer.contents buffer
 
+let compact_summary_field field =
+  match String.index_opt field '=' with
+  | Some index
+    when index > 0 && index + 1 < String.length field
+         && field.[index + 1] = '"' ->
+    String.sub field (index + 1) (String.length field - index - 1)
+  | _ -> field
+
 let summary_status output =
   if output.Tool.exit_code = 0 then "(ok)"
   else Printf.sprintf "(exit %d)" output.Tool.exit_code
@@ -277,6 +285,41 @@ let replaced_occurrences path stdout =
         then int_of_string_opt (String.sub line start (finish - start))
         else find_line rest
       else find_line rest
+  in
+  find_line (String.split_on_char '\n' stdout)
+
+let write_line_delta path stdout =
+  let prefix = "wrote " ^ path ^ ": +" in
+  let rec digits_end text index =
+    if index < String.length text
+       && text.[index] >= '0' && text.[index] <= '9'
+    then digits_end text (index + 1)
+    else index
+  in
+  let rec find_line = function
+    | [] -> None
+    | line :: rest ->
+      if not (String.starts_with ~prefix line) then find_line rest
+      else
+        let start = String.length prefix in
+        let added_end = digits_end line start in
+        if added_end = start || added_end >= String.length line
+           || line.[added_end] <> '/'
+        then find_line rest
+        else
+          let removed_start = added_end + 1 in
+          let removed_end = digits_end line removed_start in
+          if removed_end = removed_start || removed_end <> String.length line then
+            find_line rest
+          else
+            match
+              int_of_string_opt
+                (String.sub line start (added_end - start)),
+              int_of_string_opt
+                (String.sub line removed_start (removed_end - removed_start))
+            with
+            | Some added, Some removed -> Some (added, removed)
+            | _ -> find_line rest
   in
   find_line (String.split_on_char '\n' stdout)
 
@@ -391,6 +434,11 @@ let subagent_output_status output =
 let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
   let arguments = call.Model.arguments in
   let with_status fields =
+    let fields =
+      match fields with
+      | [field] -> [compact_summary_field field]
+      | _ -> fields
+    in
     Some
       (String.concat " "
          (call.Model.name :: (fields @ [summary_status output])))
@@ -585,9 +633,17 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
   | "write_file" -> (
     match string_field "path", string_field "content" with
     | Some path, Some content ->
-      with_status
+      let fields =
         ["path=" ^ summary_argument path;
          Printf.sprintf "bytes=%d" (String.length content)]
+      in
+      let fields =
+        match write_line_delta path output.Tool.stdout with
+        | Some (added, removed) ->
+          fields @ [Printf.sprintf "+%d/-%d" added removed]
+        | None -> fields
+      in
+      with_status fields
     | _ -> None)
   | "edit_file" -> (
     match string_field "path" with
@@ -606,15 +662,25 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
         | Some lint when lint <> "" -> Some lint
         | _ -> None
       in
+      let aliased_string_field name alias =
+        match Util.field name arguments with
+        | Some (`String value) -> Some value
+        | Some _ -> None
+        | None -> Util.string_field alias arguments
+      in
+      let old_text = aliased_string_field "oldText" "old_string" in
+      let new_text = aliased_string_field "newText" "new_string" in
       let fields =
         ["path=" ^ summary_argument path]
         @ (if replace_all then ["replaceAll=true"] else [])
         @ (match lint with
            | Some lint -> ["lint=" ^ summary_argument lint]
            | None -> [])
-        @ (match replaced_occurrences path output.Tool.stdout with
-           | Some count -> [Printf.sprintf "replaced=%d" count]
-           | None -> [])
+        @ (match replaced_occurrences path output.Tool.stdout, old_text, new_text with
+           | Some count, Some old_text, Some new_text ->
+             [Printf.sprintf "+%d/-%d" (Util.line_count new_text * count)
+                (Util.line_count old_text * count)]
+           | _ -> [])
       in
       with_status fields
     | _ -> None)
@@ -647,12 +713,9 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
     match string_field "name" with
     | Some name -> (
       match Util.field "path" arguments with
-      | None ->
-        with_status
-          ["name=" ^ summary_argument name; "path=" ^ summary_argument "SKILL.md"]
+      | None -> with_status [summary_argument (name ^ ":SKILL.md")]
       | Some (`String path) ->
-        with_status
-          ["name=" ^ summary_argument name; "path=" ^ summary_argument path]
+        with_status [summary_argument (name ^ ":" ^ path)]
       | Some _ -> None)
     | None -> None)
   | "subagent" -> (
@@ -1192,19 +1255,7 @@ let compact_context_result ~store ~model ~id ~on_summary_call ~call =
 let view_image_root store id =
   let* project = Project.of_env () in
   match project with
-  | Some attachment ->
-    let* () =
-      Project.validate_session_dir attachment ~session_dir:store.Store.session_dir
-    in
-    let exclude =
-      try
-        let session_dir = Unix.realpath store.Store.session_dir in
-        if Project.path_within attachment.Project.directory session_dir then
-          Some session_dir
-        else None
-      with Unix.Unix_error _ | Sys_error _ -> None
-    in
-    Ok (attachment.Project.directory, exclude)
+  | Some attachment -> Ok attachment.Project.directory
   | None -> (
     try
       let session_dir = Unix.realpath store.Store.session_dir in
@@ -1212,7 +1263,7 @@ let view_image_root store id =
       if Filename.dirname workspace <> session_dir
          || Filename.basename workspace <> id ^ ".workspace" then
         Error "workspace escapes the session directory"
-      else Ok (workspace, None)
+      else Ok workspace
     with
     | Unix.Unix_error (error, operation, argument) ->
       Error
@@ -1233,8 +1284,8 @@ let view_image_intercept ~store ~model ~id call =
     else
       match view_image_root store id with
       | Error error -> view_image_failure error
-      | Ok (root, exclude) -> (
-        match Image.load_path ?exclude ~root ~relative_only:true path with
+      | Ok root -> (
+        match Image.load_path ~root ~relative_only:true path with
         | Error error -> view_image_failure error
         | Ok image ->
           let output =

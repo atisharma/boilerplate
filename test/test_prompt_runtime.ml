@@ -10,7 +10,7 @@ let prompt_env =
     "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS";
     "BOILERPLATE_SANDBOX_PATH_PREPEND";
     "BOILERPLATE_PROJECT_DIR"; "BOILERPLATE_PROJECT_READ_ONLY";
-    "BOILERPLATE_PROJECT_DEFAULT"; "BOILERPLATE_RERANK_URL";
+    "BOILERPLATE_RERANK_URL";
     "BOILERPLATE_RERANK_MODEL"; "BOILERPLATE_RERANK_API_KEY";
     "BOILERPLATE_RERANK_FORMAT"; "BOILERPLATE_RERANK_TIMEOUT" ]
 
@@ -129,7 +129,10 @@ let test_explicit_docs_errors () =
       Unix.putenv "BOILERPLATE_DOCS_DIR" empty;
       expect_error "missing index.md" Prompt_runtime.load;
       Unix.putenv "BOILERPLATE_DOCS_DIR" "/";
-      expect_error "must not be /" Prompt_runtime.load;
+      (match Docs.resolve () with
+       | Ok (Some "/") -> ()
+       | Error error -> assert (contains error "missing index.md")
+       | Ok _ -> failwith "filesystem root resolved to a different docs directory");
       let unreadable = Filename.concat directory "unreadable-docs" in
       Unix.mkdir unreadable 0o755;
       let index = Filename.concat unreadable "index.md" in
@@ -181,14 +184,18 @@ let test_base_prompt_contract () =
   List.iter
     (fun fragment -> assert (contains text fragment))
     ["boilerplate"; "/workspace";
+     "non-interactive bash";
      "with host-environment isolation and the configured network policy";
-     "skill_read"; "memory tools"; "truthful";
+     "skill_read"; "memory tools"; "daily/YYYY-MM-DD.md";
+     "target=\"daily\""; "truthful";
      "Do not claim a task is complete without verification"; "Be concise";
      "Read before editing"; "smallest coherent change";
-     "After two failed attempts"; "subagents"];
+     "After two failed attempts"; "subagents";
+     "leading and trailing"; "`$...$` and display math";
+     "not rendered as math"];
   assert (not (contains text "do not restate prior reasoning"));
   assert (String.length text <= 3500);
-  assert (List.length (String.split_on_char '\n' text) <= 55)
+  assert (List.length (String.split_on_char '\n' text) <= 70)
 
 
 let test_default_docs_from_path_executable () =

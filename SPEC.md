@@ -47,6 +47,12 @@ Agents may choose among these design features while preserving the invariants an
 - **Live event**: a transient agent or capability event.
 - **Profile or bundle**: declarative composition through ordered configuration patches.
 
+### Versioning
+
+- `VERSION` at the repository root is the single source of the application version (read that file for the current number). Dune generates `lib/version.ml` from it; `boilerplate --version` prints it before loading configuration, and RPC `get_state` plus `/state` report it as `version`. See `docs/versioning.md` for the full policy.
+- The scheme is `MAJOR.MINOR.PATCH` semantic versioning over declared compatibility surfaces: session JSONL header and entry schema, RPC request/response/event envelope, TOML configuration keys and environment variables, CLI commands and global flags, model registry schema, and sandbox wrapper and network policy contract. While `0.x`, MINOR may carry a breaking change and PATCH alters no contract; from `1.0.0`, breaking any surface requires MAJOR. Prereleases use `~` (`0.2.0~rc1`) because opam's Debian-derived ordering places `-` above the release.
+- The integer `version` in a session JSONL header (currently `3`) is a data format version separate from the application version; it changes only when the on-disk session format requires migration or explicit compatibility handling.
+
 ### Alternatives Considered
 
 - Incremental Cordis feature adoption was rejected because the from-scratch direction supersedes it.
@@ -71,11 +77,11 @@ They do not provide per-command help.
 - `--config` and `--session-dir` may each be specified at most once; duplicates are usage errors. `--network MODE` and repeatable `--secrets-mount DIR` are global options. Global options are accepted before the command. Fixed-argument commands also accept trailing global options; for prompt-bearing commands, use the global-option-before-command form because words after the payload begins are not consumed as global options.
 - `PAGER` supports quoted and escaped words and is executed directly without a shell; malformed quoting and an empty value are errors. The `list` command prints only valid session ids.
 - Settings are loaded from an optional TOML file selected by `--config FILE`, `BOILERPLATE_CONFIG`, or the standard user path `$XDG_CONFIG_HOME/boilerplate/config.toml` (falling back to `$HOME/.config/boilerplate/config.toml`). An explicitly selected missing file is an error; an absent default file is allowed.
-- Supported tables are `[agent]` (`session_dir`, `project_dir`, `project_read_only`, `max_turns`, `output_limit_retries`, `max_identical_tool_failures`, `auto_compact`, `auto_compact_percent`, `auto_compact_keep_user_turns`, `auto_compact_max_tokens`, `system_prompt_file`, `append_system_prompt_file`, `context_dir`, `docs_dir`), `[models]` (`registry`, `default`, `profile`, `connect_timeout_seconds`, `timeout_seconds`), named `[profiles.<name>]` (`provider`, `model`, `thinking`), `[sandbox]` (`wrapper`, `tool_timeout_seconds`, `network`, `read_only_mounts`, `read_write_mounts`, `secrets_mounts`, `path_prepend`), `[search]` (`url`, `cache_dir`, `stats_path`, `command`, `command_timeout_seconds`, `kagi_api_key`, `mojeek_api_key`), `[rerank]` (`endpoint`, `endpoint_model`, `endpoint_api_key`, `format`, `timeout_seconds`), `[runtime]` (`curl`, `pager`), `[inputs]` (`skills`, `memory`), `[subagent]` (`timeout_seconds`, `max_depth`), `[rpc]` (`binary`), `[terminal]` (`color`, `input_prompt`, `agent_prefix`, `show_thinking`), named `[subagents.<name>]` (`profile`, `thinking`, `tools`, `system_prompt_file`), and named `[validation.<name>]` (`stdin`, `block`, `timeout_seconds`, `extensions`, `command`). Unknown keys, duplicate keys, malformed TOML, and wrong types or invalid integers fail closed without echoing values.
+- Supported tables are `[agent]` (`session_dir`, `project_dir`, `project_read_only`, `max_turns`, `output_limit_retries`, `max_identical_tool_failures`, `auto_compact`, `auto_compact_percent`, `auto_compact_keep_user_turns`, `auto_compact_max_tokens`, `system_prompt_file`, `append_system_prompt_file`, `context_dir`, `docs_dir`), `[models]` (`registry`, `default`, `profile`, `connect_timeout_seconds`, `timeout_seconds`), named `[profiles.<name>]` (`provider`, `model`, `thinking`), `[sandbox]` (`wrapper`, `env_file`, `tool_timeout_seconds`, `network`, `read_only_mounts`, `read_write_mounts`, `secrets_mounts`, `path_prepend`), `[search]` (`url`, `cache_dir`, `stats_path`, `command`, `command_timeout_seconds`, `kagi_api_key`, `mojeek_api_key`), `[rerank]` (`endpoint`, `endpoint_model`, `endpoint_api_key`, `format`, `timeout_seconds`), `[runtime]` (`curl`, `pager`), `[inputs]` (`skills`, `memory`), `[subagent]` (`timeout_seconds`, `max_depth`), `[rpc]` (`binary`), `[terminal]` (`color`, `input_prompt`, `agent_prefix`, `show_thinking`), named `[subagents.<name>]` (`profile`, `thinking`, `tools`, `system_prompt_file`), and named `[validation.<name>]` (`stdin`, `block`, `timeout_seconds`, `extensions`, `command`). Unknown keys, duplicate keys, malformed TOML, and wrong types or invalid integers fail closed without echoing values.
 - Named `[validation.<name>]` tables configure host-side pre-write and pre-edit validators. Rule names use `Model_profile.valid_name`; each rule requires a non-empty `extensions` string array and `command` string array. Extensions start with `.` and contain no slash or NUL. The executable is non-empty, and `stdin=false` requires a `{file}` placeholder in an argument after argv[0]. Optional `stdin` defaults to `false`, `block` defaults to `true`, and `timeout_seconds` is a positive integer defaulting to `30`. Unknown fields, duplicate assignments or rule names, empty named tables, invalid names, wrong types, and missing placeholders fail closed without echoing command values. A leading `~/` in the first executable expands using `HOME` for both TOML and `BOILERPLATE_VALIDATION` environment JSON; missing `HOME` is an error.
 - Named `[subagents.<name>]` tables define reusable subagent roles. Role names use `Model_profile.valid_name`; every role requires at least one of the optional `profile`, `thinking`, `tools`, and `system_prompt_file` fields. Profiles resolve at runtime against `BOILERPLATE_PROFILES`, thinking uses `Model_profile.valid_thinking`, tools are non-empty strings without NUL and are checked by existing capability validation, and prompt paths expand a leading `~/` using `HOME` or remain relative to the process working directory. Unknown fields, duplicate assignments/tables/roles, wrong types, empty tables, and invalid values fail closed without echoing invalid values. Roles normalize into `BOILERPLATE_SUBAGENTS`; an absent or empty environment value is not an override, so a TOML mapping applies when present and no roles are configured when no mapping exists. A non-empty environment value overrides TOML.
 - The current non-empty environment override and prospective TOML validation assignment are validated before `Config.apply` mutates any environment mapping. Validation rules are normalized into the JSON object in `BOILERPLATE_VALIDATION`; the effective value is parsed strictly on every content-validation call. The current non-empty `BOILERPLATE_SUBAGENTS` override and prospective TOML role assignment are validated before the same mutation boundary, and both effective values are parsed again after apply. An absent or empty validation environment value is not an override: a TOML mapping applies when present, and no rules are configured when no mapping exists. Matching uses `Filename.check_suffix` and rules execute in deterministic name order. The proposed content is written to a cleaned temporary file using the matched rule extension, including compound suffixes and dotfiles. Every `{file}` occurrence after argv[0] is replaced with that path. With `stdin=true`, the file is connected to validator stdin; otherwise stdin is `/dev/null`. Execution uses direct argv under `/usr/bin/timeout --kill-after=5 TIMEOUT`, with approximately 8 KiB bounded stdout and stderr diagnostics and UTF-8-safe truncation markers.
-- A blocking validator failure returns `validation NAME failed: DIAGNOSTIC` and leaves the target untouched. For every rule, timeout, launch/exec failure (including timeout statuses 125, 126, and 127), and malformed configuration return an error even when `block=false`. Only an ordinary nonzero exit from a non-blocking validator returns `validation warning NAME: DIAGNOSTIC` and permits the write. Empty validator output includes the exit status. `write_file` validates before its existing sandbox write; `edit_file` validates the simulated update before `write_atomic`. Successful write output and edit confirmations retain their existing behaviour, with warnings appended and explicit lint unchanged. Subagent file tools inherit the same dispatcher behaviour.
+- A blocking validator failure returns `validation NAME failed: DIAGNOSTIC` and leaves the target untouched. For every rule, timeout, launch/exec failure (including timeout statuses 125, 126, and 127), and malformed configuration return an error even when `block=false`. Only an ordinary nonzero exit from a non-blocking validator returns `validation warning NAME: DIAGNOSTIC` and permits the write. Empty validator output includes the exit status. `write_file` validates before its existing sandbox write; `edit_file` validates the simulated update before `write_atomic`. Successful write output includes a line-count confirmation only when the exit code is 0 and the previous line count is known, using exactly `wrote <path>: +<added>/<removed>` (no minus sign on the removed count); unknown counts omit the confirmation line. Edit confirmations retain their existing behaviour, with warnings appended and explicit lint unchanged. Subagent file tools inherit the same dispatcher behaviour.
 - `[terminal] color` maps to `BOILERPLATE_COLOR` and accepts `auto` (the default), `always`, and `never`; `true`/`on`/`yes` and `false`/`off`/`no` are accepted aliases. `always` enables ANSI styling, `never` disables it, and `auto` enables it only when stdout is a TTY, `TERM` is not `dumb`, and `NO_COLOR` is absent or empty. Non-TTY output remains plain in the default mode. This colour-emission setting does not select a theme.
 - Both interactive clients start in the dark theme. `/theme` reports the current theme, `/theme light` selects light, and `/theme dark` selects dark. Theme selection is in-memory only: there is no automatic terminal/theme detection, persistence, configuration option, or environment variable for it. The line terminal prints theme reports and updates in plain form.
 - `[terminal] input_prompt` maps to `BOILERPLATE_INPUT_PROMPT` and defaults to `> `
@@ -90,7 +96,7 @@ They do not provide per-command help.
   newline, carriage-return, and tab escapes; multiline strings and quoted keys
   are unsupported, and duplicate tables are rejected (see `Config`).
 - Non-empty environment variables override the corresponding TOML value; config values apply to the process environment only when that variable is absent or empty. `--config` takes precedence over `BOILERPLATE_CONFIG` and the standard user path. Configuration is loaded once at startup; hot reload and reconciliation remain gated.
-- Path-valued configuration entries (agent session/project/prompt/context/docs paths, model registry, sandbox wrapper/mounts/path_prepend, search cache/stats and command executable, inputs roots, RPC binary, and runtime curl) expand a leading `~` or `~/` using `HOME`; missing `HOME` with a matching path is an explicit error. TOML values and existing environment overrides receive the same expansion. Relative paths remain relative to the process working directory, including prompt-file paths (not the configuration file directory).
+- Path-valued configuration entries (agent session/project/prompt/context/docs paths, model registry, sandbox wrapper/env_file/mounts/path_prepend, search cache/stats and command executable, inputs roots, RPC binary, and runtime curl) expand a leading `~` or `~/` using `HOME`; missing `HOME` with a matching path is an explicit error. TOML values and existing environment overrides receive the same expansion. Relative paths remain relative to the process working directory, including prompt-file paths (not the configuration file directory).
 - `[rerank] endpoint` maps to `BOILERPLATE_RERANK_URL`; `[rerank] endpoint_model` maps to `BOILERPLATE_RERANK_MODEL`; `[rerank] endpoint_api_key` maps to `BOILERPLATE_RERANK_API_KEY`; `[rerank] format` maps to `BOILERPLATE_RERANK_FORMAT` and accepts `auto` (default), `cohere`, or `deepinfra`. CURL is validated with `Util.validate_executable` as an absolute existing executable before use. Cohere/vLLM requests contain `query`, `documents` (title plus newline plus content), `top_n`, and optional `model`, and responses contain a `results` or `data` array with finite `relevance_score` or `score` per deduplicated document and unique in-range `index` values. DeepInfra requests contain `queries` (one-element array) and `documents`, and responses contain a `scores` array in document order; `auto` selects DeepInfra for `deepinfra` hosts or `/v1/inference/` paths. The API key is sent only as an Authorization bearer token in a temporary mode-0600 curl config file, never in command arguments or logs. Endpoint URLs must use HTTP or HTTPS, reject query/fragment components, and resolve to IPv4 addresses pinned with curl `--ipv4 --resolve`; HTTPS may use public or loopback/private addresses, while HTTP is limited to loopback/private addresses. Connection and total timeouts use `[rerank] timeout_seconds` / `BOILERPLATE_RERANK_TIMEOUT` (default 30 seconds), and responses are bounded to 1 MiB. When the endpoint is unset or empty, ranking preserves deduplicated provider order without reranking; no local Python runtime or weights path exists.
 - There is no built-in `/pi` path, LLM provider, model, registry, or `baseUrl`
   default. Fixed public web-search provider endpoints for mwmbl, Mojeek, and
@@ -124,22 +130,20 @@ They do not provide per-command help.
   invocation directory (`Sys.getcwd ()`) in the configured read-only mode
   (read-write unless `project_read_only` / `BOILERPLATE_PROJECT_READ_ONLY`
   selects read-only).
-- CLI project paths are validated for every command. For session commands, the
-  canonical session directory must not equal the attached project. For explicit
-  or configured projects, a project ancestor of the session directory is
-  rejected, while project descendants, including the session workspace itself,
-  are allowed. The default invocation-directory attachment permits a nested
-  session directory: sandbox mounts mask that path with an empty tmpfs, and
-  host-side `edit_file` and `view_image` reject paths inside it. Configured
-  project paths are validated for session commands; non-session commands such
-  as `web-search` and `skills-list` do not fail solely because a configured
-  project path is missing or invalid. This exemption covers path validation
-  only. Malformed TOML, wrong value types, explicitly empty `project_dir`, and
-  invalid read-only values remain configuration errors. Empty, nonexistent,
-  non-directory, and filesystem-root paths are rejected. The canonical
-  directory and normalized read-only mode are written back to the process
-  environment after `Config.apply`, so RPC servers, terminal clients, shell
-  execution, and subagent children inherit them.
+- CLI project paths are validated for every command. Project and session
+  directories must exist, be directories, and be canonicalized with `realpath`;
+  the project may be `/`. For session commands, the session directory may equal,
+  contain, or sit inside the attached project, and no project/session relationship
+  is rejected. The invocation-directory default has no separate marker or path
+  exclusion. Configured project paths are validated for session commands;
+  non-session commands such as `web-search` and `skills-list` do not fail solely
+  because a configured project path is missing or invalid. This exemption covers
+  path validation only. Malformed TOML, wrong value types, explicitly empty
+  `project_dir`, and invalid read-only values remain configuration errors. Empty,
+  nonexistent, and non-directory paths are rejected. The canonical directory and
+  normalized read-only mode are written back to the process environment after
+  `Config.apply`, so RPC servers, terminal clients, shell execution, and subagent
+  children inherit them.
 - `Store.create`, `Store.fork_jsonl`, and pi import additively record the current
   `Project.of_env` attachment as `projectDir` and `projectReadOnly` in new
   version-3 headers. `Pi_migration.convert` uses the same current invocation
@@ -153,45 +157,76 @@ They do not provide per-command help.
   record the current effective `network` string as well as the project fields.
 - When `BOILERPLATE_PROJECT_DIR` is set, `sandbox.sh` validates and
   canonicalizes that directory and binds it at `/workspace` instead of the
-  session workspace. It applies the CLI session-directory rules; when the
-  default-project marker permits a nested session directory, it masks that path
-  inside `/workspace` with an empty tmpfs. Read-write mode uses `--bind` and
-  `HOME=/workspace`; read-only mode uses `--ro-bind` and `HOME=/tmp`. The
-  command starts in `/workspace`, host environment isolation remains in force,
-  network access follows the configured [`sandbox`] network policy, and no host
-  data tree beyond the project, resolved documentation,
-  and explicitly configured sandbox mounts is mounted. Direct callers without a
-  project retain the session workspace bind and `HOME=/workspace` behavior.
-  Project mode does not require the canonical session workspace to exist.
+  session workspace. The session directory is canonicalized, but no
+  session-directory tmpfs is added and no project/session relationship is
+  rejected. Read-write mode uses `--bind` and `HOME=/workspace`; read-only mode
+  uses `--ro-bind` and `HOME=/tmp`. The command starts in `/workspace`, host
+  environment isolation remains in force, network access follows the configured
+  [`sandbox`] network policy, and no host data tree beyond the project, resolved
+  documentation, and explicitly configured sandbox mounts is mounted. Direct
+  callers without a project retain the session workspace bind and
+  `HOME=/workspace` behavior. Project mode does not require the canonical session
+  workspace to exist.
 - `Docs.resolve` selects the documentation directory from
   `BOILERPLATE_DOCS_DIR` / `[agent] docs_dir` when set, otherwise the resolved
   executable's sibling `docs/` directory when it contains a readable regular
   `index.md`. Executable resolution uses `/proc/self/exe` when available and
   otherwise PATH lookup for a bare executable name, so a relative
   `Sys.executable_name` never resolves docs from the current working directory.
-  An explicit path that is `/`, missing, unreadable, not a directory, or lacks
-  `index.md` returns an error; an absent or invalid default directory yields no
-  documentation and no prompt pointer. The docs root must not overlap
-  `/etc`, `/proc`, `/dev`, the session directory, or `/opt/boilerplate-docs`.
-  Configured sandbox mounts must not overlap the docs root or
-  `/opt/boilerplate-docs`. When resolved, `sandbox.sh` binds the directory
-  read-only at `/opt/boilerplate-docs` inside the sandbox without modifying the
-  host workspace, and `read_file` and `search_files` translate the reserved
-  `.boilerplate-docs/` path prefix to `/opt/boilerplate-docs/`. When resolved,
-  a workspace entry named `.boilerplate-docs` is rejected explicitly before
-  sandbox execution so it cannot shadow the virtual documentation path; without
+  An explicit path must exist, be canonicalized with `realpath`, and be a
+  readable directory with a regular, readable `index.md`; a missing, unreadable,
+  non-directory, or invalid explicit path returns an error. An absent or invalid
+  default directory yields no documentation and no prompt pointer. The documentation root may be `/` and may
+  overlap the project, session directory, system paths, or
+  `/opt/boilerplate-docs`; no documentation or mount path-relationship refusal
+  applies. When resolved,
+  `sandbox.sh` binds the directory read-only at `/opt/boilerplate-docs` inside
+  the sandbox without modifying the host workspace, and `read_file` and
+  `search_files` translate the reserved `.boilerplate-docs/` path prefix to
+  `/opt/boilerplate-docs/`. Documentation can be edited through the writable
+  project path `/workspace` or a writable configured mount at its host path. The
+  built-in `/opt/boilerplate-docs` bind is a read-only view; a configured mount
+  at that destination takes precedence as described below. When resolved, a
+  workspace entry named `.boilerplate-docs` is rejected explicitly before sandbox
+  execution because it collides with the virtual documentation path; without
   resolved documentation the prefix is not translated.
 - `[sandbox] read_only_mounts`, `read_write_mounts`, and `path_prepend` map to
   JSON-array environment variables `BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS`,
   `BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS`, and
   `BOILERPLATE_SANDBOX_PATH_PREPEND`. Each mount path expands a leading `~/`
-  from `HOME`, must be absolute, canonicalises to a regular file or directory,
-  and is bound at the same absolute path inside the sandbox (read-only or
-  read-write). Mounts must not overlap `/`, system mount roots, the attached
-  project, the session directory, or one another. `path_prepend` entries must
-  canonicalise to configured mounted directories and are prepended to the
-  sandbox `PATH` in order. These are operator configuration, never model tool
-  arguments.
+  from `HOME`, must be absolute, and canonicalizes with `realpath` to an existing
+  regular file or directory; `/` is allowed. Mounts are bound at the same
+  absolute path inside the sandbox (read-only or read-write). `path_prepend`
+  entries must canonicalize to configured mounted directories and are prepended
+  to the sandbox `PATH` in order. These are operator configuration, never model
+  tool arguments.
+- Built-in system, project/workspace, results, and documentation mounts are
+  applied first. Configured read-only, secrets, and read-write mounts follow
+  in canonical destination depth order, ancestors first. Among configured
+  mounts only, deeper paths win; at identical canonical paths, read-only mounts
+  precede read-write mounts, so the writable mount wins deterministically.
+  Configured ancestors can shadow deeper built-in destinations: `/` or `/opt`
+  can hide `/workspace`, `/opt/boilerplate-docs`, `/opt/boilerplate-results`,
+  or `/tmp`. A `/` mount can leave `/workspace` absent, so `--chdir /workspace`
+  may fail. Configured mounts may overlap the project, session directory,
+  documentation, system paths, or one another; session-directory exposure and
+  `/` mounts are also trusted operator choices, not automatic refusals.
+  Configuration and sandbox mounts are trusted operator policy, not a security
+  boundary.
+- `[sandbox] env_file` maps to the optional string environment variable
+  `BOILERPLATE_SANDBOX_ENV_FILE`; missing or empty values disable it. The path
+  expands a leading `~` or `~/` using `HOME`, remains relative to the process
+  working directory when relative, and must name an existing regular file.
+  `sandbox.sh` canonicalizes it with `realpath` and appends a read-only bind at
+  `/opt/boilerplate-env` after configured mounts. The file is sourced inside
+  the sandbox after `--clearenv` with `set -a`, so all its variables are
+  exported to the requested sandboxed command and arbitrary argv is preserved.
+  Missing or non-regular files are rejected, and a non-zero final status from
+  sourcing fails the command; commands inside the env file retain normal shell
+  semantics. The file can override wrapper defaults such as HOME, PATH, and
+  LANG. Without an environment file, the existing direct `-- "$@"` behavior is
+  unchanged.
+  This is an internal execution mount and is not included in visible mounts.
 - `[sandbox] network` maps to `BOILERPLATE_SANDBOX_NETWORK` and defaults to
   `off` when unset or empty. Values are validated and normalized through
   `Network_policy.parse`; the global `--network MODE` option overrides TOML and
@@ -218,9 +253,10 @@ They do not provide per-command help.
   `BOILERPLATE_SANDBOX_SECRETS_MOUNTS` and defaults to an empty list. The
   repeatable global `--secrets-mount DIR` option collects multiple directories
   and replaces the configured list when supplied. Secrets paths use the same
-  expansion, canonicalization, and overlap validation as other mounts and are
-  passed to the sandbox wrapper as additional read-only mounts. They are never
-  enabled by a non-empty default.
+  expansion, canonicalization, and structural validation as other mounts and are
+  passed to the sandbox wrapper as additional read-only mounts. They participate
+  in the configured-mount precedence ordering and are never enabled by a
+  non-empty default.
 - Read-only secrets mounts are opt-in credential capabilities. Mounting an
   encrypted store or keyring read-only still exposes its contents and
   decryption to sandboxed shell commands; it is not a confidentiality boundary.
@@ -232,22 +268,32 @@ They do not provide per-command help.
   `timeout_seconds` overriding `[sandbox] tool_timeout_seconds` /
   `BOILERPLATE_TOOL_TIMEOUT` for one call (schema default 30 seconds); the
   `subagent` tool's optional `timeout_seconds` defaults to 60 seconds. Host-side
-  `edit_file` confinement uses the same canonical project root, rejects
-  traversal and symlink escapes, rejects paths inside a nested masked session
-  directory, and returns `project is read-only` before writing when read-only
-  mode is active. New session workspaces are still created, but project edits
-  and other project-mode tools do not require a missing workspace to be
-  recreated. Subagent children inherit the same project mount and read-only
-  policy while retaining distinct session workspaces.
-- Attaching system directories, home directories, or other sensitive trees is
-  an explicit operator choice; only the filesystem root is rejected
-  automatically. Canonicalization and subsequent bind or edit operations are
-  separate steps, so path replacement between them remains a TOCTOU residual.
-  Bubblewrap is filesystem containment, not a hard security boundary.
+  `edit_file` confinement uses the same canonical project root or a granted
+  read-write mount, rejects traversal and symlink escapes, and returns
+  `project is read-only` before
+  writing when read-only mode is active. Session-directory paths within the
+  project are not separately excluded from host-side file or image operations.
+  New session workspaces are still created, but project edits and other
+  project-mode tools do not require a missing workspace to be recreated.
+  Subagent children inherit the same project mount and read-only policy while
+  retaining distinct session workspaces.
+- Attaching system directories, home directories, sensitive trees, session
+  directories, explicitly overlapping mounts, or `/` is an operator choice;
+  structural validation still applies. Canonicalization and subsequent bind or
+  edit operations are separate steps, so path replacement between them remains a
+  TOCTOU residual. Bubblewrap is filesystem containment, not a hard security
+  boundary, and configuration and sandbox mounts are trusted operator policy.
 
 ### System prompts and early context
 
-- The embedded base prompt states the harness role, workspace/read-only path boundaries, `/workspace` shell isolation, relative file-tool paths, the read-only documentation mount, schema-driven tool use, skill loading with `skill_read`, read-only skill resources, memory/scratchpad distinction, task discipline (read before editing, smallest coherent change, verify with tests/commands and report what was run, change strategy or report the blocker after two failed attempts, delegate parallel/self-contained work to subagents, and respect path/permission errors), truthful/verified reporting, error handling, and concise responses with paths. A replacement file replaces this base while the documentation section remains appended when documentation resolves.
+- The embedded base prompt states the harness role, workspace/read-only path boundaries, `/workspace` shell isolation, relative file-tool paths and absolute paths inside granted mounts, the built-in read-only documentation mount, schema-driven tool use, skill loading with `skill_read`, read-only skill resources, memory/scratchpad distinction, the daily-log rule (write `daily/YYYY-MM-DD.md`
+through `memory_write(target="daily")` after meaningful interactions with a
+summary and a pointer to the durable record), task discipline (read before
+editing, smallest coherent change, verify with tests/commands and report what
+was run, change strategy or report the blocker after two failed attempts,
+delegate parallel/self-contained work to subagents, and respect
+path/permission errors), truthful/verified reporting, error handling, and
+concise responses with paths. A replacement file replaces this base while the documentation section remains appended when documentation resolves.
 - `Prompt_runtime.load` assembles the built-in base prompt, an optional replacement file, an optional append file, and an optional early-context directory after configuration is applied. Replacement takes precedence over the base; append follows a blank line. Explicitly configured missing, unreadable, non-regular, empty, or oversized prompt files and unreadable context directories return errors. Each prompt file has an independent 1 MiB read bound.
 - When a documentation directory resolves, `Prompt_runtime` appends a `## Documentation` section pointing at `.boilerplate-docs/index.md` and instructs the agent to read the relevant page on demand with `read_file` or `search_files`. The pointer is appended even when a replacement system prompt is configured. A missing or invalid explicit docs directory returns an error; an absent default directory omits the section.
 - The context directory includes non-hidden regular files in `String.compare` filename order, skips directories, symlinks, and whitespace-only files, rejects newline-bearing filenames, and formats entries under `## Early context`. Empty directories omit the section. The assembled prompt is deterministic while its inputs are unchanged.
@@ -287,10 +333,40 @@ They do not provide per-command help.
 - In tool runs, a `length` or `max_tokens` finish reason (case-insensitive) discards the response without persisting its text/tool calls or executing them when the per-run output-limit retry budget remains and more than one loop turn remains. Usage and model-call counts still include the discarded response. The next request gets tailored ephemeral user feedback (never persisted), and accepted responses clear it. Exhausted budgets and the last turn retain the existing acceptance behavior.
 - A response with no structured tool calls whose visible prose outside fenced/inline code contains textual tool-call syntax, or an offered tool name followed by a JSON object/array, is discarded and retried with ephemeral feedback requiring one valid JSON object matching the tool input schema, or a code block for displayed syntax. At most three consecutive text recoveries are allowed; accepted responses reset the count. Code examples and ordinary prose do not trigger it.
 - Each tool run with at least one model call appends one durable `type:"usage"` entry after its model turns, containing the aggregate `modelCalls` and a `usage` object with `promptTokens`, `completionTokens`, `totalTokens`, `cachedPromptTokens`, and `cacheCreationTokens` when reported. Usage entries are excluded from the model-visible active path but remain in raw session history. A failed tool execution, including an unknown tool, execution error, or nonzero exit, is returned to the model as a failed tool result and the loop continues; only fatal store, model, usage-append, or tool-loop errors abort the run. With `max_identical_tool_failures > 0`, consecutive failures with identical tool name, canonical JSON arguments, and result text stop at the limit with exactly `Stopped this turn because the same tool call failed repeatedly. Send a new message to try a different approach.` Success or any different failure resets the count.
+- The model-facing `shell` tool, CLI `shell` command, and `edit_file` post-edit `lint` command execute commands through non-interactive bash with profiles, rc files, and `BASH_ENV` disabled (`/usr/bin/env -u BASH_ENV /bin/bash --noprofile --norc -c COMMAND`). Fixed internal helpers for `write_file` and paged reads remain POSIX `/bin/sh`; validation commands execute directly without a shell.
 - The `edit_file` tool accepts required string `path`, `oldText`, and `newText`, optional boolean `replaceAll` (default `false`), and optional string `lint`. The aliases `old_string`, `new_string`, and `replace_all` are accepted. It replaces exact, non-overlapping occurrences in a regular file in the attached project or isolated workspace, requires a unique match unless `replaceAll` is true, rejects empty search text and unsafe paths, and writes through a temporary file plus atomic rename while preserving permissions. Files are limited to 16 MiB. A non-empty `lint` command runs after the edit in the same project or session sandbox; lint failure is reported with the edit retained and does not roll back the write. A read-only project rejects the edit with `project is read-only`.
-- The `read_file`, `write_file`, `edit_file`, and `search_files` tools MAY accept `.` components such as `./note.txt` and `a/./b`; they remain relative and are canonicalised within the attached project or workspace. Absolute paths, `..`, empty components, backslashes, NUL, and symlink escapes are rejected.
+- The `read_file`, `write_file`, `edit_file`, and `search_files` tools MAY accept `.` components such as `./note.txt` and `a/./b` in relative paths, canonicalised within the attached project or workspace; relative `..`, empty components, backslashes, NUL, and symlink escapes are rejected. They also accept absolute paths canonicalised inside a granted sandbox mount: `read-write` mounts for `write_file` and `edit_file`, and any configured `read-only`, `secrets`, or `read-write` mount for `read_file` and `search_files`. Absolute paths reject `..`, empty components, backslashes, NUL, symlink escapes, dangling final symlinks, and locations outside the granted mounts; the deepest matching canonical mount determines the effective access, with read-write winning at identical paths. A read-only project attachment still rejects relative project edits; absolute
+paths inside granted read-write mounts are unaffected.
 - `read_file` accepts optional zero-based non-negative `offset` (default 0) and `limit` (1..2000). Supplying either pages lines with default limit 400, no line-number prefixes, and a final `[read_file truncated: total_lines=N; next_offset=M]` trailer plus `truncated=true` when later lines exist. Offset at or beyond EOF is an explicit error (empty files allow offset 0 only); invalid types and bounds are errors. Omitting both options retains whole-file reads.
-- A tool whose combined `output_text` exceeds 16000 characters is saved in full under `<session_dir>/<id>.results/` using a unique mode-0600 file in a lazily created mode-0700 directory. Inline stdout contains only a notice with the virtual `.boilerplate-results/<filename>` path, original size, and a UTF-8-safe 8000-character head/tail excerpt (4000 characters each, with the omitted middle marked); exit code is preserved, stderr is empty, and `truncated=true`. Save failure returns the original output unchanged, and outputs at or below the threshold are unchanged. `.boilerplate-results/` translates to the validated read-only `/opt/boilerplate-results/` mount for `read_file` and `search_files`.
+- `search_files` accepts optional boolean `regex` (default `false`), `mode`
+  (`content`, `files_with_matches`, or `count`; default `content`), `contextLines`
+  (0..5, content mode only), non-empty NUL-free `glob`, `limit` (1..200, default
+  100), non-negative `offset` (default 0), and optional `maxColumns` (1..500).
+  With only `pattern` and `path`, the argv remains
+  `/usr/bin/rg --fixed-strings --line-number -- <pattern> <path>`. `regex=true`
+  omits `--fixed-strings`; the non-content modes use `-l` and `-c`; context uses
+  `-C N`; globs use `-g <glob>`; and column bounds use
+  `--max-columns N --max-columns-preview`. After execution, stdout lines are
+  sliced by `offset` and `limit`; when another page remains, the deterministic
+  one-line marker `... truncated after N results; use offset M to continue.` is
+  appended, where N is the number of results on the page and M is the next
+  offset, and `truncated=true`. Pagination slices the full rg output rather
+  than passing `-m`, which is per file and would hide matches beyond the page.
+  The real rg exit status, including exit 1 for no matches, and the existing
+  path/mount validation are preserved; a non-string `path` is rejected. Invalid
+  option values, including any `contextLines` outside content mode, return
+  explicit errors without echoing the rejected value.
+- A tool whose combined `output_text` exceeds 4000 characters is saved in full
+  under `<session_dir>/<id>.results/` using a unique mode-0600 file in a lazily
+  created mode-0700 directory. Inline stdout contains only a notice with the
+  virtual `.boilerplate-results/<filename>` path, original size, and a UTF-8-safe
+  head/tail excerpt (1000 characters each, with the omitted middle marked); exit
+  code is preserved, stderr is empty, and `truncated=true`. Save failure returns
+  the original output unchanged, and outputs at or below the threshold are
+  unchanged. `fetch_content` calls with a `responseId` are exempt because they
+  are the explicit retained full-text retrieval path. `.boilerplate-results/`
+  translates to the validated read-only `/opt/boilerplate-results/` mount for
+  `read_file` and `search_files`.
 - `memory_read` supports long-term, scratchpad, daily, note, arbitrary root-file, and listing targets. Explicit `path` is accepted for note/file targets and rejected for fixed long-term, scratchpad, daily, and list targets. `memory_write` supports long-term, daily, and note targets with append or atomic overwrite; note paths are relative to `notes/`. Explicit `path` is accepted only for note targets and is rejected for long-term and daily targets. Daily logs use UTC dates by default and accept explicit valid `YYYY-MM-DD` dates. Appends preserve blank-line separation, writes are bounded, and atomic replacement preserves permissions.
 - `memory_edit` and `memory_forget` accept long-term, daily, or note targets with optional `date` and, for note targets only, `path`, required non-empty `oldText`, and optional `replaceAll` (default `false`). Edit requires string `newText`; forget replaces the match with an empty string. A unique match is required unless `replaceAll` is true. `memory_delete` accepts the same target selection, with `path` allowed only for note targets, and requires boolean `confirm = true`; it deletes the whole confined file. All three require an existing target and preserve permissions through atomic replacement.
 - Relative and symlinked memory roots are canonicalised before confinement checks. A final memory symlink is followed only when its target is a regular file inside the configured root; writes replace that target and leave the symlink in place, while escaping and dangling final symlinks are rejected rather than replaced. Atomic replacement uses a temporary file and rename but does not fsync the file or containing directory, so crash durability is not guaranteed. Read, list, search, and scratchpad operations create a missing memory root and treat it as an empty store. Long-term and scratchpad reads return empty output when `MEMORY.md` or `SCRATCHPAD.md` is absent; other missing files return `not found`. Writes and mutating scratchpad actions create missing roots and directories. Scratchpad `list` creates an empty `SCRATCHPAD.md` when the root is new; memory edit, forget, and delete require an existing target. Directory enumeration and collection-time metadata failures during memory traversal are fatal and returned as errors; candidate resolution and individual file read failures during search are diagnosed and skipped. Search re-resolves each candidate immediately before reading; an untrusted writer can still replace a path after that check, so this narrows but does not eliminate the TOCTOU window. `memory_write` confirmations and tool-result summaries report input content bytes, excluding append separators, rather than resulting file size.
@@ -338,7 +414,7 @@ They do not provide per-command help.
 - `web_search` supports `includeContent: true` for single or multiple queries and single or multiple providers. It fetches selected result URLs through the existing fetcher and appends retained content, with per-query and per-provider errors.
 - The model-facing web surface contains exactly two web-related tools: `web_search` and `fetch_content`. Subagent allowlists derive from the remaining schemas and cannot grant removed retrieval tools.
 - `fetch_content` accepts URL input (`url` or `urls`, as an array of strings or a JSON array string) or an optional `responseId`; the retained-ID form cannot be combined with URL input. URL input also rejects simultaneous `url` and `urls`. A `responseId` resolves either retained cache kind across the shared unique ID namespace. With `responseId` and no `findText`, optional non-negative `offset` and `limit` values page through stored text. With `responseId` and `findText`, the whole retained text is searched for all non-empty occurrences in ascending 0-based Unicode scalar order, including overlapping matches; the result reports the matched source text (clipped to 200 bytes with an ellipsis when longer), its position, and bounded context of up to 200 preceding and 500 following bytes (UTF-8-aligned, control characters escaped, ellipses when clipped), and `offset`/`limit` page over matches rather than source text. `findMode` applies only with `findText`, requires it, and accepts `exact` or `case-insensitive` (the default, ASCII folding). A limit of `0` returns all remaining bytes without `findText` or requests all matches subject to page bounds with `findText`; a find page contains at most 50 matches and 65,536 bytes, and cap truncation appends `Output truncated after match B of T; use offset B to continue.` An empty `findText` matches nothing; no matches returns `Content not found.`; an offset past the match count returns `No matches in requested range (offset N, total M).`; match pages start with `Showing matches A-B of T.` followed by `[i] position P: <matched>` and `    context: <context>` blocks. Negative offsets or limits, unknown or invalid IDs, and absent `responseId` with these options return explicit errors. A JSON array string in `url` is also expanded. Multiple URLs are fetched sequentially and report errors per URL; an empty URL list is rejected. `Fetch.details` and `Fetch.details_for_results` expose pi-shaped response and per-URL metadata. `Fetch.combined_details_for_results` stores combined content and supplies a combined response ID. `Tools.combined_search_details` combines per-query results and errors with combined search and fetch IDs. `Tools.execute_with_models_detailed` aggregates metadata for multi-query and provider-array searches. Tool-result details are stored in session JSONL, included in RPC `get_messages`, and emitted as RPC `tool_result` events during prompts. Prompt execution converts exceptions into `agent_settled` errors, always resets prompt state, and emits at most one settlement event.
-- Shell and workspace file tools run in the attached project or isolated session workspace with host-environment isolation and the configured session-scoped sandbox network policy (default `off`). Read-only project mounts reject project writes. CLI session commands default the project to the invocation directory; direct no-project callers retain the isolated workspace. Sandbox-backed tools accept optional positive `timeout_seconds` per call, overriding the configured 30-second default.
+- Shell and workspace file tools run in the attached project or isolated session workspace with host-environment isolation and the configured session-scoped sandbox network policy (default `off`). The built-in read-only project mount rejects project writes; configured mounts can take precedence under the ordering above. CLI session commands default the project to the invocation directory; direct no-project callers retain the isolated workspace. Sandbox-backed tools accept optional positive `timeout_seconds` per call, overriding the configured 30-second default.
 - Web search, fetching, and trusted-registry public HTTPS model endpoints use explicit network exceptions with no workspace data. A configured rerank endpoint receives the query and result documents over its validated IPv4 path (public HTTPS or loopback/private HTTP/HTTPS) and never downloads weights. Fetching resolves IPv4 addresses only, requires every resolved IPv4 address to be public and rejects private, loopback, special-purpose, and other non-public ranges. It pins curl to those addresses, rejects IPv6-only hosts, and rejects redirects in this checkpoint.
 - Rerank requests require only curl; no Python environment or weights directory is used. Timeouts and output limits apply to rerank HTTP requests.
 - Malformed search entries are skipped with engine notes while raw JSONL is preserved.
@@ -365,10 +441,11 @@ They do not provide per-command help.
   escapes, directories, unsupported formats, and oversized files. Terminal
   `/image PATH...` uses the attached project directory, or the terminal process
   working directory when no project is attached; absolute paths are allowed only
-  inside that root. `/image` lists pending attachments and `/image clear` clears
-  them. Pending attachments are sent with the next prompt and are cleared only
-  after successful prompt settlement; rejection leaves them pending with the
-  error visible to the user.
+  inside that root. Session-directory paths inside that root are not separately
+  excluded from `view_image` or terminal image loading. `/image` lists pending
+  attachments and `/image clear` clears them. Pending attachments are sent with
+  the next prompt and are cleared only after successful prompt settlement;
+  rejection leaves them pending with the error visible to the user.
 - Durable JSONL user entries contain the base64 image data, so session files grow
   by approximately the base64 expansion factor. Session Markdown, RPC
   `get_messages`, recall, compaction summaries, and terminal message rendering
@@ -398,7 +475,7 @@ They do not provide per-command help.
   a durable user image message, and includes that image in the next model request.
   A missing, invalid, escaping, unsupported, or model-incompatible image produces
   a failed tool result rather than an image message. Its summary is
-  `view_image path="pixel.png" (ok)` on success for that path.
+  `view_image "pixel.png" (ok)` on success for that path.
 
 Requirement R20 [event]:
   When a model registry entry contains an invalid input capability,
@@ -677,8 +754,8 @@ Requirement R33 [state]:
   entries, diagnostics, instructions, or resources; they do not execute skill
   scripts. `skill_read` uses the detailed result and appends any incomplete
   companion warning to its text output. Tool-result summaries report
-  `skill_list count=N (ok)` and `skill_read name="x" path="SKILL.md" (ok)` with
-  the corresponding exit status.
+  `skill_list count=N (ok)` and `skill_read "name:path" (ok)`, using `SKILL.md`
+  as the default path, with the corresponding exit status.
 - `Skills.catalogue_section` returns a stable `## Skills` section containing only
   valid names and descriptions. `Prompt_runtime` appends that section to CLI,
   RPC, and subagent system prompts; invalid-skill diagnostics are not included.
@@ -695,9 +772,12 @@ Requirement R33 [state]:
   The optional `agent` string selects a named role for `run` and `start` and is
   rejected for other actions. Explicit call `tools`, `profile`, and `thinking`
   fields override role defaults field by field; an omitted field inherits the
-  role value, and an explicit `tools=[]` overrides the role allowlist to empty.
-  Without `agent`, the public `Subagent.execute` compatibility path retains its
-  tool-less default and existing model-selection behaviour. `timeout_seconds` is an optional positive
+  role value when present, and an explicit `tools=[]` overrides the role
+  allowlist to empty. When no effective allowlist exists, the `subagent` tool
+  defaults to every standard model-facing tool except `subagent`; with no
+  role, omitted `tools` gets that default. The public `Subagent.execute`
+  compatibility path retains its tool-less default and existing
+  model-selection behaviour. `timeout_seconds` is an optional positive
   integer set by the parent for this invocation. It overrides
   `[subagent] timeout_seconds` and `BOILERPLATE_SUBAGENT_TIMEOUT` for that call;
   when omitted, the configured or environment value is validated and defaults
@@ -1057,7 +1137,7 @@ These rules define the target component contract before implementation; the curr
 - A component owns only registrations and resources created during `mounting`, during an activation attempt, or while `active`; its parent or host owns the component. A component MUST NOT dispose another component's registrations. Registration and resource disposers MUST run in reverse registration order, exactly once per registration, during failed-mount rollback, failed-activation rollback, and unmounting. Once a disposer runs, that registration is marked disposed so a later `failed -> unmounting -> unmounted` transition does not run it again; a second unmount from `unmounted` is an invalid transition. A failed disposer MUST NOT stop remaining disposers. Report the first disposer error encountered in reverse execution order; for failed mount or activation, the original failure is primary and any disposer error is reported alongside it.
 - A failed mount, failed activation, or completed unmount MUST release only resources owned by that component. It MUST NOT remove pre-existing files or registrations. A session creation, fork, or import that creates a new file and then fails MUST report the error and delete only the new file or directories proven created by that call; pre-existing session files and entries are never removed or rewritten.
 - Mount MUST resolve declared dependencies in declared order before transitioning or registering its own services. A missing, failed, or non-`active` dependency MUST fail the mount before registration, leaving the component `unmounted`, without tearing down dependencies. If mounting fails after some registrations, only this component's registrations are rolled back and the component enters `failed`. Activation checks every dependency before running activation work or registering anything; an unavailable dependency leaves the component `mounted`. If activation's own work fails, roll back all registrations owned by this component in reverse order and enter `failed` through `mounted -> failed`. The host MUST deactivate or unmount dependents in reverse dependency order before unmounting their dependencies; a dependency MUST NOT be unmounted while an active dependent still declares it.
-- `ID.jsonl.lock` is the only session lock file; `Store.with_lock` uses it for per-append locking, and `Store.with_run_lock` holds it with blocking `Unix.lockf F_LOCK`, releasing it in `finally`, as the cross-process active-run lock. The per-append and run locks use this same file and MUST NOT be nested; locked appends hold it across state-dependent read, validation, and append, while pure content-shape checks may occur before acquisition. `prompt_active` is synchronized in-process RPC state; the run lock remains the cross-process active-run lock. The runner holds the run lock through reads, model calls, tool execution, queue delivery, and unlocked appends; `*_unlocked` appends are only valid inside that lock. No timeout or try-lock policy is added without a separate contract change; the RPC pre-lock read remains advisory and prompt settlement remains exactly once.
+- `ID.jsonl.lock` is the only session lock file; `Store.with_lock` uses it for per-append locking with blocking `Unix.lockf F_LOCK`, and `Store.with_run_lock` holds it with non-blocking `Unix.lockf F_TLOCK`, releasing it in `finally`, as the cross-process active-run lock. When another process holds the run lock, `Store.with_run_lock` returns `session <id> is already active in another process; launch a new session with /new or a different --id` without invoking its callback; other lock acquisition failures retain their path/error message. The per-append and run locks use this same file and MUST NOT be nested; locked appends hold it across state-dependent read, validation, and append, while pure content-shape checks may occur before acquisition. `prompt_active` is synchronized in-process RPC state; the run lock remains the cross-process active-run lock. The runner holds the run lock through reads, model calls, tool execution, queue delivery, and unlocked appends; `*_unlocked` appends are only valid inside that lock. The RPC pre-lock read remains advisory and prompt settlement remains exactly once.
 - Durable events are JSONL entries appended through `Store`. Live event envelopes (`message_start`, `message_update`, `message_end`, RPC `tool_result`, `agent_settled`, `response`) are never persisted or replayed. A durable tool-result entry or assistant turn entry that carries the same payload is stored separately in JSONL and projected only from that log; the live `message_end` envelope does not itself persist.
 - Session parsing is fail-closed: malformed lines, missing or duplicate ids, invalid headers, bad parents, cycles, invalid reference targets, and invalid rollback, compaction, or context-edit records MUST make a version 2/3 session unusable for reads and appends until explicit recovery. Version 1's explicit id-omission and file-order rules in the migration contract are the only exception; duplicate ids still fail, and every reference field and malformed record is validated at parse time for versions 2 and 3. Components depending on a failed session store MUST remain unmounted or `failed` rather than activate with partial context. No recovery operation may silently skip lines, truncate a tail, or rewrite the original file; explicit recovery MUST preserve original bytes byte-for-byte, report the failing line and offset, and write any rebuilt session to a new file from a prefix that re-validates end to end. A failure in the header or first line means no valid prefix exists and recovery MUST report failure while leaving the original untouched.
 
@@ -1101,6 +1181,7 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
 
 - Tool output capture bounds stdout and stderr independently to 1_048_576 bytes per stream. When a stream exceeds the bound, retain the first `1_048_576 - length(marker)` bytes cut back to a valid UTF-8 boundary and append `\n[output truncated]`, so the retained stream is at most the bound. Output exactly at the bound is not truncated.
 - Truncation sets `Tool.output.truncated = true`, preserves the command's real exit status (including signal termination and timeout), returns `Ok`, and continues draining the child without killing it for output size alone. Aggregating tool surfaces propagate the truncated flag from their inputs and local bounds.
+- The 1 MiB per-stream capture bound remains the safety limit for non-model consumers. Model-visible output above 4000 characters uses the `.boilerplate-results` offload contract above.
 
 ### Pi migration and branch/context-edit contract
 
@@ -1113,6 +1194,7 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
 - Context edits have the durable entry shape `{type:"context_edit", id, parentId, timestamp, targetId, replacement}` and are appended through Store to the current active leaf using the same per-append lock as other locked Store appends; the new locked appends join the Store capability record and legacy top-level functions delegate to it, and no unlocked variant is required initially. Parse-time checks cover global target existence and replacement shape; selected-context precedence is checked at projection. Validation before append computes the selected context from the active path only: when no compaction exists, the whole active path; otherwise the last compaction wins and produces its checkpoint plus the retained range from `firstKeptEntryId` up to the compaction (with system messages filtered from that retained range) plus entries after the compaction; an empty `firstKeptEntryId` or one equal to the compaction id yields just the checkpoint plus entries after it. A non-empty `firstKeptEntryId` that is not on the active path or not before its compaction is an explicit selected-context error; context-edit append fails before mutation on this error, while reads/projections fail closed. The target must exist in that selected context and precede the edit in selected-context order, be kind `message` or `custom_message`, and the replacement must be `null` or an object containing `content`. A target in the compaction-dropped prefix is absent and fails. Replacement application replaces only `message.content` for message entries (preserving role and other message fields) or top-level `content` for custom_message entries, with assistant/tool-result string wrapping only at projection. The last edit in selected-context order wins; an edit may target an entry deleted by an earlier edit; inactive-branch and dropped-prefix edits are ignored by projection, and context-edit entries are invisible to model context. Raw JSONL entries are never rewritten.
 - Branch summary entries have shape `{type:"branch_summary", id, parentId, timestamp, summary}` with string summary. Custom message entries have shape `{type:"custom_message", id, parentId, timestamp, content}` with arbitrary non-image JSON content; image-bearing arrays and image objects are rejected. Both are explicit locked Store append operations to the current active leaf (no unlocked variants required initially) and join the Store capability record with top-level delegating functions. CLI commands `branch-summary ID SUMMARY...` (joined words as a non-empty summary; empty summary errors without appending) and `custom-message ID FILE` (file must contain exactly one JSON content value; read, JSON, or trailing-data errors fail without appending) expose them. Rollback and fork never invoke a model to create summaries automatically; projection uses the existing user-message wrappers.
 - Session display names use additive `session_info` records `{type:"session_info", id, parentId, timestamp, name}` appended through the locked Store capability. Names are whitespace-normalized, bounded to 256 bytes, and may be empty to clear an explicit name. `Session.display_name` returns the latest non-empty explicit name on the active path, otherwise a normalized, clipped first user message; `Session.explicit_name` returns the last explicit value. `session_info` entries are skipped by model context and Markdown views. Session IDs, headers, workspaces, locks, and references are unchanged by naming. TUI `/name` displays or sets the name while idle through RPC `set_name`; RPC rejects `set_name` during an active prompt and `get_state` reports `sessionName`.
+- When `--id` is omitted by `rpc`, `rpc-client`, `terminal`, or `tui`, the session id is derived from the canonical invocation directory (`Project.canonical_directory (Sys.getcwd ())`): a lowercase ASCII slug of the full canonical path, with non-alphanumeric runs collapsed to single `-` separators and trimmed, capped at 80 bytes (fallback `root` when empty), followed by `-` and the first 8 hex digits of `Digest.to_hex (Digest.string canonical_path)`. Explicit `--id` overrides the derivation; existing session files are not renamed or migrated and `--id default` remains explicitly selectable. Other CLI commands retain explicit ids.
 - `import-pi` takes an explicit read-only source path selected by the caller
   (no additional root confinement beyond process file permissions). Memory
   paths remain confined to their configured root; skill resources are confined
@@ -1121,7 +1203,7 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
 
 ### RPC surface and terminal client
 
-- The existing frozen RPC requests are `get_state`, `get_messages`, `prompt` (`message` must be a string; empty string is accepted), `rollback` (`targetId` non-empty string), `context_edit` (`targetId` non-empty string; `replacement` null or object with `content`), and `compact` (optional non-negative integer `keepUserTurns`, default `1` when omitted; explicit null, string, float, or negative values are rejected), using the existing request/response envelope. The additive `steer`, `follow_up`, and `clear_queue` requests and the optional prompt `streamingBehavior` field are defined in Agent steering and follow-up. Every `response` has `type:"response"`, `command` (request type string, `"parse"` for malformed JSON, or `"unknown"` for missing/unknown type), `success`, and either `data` or `error`; a string request `id` is echoed only on `response`, non-string/missing ids are omitted, and live event records have no request id. `prompt` requires string `message` and in the pre-start check rejects a version 1 session with `success:false` before `started`, `message_start`, settlement, or model execution; on success it carries `data:{disposition:"started"}` and streams events until `agent_settled`. The `rollback`, `context_edit`, and `compact` success responses carry `data:{entryId}`; `set_name` requires a string `name` while idle and returns `data:{entryId,sessionName}`; all four route through the same Store validation and locking as CLI mutations. `get_messages` retains its existing `data:{messages:[...]}` envelope and additively includes assistant `reasoning_content` when present and tool-message `toolCallId` and `toolName` when present. `get_state` retains `sessionId`, `sessionFile`, `model`, and `isStreaming` (whether a prompt is currently active), and additively includes `sessionName`, `projectDir`, `profile`, `thinking`, `lastModel`, `tokenStreaming:true`, `modelCalls`, `promptTokens`, `completionTokens`, `totalTokens`, `cachedPromptTokens`, `cacheCreationTokens`, `cacheHitRate`, `contextMessages`, `contextTokens`, `contextWindow`, `sessionEntries`, `usageRecords`, `systemPromptSource`, `systemPromptDetails`, and `pendingQueue`. `contextTokens` is the bounded `Agent_loop.estimate_tokens` estimate for the projected context plus the server system prompt; `contextWindow` is the selected registry model's `contextWindow` or null when unknown. The prompt-source fields identify the immutable startup snapshot as `embedded` or by replacement/append/context-file/skill-root kind and path; they do not contain prompt contents. Profile and thinking fields describe the selected invocation, while `lastModel` contains effective provider/model/profile/thinking metadata from the latest durable usage entry. Token and call metrics aggregate every raw `type:"usage"` entry, including entries outside the active path; absent counts are zero. `totalTokens` is derived from prompt plus completion tokens when no total was recorded and both are known. `cacheHitRate` is the float `cachedPromptTokens / promptTokens` when prompt tokens are positive and cached data was reported, otherwise it is null. `contextMessages` counts the projected context messages; projection errors fail the get_state request instead of being masked as zero. `sessionEntries` counts all raw entries, and `usageRecords` counts all usage entries. The server remains bound to one session id and provider/model; `fork` and `import-pi` remain CLI-only, while `compact` is available through RPC and the terminal. Unknown commands, invalid payloads, and mutation errors use `success:false` with an error string.
+- The existing frozen RPC requests are `get_state`, `get_messages`, `prompt` (`message` must be a string; empty string is accepted), `rollback` (`targetId` non-empty string), `context_edit` (`targetId` non-empty string; `replacement` null or object with `content`), and `compact` (optional non-negative integer `keepUserTurns`, default `1` when omitted; explicit null, string, float, or negative values are rejected), using the existing request/response envelope. The additive `steer`, `follow_up`, and `clear_queue` requests and the optional prompt `streamingBehavior` field are defined in Agent steering and follow-up. Every `response` has `type:"response"`, `command` (request type string, `"parse"` for malformed JSON, or `"unknown"` for missing/unknown type), `success`, and either `data` or `error`; a string request `id` is echoed only on `response`, non-string/missing ids are omitted, and live event records have no request id. `prompt` requires string `message` and in the pre-start check rejects a version 1 session or a held cross-process run lock with `success:false` before `started`, `message_start`, settlement, or model execution; the lock check is a non-blocking probe, and a race after the probe is handled by the runner's non-blocking run lock with one `agent_settled` `aborted:true` carrying the busy error. On success it carries `data:{disposition:"started"}` and streams events until `agent_settled`. The `rollback`, `context_edit`, and `compact` success responses carry `data:{entryId}`; `set_name` requires a string `name` while idle and returns `data:{entryId,sessionName}`; all four route through the same Store validation and locking as CLI mutations. `get_messages` retains its existing `data:{messages:[...]}` envelope and additively includes assistant `reasoning_content` when present and tool-message `toolCallId` and `toolName` when present. `get_state` retains `sessionId`, `sessionFile`, `model`, and `isStreaming` (whether a prompt is currently active), and additively includes `version` (the application version from `VERSION`, distinct from the session header integer version), `sessionName`, `projectDir`, `profile`, `thinking`, `lastModel`, `tokenStreaming:true`, `modelCalls`, `promptTokens`, `completionTokens`, `totalTokens`, `cachedPromptTokens`, `cacheCreationTokens`, `cacheHitRate`, `contextMessages`, `contextTokens`, `contextWindow`, `sessionEntries`, `usageRecords`, `systemPromptSource`, `systemPromptDetails`, and `pendingQueue`. `contextTokens` is the bounded `Agent_loop.estimate_tokens` estimate for the projected context plus the server system prompt; `contextWindow` is the selected registry model's `contextWindow` or null when unknown. The prompt-source fields identify the immutable startup snapshot as `embedded` or by replacement/append/context-file/skill-root kind and path; they do not contain prompt contents. Profile and thinking fields describe the selected invocation, while `lastModel` contains effective provider/model/profile/thinking metadata from the latest durable usage entry. Token and call metrics aggregate every raw `type:"usage"` entry, including entries outside the active path; absent counts are zero. `totalTokens` is derived from prompt plus completion tokens when no total was recorded and both are known. `cacheHitRate` is the float `cachedPromptTokens / promptTokens` when prompt tokens are positive and cached data was reported, otherwise it is null. `contextMessages` counts the projected context messages; projection errors fail the get_state request instead of being masked as zero. `sessionEntries` counts all raw entries, and `usageRecords` counts all usage entries. The server remains bound to one session id and provider/model; `fork` and `import-pi` remain CLI-only, while `compact` is available through RPC and the terminal. Unknown commands, invalid payloads, and mutation errors use `success:false` with an error string.
 - Session-using CLI commands create the resolved session directory when it is
   missing, including missing parent directories. Commands that do not use
   sessions do not create it. Before the RPC input loop, `Rpc.serve` creates an
@@ -1141,15 +1223,22 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   `(ok)` or `(exit N)`, and contains only argument-specific metadata such as
   paths, byte counts, query/URL counts, search/response IDs, task counts,
   bounded subagent tool allowlists with profile/thinking metadata, skill catalogue
-  counts and confined read paths, plus output truncation state. For `read_file`, `bytes` is the returned-output
-  byte count (the captured `stdout`, including a truncation marker when present), and
-  `truncated=true` is included when `output.truncated` is true. For
-  `write_file`, `bytes` is the input content byte count; its status remains
+  counts and confined read paths, plus output truncation state. A single quoted
+  argument omits its key, as in `shell "printf hello" (ok)`; multi-field
+  summaries retain their keys. `skill_read` uses one quoted `name:path`
+  argument and defaults `path` to `SKILL.md`. For `read_file`, `bytes` is the
+  returned-output byte count (the captured `stdout`, including a truncation
+  marker when present), and `truncated=true` is included when
+  `output.truncated` is true. For `write_file`, `bytes` is the input content
+  byte count, and when its confirmation line is present a line delta is
+  appended as `+A/-R` (`A` added lines, `R` removed lines); its status remains
   `(ok)` or `(exit N)`. For `edit_file`, the summary includes the quoted path,
   `replaceAll=true` when requested, a non-empty quoted lint command, and
-  `replaced=N` when the matching edit confirmation is present. It MUST NOT
-  include old text, new text, file contents, lint output, or web response bodies.
+  `+A/-R` only when the matching edit confirmation count and string old/new
+  texts are present. It MUST NOT include old text, new text, file contents,
+  lint output, or web response bodies.
 - `Rpc` exposes persistent connection operations with this contract: `type connection`; `open_connection : session_dir:string -> id:string -> provider_model:string -> models_path:string -> (connection, string) result` spawns one server process; `send_request : connection -> Yojson.Basic.t -> (unit, string) result` writes one JSON line and flushes; `read_line : connection -> (string option, string) result` returns `Ok (Some line)` for one complete line without its newline, `Ok None` at EOF, or `Error` for transport failure; `close_connection : connection -> (unit, string) result` closes stdin and reaps the process. One-shot client functions are wrappers that close stdin after the prompt, read to EOF, retain the 1 MiB capped transcript and marker with `check_response` validation, and preserve per-line callback delivery before process exit. Persistent connections do not cap across requests; each read returns one line before parsing.
+- The global `--version` option prints the application version from `VERSION` before loading configuration and is pre-command only, like `--help`.
 - The `terminal` command accepts the global `--session-dir` plus the same `--id`, `--provider-model`, and `--models-path` options as `rpc-client`, and accepts `--show-thinking`/`--hide-thinking` overrides. It opens one persistent RPC connection and uses no direct session file operations. It reads stdin lines: blank lines outside a continuation are ignored; `/quit` or stdin EOF closes the connection cleanly; an unknown slash command prints an error and continues; other input sends a prompt with a monotonically increasing unique string request id (`terminal-<n>`).
 - A line ending in a backslash continues on the next line with the `... ` prompt. The backslash is removed, lines are joined with a literal newline, and one RPC prompt is sent. A blank line inside a continuation is retained. EOF with an open continuation returns `unterminated multi-line input` and sends nothing. `/help` and the interactive startup hint describe the shortcut. Native Readline is not built in; optional external `rlwrap` provides Readline editing and its multi-line/prompt substitution facilities.
 - The interactive entry prompt defaults to `> ` including the trailing space, configured by `[terminal] input_prompt` / `BOILERPLATE_INPUT_PROMPT`. The assistant prefix defaults to empty, configured by `[terminal] agent_prefix` / `BOILERPLATE_AGENT_PREFIX`; setting them to `you> ` and `agent> ` restores the previous presentation. Piped stdin prints no entry prompt.
@@ -1162,21 +1251,36 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   attachment, session directory, and RPC model/profile/thinking options as
   `terminal`. It requires a TTY on stdin and stdout and an ANSI `TERM`; the
   existing line `terminal` command keeps its simple input and output behavior.
-- The full-screen display uses notty 0.2.3 and zed 3.2.3. Enter submits a
-  prompt while idle and sends `steer` while generation is active. Ctrl-F sends
+- Both the full-screen TUI and the line `terminal` client set the terminal
+  window title with OSC 2 to the active session's display name, falling back
+  to the session id when unnamed. ASCII C0 controls, DEL, and UTF-8-encoded
+  C1 controls and malformed UTF-8 sequences are stripped, and the title is
+  truncated at a UTF-8 character boundary within 256 bytes; the sequence is
+  written to stdout only when
+  stdout is a TTY, `TERM` is not `dumb`, and the sanitised title differs from
+  the last title set in that process. The TUI updates the title on session
+  state and `set_name` responses; the line client sets the session id at
+  startup and then updates to `sessionName` from its initial `get_state`
+  response.
+- The full-screen display uses notty-community 0.2.4 and zed 3.2.3. Enter
+  submits a prompt while idle and sends `steer` while generation is active.
+  Ctrl-F sends
   `follow_up` while active and is ignored while idle. Alt-Enter inserts a
   newline. Up/Down move within the editor;
   Ctrl-Up/Ctrl-Down and PageUp/PageDown scroll the transcript. Home/End and
   Ctrl-A/Ctrl-E move within a line, Ctrl-B moves left, and Ctrl-Home/Ctrl-End
   move to the buffer boundaries. Bracketed paste inserts a newline on Enter while
   active. Ctrl-C or Esc cancels an active generation and clears an idle editor.
-  Ctrl-D quits, Ctrl-T toggles thinking, Ctrl-Y toggles the theme,
-  F1 shows help, Ctrl-L redraws, and Ctrl-Z undoes an editor action. The footer
+  Ctrl-D quits, Ctrl-T toggles thinking, F1 shows help, Ctrl-L redraws, and
+  Ctrl-Z undoes an editor action. The footer
   labels the queue as `pending` and attachments as `image count`; the first
-  line shows `session:<id>`, attached project directory (agent working path,
+  line shows the session id, attached project directory (agent working path,
   with `HOME` shortened to `~` and long paths clipped to a trailing `...`
   fragment), then profile, model, and thinking values separated by ` • ` with
-  no `project:`, `profile:`, `model:`, or `thinking:` labels. The second line
+  no `session:`, `project:`, `profile:`, `model:`, or `thinking:` labels; the
+  thinking value carries ` (show)` or ` (hide)` for the current reasoning
+  display state, and Ctrl-T or `/thinking on|off` updates that indicator
+  without adding a transcript notice. The second line
   shows cumulative input/output tokens as `↑`/`↓`, current estimated context
   usage as `context:<current>/<window>`, pending work, and image count; total
   cumulative tokens are retained in `get_state` but not shown as a footer
@@ -1190,9 +1294,18 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   shows the estimated current context against the model context limit. Typing and
   slash commands request a redraw, and submitting a slash command clears the
   editor.
-- The transcript renders headings, emphasis, strong text, inline code, fenced
-  code blocks, lists, blockquotes, and readable links with restrained notty
-  attributes. Tool-result entries render as indented code blocks without
+- The transcript parses Markdown with cmarkit (`strict:false`) and renders
+  CommonMark headings, emphasis, strong text, inline code, fenced/indented code
+  blocks, nested/ordered/task lists, blockquotes, links, autolinks,
+  strikethrough, footnotes, and pipe tables with column alignment using
+  restrained notty-community attributes. Raw HTML is displayed literally after
+  terminal sanitisation. Pipe tables require leading and trailing `|` on each
+  row and a
+  separator row; when a terminal width is supplied, table columns are
+  constrained and cell contents wrap to fit it while preserving inline styling
+  and alignment; widths too narrow for padding and separators fall back to
+  ordinary line wrapping without column alignment. Tool-result entries render
+  as indented code blocks without
   Markdown interpretation. Historical `get_messages` replay maps each
   `toolResult` message to a single-line `<toolName>: <first line>` summary
   (truncated to 120 bytes plus `...`) instead of displaying its full JSON. The
@@ -1210,21 +1323,22 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   Control characters, malformed UTF-8, and oversized glyphs are sanitised,
   clipped, or replaced before display. This Markdown behavior is specific to
   `tui`; it is not added to the line `terminal` command.
-- Inline math uses `$...$` or `\(...\)` and display math uses `$$...$$` or
-  `\[...\]`. The pure offline renderer translates common Greek letters,
+- Inline math uses `$...$`; display math uses `$$...$$` or fenced `math`
+  blocks. The pure offline renderer translates common Greek letters,
   operators, relations, arrows, sets, logic, fractions, roots, safe Unicode
   scripts, accents, delimiters, spacing commands, and simple matrix/array rows.
   Display math is indented and its delimiters are removed. Unknown commands
-  remain visible; malformed or mismatched input remains source text. Fenced
-  code, inline code, and escaped `\$` are excluded from math recognition.
-  Single-dollar math requires a non-empty single-line body with non-whitespace
-  boundaries and at least one letter, command, or operator, so purely numeric
-  dollar pairs such as `$5$` remain source text. Unicode font coverage is a
-  terminal limitation; unsafe scripts use `^{...}` or `_{...}` notation. The
-  Nested group parsing is capped at 64 levels and deeper input remains source
-  text. Direct callers of the pure LaTeX API MUST sanitise terminal controls
-  and malformed UTF-8 before use; the TUI sanitises before rendering. The line
-  `terminal` remains source text without Markdown or math rendering.
+  remain visible; malformed or mismatched input remains source text. Single-dollar
+  math without a letter, command, or operator, such as `$5$`, remains source
+  text. Fenced code, inline code, and escaped `\$` are excluded from math
+  recognition. The pure LaTeX API also accepts `\(...\)` and `\[...\]`; the TUI Markdown
+  parser treats those forms as ordinary text because cmarkit recognises dollar
+  math only. Unicode font coverage is a terminal limitation; unsafe scripts use
+  `^{...}` or `_{...}` notation. Nested group parsing is capped at 64 levels and
+  deeper input remains source text. Direct callers of the pure LaTeX API MUST
+  sanitise terminal controls and malformed UTF-8 before use; the TUI sanitises
+  before rendering. The line `terminal` remains source text without Markdown or
+  math rendering.
 - The TUI uses the existing `[terminal] color` / `BOILERPLATE_COLOR` policy.
   In `auto`, non-empty `NO_COLOR` suppresses colour and text-style attributes;
   `never` also suppresses them and `always` retains the explicit override.
@@ -1233,11 +1347,11 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   variable themselves; that low-level constructor defaults invalid values to
   `auto`. Plain mode keeps all labels, markers, dividers, and status cues.
   The TUI starts in the dark theme and preserves its existing dark palette.
-  Ctrl-Y and `/theme [light|dark]` explicitly switch the in-memory theme;
-  `/theme` reports it as `theme: light` or `theme: dark`. There is no automatic
+  `/theme [light|dark]` explicitly switches the in-memory theme; `/theme`
+  reports it as `theme: light` or `theme: dark`. There is no automatic
   detection, persistence, configuration option, or environment variable for
   theme selection. The light palette uses blue headings/links, red errors,
-  cyan tools, magenta thinking/math/code, green user text, and default
+  cyan tools, magenta thinking/math/code, blue user text, and default
   assistant foreground, with a base-black quote tone; it avoids yellow and
   other bright slots while retaining bold/italic handling.
 - `/new` creates a fresh session id and reconnects a new single-session RPC
@@ -1248,8 +1362,8 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   generation before closing its connection. The target connection is opened
   before the old connection is closed so an open failure leaves the current
   session connected.
-- `/state`, `/messages`, `/compact [N]`, `/thinking on|off`, `/theme [light|dark]`, `/image`,
-  `/image PATH...`, `/image clear`, `/new`, `/resume`, `/name [NAME]`, `/help`, and `/quit` are
+- `/state`, `/messages`, `/compact [N]`, `/thinking on|off` (footer indicator only),
+  `/theme [light|dark]`, `/image`, `/image PATH...`, `/image clear`, `/new`, `/resume`, `/name [NAME]`, `/help`, and `/quit` are
   available. `/theme` without an argument reports the current theme; setting
   it reports `theme: light` or `theme: dark`. `/name` without arguments shows the current name; `/name NAME`
   sends `set_name` while idle and reports the normalized result or RPC error. `/state` prints all
@@ -1270,9 +1384,10 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   unchanged. Terminal release and signal-handler restoration happen on normal
   exit, errors, and caught termination signals.
 - A rejected prompt, steer, or follow-up response restores that request's text
-  and staged images unless the request was accepted or cancelled. Responses are
-  correlated by request id so concurrent and sequential requests do not restore
-  one another's input.
+  and staged images unless the request was accepted or cancelled. An accepted
+  steer or follow-up response echoes that submission's text as a user transcript
+  entry. Responses are correlated by request id so concurrent and sequential
+  requests do not restore one another's input or echo the wrong text.
 
 Requirement R101 [unwanted]:
   If stdin or stdout is not a TTY, then the TUI client shall reject startup with a clear error.
@@ -1370,7 +1485,8 @@ Requirement R110 [state]:
     Expect a steering hint.
 
 Requirement R111 [event]:
-  When the event loop polls while generation is active, the TUI client shall request a redraw.
+  When the event loop polls while generation is active, the TUI client shall request a redraw
+  at a fixed 0.12-second deadline cadence rather than once per RPC event batch.
   Because the streaming indicator must advance without terminal input.
 
   Verify tui-streaming-redraw:
@@ -1633,7 +1749,8 @@ Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, 
 - Multimodal tests cover registry input parsing, magic-byte and base64 validation, image bounds and confinement, scalar and unsupported top-level content rejection, custom-message image rejection and arbitrary non-image JSON, hidden-entry Markdown spacing, legacy and array content projections, multimodal request serialisation, safe compaction estimates and summaries, RPC persistence/replay/rejection, terminal staging and pending retention, and `view_image` dispatch, ordering, durability, and failures.
 - Fetching downloads bounded HTML from public IPv4 destinations and converts it to plain text with pandoc. IPv4-only resolution, public-address checks, IPv6-only rejection, curl pinning, and redirect rejection are covered; redirects are rejected in this checkpoint.
 - Search and fetch results are cached as JSON files under `BOILERPLATE_SEARCH_CACHE`. Cache writes are best-effort and parent directories are created recursively. `fetch_content` with `responseId` retrieves either retained kind and applies the same offset, limit, and find behaviour to stored search output or fetched text. The human-facing CLI retains the `get-search-results` and `get-search-content` compatibility commands. Find mode searches the whole retained text, honors offset and limit as match pagination, and supports `exact` and `case-insensitive` matching (the default), with ASCII case folding for case-insensitive mode. A limit of `0` means unlimited. Standalone search-attempt usage records include a UTC timestamp; aggregate search records retain their attempt details.
-- Sandbox commands cannot write outside the attached project or isolated workspace, read pi credentials, or inherit host environment variables. Project read-write and read-only binds, canonical `edit_file` confinement, current-invocation metadata on create/fork/import, session-directory overlap rejection, missing-workspace project edits, CLI precedence, and inherited subagent/RPC policy pass focused tests; the no-project default remains isolated.
+- By default, sandbox commands retain the attached-project or isolated-workspace boundary, do not read pi credentials, and do not inherit host environment variables; trusted-operator configured mounts can explicitly expose additional paths. Project read-write and read-only binds, canonical `edit_file` confinement, current-invocation metadata on create/fork/import, project/session relationship handling, missing-workspace project edits, CLI precedence, and inherited subagent/RPC policy pass focused tests; the no-project default remains isolated.
+- Optional sandbox environment files pass focused TOML type, environment override, tilde/relative path, real-bwrap export and argv, read-only mount, missing/non-regular file, and disabled-behavior tests. The file is sourced after `--clearenv`, and all its variables reach sandboxed commands.
 - Pre-write and pre-edit validation passes focused configuration, pre-mutation apply, strict JSON/environment, TOML/environment tilde expansion, real-process placeholder/stdin, matched-suffix and cleanup, UTF-8 truncation, empty-status, ordering, missing-executable, non-blocking timeout/launch-error, bounded-diagnostic, blocking, warning, tool integration, and subagent inheritance tests. Blocking writes leave targets absent or unchanged, ordinary non-blocking warnings preserve writes and explicit lint, and timeout/launch/configuration errors fail closed for every rule.
 
 - Model output streams incrementally: a delayed second SSE chunk is emitted as a `message_update` before the model process exits, and plain JSON responses remain accepted when the endpoint ignores the streaming request.
@@ -1647,7 +1764,7 @@ Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, 
 - `edit_file` summaries contain only validated path/option metadata and a parsed replacement count, including correct exit status for lint failures and no summary when the path is missing or invalid.
 - Prompt and skill configuration keys coexist with named profile keys. The assembled prompt and stable skill catalogue reach the model as one ephemeral system message without durable persistence.
 - CLI and RPC selected-profile runs carry the same prompt snapshot and catalogue as effective model/thinking metadata in durable usage records and state.
-- A subagent with an allowlist, selected profile/thinking, system prompt, skill catalogue, and per-call timeout uses only the granted schemas and records capability, usage, profile, thinking, and effective-timeout metadata; legacy tool-less subagent calls remain unchanged. Child result-write failure is propagated as an observable error.
+- A subagent with an allowlist, selected profile/thinking, system prompt, skill catalogue, and per-call timeout uses only the granted schemas and records capability, usage, profile, thinking, and effective-timeout metadata; when `tools` is omitted without a role allowlist the tool dispatcher grants all standard tools except `subagent`, while explicit `tools=[]` and the public `Subagent.execute` compatibility path remain tool-less. Child result-write failure is propagated as an observable error.
 - Named subagent roles pass strict parser/environment tests, TOML and environment tilde expansion, apply atomicity and precedence, fake-curl foreground/background prompt and tool-allowlist tests, explicit field and empty-tools overrides, pre-spawn failure checks, bounded prompt-file tests, details and summary checks, and effective profile/thinking usage metadata tests.
 - Bounded nested delegation passes scripted root, child, and grandchild tests
   with Tools-level depth exhaustion, strict lineage validation, cycle rejection,
@@ -1671,7 +1788,7 @@ Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, 
 - [ ] Given component ownership and disposers, when unmount or failed-mount or failed-activation rollback occurs, then reverse-order disposal, exactly-once disposal across subsequent unmount, ownership boundaries, and disposer-failure reporting with primary-error precedence are covered by tests.
 - [ ] Given declared dependencies, when a dependency is missing, failed, or not `active`, then mount or activation fails before partial activation, leaves dependencies untouched, and rolls back only the failing component's registrations; active dependents are torn down before dependencies.
 - [ ] Given a failed file creation or fork or import, when the new resource was created by that call, then only that newly created resource is removed and pre-existing session files are untouched.
-- [ ] Given active runs and competing processes, when run locking or RPC prompt settlement is exercised, then the runner holds `ID.jsonl.lock` through reads, model calls, tool execution, and unlocked appends, `*_unlocked` is rejected or invalid outside the lock, and settlement occurs exactly once.
+- [ ] Given active runs and competing processes, when run locking or RPC prompt settlement is exercised, then the runner holds `ID.jsonl.lock` through reads, model calls, tool execution, and unlocked appends, busy run-lock acquisition fails fast with the new-session error and no callback, RPC prompt pre-check rejects a held lock before `started`, `*_unlocked` is rejected or invalid outside the lock, and settlement occurs exactly once.
 - [ ] Given a corrupt or torn session log, when a component reads or appends, then it fails closed, no partial context is activated, and explicit recovery preserves original bytes, reports the failing line and offset, and rebuilds only a re-validated prefix into a new file.
 - [ ] Given durable and live events, when model context is projected, then the session log remains append-only and context is derived from it, while live event envelopes are not persisted or replayed.
 - [ ] Given profiles and bundles, when definitions are registered or resolved, then invalid or duplicate names and keys, duplicate defines, intra-profile differing duplicate assignments, missing references, and cycles fail explicitly without changing the input registry or echoing values.
@@ -1682,13 +1799,16 @@ Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, 
 - [x] Given a v1 session, when any append, compact, compact-unlocked, compact-auto, compact-auto-unlocked, rollback, fork, new-entry append, RPC compact, or RPC prompt path is attempted, then it fails with the shared migrate-first error while reads and active-path projection still work; import-pi accepts an explicit source path without additional root confinement.
 - [x] Given v2/v3 active paths with pre-rollback entries, rollback resets, branches, and children of rollback entries, then the file-order leaf rules are pinned; fork with a rollback prefix lands on the requested entry leaf, copies path lines byte-for-byte, rejects missing entries/unevaluable prefixes/header-id collisions, creates unique marker ids, cleans newly created files on workspace failure, and leaves the source unchanged.
 - [x] Given context-edit, branch-summary, and custom-message appends, when validated and projected, then entry shapes, active-path selected-context and precedence rules (including no-compaction behavior, firstKeptEntryId ordering/membership, and projection-time stored-edit precedence), kind/content/replacement validation, compaction boundaries, inactive branches, selected-order last-edit wins, deletion, assistant/tool-result wrapping only at projection, invisibility to context, CLI surfaces including empty-summary/trailing-data errors, capability-record parity, and raw-history immutability hold.
-- [x] Given frozen RPC requests and terminal operations, when exercised, then exact command/response/event shapes including parse/unknown commands, prompt disposition, and empty-message acceptance, string-id echo only on responses, entryId only on rollback/context-edit/compact, pre-start v1 prompt rejection before model/started, shared Store validation, single settlement, server session binding, exact persistent Rpc connection signatures/EOF handling, one-shot wrapper cap/callback/check_response, terminal command handling/errors/trailing-data rejection/unique request ids, final-turn delta display without duplication, early error-response termination, waiting for agent_settled, aborted settlement behavior, server EOF/error handling, and RPC-only session access (external replacement file read excepted) hold.
+- [x] Given frozen RPC requests and terminal operations, when exercised, then exact command/response/event shapes including parse/unknown commands, prompt disposition, and empty-message acceptance, string-id echo only on responses, entryId only on rollback/context-edit/compact, pre-start v1 and busy-lock prompt rejection before model/started, shared Store validation, single settlement, server session binding, exact persistent Rpc connection signatures/EOF handling, one-shot wrapper cap/callback/check_response, terminal command handling/errors/trailing-data rejection/unique request ids, final-turn delta display without duplication, early error-response termination, waiting for agent_settled, aborted settlement behavior, server EOF/error handling, and RPC-only session access (external replacement file read excepted) hold.
+- [x] Given default session derivation and competing processes, when `--id` is omitted the four RPC clients derive the canonical-pwd slug/hash id, explicit `--id` overrides it, and a held run lock is rejected with the new-session guidance before prompt activation while the active run completes and releases the lock.
 - [ ] Given external side effects, when temporal composition is required, then explicit compensation or undo semantics are specified.
 - [ ] Given untrusted plugins or hot reload, when provenance, isolation, approval, or active-run coordination is missing, then they are not enabled.
 
 ### Decided continuity scope
 
-The early-context prompt directory and memory tools are implemented. Automatic
+The early-context prompt directory and memory tools are implemented. The
+built-in system prompt instructs the model to append to `daily/YYYY-MM-DD.md`
+through `memory_write(target="daily")` after meaningful interactions. Automatic
 pi-mem daily-log/`contextMode` injection is intentionally not part of the target;
 no folder auto-scan parity with Pi core is claimed.
 
@@ -1733,7 +1853,7 @@ session recall are not repeated here.
 
 ```sh
 opam switch create boilerplate 5.3.0
-opam install --switch=boilerplate yojson unix uri threads zed uucp notty.unix dune
+opam install --switch=boilerplate yojson uri zed uucp notty-community cmarkit dune
 opam exec --switch=boilerplate -- dune build @all
 cp _build/default/bin/main.exe ./boilerplate
 opam exec --switch=boilerplate -- dune runtest --force
@@ -1743,6 +1863,9 @@ python3 -m py_compile scripts/*.py
 shellcheck sandbox.sh sandbox-network.sh test/sandbox_test.sh
 git diff --check
 ```
+
+For NixOS builds with the system OCaml compiler, see the NixOS subsection of
+"Build and test" in `README.md`.
 
 The commands above create a `boilerplate` switch; substitute any existing
 switch name for `boilerplate` in the `opam exec` commands. The EARS lint is
@@ -1758,6 +1881,22 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
 
 ## Changelog
 
+- 2026-12-25: Added optional `[sandbox] env_file` /
+  `BOILERPLATE_SANDBOX_ENV_FILE` support. The existing regular file is bound
+  read-only inside the sandbox after configured mounts and sourced after
+  `--clearenv`, exporting all its variables to sandboxed commands. Added
+  focused configuration, real-bwrap, failure, disabled-behavior, and argv
+  coverage plus documentation.
+- 2026-12-25: Removed the trusted-operator path-relationship guardrails for
+  project/session, documentation/system, configured mounts, and `/`, removed
+  session-directory tmpfs exclusions and the internal default-attachment marker,
+  and retained structural validation plus the `.boilerplate-docs` alias
+  collision check. Configured read-only, secrets, and read-write mounts now
+  follow built-in mounts and are ordered across all configured mounts by
+  canonical destination depth (ancestors first), with read-only before read-write
+  at identical paths so writable wins deterministically. Documented writable
+  project/configured-mount documentation access and the built-in read-only
+  `/opt/boilerplate-docs` view.
 - 2026-12-23: Release/docs cleanup: made the EARS lint optional and
   project-specific, added `sandbox-network.sh` to the shellcheck verification,
   replaced workspace-local `/pi` and host-specific provider/model names in
@@ -1992,3 +2131,33 @@ Out of scope: MCP, interactive approval flows, cloud model providers, a complete
   prepend policy, removed the local Python reranker in favor of Cohere/vLLM or
   DeepInfra HTTP endpoints with public HTTPS support, and compacted TUI replay
   of historical tool results to one-line summaries.
+- 2026-12-25: Derived default RPC/TUI/terminal session ids from the canonical
+  working directory and made run-lock contention fail fast with guidance to
+  launch a new session, rejecting busy prompts before activation.
+- 2026-12-26: Replaced the hand-written TUI Markdown parser with cmarkit's
+  CommonMark/extensions AST, added structured table alignment and
+  width-aware cell wrapping, documented dollar/fenced math constraints, and
+  instructed the model to emit outer-piped tables and dollar math.
+- 2026-12-26: Replaced the TUI thinking-toggle notice with a `(show)`/`(hide)`
+  suffix on the footer's thinking value.
+- 2026-12-26: Adopted `0.1.0` with `VERSION` as the single version source,
+  documented the SemVer policy over declared compatibility surfaces, and
+  exposed the version through `--version`, RPC `get_state`, and `/state`.
+- 2026-12-26: Removed the `session:` label from the TUI footer, showing the
+  bold session id directly, and kept the `(show)`/`(hide)` thinking display
+  suffix.
+- 2026-12-26: Switched the TUI terminal library from the unmaintained `notty`
+  0.2.3 (OCaml < 5.4) to `notty-community` 0.2.4 (`notty-community.unix`), so
+  builds are no longer pinned to an older OCaml compiler.
+- 2026-12-26: Added OSC 2 terminal titles for the active session name in the
+  TUI and line terminal, and raised the default subagent tool-loop turn limit
+  from 20 to 100 (`BOILERPLATE_SUBAGENT_MAX_TURNS` / `BOILERPLATE_MAX_TURNS`
+  still override it).
+- 2026-12-26: Closed ISSUE-2026-12-26-1 by adding the daily-log rule to the
+  embedded system prompt (`lib/prompt_runtime.ml`) and updating the decided
+  continuity scope.
+- 2026-12-26: Closed ISSUE-2026-12-26-2 by extending `read_file`, `write_file`,
+  `edit_file`, and `search_files` with canonicalised absolute paths inside
+  granted read-write or read-only sandbox mounts.
+- 2026-12-26: Resolved BUG-2026-12-26-1 by advancing the TUI spinner on a
+  fixed time deadline instead of per RPC event.

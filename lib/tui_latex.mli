@@ -28,9 +28,17 @@ val segment_at : string -> int -> (segment * int) option
     Inline code spans and fenced code blocks remain source text. *)
 val segments : string -> segment list
 
+(** [render_inline_opt body] translates a math body without its delimiters,
+    or returns [None] when the input is malformed or has unbalanced groups. *)
+val render_inline_opt : string -> string option
+
 (** [render_inline body] translates a math body without its delimiters.
     Malformed input is returned unchanged. *)
 val render_inline : string -> string
+
+(** [render_display_opt body] translates a display-math body, returning [None]
+    when the input is malformed or has unbalanced groups. *)
+val render_display_opt : string -> string option
 
 (** [render_display body] translates a display-math body without its
     delimiters.  Row separators may produce newlines. *)

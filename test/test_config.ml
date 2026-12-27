@@ -4,6 +4,7 @@ module Validation = Boilerplate.Validation
 module Subagent_role = Boilerplate.Subagent_role
 module Terminal_style = Boilerplate.Terminal_style
 module Subagent_depth = Boilerplate.Subagent_depth
+module Version = Boilerplate.Version
 
 let ok = function
   | Ok value -> value
@@ -20,7 +21,6 @@ let contains text fragment =
 let config_env_names =
   [ "BOILERPLATE_CONFIG"; "BOILERPLATE_SESSION_DIR";
     "BOILERPLATE_PROJECT_DIR"; "BOILERPLATE_PROJECT_READ_ONLY";
-    "BOILERPLATE_PROJECT_DEFAULT";
     "BOILERPLATE_MAX_TURNS";
     "BOILERPLATE_OUTPUT_LIMIT_RETRIES";
     "BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES";
@@ -33,8 +33,8 @@ let config_env_names =
     "BOILERPLATE_VALIDATION";
     "BOILERPLATE_SUBAGENTS";
     "BOILERPLATE_MODEL_CONNECT_TIMEOUT"; "BOILERPLATE_MODEL_TIMEOUT";
-    "BOILERPLATE_SANDBOX"; "BOILERPLATE_TOOL_TIMEOUT";
-    "BOILERPLATE_SANDBOX_NETWORK";
+    "BOILERPLATE_SANDBOX"; "BOILERPLATE_SANDBOX_ENV_FILE";
+    "BOILERPLATE_TOOL_TIMEOUT"; "BOILERPLATE_SANDBOX_NETWORK";
     "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS";
     "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS";
     "BOILERPLATE_SANDBOX_SECRETS_MOUNTS";
@@ -197,6 +197,7 @@ connect_timeout_seconds = 2
 timeout_seconds = 20
 [sandbox]
 wrapper = "./sandbox.sh"
+env_file = "./sandbox.env"
 tool_timeout_seconds = 10
 network = "LAN"
 read_only_mounts = ["/tmp/ro"]
@@ -272,6 +273,7 @@ thinking = "medium"
   check "BOILERPLATE_MODEL_CONNECT_TIMEOUT" "2";
   check "BOILERPLATE_MODEL_TIMEOUT" "20";
   check "BOILERPLATE_SANDBOX" "./sandbox.sh";
+  check "BOILERPLATE_SANDBOX_ENV_FILE" "./sandbox.env";
   check "BOILERPLATE_TOOL_TIMEOUT" "10";
   check "BOILERPLATE_SANDBOX_NETWORK" "lan";
   check "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS" "[\"/tmp/ro\"]";
@@ -372,6 +374,10 @@ thinking = "medium"
     | Error error -> contains error "invalid network policy"
     | Ok _ -> false);
   assert
+    (match Config.mappings [ ("sandbox.env_file", Config.Integer 1) ] with
+    | Error error -> contains error "sandbox.env_file must be a string"
+    | Ok _ -> false);
+  assert
     (match
        Config.mappings
          [ ("sandbox.secrets_mounts", Config.Array [ Config.Integer 1 ]) ]
@@ -419,6 +425,7 @@ docs_dir = "~/docs"
 registry = "~/models.json"
 [sandbox]
 wrapper = "~/bin/sandbox"
+env_file = "~/sandbox.env"
 read_only_mounts = ["~/ro", "/abs"]
 read_write_mounts = ["~/rw"]
 secrets_mounts = ["~/secrets"]
@@ -448,6 +455,7 @@ binary = "~/bin/boilerplate"
           check "BOILERPLATE_DOCS_DIR" (home ^ "/docs");
           check "BOILERPLATE_MODELS" (home ^ "/models.json");
           check "BOILERPLATE_SANDBOX" (home ^ "/bin/sandbox");
+          check "BOILERPLATE_SANDBOX_ENV_FILE" (home ^ "/sandbox.env");
           check "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS"
             (Printf.sprintf "[\"%s/ro\",\"/abs\"]" home);
           check "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS"
@@ -990,11 +998,12 @@ let test_apply_and_cli () =
 let test_empty_mapped_values () =
   with_temp_dir (fun directory ->
       let path = Filename.concat directory "empty.toml" in
-      write path "[sandbox]\nwrapper = \"\"\n[rpc]\nbinary = \"\"\n";
+      write path "[sandbox]\nwrapper = \"\"\nenv_file = \"\"\n[rpc]\nbinary = \"\"\n";
       let status, out, err = run_config_child path in
       assert (status = Unix.WEXITED 0);
       assert (err = "");
       assert (contains out "BOILERPLATE_SANDBOX=<unset>");
+      assert (contains out "BOILERPLATE_SANDBOX_ENV_FILE=<unset>");
       assert (contains out "BOILERPLATE_BIN=<unset>"))
 
 let test_prompt_settings_apply () =
@@ -1111,7 +1120,7 @@ let test_example_subagent_defaults () =
   let document = ok (Config.parse_file path) in
   let mappings = ok (Config.mappings document) in
   assert (List.assoc_opt "BOILERPLATE_SUBAGENT_MAX_DEPTH" mappings = Some "1");
-  assert (List.assoc_opt "BOILERPLATE_SUBAGENT_TIMEOUT" mappings = Some "60")
+  assert (List.assoc_opt "BOILERPLATE_SUBAGENT_TIMEOUT" mappings = Some "600")
 
 let test_example_terminal_color () =
   let path = Test_support.project_file "boilerplate.example.toml" in
@@ -1148,6 +1157,28 @@ let test_example_prompt_settings_are_commented () =
   assert (contains text "# endpoint =");
   assert (contains text "# endpoint_model =");
   assert (contains text "# endpoint_api_key =")
+
+let test_sandbox_env_file_environment_override () =
+  with_temp_dir (fun directory ->
+      let config = Filename.concat directory "sandbox-env.toml" in
+      write config "[sandbox]\nenv_file = \"toml.env\"\n";
+      let status, out, err = run_config_child config in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "BOILERPLATE_SANDBOX_ENV_FILE=toml.env");
+      let home = Filename.concat directory "home" in
+      Unix.mkdir home 0o755;
+      let env =
+        Array.append (environment_without (config_env_names @ ["HOME"]))
+          [| "BOILERPLATE_SANDBOX_ENV_FILE=~/env.env"; "HOME=" ^ home |]
+      in
+      let status, out, err = run_test_child ["--config-child"; config] env in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert
+        (contains out
+           ("BOILERPLATE_SANDBOX_ENV_FILE=" ^ home ^ "/env.env"));
+      assert (not (contains out "toml.env")))
 
 let test_network_environment_precedence_and_default () =
   with_temp_dir (fun directory ->
@@ -1385,31 +1416,24 @@ let test_project_validation_scope () =
       assert (status = Unix.WEXITED 1);
       assert (contains err "BOILERPLATE_PROJECT_READ_ONLY"))
 
-let test_project_session_directory_overlap () =
+let test_project_session_directory_relationships_allowed () =
   with_temp_dir (fun directory ->
       let sessions = Filename.concat directory "sessions" in
       let descendant = Filename.concat sessions "attached" in
       Unix.mkdir sessions 0o755;
       Unix.mkdir descendant 0o755;
       let clean_env = environment_without config_env_names in
-      let expect_overlap project id =
-        let status, _out, err =
-          run_command
-            ["--session-dir"; sessions; "--project"; project; "new"; id]
-            clean_env
-        in
-        assert (status = Unix.WEXITED 1);
-        assert (contains err "outside the attached project")
-      in
-      expect_overlap sessions "equal";
-      expect_overlap directory "ancestor";
-      let status, _out, err =
-        run_command
-          ["--session-dir"; sessions; "--project"; descendant; "new"; "descendant"]
-          clean_env
-      in
-      assert (status = Unix.WEXITED 0);
-      assert (err = ""))
+      List.iter
+        (fun (project, id) ->
+          let status, _out, err =
+            run_command
+              ["--session-dir"; sessions; "--project"; project; "new"; id]
+              clean_env
+          in
+          assert (status = Unix.WEXITED 0);
+          assert (err = "");
+          assert_header_project sessions id (Unix.realpath project) false)
+        [sessions, "equal"; directory, "ancestor"; descendant, "descendant"])
 
 let test_default_project_is_cwd () =
   with_temp_dir (fun directory ->
@@ -1588,6 +1612,17 @@ let test_cli_help () =
   let status, out, _err = run_command [ "run"; "--help" ] env in
   assert (status <> Unix.WEXITED 0);
   assert (not (contains out "usage:"))
+
+let test_cli_version () =
+  let env = environment_without config_env_names in
+  let status, out, err = run_command [ "--version" ] env in
+  assert (status = Unix.WEXITED 0);
+  assert (err = "");
+  assert (String.trim out = Version.version);
+  let status, out, err = run_command [ "run"; "--version" ] env in
+  assert (status <> Unix.WEXITED 0);
+  assert (out = "");
+  assert (not (contains err Version.version))
 
 let test_cli_global_options_stop_at_prompt_words () =
   with_temp_dir (fun directory ->
@@ -1912,6 +1947,7 @@ let () =
     Test_support.run_isolated test_runtime_visibility_cli;
     Test_support.run_isolated test_network_cli_validation_precedes_session;
     test_empty_mapped_values ();
+    test_sandbox_env_file_environment_override ();
     Test_support.run_isolated test_prompt_settings_apply;
     Test_support.run_isolated test_prompt_env_overrides_toml;
     Test_support.run_isolated test_terminal_presentation_settings_apply;
@@ -1923,12 +1959,13 @@ let () =
     test_example_prompt_settings_are_commented ();
     test_project_cli_precedence ();
     test_project_validation_scope ();
-    test_project_session_directory_overlap ();
+    test_project_session_directory_relationships_allowed ();
     test_default_project_is_cwd ();
     test_project_fork_and_import_cli ();
     test_project_rpc_server_inheritance ();
     test_terminal_style_color_decision ();
     test_cli_help ();
+    test_cli_version ();
     test_cli_global_options_stop_at_prompt_words ();
     test_cli_duplicate_global_options ();
     test_cli_value_alias_errors ();

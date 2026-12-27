@@ -136,91 +136,20 @@ let parse_mount_list name =
                      (Unix.error_message error))
             in
             let* () =
-              if canonical = "/" then Error (name ^ " must not mount /")
-              else
-                try
-                  let kind = (Unix.stat canonical).Unix.st_kind in
-                  if kind = Unix.S_DIR || kind = Unix.S_REG then Ok ()
-                  else Error (name ^ " mount path must be a regular file or directory")
-                with Unix.Unix_error (error, _, _) ->
-                  Error
-                    (Printf.sprintf "%s mount path %s: %s" name canonical
-                       (Unix.error_message error))
+              try
+                let kind = (Unix.stat canonical).Unix.st_kind in
+                if kind = Unix.S_DIR || kind = Unix.S_REG then Ok ()
+                else Error (name ^ " mount path must be a regular file or directory")
+              with Unix.Unix_error (error, _, _) ->
+                Error
+                  (Printf.sprintf "%s mount path %s: %s" name canonical
+                     (Unix.error_message error))
             in
             loop (canonical :: acc) rest
         | _ -> Error (name ^ " must be a JSON array of path strings")
       in
       loop [] values
     | Ok _ -> Error (name ^ " must be a JSON array of path strings"))
-
-let overlaps left right =
-  Project.path_within left right || Project.path_within right left
-
-let system_mount_roots =
-  [ "/usr"; "/bin"; "/sbin"; "/lib"; "/lib64"; "/etc";
-    "/proc"; "/dev"; "/tmp" ]
-
-let validate_mount_policy ~project ~session_dir ~docs_root read_only read_write secrets =
-  let all = read_only @ read_write @ secrets in
-  let* () =
-    match
-      List.find_opt
-        (fun path -> List.exists (fun root -> overlaps path root) system_mount_roots)
-        all
-    with
-    | Some path -> Error ("sandbox mount overlaps a system mount: " ^ path)
-    | None -> Ok ()
-  in
-  let* () =
-    match
-      List.find_opt
-        (fun path ->
-          (match session_dir with
-           | Some directory -> overlaps path directory
-           | None -> false)
-          || match project with
-             | Some attachment -> overlaps path attachment.Project.directory
-             | None -> false)
-        all
-    with
-    | Some path ->
-      Error ("sandbox mount overlaps the project or session directory: " ^ path)
-    | None -> Ok ()
-  in
-  let* () =
-    let protected =
-      Docs.sandbox_mount
-      :: (match docs_root with Some root -> [root] | None -> [])
-    in
-    match
-      List.find_opt
-        (fun path -> List.exists (overlaps path) protected)
-        all
-    with
-    | Some path -> Error ("sandbox mount overlaps documentation path: " ^ path)
-    | None -> Ok ()
-  in
-  let rec unique = function
-    | [] -> Ok ()
-    | path :: rest ->
-      if List.exists (overlaps path) rest then
-        Error ("sandbox mounts overlap: " ^ path)
-      else unique rest
-  in
-  unique all
-
-let validate_docs_policy ~session_dir root =
-  let forbidden = ["/etc"; "/proc"; "/dev"] in
-  if root = "/" then Error "documentation directory must not be /"
-  else if List.exists (fun system -> overlaps root system) forbidden then
-    Error ("documentation directory overlaps a system mount: " ^ root)
-  else if (match session_dir with
-           | Some directory -> overlaps root directory
-           | None -> false) then
-    Error ("documentation directory overlaps the session directory: " ^ root)
-  else if overlaps root Docs.sandbox_mount then
-    Error ("documentation directory overlaps the documentation mount: " ^ root)
-  else Ok ()
 
 let entry_exists path =
   try
@@ -282,24 +211,16 @@ let parse_path_prepend mounts =
     | Ok _ -> Error "BOILERPLATE_SANDBOX_PATH_PREPEND must be a JSON array of path strings")
 
 let visible_mounts ?session_dir () =
-  let* project = Project.of_env () in
-  let* docs_dir =
+  ignore session_dir;
+  let* () = Result.map (fun _ -> ()) (Project.of_env ()) in
+  let* () =
     match Docs.resolve () with
     | Error error -> Error error
-    | Ok docs_dir -> Ok docs_dir
-  in
-  let* () =
-    match docs_dir with
-    | Some root -> validate_docs_policy ~session_dir root
-    | None -> Ok ()
+    | Ok _ -> Ok ()
   in
   let* read_only = parse_mount_list "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS" in
   let* read_write = parse_mount_list "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS" in
   let* secrets = parse_mount_list "BOILERPLATE_SANDBOX_SECRETS_MOUNTS" in
-  let* () =
-    validate_mount_policy ~project ~session_dir ~docs_root:docs_dir
-      read_only read_write secrets
-  in
   let* _path_prepend =
     parse_path_prepend (read_only @ read_write @ secrets)
   in
@@ -321,9 +242,8 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
     let* project = Project.of_env () in
     let* session_dir, workspace =
       match project with
-      | Some attachment -> (
+      | Some _ -> (
         let* session_dir = canonical_directory session_dir in
-        let* () = Project.validate_session_dir attachment ~session_dir in
         Ok (session_dir, Filename.concat session_dir (id ^ ".workspace")))
       | None -> canonical_workspace session_dir id
     in
@@ -334,16 +254,13 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
       | Error error -> Error error
       | Ok None -> Ok None
       | Ok (Some root) ->
-        let* () = validate_docs_policy ~session_dir:(Some session_dir) root in
         let host_root =
           match project with
           | Some attachment -> attachment.Project.directory
           | None -> workspace
         in
         let mounted_path = Filename.concat host_root Docs.mount_name in
-        if root = host_root then
-          Error "documentation directory must not be the workspace itself"
-        else if entry_exists mounted_path then
+        if entry_exists mounted_path then
           Error
             (Printf.sprintf
                "documentation mount %s collides with workspace path %s"
@@ -353,10 +270,6 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
     let* read_only_mounts = parse_mount_list "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS" in
     let* read_write_mounts = parse_mount_list "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS" in
     let* secrets_mounts = parse_mount_list "BOILERPLATE_SANDBOX_SECRETS_MOUNTS" in
-    let* () =
-      validate_mount_policy ~project ~session_dir:(Some session_dir) ~docs_root:docs_dir
-        read_only_mounts read_write_mounts secrets_mounts
-    in
     let* path_prepend =
       parse_path_prepend (read_only_mounts @ read_write_mounts @ secrets_mounts)
     in
@@ -377,6 +290,12 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
           @ argv
         in
         let stdout_accumulator = make_bounded_accumulator () in
+        let env_file_override =
+          match Sys.getenv_opt "BOILERPLATE_SANDBOX_ENV_FILE" with
+          | Some path when path <> "" ->
+            [ ("BOILERPLATE_SANDBOX_ENV_FILE", path) ]
+          | _ -> []
+        in
         let sandbox_env =
           [ ("BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS",
              String.concat "\n" (read_only_mounts @ secrets_mounts));
@@ -389,7 +308,7 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
             ("BOILERPLATE_SANDBOX_PATH_PREPEND", String.concat "\n" path_prepend);
             ("BOILERPLATE_RESULTS_DIR",
              match results_dir with Some path -> path | None -> "") ]
-          @
+          @ env_file_override @
           match docs_dir with
           | Some root -> [ ("BOILERPLATE_DOCS_DIR", root) ]
           | None -> []

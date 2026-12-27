@@ -349,6 +349,7 @@ let schema =
     ("models.connect_timeout_seconds", "BOILERPLATE_MODEL_CONNECT_TIMEOUT", `Positive_int);
     ("models.timeout_seconds", "BOILERPLATE_MODEL_TIMEOUT", `Positive_int);
     ("sandbox.wrapper", "BOILERPLATE_SANDBOX", `String);
+    ("sandbox.env_file", "BOILERPLATE_SANDBOX_ENV_FILE", `String);
     ("sandbox.tool_timeout_seconds", "BOILERPLATE_TOOL_TIMEOUT", `Positive_int);
     ("sandbox.network", "BOILERPLATE_SANDBOX_NETWORK", `String);
     ("sandbox.read_only_mounts", "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS", `String_array);
@@ -409,7 +410,7 @@ let expand_tilde key path =
 let path_string_keys =
   [ "agent.session_dir"; "agent.project_dir"; "agent.system_prompt_file";
     "agent.append_system_prompt_file"; "agent.context_dir"; "agent.docs_dir";
-    "models.registry"; "sandbox.wrapper"; "search.cache_dir";
+    "models.registry"; "sandbox.wrapper"; "sandbox.env_file"; "search.cache_dir";
     "search.stats_path"; "runtime.curl"; "inputs.skills"; "inputs.memory";
     "rpc.binary" ]
 
@@ -452,6 +453,7 @@ let env_path_kinds =
     ("BOILERPLATE_DOCS_DIR", `String);
     ("BOILERPLATE_MODELS", `String);
     ("BOILERPLATE_SANDBOX", `String);
+    ("BOILERPLATE_SANDBOX_ENV_FILE", `String);
     ("BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS", `Array);
     ("BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS", `Array);
     ("BOILERPLATE_SANDBOX_SECRETS_MOUNTS", `Array);

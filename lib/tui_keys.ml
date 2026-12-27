@@ -18,13 +18,13 @@ type action =
   | Eot
   | Kill_next_line
   | Kill_prev_line
+  | Yank
   | Undo
   | Scroll_up
   | Scroll_down
   | Page_up
   | Page_down
   | Toggle_thinking
-  | Toggle_theme
   | Help
   | Quit
   | Cancel
@@ -56,7 +56,6 @@ let of_event event =
     | `ASCII 'C', _ when ctrl_only -> Cancel
     | `ASCII 'D', _ when ctrl_only -> Quit
     | `ASCII 'T', _ when ctrl_only -> Toggle_thinking
-    | `ASCII 'Y', _ when ctrl_only -> Toggle_theme
     | `ASCII 'L', _ when ctrl_only -> Redraw
     | `ASCII 'Z', _ when ctrl_only -> Undo
     | `ASCII 'A', _ when ctrl_only -> Home
@@ -64,6 +63,7 @@ let of_event event =
     | `ASCII 'B', _ when ctrl_only -> Left
     | `ASCII 'K', _ when ctrl_only -> Kill_next_line
     | `ASCII 'U', _ when ctrl_only -> Kill_prev_line
+    | `ASCII 'Y', _ when ctrl_only -> Yank
     | `ASCII 'W', _ when ctrl_only -> Delete_word_left
     | `Function 1, _ -> Help
     | `Backspace, _ when ctrl_only -> Delete_word_left

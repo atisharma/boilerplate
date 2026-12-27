@@ -66,6 +66,20 @@ let contains text fragment =
   in
   loop 0
 
+let schema_names schemas =
+  List.filter_map
+    (fun schema ->
+      match json_field "function" schema with
+      | Some function_json -> (
+        match json_field "name" function_json with
+        | Some (`String name) -> Some name
+        | _ -> None)
+      | None -> None)
+    schemas
+
+let default_subagent_tool_names () =
+  schema_names Tools.schemas |> List.filter (fun name -> name <> "subagent")
+
 let test_parallel_subagents () =
   with_temp_dir (fun directory ->
       let config = Filename.concat directory "models.json" in
@@ -1659,14 +1673,16 @@ let test_subagent_cancel_only_target_child () =
           Unix.mkdir release_dir 0o755;
           let _ =
             write_curl directory "cancel-curl"
-              "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ntask=sibling\nif grep -q '\\\"target\\\"' \"$request\"; then task=target; fi\nprintf '%s' \"$$\" > \"$CANCEL_PID_DIR/$task.pid\"\nsleep 30 &\nchild=$!\nprintf '%s' \"$child\" > \"$CANCEL_PID_DIR/$task.child.pid\"\nwhile [ ! -f \"$CANCEL_RELEASE_DIR/$task\" ]; do sleep 0.05; done\nkill \"$child\" 2>/dev/null || true\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"'\"$task\"' done\"}}]}' > \"$out\"\n"
+              "#!/bin/sh\nout=\nrequest=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    --data-binary) request=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nrequest=${request#@}\ntask=sibling\nif grep -q 'target-task' \"$request\"; then task=target; fi\nprintf '%s' \"$$\" > \"$CANCEL_PID_DIR/$task.pid\"\nsleep 30 &\nchild=$!\nprintf '%s' \"$child\" > \"$CANCEL_PID_DIR/$task.child.pid\"\nwhile [ ! -f \"$CANCEL_RELEASE_DIR/$task\" ]; do sleep 0.05; done\nkill \"$child\" 2>/dev/null || true\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"'\"$task\"' done\"}}]}' > \"$out\"\n"
           in
           Unix.putenv "CANCEL_PID_DIR" pid_dir;
           Unix.putenv "CANCEL_RELEASE_DIR" release_dir;
           Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "15";
           let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
           let _, details =
-            ok (start_control directory config ["target"; "sibling"] [])
+            ok
+              (start_control directory config ["target-task"; "sibling-task"]
+                 [])
           in
           let children =
             match json_field "children" details with
@@ -1903,16 +1919,7 @@ let child_details details =
 
 let request_tool_names request =
   match json_field "tools" request with
-  | Some (`List tools) ->
-    List.filter_map
-      (fun schema ->
-        match json_field "function" schema with
-        | Some function_json -> (
-          match json_field "name" function_json with
-          | Some (`String name) -> Some name
-          | _ -> None)
-        | None -> None)
-      tools
+  | Some (`List tools) -> schema_names tools
   | _ -> []
 
 let system_prompt_text request =
@@ -2083,6 +2090,107 @@ let test_subagent_role_empty_tools_override () =
         assert (contains session "\"profile\":\"other\"");
         assert (contains session "\"thinking\":\"low\"")))
 
+let test_subagent_default_tools_execute () =
+  with_temp_dir (fun directory ->
+      let config = write_config directory in
+      let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+      let responses =
+        [ model_response ""
+            [ "write-call", "write_file",
+              `Assoc ["path", `String "default.txt";
+                      "content", `String "default-tool"] ];
+          model_response "child done" [] ]
+      in
+      let sequence_dir = write_sequence_curl directory responses in
+      use_fake_sandbox directory;
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+      Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+      let call =
+        { Model.id = "parent-call"; name = "subagent";
+          arguments =
+            `Assoc ["tasks", `List [`String "use a tool"]] }
+      in
+      let output, details =
+        ok
+          (Tools.execute_with_models_detailed
+             ~provider_model:"local/model-name" ~models_path:config
+             ~session_dir:directory ~id:"parent" ~call)
+      in
+      assert (output.Tool.stdout = "[Task 1]\nchild done");
+      let details = require_details details in
+      let child = child_details details in
+      let expected = default_subagent_tool_names () in
+      assert (json_field "capabilities" child =
+              Some (`List (List.map (fun name -> `String name) expected)));
+      let child_id = string_json_field "id" child in
+      let workspace = Store.workspace_path directory child_id in
+      assert (read (Filename.concat workspace "default.txt") = "default-tool");
+      let request =
+        Yojson.Basic.from_string
+          (read (Filename.concat sequence_dir "request-1.json"))
+      in
+      assert (request_tool_names request = expected);
+      assert (List.mem "write_file" expected);
+      assert (not (List.mem "subagent" expected)))
+
+let test_subagent_no_role_empty_tools () =
+  with_temp_dir (fun directory ->
+      let config = write_config directory in
+      let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+      let sequence_dir =
+        write_sequence_curl directory [model_response "no tools child" []]
+      in
+      Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+      let call =
+        { Model.id = "parent-call"; name = "subagent";
+          arguments =
+            `Assoc ["tasks", `List [`String "reply"];
+                    "tools", `List []] }
+      in
+      let output, details =
+        ok
+          (Tools.execute_with_models_detailed
+             ~provider_model:"local/model-name" ~models_path:config
+             ~session_dir:directory ~id:"parent" ~call)
+      in
+      assert (output.Tool.stdout = "[Task 1]\nno tools child");
+      let details = require_details details in
+      assert (json_field "allowed_tools" details = Some (`List []));
+      let child = child_details details in
+      assert (json_field "capabilities" child = Some (`List []));
+      let request =
+        Yojson.Basic.from_string
+          (read (Filename.concat sequence_dir "request-1.json"))
+      in
+      assert (json_field "tools" request = None))
+
+let test_subagent_start_default_tools () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () -> cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let sequence_dir =
+            write_sequence_curl directory [model_response "started child" []]
+          in
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+          let _, details =
+            ok (start_control directory config ["background task"] [])
+          in
+          let child = child_details details in
+          let id = string_json_field "id" child in
+          let completed = wait_for_status directory config id "completed" in
+          assert (json_field "status" completed = Some (`String "completed"));
+          let expected = default_subagent_tool_names () in
+          let request =
+            Yojson.Basic.from_string
+              (read (Filename.concat sequence_dir "request-1.json"))
+          in
+          assert (request_tool_names request = expected);
+          assert (not (List.mem "subagent" expected))))
+
 let test_subagent_role_partial_inheritance () =
   Test_support.run_isolated (fun () ->
     with_temp_dir (fun directory ->
@@ -2154,12 +2262,14 @@ let test_subagent_role_profile_only () =
         assert (json_field "agent" child = Some (`String "reviewer"));
         assert (json_field "profile" child = Some (`String "routine"));
         assert (json_field "thinking" child = Some (`String "low"));
-        assert (json_field "capabilities" child = Some (`List []));
+        let expected = default_subagent_tool_names () in
+        assert (json_field "capabilities" child =
+                Some (`List (List.map (fun name -> `String name) expected)));
         let request =
           Yojson.Basic.from_string
             (read (Filename.concat sequence_dir "request-1.json"))
         in
-        assert (json_field "tools" request = None);
+        assert (request_tool_names request = expected);
         let system_prompt = system_prompt_text request in
         assert (contains system_prompt "profile-only base marker");
         assert (not (contains system_prompt "## Subagent role:"));
@@ -2269,9 +2379,55 @@ let test_subagent_role_background_details () =
             assert (contains session "\"profile\":\"routine\"");
             assert (contains session "\"thinking\":\"medium\""))))
 
+let read_fd fd =
+  let buffer = Buffer.create 64 in
+  let chunk = Bytes.create 256 in
+  let rec loop () =
+    match Unix.read fd chunk 0 (Bytes.length chunk) with
+    | 0 -> Buffer.contents buffer
+    | n -> Buffer.add_subbytes buffer chunk 0 n; loop ()
+  in
+  loop ()
+
+let max_turns_in_env overrides =
+  let env =
+    Array.to_list (Unix.environment ())
+    |> List.filter
+         (fun entry ->
+           not
+             (String.starts_with ~prefix:"BOILERPLATE_SUBAGENT_MAX_TURNS=" entry
+              || String.starts_with ~prefix:"BOILERPLATE_MAX_TURNS=" entry))
+    |> Array.of_list
+    |> Array.append overrides
+  in
+  let out_r, out_w = Unix.pipe () in
+  let err_r, err_w = Unix.pipe () in
+  let pid =
+    Unix.create_process_env Sys.executable_name
+      [| Sys.executable_name; "--max-turns" |] env Unix.stdin out_w err_w
+  in
+  Unix.close out_w;
+  Unix.close err_w;
+  let output = read_fd out_r in
+  let errors = read_fd err_r in
+  Unix.close out_r;
+  Unix.close err_r;
+  let _, status = Unix.waitpid [] pid in
+  assert (status = Unix.WEXITED 0);
+  assert (errors = "");
+  String.trim output
+
+let test_subagent_max_turns_default_and_fallback () =
+  assert (max_turns_in_env [||] = "100");
+  assert (max_turns_in_env [| "BOILERPLATE_MAX_TURNS=37" |] = "37");
+  assert
+    (max_turns_in_env
+       [| "BOILERPLATE_MAX_TURNS=37"; "BOILERPLATE_SUBAGENT_MAX_TURNS=12" |]
+     = "12")
+
 let run_standard_tests () =
   Test_support.run_tests
-    [ test_subagent_child_model_load_failure;
+    [ test_subagent_max_turns_default_and_fallback; test_subagent_child_model_load_failure;
       test_subagent_child_uses_system_prompt;
       test_subagent_child_prompt_load_failure;
       test_subagent_endpoint_load_failure_stays_in_child;
@@ -2285,6 +2441,9 @@ let run_standard_tests () =
       test_subagent_allowlist_profile_prompt_and_skills;
       test_subagent_direct_provider_details_use_effective_off;
       test_subagent_default_has_no_tool_schemas;
+      test_subagent_default_tools_execute;
+      test_subagent_no_role_empty_tools;
+      test_subagent_start_default_tools;
       test_subagent_allowed_tools_metadata_and_isolation;
       test_subagent_validation_inheritance;
       test_subagent_disallowed_call_is_returned_to_child;
@@ -2322,7 +2481,13 @@ let run_standard_tests () =
   print_endline "test_subagent: ok"
 
 let () =
-  if Sys.getenv_opt "BOILERPLATE_TEST_SUBAGENT_RESULT_WRITE_FAILURE" = Some "1" then
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--max-turns" then
+    (match Subagent.subagent_max_turns () with
+     | Ok value -> print_endline (string_of_int value)
+     | Error error ->
+       prerr_endline error;
+       exit 1)
+  else if Sys.getenv_opt "BOILERPLATE_TEST_SUBAGENT_RESULT_WRITE_FAILURE" = Some "1" then
     run_subagent_result_write_failure_case ()
   else
     run_standard_tests ()

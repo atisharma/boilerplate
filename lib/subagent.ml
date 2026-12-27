@@ -996,7 +996,7 @@ let subagent_max_turns () =
     | Some _ -> "BOILERPLATE_SUBAGENT_MAX_TURNS"
     | None -> "BOILERPLATE_MAX_TURNS"
   in
-  Util.timeout_seconds ~env ~default:20
+  Util.timeout_seconds ~env ~default:100
 
 let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds ?role
     ?role_prompt ~profile ~thinking ~session_dir ~parent_id ~provider_model ~models_path
@@ -1009,7 +1009,7 @@ let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_second
       match timeout_seconds with
       | Some seconds when seconds > 0 -> Ok seconds
       | Some _ -> Error "timeout_seconds must be a positive integer"
-      | None -> Util.timeout_seconds ~env:"BOILERPLATE_SUBAGENT_TIMEOUT" ~default:60
+      | None -> Util.timeout_seconds ~env:"BOILERPLATE_SUBAGENT_TIMEOUT" ~default:600
     in
     let* depth, max_depth, lineage =
       Subagent_depth.current_context ~parent_id
@@ -1237,7 +1237,7 @@ let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds 
       match timeout_seconds with
       | Some seconds when seconds > 0 -> Ok seconds
       | Some _ -> Error "timeout_seconds must be a positive integer"
-      | None -> Util.timeout_seconds ~env:"BOILERPLATE_SUBAGENT_TIMEOUT" ~default:60
+      | None -> Util.timeout_seconds ~env:"BOILERPLATE_SUBAGENT_TIMEOUT" ~default:600
     in
     let* depth, max_depth, lineage =
       Subagent_depth.current_context ~parent_id

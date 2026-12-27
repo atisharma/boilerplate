@@ -53,4 +53,4 @@ val safe_content : Yojson.Basic.t -> Yojson.Basic.t
     their canonical target remains below [root]. Symlink targets must remain
     inside [root]. *)
 val load_path :
-  ?exclude:string -> root:string -> relative_only:bool -> string -> (t, string) result
+  root:string -> relative_only:bool -> string -> (t, string) result

@@ -21,8 +21,9 @@ Implemented:
   mutation rejection, cancellation cleanup, and EOF worker joining.
 - Built-in and file-driven system prompts with replacement/append precedence,
   bounded deterministic early-context loading, on-demand user documentation
-  mounted read-only in the sandbox, and the stable skill catalogue injected as
-  an ephemeral system section on every model request.
+  with a built-in read-only `/opt/boilerplate-docs` view and writable project or
+  configured-mount paths, and the stable skill catalogue injected as an
+  ephemeral system section on every model request.
 - Model-driven shell and project/workspace file read/write/edit/search, and mwmbl → Mojeek →
   Kagi (opt-in) → configured command → SearXNG fallback web search with single
   or multiple queries, a bounded 20-turn loop, persisted tool results, recoverable
@@ -33,10 +34,11 @@ Implemented:
 - File-backed search and fetch caches with `fetch_content` `responseId`
   retrieval, paging, and find-text behaviour, plus human-facing CLI compatibility
   commands.
-- Invocation-directory default project attachment with read-write/read-only
-  sandbox binds, explicit/config overrides, canonical host-side `edit_file`
-  confinement, session-header metadata, and inherited CLI/RPC/subagent policy;
-  direct library/sandbox use without an attachment retains the isolated workspace.
+- Invocation-directory default project attachment with built-in
+  read-write/read-only sandbox binds, explicit/config overrides, canonical
+  host-side `edit_file` confinement, session-header metadata, and inherited
+  CLI/RPC/subagent policy; direct library/sandbox use without an attachment
+  retains the isolated workspace.
 - A session-scoped bubblewrap wrapper with a session-scoped network policy (default off) and host environment isolation, plus
   captured shell execution with timeout and output limits.
 - Parallel model subagents with bounded task execution, result aggregation,
@@ -60,7 +62,8 @@ Implemented:
 - Graceful Ctrl-C generation cancellation for the persistent RPC server and
   terminal, including model/tool/subagent tree termination, exact aborted
   settlement, partial-session preservation, lock release, and continued serving.
-- A separate full-screen TUI using notty and zed, with safe Markdown, asynchronous
+- A separate full-screen TUI using notty-community and zed, with safe cmarkit
+  Markdown, asynchronous
   RPC events, steering/follow-up/clear-queue requests, bounded image staging,
   cancellation, and `/new`/`/resume` session switching. The line terminal remains
   simple, with explicit light/dark theme selection but no Markdown rendering.
@@ -80,7 +83,9 @@ Implemented:
   numeric ratio by 100 and uses one decimal with a
   percent sign (`0.176` becomes `17.6%`); null renders as `n/a`.
 
-The early-context prompt directory and memory tools are implemented. Automatic
+The early-context prompt directory and memory tools are implemented. The
+built-in system prompt instructs the model to append to `daily/YYYY-MM-DD.md`
+through `memory_write(target="daily")` after meaningful interactions. Automatic
 pi-mem daily-log/`contextMode` injection is intentionally not part of the target;
 no folder auto-scan parity with Pi core is claimed.
 

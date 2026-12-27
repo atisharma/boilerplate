@@ -5,6 +5,10 @@
 val field : string -> Yojson.Basic.t -> Yojson.Basic.t option
 val string_field : string -> Yojson.Basic.t -> string option
 
+(** Count lines in a string: empty input has zero lines; otherwise count
+    newline characters and add one for a final unterminated line. *)
+val line_count : string -> int
+
 (** Read a whole file, optionally rejecting it above [max_bytes] before
     reading. [max_message] overrides the default size diagnostic. *)
 val read_text :
@@ -20,6 +24,10 @@ val temp_file : string -> string -> (string, string) result
 (** Read a positive integer timeout in seconds from [env], or return
     [default] when the variable is absent. *)
 val timeout_seconds : env:string -> default:int -> (int, string) result
+
+(** Build a non-interactive bash command with profiles, rc files, and
+    [BASH_ENV] disabled. *)
+val bash_argv : string -> string list
 
 (** Require an absolute existing regular executable and check execute
     permission. The original path is returned, not its canonical target.

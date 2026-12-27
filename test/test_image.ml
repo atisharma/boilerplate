@@ -143,19 +143,14 @@ let test_confined_file_loading () =
       write (Filename.concat root "visible.png") png_raw;
       Unix.symlink (Filename.concat sessions "secret.png")
         (Filename.concat root "session-link.png");
-      expect_error
-        (Image.load_path ~exclude:sessions ~root ~relative_only:true
-           "sessions/secret.png")
-        "inside the session directory";
-      expect_error
-        (Image.load_path ~exclude:sessions ~root ~relative_only:true
-           "session-link.png")
-        "inside the session directory";
       assert
         (ok
-           (Image.load_path ~exclude:sessions ~root ~relative_only:true
-              "visible.png")
+           (Image.load_path ~root ~relative_only:true "sessions/secret.png")
          = loaded);
+      assert
+        (ok (Image.load_path ~root ~relative_only:true "session-link.png") = loaded);
+      assert
+        (ok (Image.load_path ~root ~relative_only:true "visible.png") = loaded);
       ())
 
 let registry_with_input directory input =

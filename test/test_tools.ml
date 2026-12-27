@@ -73,6 +73,9 @@ let call name arguments = { Model.id = "call"; name; arguments }
 let edit ~session_dir ~id arguments =
   Tools.execute ~session_dir ~id ~call:(call "edit_file" arguments)
 
+let search ~session_dir ~id arguments =
+  Tools.execute ~session_dir ~id ~call:(call "search_files" arguments)
+
 let make_workspace session_dir id =
   let workspace = Filename.concat session_dir (id ^ ".workspace") in
   Unix.mkdir workspace 0o755;
@@ -81,7 +84,7 @@ let make_workspace session_dir id =
 let use_fake_sandbox session_dir =
   let sandbox = Filename.concat session_dir "fake-sandbox" in
   write sandbox
-    "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\nif [ -n \"${BOILERPLATE_PROJECT_DIR:-}\" ]; then\n  workspace=$BOILERPLATE_PROJECT_DIR\nfi\ncd \"$workspace\"\nexec \"$@\"\n";
+    "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\nif [ -n \"${BOILERPLATE_PROJECT_DIR:-}\" ]; then\n  workspace=$BOILERPLATE_PROJECT_DIR\nfi\ncd \"$workspace\"\nprintf '%s\\n' \"$@\" > \"$session_dir/argv.log\"\nexec \"$@\"\n";
   Unix.chmod sandbox 0o755;
   Unix.putenv "BOILERPLATE_SANDBOX" sandbox
 
@@ -254,6 +257,7 @@ let test_file_tools () =
         |> ok
       in
       assert (write_result.Tool.exit_code = 0);
+      assert (write_result.Tool.stdout = "wrote note.txt: +1/0\n");
       assert (read (Filename.concat workspace "note.txt") = "hello world");
       let read_result =
         Tools.execute ~session_dir:directory ~id:"demo"
@@ -267,12 +271,246 @@ let test_file_tools () =
         |> ok
       in
       assert (contains search_result.Tool.stdout "note.txt");
+      let overwrite_path = Filename.concat workspace "overwrite.txt" in
+      write overwrite_path "old\n";
+      let overwrite_result =
+        Tools.execute ~session_dir:directory ~id:"demo"
+          ~call:(call "write_file"
+                   (`Assoc ["path", `String "overwrite.txt";
+                            "content", `String "new\nlines"]))
+        |> ok
+      in
+      assert (overwrite_result.Tool.exit_code = 0);
+      assert (overwrite_result.Tool.stdout = "wrote overwrite.txt: +2/1\n");
+      assert (read overwrite_path = "new\nlines");
       match
         Tools.execute ~session_dir:directory ~id:"demo"
           ~call:(call "read_file" (`Assoc ["path", `String "../secret"]))
       with
       | Error _ -> ()
       | Ok _ -> failwith "file-tool traversal was accepted")
+
+let test_file_tools_absolute_write_line_count () =
+  with_temp_dir (fun directory ->
+      let id = "absolute-write" in
+      let workspace = make_workspace directory id in
+      with_fake_sandbox directory (fun () ->
+          with_envs
+            [ "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS",
+              Some (Yojson.Basic.to_string (`List [ `String workspace ]));
+              "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS", Some "[]";
+              "BOILERPLATE_SANDBOX_SECRETS_MOUNTS", Some "[]";
+              "BOILERPLATE_PROJECT_DIR", None;
+              "BOILERPLATE_PROJECT_READ_ONLY", None;
+              "BOILERPLATE_DOCS_DIR", None ]
+            (fun () ->
+              let path = Filename.concat workspace "absolute.txt" in
+              let write_absolute content =
+                ok
+                  (Tools.execute ~session_dir:directory ~id
+                     ~call:
+                       (call "write_file"
+                          (`Assoc [ "path", `String path;
+                                    "content", `String content ])))
+              in
+              let first = write_absolute "first\n" in
+              assert (first.Tool.exit_code = 0);
+              assert
+                (first.Tool.stdout = Printf.sprintf "wrote %s: +1/0\n" path);
+              let second = write_absolute "second\nthird\n" in
+              assert (second.Tool.exit_code = 0);
+              assert
+                (second.Tool.stdout = Printf.sprintf "wrote %s: +2/1\n" path);
+              assert (read path = "second\nthird\n"))))
+
+let test_file_tools_mounted_roots () =
+  with_temp_dir (fun directory ->
+      ignore (make_workspace directory "demo");
+      with_fake_sandbox directory (fun () ->
+          let rw = Filename.concat directory "rw" in
+          let ro = Filename.concat directory "ro" in
+          let secrets = Filename.concat directory "secrets" in
+          let outside = Filename.concat directory "outside" in
+          List.iter (fun path -> Unix.mkdir path 0o755) [ rw; ro; secrets; outside ];
+          let ro_file = Filename.concat ro "ro.txt" in
+          let rw_file = Filename.concat rw "new.txt" in
+          let secret = Filename.concat outside "secret.txt" in
+          let secrets_file = Filename.concat secrets "token.txt" in
+          let escape = Filename.concat rw "escape" in
+          let dangling = Filename.concat rw "dangling" in
+          write ro_file "readonly";
+          write secrets_file "secret-token";
+          write secret "secret";
+          Unix.symlink secret escape;
+          Unix.symlink (Filename.concat outside "missing.txt") dangling;
+          with_envs
+            [ "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS",
+              Some (Yojson.Basic.to_string (`List [ `String rw ]));
+              "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS",
+              Some (Yojson.Basic.to_string (`List [ `String ro ]));
+              "BOILERPLATE_SANDBOX_SECRETS_MOUNTS",
+              Some (Yojson.Basic.to_string (`List [ `String secrets ]));
+              "BOILERPLATE_PROJECT_DIR", None;
+              "BOILERPLATE_PROJECT_READ_ONLY", None;
+              "BOILERPLATE_DOCS_DIR", None ]
+            (fun () ->
+              let execute name args =
+                Tools.execute ~session_dir:directory ~id:"demo"
+                  ~call:(call name args)
+              in
+              let wrote =
+                ok (execute "write_file"
+                      (`Assoc [ "path", `String rw_file; "content", `String "hello world" ]))
+              in
+              assert (wrote.Tool.exit_code = 0);
+              assert (read rw_file = "hello world");
+              assert
+                ((ok (execute "read_file" (`Assoc [ "path", `String rw_file ]))).Tool.stdout
+                 = "hello world");
+              let edited =
+                ok (edit ~session_dir:directory ~id:"demo"
+                      (`Assoc [ "path", `String rw_file;
+                                "oldText", `String "world";
+                                "newText", `String "mounts" ]))
+              in
+              assert (edited.Tool.exit_code = 0);
+              assert (read rw_file = "hello mounts");
+              assert
+                ((ok (execute "read_file" (`Assoc [ "path", `String ro_file ]))).Tool.stdout
+                 = "readonly");
+              assert
+                (contains
+                   (ok (execute "search_files"
+                          (`Assoc [ "pattern", `String "readonly"; "path", `String ro ]))).Tool.stdout
+                   "readonly");
+              assert
+                ((ok (execute "read_file" (`Assoc [ "path", `String secrets_file ]))).Tool.stdout
+                 = "secret-token");
+              expect_error "not in a read-write mount"
+                (execute "write_file"
+                   (`Assoc [ "path", `String secrets_file; "content", `String "no" ]));
+              expect_error "not in a read-write mount"
+                (execute "write_file"
+                   (`Assoc [ "path", `String (Filename.concat ro "denied.txt");
+                             "content", `String "no" ]));
+              expect_error "not in a read-write mount"
+                (edit ~session_dir:directory ~id:"demo"
+                   (`Assoc [ "path", `String ro_file;
+                             "oldText", `String "readonly";
+                             "newText", `String "no" ]));
+              expect_error "granted mounts"
+                (execute "read_file" (`Assoc [ "path", `String secret ]));
+              expect_error "granted mounts"
+                (execute "read_file" (`Assoc [ "path", `String escape ]));
+              expect_error "symlink escape"
+                (execute "write_file"
+                   (`Assoc [ "path", `String dangling; "content", `String "no" ]));
+              expect_error "granted mounts"
+                (edit ~session_dir:directory ~id:"demo"
+                   (`Assoc [ "path", `String escape;
+                             "oldText", `String "secret";
+                             "newText", `String "no" ]));
+              expect_error "granted mounts"
+                (edit ~session_dir:directory ~id:"demo"
+                   (`Assoc [ "path", `String secret;
+                             "oldText", `String "secret";
+                             "newText", `String "no" ]));
+              expect_error "traversal"
+                (execute "write_file"
+                   (`Assoc [ "path", `String (Filename.concat rw "../outside/denied.txt");
+                             "content", `String "no" ])))))
+
+let test_file_tools_overlapping_mounts () =
+  with_temp_dir (fun directory ->
+      ignore (make_workspace directory "demo");
+      with_fake_sandbox directory (fun () ->
+          let outer = Filename.concat directory "outer" in
+          let inner = Filename.concat outer "inner" in
+          Unix.mkdir outer 0o755;
+          Unix.mkdir inner 0o755;
+          let inner_file = Filename.concat inner "data.txt" in
+          write inner_file "read only";
+          with_envs
+            [ "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS",
+              Some (Yojson.Basic.to_string (`List [ `String outer ]));
+              "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS",
+              Some (Yojson.Basic.to_string (`List [ `String inner ]));
+              "BOILERPLATE_PROJECT_DIR", None;
+              "BOILERPLATE_PROJECT_READ_ONLY", None;
+              "BOILERPLATE_DOCS_DIR", None ]
+            (fun () ->
+              let execute name args =
+                Tools.execute ~session_dir:directory ~id:"demo"
+                  ~call:(call name args)
+              in
+              assert
+                ((ok (execute "read_file" (`Assoc [ "path", `String inner_file ]))).Tool.stdout
+                 = "read only");
+              expect_error "not in a read-write mount"
+                (execute "write_file"
+                   (`Assoc [ "path", `String (Filename.concat inner "new.txt");
+                             "content", `String "no" ]));
+              expect_error "not in a read-write mount"
+                (edit ~session_dir:directory ~id:"demo"
+                   (`Assoc [ "path", `String inner_file;
+                             "oldText", `String "read only";
+                             "newText", `String "no" ]));
+              let outer_file = Filename.concat outer "allowed.txt" in
+              let wrote =
+                ok (execute "write_file"
+                      (`Assoc [ "path", `String outer_file; "content", `String "yes" ]))
+              in
+              assert (wrote.Tool.exit_code = 0);
+              assert (read outer_file = "yes"));
+          with_envs
+            [ "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS",
+              Some (Yojson.Basic.to_string (`List [ `String inner ]));
+              "BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS",
+              Some (Yojson.Basic.to_string (`List [ `String inner ]));
+              "BOILERPLATE_PROJECT_DIR", None;
+              "BOILERPLATE_PROJECT_READ_ONLY", None;
+              "BOILERPLATE_DOCS_DIR", None ]
+            (fun () ->
+              let wrote =
+                ok (Tools.execute ~session_dir:directory ~id:"demo"
+                      ~call:(call "write_file"
+                               (`Assoc [ "path", `String inner_file;
+                                         "content", `String "writable tie" ])))
+              in
+              assert (wrote.Tool.exit_code = 0);
+              assert (read inner_file = "writable tie"))))
+
+let test_edit_file_read_only_project_with_mount () =
+  with_temp_dir (fun directory ->
+      ignore (make_workspace directory "demo");
+      let project = Filename.concat directory "project" in
+      let rw = Filename.concat directory "rw" in
+      Unix.mkdir project 0o755;
+      Unix.mkdir rw 0o755;
+      write (Filename.concat project "local.txt") "project";
+      let mount_file = Filename.concat rw "mount.txt" in
+      write mount_file "old";
+      with_fake_sandbox directory (fun () ->
+          with_envs
+            [ "BOILERPLATE_PROJECT_DIR", Some project;
+              "BOILERPLATE_PROJECT_READ_ONLY", Some "true";
+              "BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS",
+              Some (Yojson.Basic.to_string (`List [ `String rw ]));
+              "BOILERPLATE_DOCS_DIR", None ]
+            (fun () ->
+              let edited =
+                ok (edit ~session_dir:directory ~id:"demo"
+                      (`Assoc [ "path", `String mount_file;
+                                "oldText", `String "old";
+                                "newText", `String "new" ]))
+              in
+              assert (edited.Tool.exit_code = 0);
+              assert (read mount_file = "new");
+              expect_error "project is read-only"
+                (edit ~session_dir:directory ~id:"demo"
+                   (`Assoc [ "path", `String "local.txt";
+                             "oldText", `String "project";
+                             "newText", `String "no" ])))))
 
 let test_read_file_paging () =
   with_temp_dir (fun directory ->
@@ -421,12 +659,275 @@ let test_results_path_alias () =
               (contains (read (Filename.concat directory "argv.log"))
                  "/opt/boilerplate-results/saved.txt"))))
 
+let test_search_schema () =
+  let schema =
+    List.find
+      (fun schema ->
+        match json_field "function" schema with
+        | Some function_json ->
+          json_field "name" function_json = Some (`String "search_files")
+        | None -> false)
+      Tools.schemas
+  in
+  let text = Yojson.Basic.to_string schema in
+  List.iter
+    (fun fragment -> assert (contains text fragment))
+    ["regex"; "files_with_matches"; "count"; "contextLines"; "glob";
+     "limit"; "offset"; "maxColumns"; "200"; "500"]
+
+let test_search_default_argv () =
+  with_temp_dir (fun directory ->
+      let id = "search-default-argv" in
+      let workspace = make_workspace directory id in
+      write (Filename.concat workspace "note.txt") "hello\n";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let output =
+            ok
+              (search ~session_dir:directory ~id
+                 (`Assoc ["pattern", `String "hello"; "path", `String "."]))
+          in
+          assert (output.Tool.exit_code = 0);
+          assert
+            (read (Filename.concat directory "argv.log") =
+             "/usr/bin/rg\n--fixed-strings\n--line-number\n--\nhello\n.\n"))))
+
+let test_search_regex () =
+  with_temp_dir (fun directory ->
+      let id = "search-regex" in
+      let workspace = make_workspace directory id in
+      write (Filename.concat workspace "a.txt") "literal a.b\nalpha\n";
+      write (Filename.concat workspace "b.txt") "axb\nalpha\n";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let fixed =
+            ok
+              (search ~session_dir:directory ~id
+                 (`Assoc ["pattern", `String "a.b"; "path", `String "."]))
+          in
+          assert (contains fixed.Tool.stdout "literal a.b");
+          assert (not (contains fixed.Tool.stdout "axb"));
+          let regex =
+            ok
+              (search ~session_dir:directory ~id
+                 (`Assoc
+                    ["pattern", `String "a.b"; "path", `String ".";
+                     "regex", `Bool true]))
+          in
+          assert (contains regex.Tool.stdout "axb");
+          let argv = read (Filename.concat directory "argv.log") in
+          assert (not (contains argv "--fixed-strings")))))
+
+let test_search_modes () =
+  with_temp_dir (fun directory ->
+      let id = "search-modes" in
+      let workspace = make_workspace directory id in
+      write (Filename.concat workspace "a.txt") "alpha beta\nalpha gamma\n";
+      write (Filename.concat workspace "b.txt") "alpha delta\n";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let files =
+            ok
+              (search ~session_dir:directory ~id
+                 (`Assoc
+                    ["pattern", `String "alpha"; "path", `String ".";
+                     "mode", `String "files_with_matches"]))
+          in
+          assert (contains files.Tool.stdout "a.txt");
+          assert (contains files.Tool.stdout "b.txt");
+          assert (not (contains files.Tool.stdout "alpha beta"));
+          let counts =
+            ok
+              (search ~session_dir:directory ~id
+                 (`Assoc
+                    ["pattern", `String "alpha"; "path", `String ".";
+                     "mode", `String "count"]))
+          in
+          assert (contains counts.Tool.stdout "a.txt:2");
+          assert (contains counts.Tool.stdout "b.txt:1"))))
+
+let test_search_context_and_glob () =
+  with_temp_dir (fun directory ->
+      let id = "search-context-glob" in
+      let workspace = make_workspace directory id in
+      write (Filename.concat workspace "a.txt") "zero\none\ntwo\nthree\nfour\n";
+      write (Filename.concat workspace "b.txt") "two\n";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let context =
+            ok
+              (search ~session_dir:directory ~id
+                 (`Assoc
+                    ["pattern", `String "two"; "path", `String "a.txt";
+                     "contextLines", `Int 1]))
+          in
+          assert (contains context.Tool.stdout "2-one");
+          assert (contains context.Tool.stdout "3:two");
+          assert (contains context.Tool.stdout "4-three");
+          assert (not (contains context.Tool.stdout "5:four"));
+          let glob =
+            ok
+              (search ~session_dir:directory ~id
+                 (`Assoc
+                    ["pattern", `String "two"; "path", `String ".";
+                     "glob", `String "a.txt"]))
+          in
+          assert (contains glob.Tool.stdout "a.txt");
+          assert (not (contains glob.Tool.stdout "b.txt")))))
+
+let test_search_max_columns () =
+  with_temp_dir (fun directory ->
+      let id = "search-max-columns" in
+      let workspace = make_workspace directory id in
+      write (Filename.concat workspace "a.txt") "abcdefghij\n";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let output =
+            ok
+              (search ~session_dir:directory ~id
+                 (`Assoc
+                    ["pattern", `String "abcdef"; "path", `String "a.txt";
+                     "maxColumns", `Int 5]))
+          in
+          assert
+            (contains output.Tool.stdout "abcde [... omitted end of long line]");
+          assert (not (contains output.Tool.stdout "abcdefghij")))))
+
+let test_search_pagination () =
+  with_temp_dir (fun directory ->
+      let id = "search-pagination" in
+      let workspace = make_workspace directory id in
+      List.iter
+        (fun name -> write (Filename.concat workspace name) "needle\n")
+        ["a.txt"; "b.txt"; "c.txt"];
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let first =
+            ok
+              (search ~session_dir:directory ~id
+                 (`Assoc
+                    ["pattern", `String "needle"; "path", `String ".";
+                     "limit", `Int 2]))
+          in
+          assert (first.Tool.exit_code = 0);
+          assert first.Tool.truncated;
+          assert
+            (contains first.Tool.stdout
+               "... truncated after 2 results; use offset 2 to continue.");
+          let second =
+            ok
+              (search ~session_dir:directory ~id
+                 (`Assoc
+                    ["pattern", `String "needle"; "path", `String ".";
+                     "limit", `Int 2; "offset", `Int 2]))
+          in
+          assert (second.Tool.exit_code = 0);
+          assert (not second.Tool.truncated);
+          assert (contains second.Tool.stdout "needle");
+          assert
+            (not
+               (contains second.Tool.stdout "... truncated after")))))
+
+let test_search_pagination_does_not_hide_matches_in_one_file () =
+  with_temp_dir (fun directory ->
+      let id = "search-one-file-pagination" in
+      let workspace = make_workspace directory id in
+      write (Filename.concat workspace "matches.txt")
+        "needle 1\nneedle 2\nneedle 3\nneedle 4\nneedle 5\n";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let page offset =
+            ok
+              (search ~session_dir:directory ~id
+                 (`Assoc
+                    ["pattern", `String "needle"; "path", `String ".";
+                     "limit", `Int 2; "offset", `Int offset]))
+          in
+          let first = page 0 in
+          let second = page 2 in
+          let third = page 4 in
+          assert (first.Tool.truncated);
+          assert
+            (contains first.Tool.stdout
+               "... truncated after 2 results; use offset 2 to continue.");
+          assert (second.Tool.truncated);
+          assert
+            (contains second.Tool.stdout
+               "... truncated after 2 results; use offset 4 to continue.");
+          assert (not third.Tool.truncated);
+          assert (not (contains third.Tool.stdout "... truncated after"));
+          assert (contains third.Tool.stdout "needle 5");
+          assert
+            (not (contains (read (Filename.concat directory "argv.log")) "-m\n")))))
+
+let test_search_no_match_exit_status () =
+  with_temp_dir (fun directory ->
+      let id = "search-no-match" in
+      let workspace = make_workspace directory id in
+      write (Filename.concat workspace "a.txt") "present\n";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let output =
+            ok
+              (search ~session_dir:directory ~id
+                 (`Assoc ["pattern", `String "absent"; "path", `String "."]))
+          in
+          assert (output.Tool.exit_code = 1);
+          assert (output.Tool.stdout = "");
+          assert (output.Tool.stderr = "");
+          assert (not output.Tool.truncated))))
+
+let test_search_invalid_arguments () =
+  with_temp_dir (fun directory ->
+      let id = "search-invalid" in
+      ignore (make_workspace directory id);
+      let arguments fields =
+        `Assoc (["pattern", `String "needle"; "path", `String "."] @ fields)
+      in
+      let check expected fields =
+        expect_error_exact expected (search ~session_dir:directory ~id (arguments fields))
+      in
+      List.iter
+        (fun value -> check "regex must be a boolean" ["regex", value])
+        [`String "yes"; `Int 1; `Null];
+      check "mode must be one of content, files_with_matches, count"
+        ["mode", `String "invalid-mode"];
+      List.iter
+        (fun value ->
+          check "contextLines must be an integer between 0 and 5"
+            ["contextLines", value])
+        [`Int (-1); `Int 6; `String "1"];
+      check "contextLines is only valid in content mode"
+        ["mode", `String "count"; "contextLines", `Int 1];
+      List.iter
+        (fun value ->
+          check "glob must be a non-empty string without NUL" ["glob", value])
+        [`String ""; `String "bad\000glob"];
+      check "glob must be a string" ["glob", `Int 1];
+      List.iter
+        (fun value -> check "limit must be an integer between 1 and 200" ["limit", value])
+        [`Int 0; `Int 201; `String "1"];
+      List.iter
+        (fun value ->
+          check "offset must be a non-negative integer" ["offset", value])
+        [`Int (-1); `String "0"];
+      List.iter
+        (fun value ->
+          check "maxColumns must be an integer between 1 and 500"
+            ["maxColumns", value])
+        [`Int 0; `Int 501; `String "5"];
+      check "offset is too large for limit"
+        ["offset", `Int max_int; "limit", `Int 200];
+      expect_error_exact "path must be a string"
+        (search ~session_dir:directory ~id
+           (`Assoc ["pattern", `String "needle"; "path", `Int 1])))
+
 let test_large_output_offload () =
   with_temp_dir (fun directory ->
       let id = "large-output" in
       let workspace = make_workspace directory id in
       let large =
-        String.make 4000 'h' ^ String.make 9000 'm' ^ String.make 4000 't'
+        String.make 1000 'h' ^ String.make 15000 'm' ^ String.make 1000 't'
       in
       write (Filename.concat workspace "large.txt") large;
       with_fake_sandbox directory (fun () ->
@@ -443,10 +944,10 @@ let test_large_output_offload () =
           assert (output.Tool.stderr = "");
           assert (contains output.Tool.stdout ".boilerplate-results/");
           assert (contains output.Tool.stdout "original size: 17000 characters");
-          assert (contains output.Tool.stdout "omitted middle: 9000 characters");
-          assert (contains output.Tool.stdout (String.make 4000 'h'));
-          assert (contains output.Tool.stdout (String.make 4000 't'));
-          assert (not (contains output.Tool.stdout (String.make 4000 'm')));
+          assert (contains output.Tool.stdout "omitted middle: 15000 characters");
+          assert (contains output.Tool.stdout (String.make 1000 'h'));
+          assert (contains output.Tool.stdout (String.make 1000 't'));
+          assert (not (contains output.Tool.stdout (String.make 1000 'm')));
           assert (not (contains output.Tool.stdout directory));
           let results = Filename.concat directory (id ^ ".results") in
           assert ((Unix.lstat results).Unix.st_kind = Unix.S_DIR);
@@ -503,6 +1004,27 @@ let test_large_output_save_failure () =
             ((Unix.lstat (Filename.concat directory (id ^ ".results")))
                .Unix.st_kind = Unix.S_REG))))
 
+let test_shell_uses_bash () =
+  with_temp_dir (fun directory ->
+      let id = "bash-shell" in
+      ignore (make_workspace directory id);
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          with_env "BASH_ENV" (Some "/nonexistent/bash-env") (fun () ->
+            let output =
+              ok
+                (Tools.execute ~session_dir:directory ~id
+                   ~call:
+                     (call "shell"
+                        (`Assoc
+                           [ "command",
+                             `String
+                               "printf '%s;' \"${BASH_ENV-unset}\"; set -o pipefail; [[ a == a ]] && printf bash-ok" ])))
+            in
+            assert (output.Tool.stdout = "unset;bash-ok");
+            assert (output.Tool.stderr = "");
+            assert (output.Tool.exit_code = 0)))))
+
 let test_small_output_unchanged () =
   with_temp_dir (fun directory ->
       let id = "small-output" in
@@ -518,6 +1040,55 @@ let test_small_output_unchanged () =
           assert (output.Tool.stderr = "");
           assert (not output.Tool.truncated);
           assert (not (Sys.file_exists (Filename.concat directory (id ^ ".results")))))))
+
+let test_output_threshold_boundary () =
+  with_temp_dir (fun directory ->
+      let exact_id = "threshold-exact" in
+      let over_id = "threshold-over" in
+      ignore (make_workspace directory exact_id);
+      ignore (make_workspace directory over_id);
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let run id width =
+            let command = Printf.sprintf "printf '%%%ds' '' | tr ' ' x" width in
+            ok
+              (Tools.execute ~session_dir:directory ~id
+                 ~call:(call "shell" (`Assoc ["command", `String command])))
+          in
+          let exact = run exact_id 4000 in
+          assert (exact.Tool.stdout = String.make 4000 'x');
+          assert (not exact.Tool.truncated);
+          assert
+            (not
+               (Sys.file_exists
+                  (Filename.concat directory (exact_id ^ ".results"))));
+          let over = run over_id 4001 in
+          assert over.Tool.truncated;
+          assert (contains over.Tool.stdout "original size: 4001 characters");
+          assert (contains over.Tool.stdout "omitted middle: 2001 characters");
+          assert (contains over.Tool.stdout (String.make 1000 'x'));
+          assert (not (contains over.Tool.stdout (String.make 1001 'x'))))))
+
+let test_output_threshold_utf8_boundary () =
+  with_temp_dir (fun directory ->
+      let id = "threshold-utf8" in
+      let workspace = make_workspace directory id in
+      let accented = String.concat "" (List.init 1500 (fun _ -> "\xC3\xA9")) in
+      let large = accented ^ String.make 2000 'm' ^ accented in
+      write (Filename.concat workspace "utf8.txt") large;
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let output =
+            ok
+              (Tools.execute ~session_dir:directory ~id
+                 ~call:(call "shell" (`Assoc ["command", `String "cat utf8.txt"])))
+          in
+          assert output.Tool.truncated;
+          assert (contains output.Tool.stdout "original size: 5000 characters");
+          assert (contains output.Tool.stdout "omitted middle: 3000 characters");
+          let head = String.concat "" (List.init 1000 (fun _ -> "\xC3\xA9")) in
+          assert (contains output.Tool.stdout head);
+          assert (not (contains output.Tool.stdout (head ^ "m"))))))
 
 let test_project_file_tools () =
   with_temp_dir (fun directory ->
@@ -741,8 +1312,7 @@ let test_edit_file_rejects_unsafe_paths () =
               "oldText", `String "old"; "newText", `String "new"])
       in
       expect_error "tool path contains traversal" (run "../outside/secret.txt");
-      expect_error "tool path must be a non-empty relative path"
-        (run outside_file);
+      expect_error "granted mounts" (run outside_file);
       expect_error "tool path must be a non-empty relative path" (run "");
       expect_error "is not a regular file" (run "link.txt");
       expect_error "tool path escapes the workspace" (run "escape/secret.txt");
@@ -862,6 +1432,23 @@ let test_edit_file_project_read_write () =
             assert (read project_path = "new");
             assert (read workspace_path = "workspace old")))))
 
+let test_edit_file_project_root_allows_nested_paths () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "note.txt" in
+      write path "old";
+      let relative = String.sub path 1 (String.length path - 1) in
+      with_env "BOILERPLATE_PROJECT_DIR" (Some "/") (fun () ->
+        with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "false") (fun () ->
+          let output =
+            ok
+              (edit ~session_dir:directory ~id:"root-project"
+                 (`Assoc
+                    ["path", `String relative; "oldText", `String "old";
+                     "newText", `String "new"]))
+          in
+          assert (output.Tool.exit_code = 0);
+          assert (read path = "new"))))
+
 let test_edit_file_project_without_workspace () =
   with_temp_dir (fun directory ->
       let id = "project-no-workspace" in
@@ -886,7 +1473,7 @@ let test_edit_file_project_without_workspace () =
             assert (contains output.Tool.stdout project);
             assert (read path = "new")))))
 
-let test_edit_file_nested_session_guard () =
+let test_edit_file_allows_nested_session_paths () =
   with_temp_dir (fun directory ->
       let project = directory in
       let sessions = Filename.concat project "sessions" in
@@ -896,19 +1483,20 @@ let test_edit_file_nested_session_guard () =
       let link = Filename.concat project "sessions-link" in
       Unix.symlink sessions link;
       with_env "BOILERPLATE_PROJECT_DIR" (Some project) (fun () ->
-        with_env "BOILERPLATE_PROJECT_DEFAULT" (Some "true") (fun () ->
-          with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "false") (fun () ->
-            let run path =
-              edit ~session_dir:sessions ~id:"guard"
-                (`Assoc
-                   ["path", `String path; "oldText", `String "old";
-                    "newText", `String "new"])
-            in
-            expect_error_exact "tool path is inside the session directory"
-              (run "sessions/secret.txt");
-            expect_error_exact "tool path is inside the session directory"
-              (run "sessions-link/secret.txt");
-            assert (read secret = "old")))))
+        with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "false") (fun () ->
+          let run path =
+            edit ~session_dir:sessions ~id:"nested"
+              (`Assoc
+                 ["path", `String path; "oldText", `String "old";
+                  "newText", `String "new"])
+          in
+          let output = ok (run "sessions/secret.txt") in
+          assert (output.Tool.exit_code = 0);
+          assert (read secret = "new");
+          write secret "old";
+          let output = ok (run "sessions-link/secret.txt") in
+          assert (output.Tool.exit_code = 0);
+          assert (read secret = "new"))))
 
 let test_edit_file_project_read_only () =
   with_temp_dir (fun directory ->
@@ -973,6 +1561,27 @@ let test_edit_file_lint_success () =
       assert (contains output.Tool.stdout "lint: lint-ok:");
       assert (contains output.Tool.stdout workspace);
       assert (read path = "new"))
+
+let test_edit_file_lint_uses_bash () =
+  with_temp_dir (fun directory ->
+      let id = "edit-lint-bash" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "old";
+      use_fake_sandbox directory;
+      with_env "BASH_ENV" (Some "/nonexistent/bash-env") (fun () ->
+          let output =
+            ok
+              (edit ~session_dir:directory ~id
+                 (`Assoc
+                    ["path", `String "note.txt";
+                     "oldText", `String "old"; "newText", `String "new";
+                     "lint",
+                     `String
+                       "printf '%s;' \"${BASH_ENV-unset}\"; [[ ok == ok ]] && printf 'lint-bash'"]))
+          in
+          assert (output.Tool.exit_code = 0);
+          assert (contains output.Tool.stdout "lint: unset;lint-bash")))
 
 let test_edit_file_lint_failure_keeps_edit () =
   with_temp_dir (fun directory ->
@@ -1067,7 +1676,7 @@ let test_path_and_array_validation () =
           ~call:(call "read_file" (`Assoc ["path", `String path]))
       in
       expect_error "tool path must be a non-empty relative path" (read_file "");
-      expect_error "tool path must be a non-empty relative path" (read_file "/abs");
+      expect_error "granted mounts" (read_file "/abs");
       expect_error "tool path contains traversal" (read_file "a/../b");
       expect_error "empty" (read_file "a//b");
       expect_error "backslashes" (read_file "a\\b");
@@ -2125,7 +2734,6 @@ let test_state_secrets_and_mount_errors () =
       with_envs
         [ ("BOILERPLATE_PROJECT_DIR", None);
           ("BOILERPLATE_PROJECT_READ_ONLY", None);
-          ("BOILERPLATE_PROJECT_DEFAULT", None);
           ("BOILERPLATE_SANDBOX_NETWORK", Some "lan");
           ("BOILERPLATE_SANDBOX_SECRETS_MOUNTS", Some secrets);
           ("BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS", Some "[]");
@@ -2307,15 +2915,32 @@ let () =
   test_path_and_array_validation ();
   test_docs_path_alias ();
   test_results_path_alias ();
+  test_search_schema ();
+  test_search_default_argv ();
+  test_search_regex ();
+  test_search_modes ();
+  test_search_context_and_glob ();
+  test_search_max_columns ();
+  test_search_pagination ();
+  test_search_pagination_does_not_hide_matches_in_one_file ();
+  test_search_no_match_exit_status ();
+  test_search_invalid_arguments ();
   test_read_file_schema_paging ();
   test_read_file_paging ();
   test_read_file_paging_errors ();
   test_large_output_offload ();
   test_large_output_offload_detailed ();
   test_large_output_save_failure ();
+  test_shell_uses_bash ();
   test_small_output_unchanged ();
+  test_output_threshold_boundary ();
+  test_output_threshold_utf8_boundary ();
   test_dot_path_components ();
   test_file_tools ();
+  test_file_tools_absolute_write_line_count ();
+  test_file_tools_mounted_roots ();
+  test_file_tools_overlapping_mounts ();
+  test_edit_file_read_only_project_with_mount ();
   test_project_file_tools ();
   test_validation_write_blocking ();
   test_validation_edit_blocking ();
@@ -2335,11 +2960,13 @@ let () =
   test_edit_file_rejects_wrong_optional_types ();
   test_edit_file_rejects_oversized_files ();
   test_edit_file_project_read_write ();
+  test_edit_file_project_root_allows_nested_paths ();
   test_edit_file_project_without_workspace ();
-  test_edit_file_nested_session_guard ();
+  test_edit_file_allows_nested_session_paths ();
   test_edit_file_project_read_only ();
   test_edit_file_project_rejects_unsafe_paths ();
   test_edit_file_lint_success ();
+  test_edit_file_lint_uses_bash ();
   test_edit_file_lint_failure_keeps_edit ();
   test_edit_file_lint_execution_error_keeps_edit ();
   test_web_search_schema ();

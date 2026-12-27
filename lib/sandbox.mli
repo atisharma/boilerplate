@@ -26,10 +26,8 @@ type capability = {
 }
 
 (** Return configured mounts visible at the same absolute sandbox paths.
-    Secrets are marked with kind [secrets] and access [read-only]. When
-    [session_dir] is supplied, project/session overlap validation uses it;
-    otherwise only project, documentation, system, and mount-to-mount checks
-    apply. This performs no sandbox execution. *)
+    Secrets are marked with kind [secrets] and access [read-only]. Structural
+    path validation is performed without executing a sandbox. *)
 val visible_mounts :
   ?session_dir:string -> unit -> (visible_mount list, string) result
 
@@ -40,12 +38,10 @@ val default_capability : capability
 
     [argv] must be non-empty. [BOILERPLATE_SANDBOX] must name a runnable
     executable. Without a project attachment, [<id>.workspace] must be an
-    existing direct, canonical child of [session_dir]. With an explicit or
-    configured project attachment, the session directory must not equal or sit
-    inside the project; the CLI default invocation-directory project is the
-    exception and masks a nested session directory. The workspace path is
-    passed through without requiring or canonicalizing it in project mode; this
-    permits project edits without a session workspace. An existing direct
+    existing direct, canonical child of [session_dir]. With a project
+    attachment, the session directory is canonicalized and the workspace path
+    is passed through without requiring or canonicalizing it; this permits
+    project edits without a session workspace. An existing direct
     [<id>.results] child is passed to the wrapper and read-only bound at
     [/opt/boilerplate-results]. Stdout and stderr each have the bound above.
     Validation, process, and capture failures return [Error]; nonzero command

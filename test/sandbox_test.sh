@@ -8,10 +8,18 @@ session_dir="$workspace_root"
 workspace="$workspace_root/session.workspace"
 mkdir "$workspace"
 trap 'rm -rf "$workspace_root" "$mount_root"' EXIT
-unset BOILERPLATE_PROJECT_DIR BOILERPLATE_PROJECT_READ_ONLY BOILERPLATE_SANDBOX_NETWORK BOILERPLATE_RESULTS_DIR
+unset BOILERPLATE_PROJECT_DIR BOILERPLATE_PROJECT_READ_ONLY BOILERPLATE_SANDBOX_NETWORK BOILERPLATE_RESULTS_DIR BOILERPLATE_SANDBOX_ENV_FILE
 
 run_sandbox() {
     "$project_dir/sandbox.sh" "$session_dir" "$workspace" "$@"
+}
+
+fake_bin="$mount_root/fake-bin"
+mkdir "$fake_bin"
+printf '#!/bin/sh\nexit 0\n' > "$fake_bin/bwrap"
+chmod +x "$fake_bin/bwrap"
+run_fake_sandbox() {
+    PATH="$fake_bin:$PATH" "$project_dir/sandbox.sh" "$session_dir" "$workspace" "$@"
 }
 
 run_sandbox /bin/sh -c 'printf persisted > result.txt'
@@ -29,6 +37,53 @@ if run_sandbox /bin/sh -c "cat '$host_secret'" >/dev/null 2>&1; then
     echo 'sandbox exposed a host file outside the workspace' >&2
     exit 1
 fi
+
+env_file="$workspace_root/sandbox.env"
+printf '%s\n' \
+    'SANDBOX_ENV_VALUE=from-env-file' \
+    'SANDBOX_ENV_SPACED="value with spaces"' > "$env_file"
+BOILERPLATE_SANDBOX_ENV_FILE="$env_file" run_sandbox /bin/sh -c '
+    test "$1" = "two words"
+    test "$2" = "literal \$HOME; \"quoted\""
+    test "$SANDBOX_ENV_VALUE" = from-env-file
+    test "$SANDBOX_ENV_SPACED" = "value with spaces"
+    test "$(printenv SANDBOX_ENV_VALUE)" = from-env-file
+    test "$(printenv SANDBOX_ENV_SPACED)" = "value with spaces"
+    if (printf blocked > /opt/boilerplate-env) 2>/dev/null; then exit 1; fi
+' sh 'two words' "literal \$HOME; \"quoted\""
+
+if BOILERPLATE_SANDBOX_ENV_FILE="$workspace_root/missing.env" run_sandbox /bin/true >/dev/null 2>&1; then
+    echo 'sandbox accepted a missing env file' >&2
+    exit 1
+fi
+if BOILERPLATE_SANDBOX_ENV_FILE="$workspace_root" run_sandbox /bin/true >/dev/null 2>&1; then
+    echo 'sandbox accepted a non-regular env file' >&2
+    exit 1
+fi
+bad_env="$workspace_root/bad.env"
+printf '%s\n' 'SANDBOX_BAD_VALUE=present' 'false' > "$bad_env"
+if BOILERPLATE_SANDBOX_ENV_FILE="$bad_env" run_sandbox /bin/true >/dev/null 2>&1; then
+    echo 'sandbox ignored a failing final env-file status' >&2
+    exit 1
+fi
+printf '%s\n' 'if then' > "$bad_env"
+if BOILERPLATE_SANDBOX_ENV_FILE="$bad_env" run_sandbox /bin/true >/dev/null 2>&1; then
+    echo 'sandbox accepted a malformed env file' >&2
+    exit 1
+fi
+(
+    cd "$workspace_root"
+    BOILERPLATE_SANDBOX_ENV_FILE=sandbox.env \
+        "$project_dir/sandbox.sh" "$session_dir" "$workspace" \
+        /bin/sh -c 'test "$SANDBOX_ENV_VALUE" = from-env-file'
+)
+env_status=0
+BOILERPLATE_SANDBOX_ENV_FILE="$env_file" \
+    "$project_dir/sandbox.sh" "$session_dir" "$workspace" \
+    /bin/sh -c 'exit 7' >/dev/null 2>&1 || env_status=$?
+test "$env_status" = 7
+run_sandbox /bin/sh -c 'test ! -e /opt/boilerplate-env; test -z "${SANDBOX_ENV_VALUE:-}"'
+BOILERPLATE_SANDBOX_ENV_FILE='' run_sandbox /bin/sh -c 'test ! -e /opt/boilerplate-env; test -z "${SANDBOX_ENV_VALUE:-}"'
 
 rm -f /tmp/escape
 run_sandbox /bin/sh -c 'printf bad > /tmp/escape'
@@ -84,14 +139,14 @@ default_project="$workspace_root/default-project"
 default_sessions="$default_project/sessions"
 mkdir -p "$default_sessions"
 printf original > "$default_sessions/session.jsonl"
-BOILERPLATE_PROJECT_DIR="$default_project" BOILERPLATE_PROJECT_DEFAULT=true \
+BOILERPLATE_PROJECT_DIR="$default_project" BOILERPLATE_PROJECT_READ_ONLY=false \
     "$project_dir/sandbox.sh" "$default_sessions" "$workspace_root/unused.workspace" \
-    /bin/sh -c 'test ! -e sessions/session.jsonl; printf default > note.txt; printf changed > sessions/session.jsonl'
+    /bin/sh -c 'test "$(cat sessions/session.jsonl)" = original; printf default > note.txt; printf changed > sessions/session.jsonl'
 test "$(cat "$default_project/note.txt")" = default
-test "$(cat "$default_sessions/session.jsonl")" = original
-BOILERPLATE_PROJECT_DIR="$default_project" BOILERPLATE_PROJECT_DEFAULT=true \
+test "$(cat "$default_sessions/session.jsonl")" = changed
+BOILERPLATE_PROJECT_DIR="$default_project" BOILERPLATE_PROJECT_READ_ONLY=false \
     "$project_dir/sandbox.sh" "$default_sessions" "$workspace_root/unused.workspace" \
-    /bin/sh -c 'test ! -e sessions/session.jsonl && test "$(cat note.txt)" = default'
+    /bin/sh -c 'test "$(cat sessions/session.jsonl)" = changed && test "$(cat note.txt)" = default'
 
 ro_mount="$mount_root/ro"
 ro_two="$mount_root/ro2"
@@ -110,35 +165,57 @@ BOILERPLATE_SANDBOX_PATH_PREPEND="$ro_mount"$'\n'"$ro_two" \
     "
 test "$(cat "$rw_mount/file.txt")" = changed
 test "$(cat "$ro_mount/file.txt")" = original
-if BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS=/dev \
-    run_sandbox /bin/true >/dev/null 2>&1; then
-    echo 'sandbox accepted a system mount' >&2
-    exit 1
-fi
-if BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS="$rw_mount"$'\n'"$rw_mount" \
-    run_sandbox /bin/true >/dev/null 2>&1; then
-    echo 'sandbox accepted overlapping mounts' >&2
-    exit 1
-fi
-if BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS="$session_dir" \
-    run_sandbox /bin/true >/dev/null 2>&1; then
-    echo 'sandbox accepted a mount overlapping the session directory' >&2
-    exit 1
-fi
-if BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS=// \
-    run_sandbox /bin/true >/dev/null 2>&1; then
-    echo 'sandbox accepted the filesystem root as a mount' >&2
-    exit 1
-fi
+BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS=/dev run_fake_sandbox /bin/true
+BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS="$rw_mount"$'\n'"$rw_mount" \
+    run_fake_sandbox /bin/true
+BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS="$session_dir" run_fake_sandbox /bin/true
+BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS=// run_fake_sandbox /bin/true
+
+rw_parent="$mount_root/rw-parent"
+rw_child="$rw_parent/child"
+mkdir -p "$rw_child"
+printf parent-original > "$rw_parent/parent.txt"
+printf child-original > "$rw_child/child.txt"
+BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS="$rw_parent" \
+BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS="$rw_child" \
+    run_sandbox /bin/sh -c "
+        printf parent-rw > '$rw_parent/parent.txt' || exit 1
+        if (printf blocked > '$rw_child/child.txt') 2>/dev/null; then exit 1; fi
+        test \"\$(cat '$rw_child/child.txt')\" = child-original || exit 1
+    "
+test "$(cat "$rw_parent/parent.txt")" = parent-rw
+test "$(cat "$rw_child/child.txt")" = child-original
+
+ro_parent="$mount_root/ro-parent"
+ro_child="$ro_parent/child"
+mkdir -p "$ro_child"
+printf parent-original > "$ro_parent/parent.txt"
+printf child-original > "$ro_child/child.txt"
+BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS="$ro_parent" \
+BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS="$ro_child" \
+    run_sandbox /bin/sh -c "
+        if (printf blocked > '$ro_parent/parent.txt') 2>/dev/null; then exit 1; fi
+        printf child-rw > '$ro_child/child.txt' || exit 1
+        test \"\$(cat '$ro_parent/parent.txt')\" = parent-original || exit 1
+    "
+test "$(cat "$ro_parent/parent.txt")" = parent-original
+test "$(cat "$ro_child/child.txt")" = child-rw
+
+same_mount="$mount_root/same"
+same_link="$mount_root/same-link"
+mkdir "$same_mount"
+ln -s "$same_mount" "$same_link"
+printf original > "$same_mount/file.txt"
+BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS="$same_mount" \
+BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS="$same_link" \
+    run_sandbox /bin/sh -c "printf writable > '$same_mount/file.txt'"
+test "$(cat "$same_mount/file.txt")" = writable
 
 if BOILERPLATE_PROJECT_DIR="$workspace_root/missing" run_sandbox /bin/true >/dev/null 2>&1; then
     echo 'sandbox accepted a missing project directory' >&2
     exit 1
 fi
-if BOILERPLATE_PROJECT_DIR=/ run_sandbox /bin/true >/dev/null 2>&1; then
-    echo 'sandbox accepted the filesystem root as a project' >&2
-    exit 1
-fi
+BOILERPLATE_PROJECT_DIR=/ run_fake_sandbox /bin/true
 if BOILERPLATE_PROJECT_DIR="$attached_project" BOILERPLATE_PROJECT_READ_ONLY=invalid \
     run_sandbox /bin/true >/dev/null 2>&1; then
     echo 'sandbox accepted an invalid project read-only value' >&2
@@ -149,14 +226,8 @@ if BOILERPLATE_PROJECT_READ_ONLY=invalid run_sandbox /bin/true >/dev/null 2>&1; 
     exit 1
 fi
 
-if BOILERPLATE_PROJECT_DIR="$session_dir" run_sandbox /bin/true >/dev/null 2>&1; then
-    echo 'sandbox accepted a project equal to the session directory' >&2
-    exit 1
-fi
-if BOILERPLATE_PROJECT_DIR="$workspace_root" run_sandbox /bin/true >/dev/null 2>&1; then
-    echo 'sandbox accepted a project ancestor of the session directory' >&2
-    exit 1
-fi
+BOILERPLATE_PROJECT_DIR="$session_dir" run_fake_sandbox /bin/true
+BOILERPLATE_PROJECT_DIR="$workspace_root" run_fake_sandbox /bin/true
 
 descendant_project="$session_dir/attached"
 mkdir "$descendant_project"

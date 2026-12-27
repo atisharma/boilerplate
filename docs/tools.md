@@ -1,5 +1,14 @@
 # Tools, images, and context
 
+## Shell execution
+
+The model-facing `shell` tool, the CLI `shell` command, and the `edit_file`
+post-edit `lint` command run through non-interactive bash with profiles, rc
+files, and `BASH_ENV` disabled:
+`/usr/bin/env -u BASH_ENV /bin/bash --noprofile --norc -c COMMAND`.
+Fixed internal helpers for `write_file` and paged reads remain POSIX `/bin/sh`,
+and pre-write/pre-edit validation commands execute directly without a shell.
+
 ## Paged reads and large results
 
 `read_file` accepts optional `offset` (a zero-based, non-negative line index,
@@ -26,6 +35,19 @@ The virtual `.boilerplate-results/` prefix translates to the read-only
 `.boilerplate-docs/` translates to its documentation mount. The mount is added
 only for an existing, validated direct `<id>.results` child of the session
 directory.
+
+## File-tool path boundaries
+
+`read_file`, `write_file`, `edit_file`, and `search_files` accept relative paths
+inside the attached project or session workspace, with `.` components allowed
+and `..`, empty components, backslashes, NUL, and symlink escapes rejected.
+They also accept absolute paths canonicalized inside a configured sandbox
+mount: `read-write` mounts for writes and edits, and any configured
+`read-only`, `secrets`, or `read-write` mount for reads and searches. Absolute
+paths reject traversal, symlink escapes, and locations outside the granted
+mounts. A read-only project attachment still rejects relative project edits;
+absolute paths inside granted read-write mounts are unaffected. See
+[Configuration](configuration.md#sandbox-mounts) for mount settings.
 
 ## Pre-write and pre-edit validation
 
@@ -317,13 +339,14 @@ include `subagent` only when `current_depth + 1 < max_depth`.
 
 A role supplies defaults for `tools`, `profile`, `thinking`, and an optional
 raw Markdown prompt file. Explicit call fields override those defaults field
-by field. In particular, an explicit `tools=[]` overrides the role allowlist
-to no tools, while an omitted `tools` field inherits it. Without `agent`, the
-legacy omitted/empty-tools and model-selection behaviour is unchanged. The
-Tools dispatcher resolves the role and loads its prompt once, then passes the
-effective fields and optional loaded text to Subagent; Subagent does not resolve
-roles or load prompt files again. Role and prompt validation happens before
-children are spawned.
+by field. An explicit `tools=[]` grants no tools. An omitted `tools` field
+inherits the role allowlist when the role sets one; otherwise the child gets
+all standard model-facing tools except `subagent`. Without `agent`, omitted
+`tools` also defaults to that standard tool set, while explicit empty `tools`
+remains tool-less. The Tools dispatcher resolves the role and loads its prompt
+once, then passes the effective fields and optional loaded text to Subagent;
+Subagent does not resolve roles or load prompt files again. Role and prompt
+validation happens before children are spawned.
 
 The child system prompt is the normal `Prompt_runtime.load` result followed by
 `\n\n## Subagent role: <name>\n\n<role prompt>`. Prompt files are raw Markdown,
@@ -474,7 +497,9 @@ response/fetch IDs. `fetch_content` accepts either `url`/`urls` or an optional
 `url` and `urls` are mutually exclusive. URLs can be supplied as an array or
 JSON array string, and a JSON array string in `url` is also expanded. Multiple
 URLs are fetched sequentially with per-URL errors, and normal URL fetching is
-unchanged. A `responseId` retrieves either a
+unchanged. Fetched content is limited to 5 MiB; larger responses are rejected
+with an explicit error. Content is truncated to 30,000 characters with a
+`...[truncated]` marker appended when the limit is exceeded. A `responseId` retrieves either a
 retained search result set or retained fetched content, selected by the stored
 cache kind. With `responseId` and no `findText`, optional zero-based `offset` and `limit`
 values page through the stored text; `limit: 0` returns all remaining bytes. With

@@ -119,7 +119,8 @@ val create :
   session_dir:string -> id:string -> cwd:string -> (string, string) result
 
 (** Hold the cross-process run lock for [f]. Unlocked mutations must execute
-    inside this callback. *)
+    inside this callback. The lock is non-blocking: if another process holds
+    it, returns an error telling the caller to launch a new session. *)
 val with_run_lock :
   session_dir:string -> id:string -> (unit -> ('a, string) result) -> ('a, string) result
 

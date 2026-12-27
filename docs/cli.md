@@ -1,5 +1,12 @@
 # CLI and sessions
 
+## Version
+
+`boilerplate --version` prints the application version from `VERSION` before
+loading any configuration. `--version` is a pre-command global option, like
+`--help`. The same version appears as `version` in RPC `get_state` and `/state`.
+See [docs/versioning.md](versioning.md) for the version scheme.
+
 ## Session layout
 
 ```text
@@ -25,6 +32,21 @@ overwritten and still report parse errors. The line terminal client performs no 
 session-file operations; the RPC server creates the absent session file and workspace.
 The TUI additionally uses local session metadata for `/new` and `/resume`.
 
+When `--id` is omitted by `rpc`, `rpc-client`, `terminal`, or `tui`, the
+session id is derived from the canonical working directory. Its readable part
+is a lowercase ASCII slug of the full path with non-alphanumeric runs collapsed
+to single `-` separators, truncated to 80 bytes, followed by an 8-character hex
+digest of the canonical path; for example `/src/llms/boilerplate` maps to
+`src-llms-boilerplate-0ecbb8eb`. Explicit `--id` overrides the derivation,
+including `--id default` for older sessions. Deriving an id does not rename or
+migrate existing sessions.
+
+The session `<id>.jsonl.lock` file also serves as the cross-process active-run
+lock. Run-lock acquisition is non-blocking: when another process holds it, the
+new run fails immediately with an error telling the reader to launch a new
+session with `/new` or a different `--id`. For RPC clients the prompt is
+rejected before activation, and the TUI restores the unsent editor contents.
+
 ## Project attachment
 
 Use `--project DIR` for an explicit read-write project or
@@ -46,19 +68,17 @@ without a project directory, including for non-session commands, unless an
 explicit CLI project option replaces them.
 
 The project directory must exist, be a directory, and is canonicalized with
-`realpath`. The filesystem root is rejected. CLI project paths are validated
-for every command. For session commands, the canonical session directory cannot
-equal the attached project. For explicit or configured projects, a project that
-is an ancestor of the session directory is rejected, while project descendants,
-including the session workspace itself, are allowed. The default invocation-
-directory project is the exception: its nested session directory is allowed and
-is masked inside the sandbox with an empty tmpfs and rejected by host-side
-`edit_file` and `view_image` path checks. Configured project paths are validated
-for session commands; non-session commands such as `web-search` and `skills-list`
-do not fail solely because a configured project path is missing or invalid.
-This exemption covers path validation only. Malformed TOML, wrong value types,
-an explicitly empty `project_dir`, and invalid read-only values remain
-configuration errors.
+`realpath`; `/` is allowed. Project and session directories must exist and be
+directories. CLI project paths are validated for every command. For session
+commands, the canonical session directory may equal, contain, or sit inside the
+attached project, and no project/session relationship is rejected. The
+invocation-directory default has no separate marker or path exclusion. Host-side
+`edit_file`, `view_image`, and terminal image loaders do not separately exclude
+session-directory paths. Configured project paths are validated for session
+commands; non-session commands such as `web-search` and `skills-list` do not fail
+solely because a configured project path is missing or invalid. This exemption
+covers path validation only. Malformed TOML, wrong value types, an explicitly
+empty `project_dir`, and invalid read-only values remain configuration errors.
 
 Project and network metadata are per invocation. `Store.create`, fork, and import record the
 current `Project.of_env` attachment as `projectDir` and `projectReadOnly`, and record the
@@ -73,23 +93,23 @@ of the session workspace. Read-write mode uses a writable bind and
 `HOME=/workspace`; read-only mode uses `--ro-bind` and `HOME=/tmp`. Commands
 start in `/workspace`, host environment isolation remains in force, network access follows the configured sandbox network policy,
 and only the project, resolved documentation, and explicitly configured sandbox
-mounts are mounted. A nested session directory in the
-default project is masked with an empty tmpfs so session files are not visible
-or writable inside the sandbox. New session workspaces are still created, but
-project file, shell, search, lint, and `edit_file` operations do not require the
-canonical session workspace to exist. The host-side `edit_file` confinement uses
-the same canonical root and rejects `project is read-only` before writing.
-Subagent children and spawned RPC or terminal servers inherit the project
-environment and policy. A resolved documentation directory is also bound
-read-only at `/opt/boilerplate-docs`; it does not alter the host workspace. The
-agent's `.boilerplate-docs/` reads resolve there, so a project or workspace
-entry with that name is rejected explicitly to avoid shadowing.
+mounts are mounted. No session-directory tmpfs is added. New session workspaces
+are still created, but project file, shell, search, lint, and `edit_file`
+operations do not require the canonical session workspace to
+exist. The host-side `edit_file` confinement uses the same canonical root and
+rejects `project is read-only` before writing. Subagent children and spawned RPC
+or terminal servers inherit the project environment and policy. A resolved
+documentation directory also has a built-in read-only bind at
+`/opt/boilerplate-docs`; it does not alter the host workspace. The agent's `.boilerplate-docs/` reads resolve
+there, so a project or workspace entry with that name is rejected explicitly as
+a collision with the virtual documentation path.
 
-Attaching system directories, home directories, or other sensitive trees is an
-explicit operator choice; only the filesystem root is rejected automatically.
-Canonicalization and subsequent bind or edit operations are separate steps, so
-path replacement between them remains a TOCTOU residual. Bubblewrap is
-filesystem containment, not a hard security boundary.
+Attaching system directories, home directories, sensitive trees, session
+directories, explicitly overlapping mounts, or `/` is an operator choice;
+structural validation still applies. Canonicalization and subsequent bind or edit
+operations are separate steps, so path replacement between them remains a
+TOCTOU residual. Bubblewrap is filesystem containment, not a hard security
+boundary, and configuration and sandbox mounts are trusted operator policy.
 
 The `shell`, `read_file`, `write_file`, `edit_file` (post-edit lint), and
 `search_files` tools accept an optional positive `timeout_seconds` argument to
@@ -99,11 +119,35 @@ tool similarly exposes optional `timeout_seconds` (default 60 seconds).
 
 `sandbox.read_only_mounts` and `sandbox.read_write_mounts` add explicit host
 directory/file mounts at the same absolute path inside the sandbox. Leading `~/`
-is expanded from `HOME`; paths must be absolute and canonicalise to a regular
-file or directory. Mounts must not overlap the attached project, session
-directory, system mount points, or one another. `sandbox.path_prepend` lists
-mounted directories to prepend to the sandbox `PATH` in order. These mounts are
-trusted operator policy and are not exposed as model tool arguments.
+is expanded from `HOME`; paths must be absolute and canonicalize with `realpath`
+to existing regular files or directories; `/` is allowed. `sandbox.path_prepend`
+lists mounted directories to prepend to the sandbox `PATH` in order. Built-in
+mounts are applied first. Configured read-only, secrets, and read-write mounts
+follow in canonical destination depth order, ancestors first. Among configured
+mounts only, deeper paths win; at identical canonical paths, read-only mounts
+precede read-write mounts, so the writable mount wins deterministically.
+Configured ancestors can shadow deeper built-in destinations: `/` or `/opt`
+can hide `/workspace`, `/opt/boilerplate-docs`, `/opt/boilerplate-results`,
+or `/tmp`. A `/` mount can leave `/workspace` absent, so `--chdir /workspace`
+may fail. Configured mounts may overlap the project, session directory,
+documentation, system paths, or one another; session-directory exposure and `/`
+mounts are operator responsibility. These mounts are trusted operator policy,
+not a security boundary; the file tools accept absolute paths inside granted
+mounts. See [Configuration](configuration.md#sandbox-mounts).
+
+`[sandbox] env_file` / `BOILERPLATE_SANDBOX_ENV_FILE` optionally selects a
+shell environment file. Missing or empty values disable it; a configured path
+must be an existing regular file. Leading `~` or `~/` expands using `HOME`, and
+relative paths remain relative to the process working directory. The wrapper
+canonicalizes it with `realpath` and adds a read-only bind at
+`/opt/boilerplate-env` after configured mounts. The file is sourced inside the
+sandbox after `--clearenv`, and all its variables are exported to sandboxed
+commands while the requested argv is preserved. It is an internal execution
+mount, not a visible mount. Missing or non-regular files are rejected, and a
+non-zero final status from sourcing fails the command; commands inside the env
+file retain normal shell semantics. The file can override wrapper defaults
+such as HOME, PATH, and LANG. Without an environment file, behavior is
+unchanged.
 
 ## Sandbox network and visibility
 
@@ -134,8 +178,8 @@ same absolute sandbox path. TOML uses `sandbox.secrets_mounts`, an array of
 paths, and the environment equivalent is the JSON array
 `BOILERPLATE_SANDBOX_SECRETS_MOUNTS`. Supplying CLI secrets mounts replaces the
 configured list; with no CLI option and no configuration, the list is empty.
-Secrets mounts use the same path, overlap, project, session, system, and
-documentation validation as other mounts.
+Secrets mounts use the same path and structural validation as other mounts and
+participate in the same configured-mount precedence ordering.
 
 Read-only secrets mounts are opt-in. Mounting an encrypted store or keyring
 read-only still lets sandboxed shell commands read it and request decryption;
@@ -153,9 +197,13 @@ not added. Invalid mount configuration is reported as a runtime error rather
 than crashing state or prompt generation.
 
 The `read_file`, `write_file`, `edit_file`, and `search_files` tools accept `.`
-path components such as `./note.txt` and `a/./b`. They remain relative and are
-canonicalised within the attached project or workspace. Absolute paths, `..`,
-empty components, backslashes, NUL, and symlink escapes are rejected.
+path components such as `./note.txt` and `a/./b` in relative paths,
+canonicalised within the attached project or workspace. They also accept
+absolute paths canonicalised inside a granted sandbox mount: `read-write`
+mounts for writes and edits, and any configured `read-only`, `secrets`, or
+`read-write` mount for reads and searches. Traversal, empty components,
+backslashes, NUL, symlink escapes, and paths outside the granted mounts are
+rejected. See [Configuration](configuration.md#sandbox-mounts).
 
 ## CLI examples
 
@@ -182,6 +230,10 @@ Build the executable with `dune build @all` (see
 ./boilerplate get-search-content RESPONSE_ID [OFFSET] [LIMIT] [FIND_TEXT] [FIND_MODE]
 ```
 
+The `shell` command runs its argument through the same non-interactive bash
+invocation as the model shell tool; see
+[Tools](tools.md#shell-execution).
+
 `PAGER` supports quoted and escaped words and is executed directly without a
 shell; malformed quoting and an empty value are errors. The `list` command
 prints only filenames that are valid session ids.
@@ -207,14 +259,18 @@ Timeout, launch/exec, and configuration errors fail closed even for non-blocking
 rules. The
 rules and `BOILERPLATE_VALIDATION` JSON override are documented in
 [Configuration](configuration.md#pre-write-and-pre-edit-validation). Validation
-uses the host, while the existing sandboxed write and optional post-edit lint
-paths remain unchanged. Subagent file tools use the same dispatcher and rules.
+uses the host, the sandboxed write location remains unchanged, and the
+optional post-edit lint uses the bash invocation documented in
+[Tools](tools.md#shell-execution). Subagent file tools use the same dispatcher
+and rules.
 
 For `subagent` `run` and `start` calls, the optional `agent` argument selects a
 named role from `BOILERPLATE_SUBAGENTS`. Explicit `tools`, `profile`, and
 `thinking` fields override role defaults, including an explicit empty tool
-allowlist. Role prompts are appended to the normal child system prompt as raw
-Markdown. See [Tools](tools.md#subagent-control) and
+allowlist. Omitted `tools` inherits the role allowlist when present and
+otherwise defaults to all standard tools except `subagent`. Role prompts are
+appended to the normal child system prompt as raw Markdown. See
+[Tools](tools.md#subagent-control) and
 [Configuration](configuration.md#named-subagent-roles) for precedence, prompt
 bounds, result metadata, and failure behaviour.
 

@@ -15,17 +15,17 @@
 
 [agent]
 session_dir = "./sessions"
-# Optional project attachment. The directory must exist and is canonicalized
-# for session commands. Without project_dir or a CLI project option, session
-# commands default to the invocation directory (`PWD`), read-write unless
-# project_read_only selects read-only;
-# a nested session directory is masked from sandbox access. Explicit/config
-# projects require the session directory to be outside the project (equal paths
-# and project ancestors are rejected). BOILERPLATE_PROJECT_DIR and
-# BOILERPLATE_PROJECT_READ_ONLY are the environment equivalents. CLI --project
-# selects read-write access; --project-read-only selects read-only access and
-# overrides both configuration values. Each CLI option may be given at most
-# once. Direct library or sandbox callers with no project use the isolated
+# Optional project attachment. The directory must exist, be a directory, and
+# is canonicalized with realpath for session commands; `/` is allowed. Without
+# project_dir or a CLI project option, session commands default to the invocation
+# directory (`PWD`), read-write unless project_read_only selects read-only. The
+# session directory may equal, contain, or sit inside the project; no
+# session-directory tmpfs is added. Host-side file/image operations retain normal
+# project/workspace confinement. BOILERPLATE_PROJECT_DIR and
+# BOILERPLATE_PROJECT_READ_ONLY are the environment equivalents. CLI
+# --project selects read-write access; --project-read-only selects read-only
+# access and overrides both configuration values. Each CLI option may be given at
+# most once. Direct library or sandbox callers with no project use the isolated
 # per-session workspace.
 # project_dir = "./project"
 # project_read_only = false
@@ -58,8 +58,11 @@ max_identical_tool_failures = 0
 # append_system_prompt_file = "./prompts/append.md"
 # context_dir = "./prompts/context"
 # Documentation read by the agent on demand. Defaults to ./docs next to the
-# executable when that directory contains index.md. Mounted read-only inside
-# the sandbox at /opt/boilerplate-docs; tools expose it as .boilerplate-docs/.
+# executable when that directory contains a readable regular index.md. The
+# built-in mount is read-only at /opt/boilerplate-docs; tools expose it as
+# .boilerplate-docs/. Edit through the writable project path /workspace or a
+# writable configured mount at the documentation host path. A configured mount
+# at /opt/boilerplate-docs takes precedence over the built-in view.
 # docs_dir = "./docs"
 
 [models]
@@ -127,14 +130,34 @@ timeout_seconds = 300
 [sandbox]
 # Absolute or working-directory-relative wrapper executable.
 # wrapper = "./sandbox.sh"
+# Optional shell environment file. Missing or empty disables it. The path must
+# name an existing regular file; leading ~/ expands from HOME and relative
+# paths remain relative to the process working directory.
+# BOILERPLATE_SANDBOX_ENV_FILE is the environment equivalent. The file is
+# read-only bound at /opt/boilerplate-env after configured mounts and sourced
+# inside the sandbox after --clearenv. All its variables are exported to
+# sandboxed commands. A non-zero final status from sourcing fails the command,
+# and the file can override wrapper defaults such as HOME, PATH, and LANG.
+# Sourcing is trusted operator shell input.
+# env_file = "./sandbox.env"
 tool_timeout_seconds = 30
 # Sandbox network policy: off (default), loopback, lan, public, or all.
 # BOILERPLATE_SANDBOX_NETWORK is the environment equivalent. The value is
 # normalized and validated before session creation.
 # network = "off"
 # Optional operator mounts, exposed at the same absolute path inside the
-# sandbox. Leading ~/ expands from HOME; paths must be absolute and must not
-# overlap the project, session directory, system mounts, or one another.
+# sandbox. Leading ~/ expands from HOME; paths must be absolute and canonicalize
+# to existing regular files or directories; `/` is allowed. Built-in mounts are
+# applied first. Configured read-only, secrets, and read-write mounts follow in
+# canonical destination depth order, ancestors first. Among configured mounts
+# only, deeper paths win; at identical canonical paths, read-only mounts precede
+# read-write mounts, so writable wins deterministically. Configured ancestors
+# can shadow deeper built-in destinations: `/` or `/opt` can hide `/workspace`,
+# `/opt/boilerplate-docs`, `/opt/boilerplate-results`, or `/tmp`. A `/` mount can
+# leave `/workspace` absent, so `--chdir /workspace` may fail. Configured mounts
+# may overlap the project, session directory, documentation, system paths, or
+# one another. Session-directory exposure and `/` mounts are trusted operator
+# choices. These mounts are trusted operator policy, not a security boundary.
 # read_only_mounts = ["~/.local/bin"]
 # read_write_mounts = []
 # Optional additional read-only mounts for encrypted stores or keyrings.
@@ -210,7 +233,7 @@ max_depth = 1
 # for that invocation only; it is not written to the process environment.
 # Timeout and abort terminate the descendant tree with TERM then KILL and a
 # group fallback.
-timeout_seconds = 60
+timeout_seconds = 600
 
 # Optional named subagent roles. Each role needs at least one field and may
 # select a model profile, thinking level, tool allowlist, and raw Markdown

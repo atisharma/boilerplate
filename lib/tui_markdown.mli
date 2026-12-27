@@ -29,12 +29,16 @@ val sanitize : string -> string
 val display_width : string -> int
 val clip : offset:int -> width:int -> string -> string
 
-(** [render_with_style base text] parses the supported Markdown subset into
-    styled lines, using [base] for ordinary text. Inline and display math use
-    the distinct [Math] tone; display math is indented and delimiters are
-    removed. Malformed math remains source text. Intraword underscores stay
-    literal, so identifiers such as [memory_delete] are not emphasized. *)
-val render_with_style : style -> string -> line list
+(** [render_with_style ?width base text] parses Markdown with cmarkit into
+    styled lines, using [base] for ordinary text. Supports headings, quotes,
+    lists, code fences, inline formatting (bold, italic, code, links),
+    math, and tables. Inline and display math use the distinct
+    [Math] tone; display math is indented and delimiters are removed.
+    When [width] is supplied, table columns are constrained and wrapped to
+    fit it; otherwise tables use natural content widths. Intraword
+    underscores stay literal, so identifiers such as [memory_delete] are not
+    emphasized. *)
+val render_with_style : ?width:int -> style -> string -> line list
 
 (** [render] parses Markdown with [default_style]. *)
 val render : string -> line list

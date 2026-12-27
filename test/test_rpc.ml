@@ -8,6 +8,7 @@ module Tool = Boilerplate.Tool
 module Tools = Boilerplate.Tools
 module Search_store = Boilerplate.Search_store
 module Util = Boilerplate.Util
+module Version = Boilerplate.Version
 
 let ok = function
   | Ok value -> value
@@ -291,7 +292,7 @@ let test_rpc_tool_prompt () =
       assert (contains output "\"responseId\"");
       assert
         (contains output
-           "\"summary\":\"web_search query=\\\"test\\\" (ok)\"");
+           "\"summary\":\"web_search \\\"test\\\" (ok)\"");
       assert (contains output "final reply");
       assert (contains output "get_messages");
       assert (index_of output "\"type\":\"tool_result\""
@@ -1102,9 +1103,9 @@ let test_rpc_client_spawn_failure () =
           | Error _ -> ()
           | Ok _ -> failwith "expected Error, got Ok"))
 
-let test_rpc_prompt_run_lock_failure_resets_streaming () =
+let test_rpc_prompt_run_lock_failure_rejects_before_start () =
   (* A directory occupying the run-lock path makes lock acquisition fail;
-     the prompt must settle once with aborted:true and clear prompt_active. *)
+     the prompt is rejected before activation and prompt_active stays clear. *)
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
       let _ = write_fake_curl directory ok_reply 0 in
@@ -1118,12 +1119,125 @@ let test_rpc_prompt_run_lock_failure_resets_streaming () =
       in
       assert_clean_exit status;
       assert (errors = "");
-      assert (contains output "\"disposition\":\"started\"");
-      assert (occurrences output "\"type\":\"agent_settled\"" = 1);
-      assert (contains output "\"aborted\":true");
+      assert (contains output "\"command\":\"prompt\",\"success\":false");
       assert (contains output (Unix.error_message Unix.EISDIR));
+      assert (not (contains output "\"disposition\":\"started\""));
+      assert (not (contains output "\"type\":\"agent_settled\""));
       assert (not (contains output "\"type\":\"message_end\""));
       assert (contains output "\"isStreaming\":false"))
+
+let test_rpc_prompt_run_lock_busy_rejected () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let marker = Filename.concat directory "lock-held" in
+      let release = Filename.concat directory "lock-release" in
+      let curl = Filename.concat directory "blocking-curl" in
+      write curl
+        "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' 'holding' > \"$LOCK_MARKER\"\nwhile [ ! -f \"$LOCK_RELEASE\" ]; do sleep 0.05; done\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"first reply\"}}]}' > \"$out\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "LOCK_MARKER" marker;
+      Unix.putenv "LOCK_RELEASE" release;
+      let _ = ok (Store.create ~session_dir:directory ~id:"busy" ~cwd:"/tmp/work") in
+      let exe = main_exe () in
+      let arguments =
+        [| exe; "rpc"; "--session-dir"; directory; "--id"; "busy";
+           "--provider-model"; "local/model-name"; "--models-path"; config |]
+      in
+      let first_out, first_in, first_err =
+        Unix.open_process_args_full exe arguments (Unix.environment ())
+      in
+      let timer = ref None in
+      let first_finished = ref false in
+      Fun.protect
+        ~finally:(fun () ->
+          (match !timer with
+          | Some pid ->
+            (try Unix.kill pid Sys.sigkill with Unix.Unix_error _ -> ());
+            (try ignore (Unix.waitpid [] pid) with Unix.Unix_error _ -> ())
+          | None -> ());
+          (try
+             if not (Sys.file_exists release) then (
+               let channel = open_out release in
+               close_out channel)
+           with Sys_error _ -> ());
+          if not !first_finished then
+            (try ignore (Unix.close_process_full (first_out, first_in, first_err))
+             with Sys_error _ | Unix.Unix_error _ -> ());
+          (try Sys.remove release with Sys_error _ -> ()))
+        (fun () ->
+          output_string first_in
+            "{\"id\":\"first\",\"type\":\"prompt\",\"message\":\"hold\"}\n";
+          flush first_in;
+          wait_for_file marker;
+          timer :=
+            Some
+              (Unix.create_process "/bin/sh"
+                 [| "/bin/sh"; "-c";
+                    "sleep 5; : > \"$LOCK_RELEASE\"" |]
+                 Unix.stdin Unix.stdout Unix.stderr);
+          let started = Unix.gettimeofday () in
+          let output, errors, status =
+            run_rpc_commands ~id:"busy" ~directory ~config
+              ~commands:
+                [ "{\"id\":\"2\",\"type\":\"prompt\",\"message\":\"second\"}";
+                  "{\"id\":\"3\",\"type\":\"get_state\"}" ]
+          in
+          let elapsed = Unix.gettimeofday () -. started in
+          assert (elapsed < 2.0);
+          assert_clean_exit status;
+          assert (errors = "");
+          assert (contains output "\"command\":\"prompt\",\"success\":false");
+          assert (contains output "already active in another process");
+          assert (contains output "/new");
+          assert (not (contains output "\"disposition\":\"started\""));
+          assert (not (contains output "\"type\":\"agent_settled\""));
+          assert (contains output "\"isStreaming\":false");
+          let channel = open_out release in
+          close_out channel;
+          close_out first_in;
+          let first_output = read_all first_out in
+          let first_errors = read_all first_err in
+          let first_status =
+            Unix.close_process_full (first_out, first_in, first_err)
+          in
+          first_finished := true;
+          assert_clean_exit first_status;
+          assert (first_errors = "");
+          assert (contains first_output "first reply");
+          assert (contains first_output "\"aborted\":false")))
+
+let test_rpc_default_session_id_from_cwd () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let sessions = Filename.concat directory "sessions" in
+      let work = Filename.concat directory "work" in
+      Unix.mkdir work 0o755;
+      let expected = ok (Boilerplate.Session_id.of_directory work) in
+      let previous = Sys.getcwd () in
+      Unix.chdir work;
+      Fun.protect
+        ~finally:(fun () -> Unix.chdir previous)
+        (fun () ->
+          let exe = main_exe () in
+          let arguments =
+            [| exe; "rpc"; "--session-dir"; sessions;
+               "--provider-model"; "local/model-name";
+               "--models-path"; config |]
+          in
+          let out, input, err =
+            Unix.open_process_args_full exe arguments (Unix.environment ())
+          in
+          output_string input
+            "{\"id\":\"1\",\"type\":\"get_state\"}\n";
+          close_out input;
+          let output = read_all out in
+          let errors = read_all err in
+          let status = Unix.close_process_full (out, input, err) in
+          assert_clean_exit status;
+          assert (errors = "");
+          assert (contains output ("\"sessionId\":\"" ^ expected ^ "\""));
+          assert (Sys.file_exists (Store.session_path sessions expected))))
 
 let test_rpc_invalid_session_id () =
   with_temp_dir (fun directory ->
@@ -1205,6 +1319,20 @@ let test_rpc_get_state_metadata () =
       check "/" "\"provider\":\"unknown\",\"modelId\":\"unknown\"";
       check "provider/" "\"provider\":\"unknown\",\"modelId\":\"unknown\"";
       check "/model" "\"provider\":\"unknown\",\"modelId\":\"unknown\"")
+
+let test_rpc_get_state_reports_version () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let _ = ok (Store.create ~session_dir:directory ~id:"versioned" ~cwd:"/tmp/work") in
+      let output, errors, status =
+        run_rpc_commands_with_provider ~provider_model:"local/model-name"
+          ~id:"versioned" ~directory ~config
+          ~commands:[ "{\"id\":\"1\",\"type\":\"get_state\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      let data = get_state_data output in
+      assert (json_field "version" data = Some (`String Version.version)))
 
 let test_rpc_session_name_command () =
   with_temp_dir (fun directory ->
@@ -3366,7 +3494,7 @@ let test_terminal_repl_commands_and_delta_display () =
           assert (contains requests "\"id\":\"terminal-1\"");
           assert (not (contains requests "terminal-2"));
           assert (occurrences requests "\"type\":\"context_edit\"" = 2);
-          assert (occurrences requests "\"type\":\"get_state\"" = 1)))
+          assert (occurrences requests "\"type\":\"get_state\"" = 2)))
 
 let test_terminal_readable_state_and_messages () =
   with_temp_dir (fun directory ->
@@ -3439,7 +3567,7 @@ let test_terminal_streamed_prompt_spacing () =
       let config = write_models_config directory in
       let server =
         write_fake_server directory
-          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hel\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"lo\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionName\":\"demo\"}}' ;;\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hel\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"lo\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
       in
       with_fake_server server (fun () ->
           let status, output, errors =
@@ -3458,7 +3586,7 @@ let test_terminal_tool_result_spacing () =
       let config = write_models_config directory in
       let server =
         write_fake_server directory
-          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\"}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionName\":\"demo\"}}' ;;\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\"}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
       in
       with_fake_server server (fun () ->
           let status, output, errors =
@@ -3476,7 +3604,7 @@ let test_terminal_tool_result_notices () =
       let config = write_models_config directory in
       let server =
         write_fake_server directory
-          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\",\"summary\":\"shell command=\\\"printf hello\\\" (ok)\"}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"web_search\",\"summary\":\"web_search query=\\\"bad\\nline\\\" (ok)\"}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"legacy\"}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionName\":\"demo\"}}' ;;\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\",\"summary\":\"shell command=\\\"printf hello\\\" (ok)\"}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"web_search\",\"summary\":\"web_search query=\\\"bad\\nline\\\" (ok)\"}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"legacy\"}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
       in
       with_fake_server server (fun () ->
           let status, output, errors =
@@ -3512,7 +3640,7 @@ let run_terminal_color_script ?(extra_env=[]) color input script =
 
 let run_terminal_color_fixture ?extra_env color =
   run_terminal_color_script ?extra_env color "hello\n/quit\n"
-    "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\",\"summary\":\"shell command=\\\"printf hello\\\" (ok)\"}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+    "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionName\":\"demo\"}}' ;;\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\",\"summary\":\"shell command=\\\"printf hello\\\" (ok)\"}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
 
 let test_terminal_color_always () =
   let status, output, errors = run_terminal_color_fixture "always" in
@@ -3530,7 +3658,7 @@ let test_terminal_color_always () =
 
 let test_terminal_special_events_respect_agent_prefix () =
   let script =
-    "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"thinking_update\",\"text\":\"reason\"}'\n      printf '%s\\n' '{\"type\":\"context_compacted\",\"entryId\":\"compact-id\",\"keepUserTurns\":1,\"beforeMessages\":2,\"afterMessages\":1}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+    "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionName\":\"demo\"}}' ;;\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"thinking_update\",\"text\":\"reason\"}'\n      printf '%s\\n' '{\"type\":\"context_compacted\",\"entryId\":\"compact-id\",\"keepUserTurns\":1,\"beforeMessages\":2,\"afterMessages\":1}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
   in
   let status, output, errors =
     run_terminal_color_script
@@ -3573,7 +3701,7 @@ let test_terminal_color_custom_agent_prefix () =
 let test_terminal_color_tool_exit () =
   let status, output, errors =
     run_terminal_color_script "always" "hello\n/quit\n"
-      "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\",\"summary\":\"shell command=\\\"false\\\" (exit 7)\"}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+      "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionName\":\"demo\"}}' ;;\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\",\"summary\":\"shell command=\\\"false\\\" (exit 7)\"}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
   in
   assert_clean_exit status;
   assert (errors = "");
@@ -3602,7 +3730,7 @@ let test_terminal_theme_commands () =
   let status, output, errors =
     run_terminal_color_script "always"
       "/theme\n/theme light\n/theme\n/theme dark\n/theme\n/theme sepia\n/theme light extra\n/quit\n"
-      "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+      "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionName\":\"demo\"}}' ;;\n  esac\ndone\n"
   in
   assert_clean_exit status;
   assert
@@ -3636,7 +3764,7 @@ let test_terminal_light_state_and_message_ansi () =
 
 let test_terminal_light_event_ansi () =
   let script =
-    "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"thinking_update\",\"text\":\"reason\"}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\",\"summary\":\"shell command=\\\"printf hello\\\" (ok)\"}'\n      printf '%s\\n' '{\"type\":\"context_compacted\",\"entryId\":\"compact-id\",\"keepUserTurns\":1,\"beforeMessages\":2,\"afterMessages\":1}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+    "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionName\":\"demo\"}}' ;;\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"thinking_update\",\"text\":\"reason\"}'\n      printf '%s\\n' '{\"type\":\"tool_result\",\"toolName\":\"shell\",\"summary\":\"shell command=\\\"printf hello\\\" (ok)\"}'\n      printf '%s\\n' '{\"type\":\"context_compacted\",\"entryId\":\"compact-id\",\"keepUserTurns\":1,\"beforeMessages\":2,\"afterMessages\":1}'\n      printf '%s\\n' '{\"type\":\"message_update\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}'\n      printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
   in
   let status, output, errors =
     run_terminal_color_script
@@ -3690,7 +3818,7 @@ let test_terminal_multiline_input () =
       let request_log = Filename.concat directory "multiline-requests.jsonl" in
       let server =
         write_fake_server directory
-          "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\n  case \"$line\" in\n    *prompt*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}' ;;\n  esac\n  case \"$line\" in\n    *prompt*) printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}' ;;\n  esac\ndone\n"
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionName\":\"demo\"}}' ;;\n    *prompt*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}' ;;\n  esac\n  case \"$line\" in\n    *prompt*) printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}' ;;\n  esac\ndone\n"
       in
       with_fake_server server (fun () ->
           Unix.putenv "RPC_REQUEST_LOG" request_log;
@@ -3725,7 +3853,7 @@ let test_terminal_multiline_eof () =
       let request_log = Filename.concat directory "multiline-eof-requests.jsonl" in
       let server =
         write_fake_server directory
-          "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\ndone\n"
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionName\":\"demo\"}}' ;;\n  esac\ndone\n"
       in
       with_fake_server server (fun () ->
           Unix.putenv "RPC_REQUEST_LOG" request_log;
@@ -3738,14 +3866,14 @@ let test_terminal_multiline_eof () =
           assert (match status with Unix.WEXITED 0 -> false | _ -> true);
           assert (contains errors "unterminated multi-line input");
           assert (not (Sys.file_exists request_log)
-                  || read_file request_log = "")))
+                  || read_file request_log = "{\"type\":\"get_state\"}\n")))
 
 let test_terminal_empty_prompt_has_no_extra_spacing () =
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
       let server =
         write_fake_server directory
-          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionName\":\"demo\"}}' ;;\n    *prompt*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true}'\n      printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'\n      ;;\n  esac\ndone\n"
       in
       with_fake_server server (fun () ->
           let status, output, errors =
@@ -3778,7 +3906,8 @@ let test_terminal_early_error_and_eof () =
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
       let server =
-        write_fake_server directory "#!/bin/sh\nIFS= read -r line\nexit 0\n"
+        write_fake_server directory
+          "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionName\":\"demo\"}}'\nIFS= read -r line\nexit 0\n"
       in
       with_fake_server server (fun () ->
           let status, _output, errors =
@@ -4308,6 +4437,7 @@ let test_terminal_compact_and_context_event () =
           ("#!/bin/sh\nwhile IFS= read -r line; do\n"
            ^ "  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\n"
            ^ "  case \"$line\" in\n"
+           ^ "    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionName\":\"demo\"}}' ;;\n"
            ^ "    *compact*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"compact\",\"success\":true,\"data\":{\"entryId\":\"compact-id\"}}' ;;\n"
            ^ "    *prompt*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}'\n"
            ^ "      printf '%s\\n' '{\"type\":\"context_compacted\",\"entryId\":\"compact-event\",\"keepUserTurns\":1,\"beforeMessages\":8,\"afterMessages\":3}'\n"
@@ -4357,7 +4487,9 @@ let () =
       test_rpc_client_nonzero_exit;
       test_rpc_client_spawn_failure;
       test_rpc_client_rejects_missing_option_values;
-      test_rpc_prompt_run_lock_failure_resets_streaming;
+      test_rpc_prompt_run_lock_failure_rejects_before_start;
+      test_rpc_prompt_run_lock_busy_rejected;
+      test_rpc_default_session_id_from_cwd;
       test_rpc_invalid_session_id;
       test_rpc_get_state_metadata;
       test_rpc_get_state_context_fields;
@@ -4436,6 +4568,7 @@ let () =
       test_terminal_multiline_eof;
       test_terminal_empty_prompt_has_no_extra_spacing;
       test_terminal_early_error_and_eof;
+      test_rpc_get_state_reports_version;
       test_rpc_profile_state_metadata;
       test_rpc_sigint_cancels_and_continues;
       test_rpc_sigint_cancels_tool_tree;

@@ -237,6 +237,62 @@ let test_execute_timeout_validation () =
         ["abc"; "0"; "-1"];
       Unix.putenv "BOILERPLATE_TOOL_TIMEOUT" "10")
 
+let read_all channel =
+  let fd = Unix.descr_of_in_channel channel in
+  let buffer = Buffer.create 4096 in
+  let chunk = Bytes.create 4096 in
+  let rec loop () =
+    let count = Unix.read fd chunk 0 (Bytes.length chunk) in
+    if count > 0 then (
+      Buffer.add_subbytes buffer chunk 0 count;
+      loop ())
+  in
+  loop ();
+  Buffer.contents buffer
+
+let test_cli_shell_uses_bash () =
+  with_temp_dir (fun directory ->
+      let workspace = Filename.concat directory "demo.workspace" in
+      Unix.mkdir workspace 0o755;
+      let sandbox = Filename.concat directory "fake-sandbox" in
+      write sandbox
+        "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\ncd \"$workspace\"\nexec \"$@\"\n";
+      Unix.chmod sandbox 0o755;
+      let previous = Sys.getenv_opt "BOILERPLATE_SANDBOX" in
+      Unix.putenv "BOILERPLATE_SANDBOX" sandbox;
+      Fun.protect
+        ~finally:(fun () ->
+          match previous with
+          | Some value -> Unix.putenv "BOILERPLATE_SANDBOX" value
+          | None -> Unix.putenv "BOILERPLATE_SANDBOX" "")
+        (fun () ->
+          let exe =
+            Unix.realpath
+              (Filename.concat (Filename.dirname Sys.executable_name)
+                 "../bin/main.exe")
+          in
+          let arguments =
+            [| exe; "--session-dir"; directory; "shell"; "demo";
+               "printf '%s;' \"${BASH_ENV-unset}\"; [[ 1 == 1 ]] && printf bash-cli" |]
+          in
+          let env =
+            Array.to_list (Unix.environment ())
+            |> List.filter (fun entry ->
+                   not (String.starts_with ~prefix:"BASH_ENV=" entry))
+            |> fun entries ->
+            Array.of_list (entries @ [ "BASH_ENV=/nonexistent/bash-env" ])
+          in
+          let output, input, errors =
+            Unix.open_process_args_full exe arguments env
+          in
+          close_out input;
+          let stdout = read_all output in
+          let stderr = read_all errors in
+          let status = Unix.close_process_full (output, input, errors) in
+          assert (stdout = "unset;bash-cli");
+          assert (stderr = "");
+          assert (match status with Unix.WEXITED 0 -> true | _ -> false)))
+
 let test_execute_sandbox_unset_via_child () =
   (* Tool.execute reads BOILERPLATE_SANDBOX from the process environment;
      run main.exe shell with the variable filtered out of the child env. *)
@@ -299,5 +355,6 @@ let () =
   test_sandbox_path_must_be_absolute ();
   test_execute_validation ();
   test_execute_timeout_validation ();
+  test_cli_shell_uses_bash ();
   Test_support.run_isolated test_execute_sandbox_unset_via_child;
   print_endline "test_tool: ok"

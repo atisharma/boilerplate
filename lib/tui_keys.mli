@@ -20,13 +20,13 @@ type action =
   | Eot
   | Kill_next_line
   | Kill_prev_line
+  | Yank
   | Undo
   | Scroll_up
   | Scroll_down
   | Page_up
   | Page_down
   | Toggle_thinking
-  | Toggle_theme
   | Help
   | Quit
   | Cancel

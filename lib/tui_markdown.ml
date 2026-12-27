@@ -94,439 +94,6 @@ let clip ~offset ~width text =
   in
   take width [] (skip offset (glyphs text)) |> String.concat ""
 
-let find_char text character start =
-  let rec loop index =
-    if index >= String.length text then None
-    else if text.[index] = character then Some index
-    else loop (index + 1)
-  in
-  loop start
-
-let backtick_run text index =
-  let rec count position =
-    if position < String.length text && text.[position] = '`' then
-      count (position + 1)
-    else position
-  in
-  count index - index
-
-let find_backtick_run text start run =
-  let rec loop position =
-    if position >= String.length text || text.[position] = '\n' then None
-    else if text.[position] <> '`' then loop (position + 1)
-    else
-      let actual = backtick_run text position in
-      if actual = run then Some position else loop (position + actual)
-  in
-  loop start
-
-let find_sub text needle start =
-  let needle_length = String.length needle in
-  let text_length = String.length text in
-  let rec loop index =
-    if index + needle_length > text_length then None
-    else if String.sub text index needle_length = needle then Some index
-    else loop (index + 1)
-  in
-  if needle_length = 0 then Some start else loop start
-
-let add_span spans text style =
-  if text <> "" then spans := { text; style } :: !spans
-
-let add_parsed spans parsed = spans := List.rev_append parsed !spans
-
-let uchar_at text index =
-  if index < 0 || index >= String.length text then None
-  else
-    let decoded = String.get_utf_8_uchar text index in
-    if Uchar.utf_decode_is_valid decoded then
-      Some (Uchar.utf_decode_uchar decoded)
-    else None
-
-let uchar_before text index =
-  if index <= 0 then None
-  else
-    let rec start position =
-      if position <= 0 then 0
-      else if Char.code text.[position - 1] land 0xC0 = 0x80 then
-        start (position - 1)
-      else position - 1
-    in
-    uchar_at text (start index)
-
-let is_word_uchar uchar =
-  match Uucp.Gc.general_category uchar with
-  | `Ll | `Lm | `Lo | `Lt | `Lu | `Mc | `Me | `Mn | `Nd | `Nl | `No ->
-    true
-  | _ -> false
-
-let underscore_opens text index run =
-  let before_ok =
-    match uchar_before text index with
-    | None -> true
-    | Some uchar -> not (is_word_uchar uchar)
-  in
-  let after = index + run in
-  let after_ok =
-    match uchar_at text after with
-    | None -> false
-    | Some uchar -> not (Uucp.White.is_white_space uchar)
-  in
-  before_ok && after_ok
-
-let underscore_closes text index run =
-  let before_ok =
-    match uchar_before text index with
-    | None -> false
-    | Some uchar -> not (Uucp.White.is_white_space uchar)
-  in
-  let after = index + run in
-  let after_ok =
-    match uchar_at text after with
-    | None -> true
-    | Some uchar -> not (is_word_uchar uchar)
-  in
-  before_ok && after_ok
-
-let underscore_run_length text index =
-  let rec count position =
-    if position < String.length text && text.[position] = '_' then
-      count (position + 1)
-    else position - index
-  in
-  count index
-
-let find_closing_delimiter marker delimiter text content_start =
-  if marker <> '_' then find_sub text delimiter content_start
-  else
-    let run = String.length delimiter in
-    let rec loop index =
-      if index >= String.length text then None
-      else if text.[index] <> '_' then loop (index + 1)
-      else
-        let actual = underscore_run_length text index in
-        if actual = run && index > content_start
-           && underscore_closes text index run
-        then Some index
-        else loop (index + actual)
-    in
-    loop content_start
-
-let escapable character =
-  match character with
-  | '!' | '"' | '#' | '$' | '%' | '&' | '\'' | '(' | ')' | '*' | '+'
-  | ',' | '-' | '.' | '/' | ':' | ';' | '<' | '=' | '>' | '?' | '@'
-  | '[' | '\\' | ']' | '^' | '_' | '`' | '{' | '|' | '}' | '~' -> true
-  | _ -> false
-
-let rec parse_inline depth style text =
-  if depth > 16 then [ { text; style } ]
-  else
-    let length = String.length text in
-    let buffer = Buffer.create length in
-    let spans = ref [] in
-    let flush () =
-      if Buffer.length buffer > 0 then (
-        add_span spans (Buffer.contents buffer) style;
-        Buffer.clear buffer)
-    in
-    let rec loop index =
-      if index >= length then flush ()
-      else
-        match Tui_latex.segment_at text index with
-        | Some (Tui_latex.Math math, consumed) ->
-          flush ();
-          let rendered =
-            if math.display then String.map (fun c -> if c = '\n' then ' ' else c) math.rendered
-            else math.rendered
-          in
-          add_span spans rendered { style with tone = Math };
-          loop (index + consumed)
-        | Some (Tui_latex.Text source, consumed) ->
-          flush ();
-          add_span spans source style;
-          loop (index + consumed)
-        | None ->
-          match text.[index] with
-        | '\\' when index + 1 < length && escapable text.[index + 1] ->
-          flush ();
-          Buffer.add_char buffer text.[index + 1];
-          loop (index + 2)
-        | '\\' ->
-          Buffer.add_char buffer '\\';
-          loop (index + 1)
-        | '`' ->
-          flush ();
-          let run = backtick_run text index in
-          (match find_backtick_run text (index + run) run with
-           | Some ending when ending > index + run ->
-             let code_style = { style with code = true } in
-             add_span spans
-               (String.sub text (index + run) (ending - index - run)) code_style;
-             loop (ending + run)
-           | _ ->
-             Buffer.add_string buffer (String.make run '`');
-             loop (index + run))
-        | ('*' | '_') as marker ->
-          flush ();
-          let delimiter = String.make 1 marker in
-          let double = index + 1 < length && text.[index + 1] = marker in
-          let delimiter =
-            if double then String.make 2 marker else delimiter
-          in
-          let content_start = index + String.length delimiter in
-          let opens =
-            marker <> '_'
-            || underscore_opens text index (String.length delimiter)
-          in
-          if not opens then (
-            Buffer.add_string buffer delimiter;
-            loop content_start)
-          else
-            (match
-               find_closing_delimiter marker delimiter text content_start
-             with
-             | Some ending when ending > content_start ->
-               let content =
-                 String.sub text content_start (ending - content_start)
-               in
-               let nested =
-                 if double then { style with bold = true }
-                 else { style with italic = true }
-               in
-               add_parsed spans (parse_inline (depth + 1) nested content);
-               loop (ending + String.length delimiter)
-             | _ ->
-               Buffer.add_string buffer delimiter;
-               loop content_start)
-        | '[' ->
-          flush ();
-          (match find_sub text "](" (index + 1) with
-           | Some label_end -> (
-             match find_char text ')' (label_end + 2) with
-             | Some target_end ->
-               let label =
-                 String.sub text (index + 1) (label_end - index - 1)
-               in
-               let target =
-                 String.sub text (label_end + 2) (target_end - label_end - 2)
-               in
-               let link_style = { style with tone = Link } in
-               add_parsed spans (parse_inline (depth + 1) link_style label);
-               add_span spans (" <" ^ target ^ ">") link_style;
-               loop (target_end + 1)
-             | None ->
-               Buffer.add_char buffer '[';
-               loop (index + 1))
-           | None ->
-             Buffer.add_char buffer '[';
-             loop (index + 1))
-        | '<' ->
-          flush ();
-          (match find_char text '>' (index + 1) with
-           | Some ending ->
-             let target = String.sub text (index + 1) (ending - index - 1) in
-             if String.starts_with ~prefix:"http://" target
-                || String.starts_with ~prefix:"https://" target
-                || String.starts_with ~prefix:"mailto:" target
-             then (
-               add_span spans ("<" ^ target ^ ">") { style with tone = Link };
-               loop (ending + 1))
-             else (
-               Buffer.add_char buffer '<';
-               loop (index + 1))
-           | None ->
-             Buffer.add_char buffer '<';
-             loop (index + 1))
-        | character ->
-          Buffer.add_char buffer character;
-          loop (index + 1)
-    in
-    loop 0;
-    List.rev !spans
-
-let fence line =
-  let trimmed = String.trim line in
-  let length = String.length trimmed in
-  if length >= 3 && (trimmed.[0] = '`' || trimmed.[0] = '~') then
-    let marker = trimmed.[0] in
-    let rec count index =
-      if index < length && trimmed.[index] = marker then count (index + 1)
-      else index
-    in
-    let count = count 0 in
-    if count >= 3 then Some (marker, count) else None
-  else None
-
-let closing_fence (marker, minimum) line =
-  match fence line with
-  | Some (found_marker, count) ->
-    found_marker = marker && count >= minimum
-    && String.trim line |> String.for_all (fun character -> character = marker)
-  | None -> false
-
-let heading line =
-  let trimmed = String.trim line in
-  let length = String.length trimmed in
-  let rec count index =
-    if index < length && trimmed.[index] = '#' then count (index + 1) else index
-  in
-  let count = count 0 in
-  if count > 0 && count <= 6 && count < length && trimmed.[count] = ' ' then
-    Some (count, String.sub trimmed (count + 1) (length - count - 1))
-  else None
-
-let quote line =
-  let length = String.length line in
-  let rec skip index =
-    if index < length && (line.[index] = ' ' || line.[index] = '\t') then
-      skip (index + 1)
-    else index
-  in
-  let start = skip 0 in
-  if start < length && line.[start] = '>' then
-    let content_start =
-      if start + 1 < length && line.[start + 1] = ' ' then start + 2
-      else start + 1
-    in
-    Some (String.sub line 0 content_start,
-          String.sub line content_start (length - content_start))
-  else None
-
-let list_item line =
-  let length = String.length line in
-  let rec spaces index =
-    if index < length && line.[index] = ' ' then spaces (index + 1) else index
-  in
-  let start = spaces 0 in
-  if start + 1 < length
-     && (line.[start] = '-' || line.[start] = '*' || line.[start] = '+')
-     && line.[start + 1] = ' '
-  then Some (start + 2)
-  else
-    let rec digits index =
-      if index < length && line.[index] >= '0' && line.[index] <= '9' then
-        digits (index + 1)
-      else index
-    in
-    let ending = digits start in
-    if ending > start && ending + 1 < length && line.[ending] = '.'
-       && line.[ending + 1] = ' '
-    then Some (ending + 2)
-    else None
-
-let render_line style line =
-  match heading line with
-  | Some (level, content) ->
-    let prefix = { text = String.make level '#' ^ " "; style = { style with bold = true; tone = Heading } } in
-    [ prefix :: parse_inline 0 { style with bold = true; tone = Heading } content ]
-  | None -> (
-    match quote line with
-    | Some (prefix, content) ->
-      let quoted = parse_inline 0 { style with tone = Quote } content in
-      [ { text = prefix; style = { style with tone = Quote } } :: quoted ]
-    | None -> (
-      match list_item line with
-      | Some content_start ->
-        let prefix = String.sub line 0 content_start in
-        let content =
-          String.sub line content_start (String.length line - content_start)
-        in
-        [ { text = prefix; style } :: parse_inline 0 style content ]
-      | None -> [ parse_inline 0 style line ]))
-
-let rec collect_fence style (marker, minimum) lines acc =
-  match lines with
-  | [] -> List.rev acc, []
-  | line :: rest when closing_fence (marker, minimum) line ->
-    List.rev acc, rest
-  | line :: rest ->
-    let code_style = { style with code = true } in
-    let code_line =
-      [ { text = "  "; style = code_style }; { text = line; style = code_style } ]
-    in
-    collect_fence style (marker, minimum) rest (code_line :: acc)
-
-let render_blocks style text =
-  let rec blocks acc = function
-    | [] -> List.rev acc
-    | line :: rest -> (
-      match fence line with
-      | Some marker ->
-        let code, remaining = collect_fence style marker rest [] in
-        blocks (List.rev_append code acc) remaining
-      | None -> blocks (List.rev_append (render_line style line) acc) rest)
-  in
-  blocks [] (String.split_on_char '\n' text)
-
-let display_lines style rendered =
-  let style = { style with tone = Math } in
-  String.split_on_char '\n' rendered
-  |> List.map (fun text ->
-       [ { text = "  "; style }; { text; style } ])
-
-let separate acc =
-  match List.rev acc with
-  | [] -> acc
-  | last :: _ when last = [] -> acc
-  | _ -> acc @ [ [] ]
-
-let render_with_style style text =
-  let sanitized = sanitize text in
-  let segments = Tui_latex.segments sanitized in
-  let has_display =
-    List.exists
-      (function Tui_latex.Math math -> math.display | Tui_latex.Text _ -> false)
-      segments
-  in
-  if not has_display then render_blocks style sanitized
-  else
-    let rec loop segments acc buffer after_display =
-      match segments with
-      | [] ->
-        let remaining =
-          if Buffer.length buffer = 0 then []
-          else render_blocks style (Buffer.contents buffer)
-        in
-        let acc =
-          if after_display && remaining <> []
-             && (match remaining with first :: _ -> first <> [] | [] -> false)
-          then separate acc
-          else acc
-        in
-        acc @ remaining
-      | Tui_latex.Text source :: rest ->
-        Buffer.add_string buffer source;
-        loop rest acc buffer after_display
-      | Tui_latex.Math math :: rest when not math.display ->
-        Buffer.add_string buffer math.source;
-        loop rest acc buffer after_display
-      | Tui_latex.Math math :: rest ->
-        let before =
-          if Buffer.length buffer = 0 then []
-          else render_blocks style (Buffer.contents buffer)
-        in
-        Buffer.clear buffer;
-        let acc = acc @ before in
-        let acc = if acc = [] then acc else separate acc in
-        loop rest (acc @ display_lines style math.rendered) buffer true
-    in
-    loop segments [] (Buffer.create (String.length sanitized)) false
-
-let render text = render_with_style default_style text
-
-let render_code_block style text =
-  let code_style = { style with code = true } in
-  sanitize text |> String.split_on_char '\n'
-  |> List.map (fun line ->
-       [ { text = "  "; style = code_style };
-         { text = line; style = code_style } ])
-
-let plain line =
-  List.fold_left (fun text span -> text ^ span.text) "" line
-
-let lines_text lines = List.map plain lines
-
 type cell = { glyph : Zed_char.t; style : style }
 
 let cells_to_line cells =
@@ -587,3 +154,541 @@ let wrap_one width line =
 let wrap ~width line = wrap_one width line
 
 let wrap_lines ~width lines = List.concat_map (wrap ~width) lines
+
+(* Rendering context threaded through the cmarkit walk. *)
+type render_ctx = {
+  base : style;
+  defs : Cmarkit.Label.defs;
+  width : int option;
+}
+
+let math_source_lines display math =
+  let lines =
+    List.map
+      (fun (blanks, line) ->
+        blanks ^ Cmarkit.Block_line.to_string line)
+      (Cmarkit.Inline.Math_span.tex_layout math)
+  in
+  let delimiter = if display then "$$" else "$" in
+  let rec suffix_last = function
+    | [] -> []
+    | [ line ] -> [ line ^ delimiter ]
+    | line :: rest -> line :: suffix_last rest
+  in
+  match lines with
+  | [] -> [ delimiter ^ delimiter ]
+  | [ line ] -> [ delimiter ^ line ^ delimiter ]
+  | first :: rest -> (delimiter ^ first) :: suffix_last rest
+
+let render_display_lines_opt style tex =
+  match Tui_latex.render_display_opt tex with
+  | None -> None
+  | Some rendered ->
+    Some
+      (if rendered = "" then []
+       else
+         String.split_on_char '\n' rendered
+         |> List.map (fun text ->
+              [ { text = "  "; style }; { text; style } ]))
+
+let render_inline_math_opt tex =
+  match Tui_latex.render_inline_opt tex with
+  | None -> None
+  | Some rendered ->
+    Some (String.map (fun c -> if c = '\n' then ' ' else c) rendered)
+
+let math_marker text =
+  String.exists
+    (fun c ->
+      let code = Char.code c in
+      code >= 128
+      || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+      || c = '\\' || String.contains "+^<>=-/\\*()[]{}_|" c)
+    text
+
+let link_dest ctx link =
+  let open Cmarkit in
+  match Inline.Link.reference link with
+  | `Inline (def, _) ->
+    (match Link_definition.dest def with
+     | Some (dest, _) -> Some dest
+     | None -> None)
+  | `Ref _ -> (
+    match Inline.Link.reference_definition ctx.defs link with
+    | Some (Cmarkit.Link_definition.Def (def, _)) -> (
+      match Link_definition.dest def with
+      | Some (dest, _) -> Some dest
+      | None -> None)
+    | _ -> None)
+
+let is_footnote_reference ctx link =
+  let open Cmarkit in
+  match Inline.Link.reference link with
+  | `Ref ((`Shortcut | `Collapsed), _, _) -> (
+    match Inline.Link.reference_definition ctx.defs link with
+    | Some (Cmarkit.Block.Footnote.Def _) -> true
+    | _ -> false)
+  | `Ref (`Full, _, _) | `Inline _ -> false
+
+let footnote_label_text link =
+  let open Cmarkit in
+  match Inline.Link.reference link with
+  | `Ref (_, _, defined) -> Label.text_to_string defined
+  | `Inline _ -> ""
+
+let footnote_reference_text link =
+  let label = footnote_label_text link in
+  if label = "" then "[^?]" else "[" ^ label ^ "]"
+
+(* Inline rendering returning completed lines plus the line in progress.
+   Display math and hard breaks complete the current line. *)
+let render_inlines_lines ctx style (inline : Cmarkit.Inline.t) =
+  let completed = ref [] in
+  let current = ref [] in
+  let flush () =
+    if !current <> [] then
+      completed := List.rev !current :: !completed;
+    current := []
+  in
+  let push span = current := span :: !current in
+  let append text st =
+    if text <> "" then push { text = sanitize_line text; style = st }
+  in
+  let append_source st source =
+    match String.split_on_char '\n' source with
+    | [] -> ()
+    | first :: rest ->
+      append first st;
+      List.iter
+        (fun line ->
+          flush ();
+          if line = "" then completed := [] :: !completed
+          else append line st)
+        rest
+  in
+  let rec walk st = function
+    | Cmarkit.Inline.Text (text, _) -> append text st
+    | Cmarkit.Inline.Inlines (inlines, _) ->
+      List.iter (walk st) inlines
+    | Cmarkit.Inline.Emphasis (emphasis, _) ->
+      walk { st with italic = true } (Cmarkit.Inline.Emphasis.inline emphasis)
+    | Cmarkit.Inline.Strong_emphasis (emphasis, _) ->
+      walk { st with bold = true } (Cmarkit.Inline.Emphasis.inline emphasis)
+    | Cmarkit.Inline.Ext_strikethrough (strike, _) ->
+      walk st (Cmarkit.Inline.Strikethrough.inline strike)
+    | Cmarkit.Inline.Code_span (code_span, _) ->
+      append (Cmarkit.Inline.Code_span.code code_span) { st with code = true }
+    | Cmarkit.Inline.Autolink (autolink, _) ->
+      append ("<" ^ fst (Cmarkit.Inline.Autolink.link autolink) ^ ">")
+        { st with tone = Link }
+    | Cmarkit.Inline.Link (link, _) ->
+      if is_footnote_reference ctx link then
+        append (footnote_reference_text link) st
+      else
+        let link_style = { st with tone = Link } in
+        walk link_style (Cmarkit.Inline.Link.text link);
+        (match link_dest ctx link with
+         | Some dest -> append (" <" ^ dest ^ ">") link_style
+         | None -> ())
+    | Cmarkit.Inline.Image (link, _) ->
+      let link_style = { st with tone = Link } in
+      append "!" st;
+      walk link_style (Cmarkit.Inline.Link.text link);
+      (match link_dest ctx link with
+       | Some dest -> append (" <" ^ dest ^ ">") link_style
+       | None -> ())
+    | Cmarkit.Inline.Break _ -> flush ()
+    | Cmarkit.Inline.Raw_html (lines, _) ->
+      let text =
+        List.map Cmarkit.Block_line.tight_to_string lines
+        |> String.concat " "
+      in
+      append text st
+    | Cmarkit.Inline.Ext_math_span (math, _) ->
+      let tex = Cmarkit.Inline.Math_span.tex math in
+      let display = Cmarkit.Inline.Math_span.display math in
+      let source = String.concat "\n" (math_source_lines display math) in
+      if display then
+        (match render_display_lines_opt { st with tone = Math } tex with
+         | Some lines ->
+           flush ();
+           completed := List.rev lines @ !completed
+         | None -> append_source st source)
+      else if not (math_marker tex) then append_source st source
+      else
+        (match render_inline_math_opt tex with
+         | Some rendered -> append rendered { st with tone = Math }
+         | None -> append_source st source)
+    | _ -> ()
+  in
+  walk style inline;
+  flush ();
+  match List.rev !completed with
+  | [] -> [ [] ]
+  | lines -> lines
+
+let render_inlines_flat ctx style inline =
+  let lines =
+    render_inlines_lines ctx style inline
+    |> List.filter (fun line -> line <> [])
+  in
+  let rec join = function
+    | [] -> []
+    | [ line ] -> line
+    | line :: rest -> line @ [ { text = " "; style } ] @ join rest
+  in
+  join lines |> List.filter (fun span -> span.text <> "")
+
+let prefix_line prefix style line =
+  if prefix = "" then line else { text = prefix; style } :: line
+
+(* Word-aware wrapping for table cells: whole words stay on one visual
+   row; only words wider than the column fall back to character wrap. *)
+let wrap_cell ~width (line : line) =
+  let width = max 1 width in
+  if display_width (List.fold_left (fun t span -> t ^ span.text) "" line) <= width
+  then [ line ]
+  else
+    let words = ref [] in
+    let current = ref [] in
+    let flush_word () =
+      if !current <> [] then (words := List.rev !current :: !words; current := [])
+    in
+    List.iter
+      (fun (span : span) ->
+        String.split_on_char ' ' span.text
+        |> List.iteri (fun index part ->
+             if index > 0 then flush_word ();
+             if part <> "" then current := { text = part; style = span.style } :: !current))
+      line;
+    flush_word ();
+    let words = List.rev !words in
+    let word_width word =
+      List.fold_left (fun t span -> t + display_width span.text) 0 word
+    in
+    let rec loop current current_width acc = function
+      | [] -> List.rev (if current = [] then acc else current :: acc)
+      | word :: rest ->
+        let w = word_width word in
+        if w > width then
+          let chunks = wrap ~width word in
+          let acc =
+            List.rev (List.map (fun chunk -> [ chunk ]) chunks)
+            @ (if current = [] then [] else [ current ]) @ acc
+          in
+          loop [] 0 acc rest
+        else if current = [] then loop [ word ] w acc rest
+        else if current_width + 1 + w > width then
+          loop [ word ] w (current :: acc) rest
+        else loop (current @ [ word ]) (current_width + 1 + w) acc rest
+    in
+    loop [] 0 [] words
+    |> List.map (fun (row : span list list) ->
+         List.mapi (fun index (word : span list) ->
+           if index = 0 then word
+           else
+             match word with
+             | [] -> []
+             | first :: _ -> { text = " "; style = first.style } :: word)
+         row
+         |> List.concat)
+
+let rec render_blocks_pc ctx ~first ~cont (blocks : Cmarkit.Block.t list) =
+  let rec loop is_first acc = function
+    | [] -> List.rev acc
+    | block :: rest ->
+      let lines =
+        render_block_pc ctx ~first:(if is_first then first else cont) ~cont block
+      in
+      loop false (List.rev_append lines acc) rest
+  in
+  loop true [] blocks
+
+and render_block_pc ctx ~first ~cont (block : Cmarkit.Block.t) =
+  let open Cmarkit in
+  let open Block in
+  match block with
+  | Block.Blank_line _ -> [ prefix_line cont ctx.base [] ]
+  | Block.Blocks (blocks, _) -> render_blocks_pc ctx ~first ~cont blocks
+  | Block.Paragraph (paragraph, _) ->
+    render_inlines_lines ctx ctx.base (Paragraph.inline paragraph)
+    |> List.mapi (fun index line ->
+         prefix_line (if index = 0 then first else cont) ctx.base line)
+  | Block.Heading (heading, _) ->
+    let level = Heading.level heading in
+    let head_style = { ctx.base with bold = true; tone = Heading } in
+    let prefix = first ^ String.make level '#' ^ " " in
+    render_inlines_lines ctx head_style (Heading.inline heading)
+    |> List.mapi (fun index line ->
+         if index = 0 then prefix_line prefix head_style line
+         else prefix_line cont head_style line)
+  | Block.Block_quote (quote, _) ->
+    render_block_pc ctx ~first:(first ^ "> ") ~cont:(cont ^ "> ")
+      (Block_quote.block quote)
+  | Block.Code_block (code_block, _) ->
+    let code_style = { ctx.base with code = true } in
+    List.mapi
+      (fun index line ->
+        let text = Block_line.to_string line in
+        prefix_line (if index = 0 then first else cont) code_style
+          [ { text = "  "; style = code_style };
+            { text; style = code_style } ])
+      (Code_block.code code_block)
+  | Block.Ext_math_block (code_block, _) ->
+    let tex =
+      List.map Block_line.to_string (Code_block.code code_block)
+      |> String.concat "\n"
+    in
+    (match render_display_lines_opt { ctx.base with tone = Math } tex with
+     | Some lines ->
+       List.mapi
+         (fun index line ->
+           prefix_line (if index = 0 then first else cont) ctx.base line)
+         lines
+     | None ->
+       let code_style = { ctx.base with code = true } in
+       String.split_on_char '\n' tex
+       |> List.mapi (fun index line ->
+            prefix_line (if index = 0 then first else cont) code_style
+              [ { text = "  "; style = code_style };
+                { text = line; style = code_style } ]))
+  | Block.Thematic_break _ -> [ prefix_line first ctx.base [ { text = "---"; style = ctx.base } ] ]
+  | Block.Html_block (lines, _) ->
+    List.mapi
+      (fun index line ->
+        prefix_line (if index = 0 then first else cont) ctx.base
+          [ { text = Block_line.to_string line; style = ctx.base } ])
+      lines
+  | Block.Link_reference_definition _ -> []
+  | Block.List (list, _) ->
+    let start =
+      match List'.type' list with
+      | `Ordered (start, _) -> start
+      | `Unordered _ -> 1
+    in
+    let rec loop index is_first acc = function
+      | [] -> List.rev acc
+      | (item, _) :: rest ->
+        let marker =
+          match List'.type' list with
+          | `Unordered _ -> "- "
+          | `Ordered _ -> Printf.sprintf "%d. " (start + index)
+        in
+        let task_prefix =
+          match List_item.ext_task_marker item with
+          | None -> ""
+          | Some (uchar, _) -> (
+            match List_item.task_status_of_task_marker uchar with
+            | `Unchecked -> "[ ] "
+            | `Checked -> "[x] "
+            | `Cancelled -> "[~] "
+            | `Other u ->
+              "[" ^ Zed_char.to_utf8 (Zed_char.unsafe_of_uChar u) ^ "] ")
+        in
+        let item_prefix_base = if is_first then first else cont in
+        let item_first = item_prefix_base ^ marker ^ task_prefix in
+        let item_cont =
+          item_prefix_base
+          ^ String.make (display_width (marker ^ task_prefix)) ' '
+        in
+        let lines =
+          render_block_pc ctx ~first:item_first ~cont:item_cont
+            (List_item.block item)
+        in
+        loop (index + 1) false (List.rev_append lines acc) rest
+    in
+    loop 0 true [] (List'.items list)
+  | Block.Ext_table (table, _) -> render_table ctx first cont table
+  | Block.Ext_footnote_definition (footnote, _) ->
+    let label = Footnote.label footnote in
+    let label_text = Label.text_to_string label in
+    let label_prefix =
+      (if label_text = "" then "[^?]" else "[" ^ label_text ^ "]") ^ ": "
+    in
+    render_block_pc ctx ~first:(first ^ label_prefix)
+      ~cont:(cont ^ String.make (display_width label_prefix) ' ')
+      (Footnote.block footnote)
+  | _ -> []
+
+and render_table ctx first cont (table : Cmarkit.Block.Table.t) =
+  let open Cmarkit in
+  let open Block in
+  let col_count = max 1 (Table.col_count table) in
+  let header_cells = ref [] in
+  let data_rows = ref [] in
+  let aligns = ref (List.init col_count (fun _ -> None)) in
+  let add_cell inline = render_inlines_flat ctx ctx.base inline in
+  let pad_cells cells =
+    let rec loop count acc = function
+      | [] when count < col_count -> loop (count + 1) ([] :: acc) []
+      | [] -> List.rev acc
+      | cell :: rest -> loop (count + 1) (cell :: acc) rest
+    in
+    loop 0 [] cells
+  in
+  List.iter
+    (fun (row, _blanks) ->
+      match fst row with
+      | `Header cells ->
+        let rendered = pad_cells (List.map (fun (inline, _) -> add_cell inline) cells) in
+        if !header_cells = [] then header_cells := rendered
+        else data_rows := rendered :: !data_rows
+      | `Data cells -> data_rows := pad_cells (List.map (fun (inline, _) -> add_cell inline) cells) :: !data_rows
+      | `Sep seps ->
+        aligns :=
+          List.init col_count (fun index ->
+            if index < List.length seps then
+              let align, _count = fst (List.nth seps index) in
+              align
+            else None))
+    (Table.rows table);
+  let data_rows = List.rev !data_rows in
+  let aligns = !aligns in
+  let natural_widths =
+    List.init col_count (fun col ->
+      let widths =
+        List.map
+          (fun row -> if col < List.length row then List.nth row col else [])
+          (!header_cells :: data_rows)
+      in
+      List.fold_left
+        (fun maximum cell_spans ->
+          max maximum (display_width (List.fold_left (fun t span -> t ^ span.text) "" cell_spans)))
+        3 widths)
+  in
+  let col_widths =
+    match ctx.width with
+    | None -> natural_widths
+    | Some width ->
+      let width = max 1 width in
+      let overhead = 3 * col_count - 1 in
+      if width <= overhead then List.init col_count (fun _ -> 1)
+      else
+        let budget = width - overhead in
+        let natural_sum = List.fold_left (+) 0 natural_widths in
+        if natural_sum <= budget then natural_widths
+        else
+          (* Shrink the widest column first, keeping each at least 1, so
+             narrow columns keep their natural width. *)
+          let widths = ref natural_widths in
+          let rec shrink () =
+            if List.fold_left (+) 0 !widths <= budget then ()
+            else
+              let rec widest index best = function
+                | [] -> best
+                | w :: rest ->
+                  if index > best && w > List.nth !widths best then
+                    widest (index + 1) index rest
+                  else widest (index + 1) best rest
+              in
+              let index = widest 0 0 !widths in
+              if List.nth !widths index <= 1 then ()
+              else (
+                widths :=
+                  List.mapi
+                    (fun i w -> if i = index then w - 1 else w)
+                    !widths;
+                shrink ())
+          in
+          shrink ();
+          !widths
+  in
+  let separator_line =
+    List.map
+      (fun width ->
+        [ { text = " "; style = ctx.base };
+          { text = String.make width '-'; style = ctx.base };
+          { text = " "; style = ctx.base } ])
+      col_widths
+    |> join_table_row ctx.base
+  in
+  let render_row cells =
+    let wrapped =
+      List.mapi
+        (fun col cell_spans ->
+          wrap_cell ~width:(List.nth col_widths col) cell_spans)
+        cells
+    in
+    let height =
+      List.fold_left (fun maximum lines -> max maximum (List.length lines)) 1 wrapped
+    in
+    List.init height (fun row_index ->
+      List.mapi
+        (fun col lines ->
+          let subline =
+            if row_index < List.length lines then List.nth lines row_index else []
+          in
+          let text = List.fold_left (fun t span -> t ^ span.text) "" subline in
+          let pad = max 0 (List.nth col_widths col - display_width text) in
+          let padded =
+            match List.nth aligns col with
+            | Some `Right ->
+              [ { text = String.make pad ' '; style = ctx.base } ] @ subline
+            | Some `Center ->
+              let left_pad = pad / 2 in
+              let right_pad = pad - left_pad in
+              [ { text = String.make left_pad ' '; style = ctx.base } ] @ subline
+              @ [ { text = String.make right_pad ' '; style = ctx.base } ]
+            | _ ->
+              subline @ [ { text = String.make pad ' '; style = ctx.base } ]
+          in
+          [ { text = " "; style = ctx.base } ] @ padded
+          @ [ { text = " "; style = ctx.base } ])
+        wrapped
+      |> join_table_row ctx.base)
+  in
+  let rows =
+    match !header_cells with
+    | [] -> List.concat_map render_row data_rows
+    | header -> render_row header @ [ separator_line ] @ List.concat_map render_row data_rows
+  in
+  List.mapi
+    (fun index line ->
+      prefix_line (if index = 0 then first else cont) ctx.base line)
+    rows
+
+and join_table_row style cells =
+  let rec build = function
+    | [] -> []
+    | [ cell ] -> cell
+    | cell :: rest -> cell @ [ { text = "|"; style } ] @ build rest
+  in
+  build cells
+
+let render_with_style ?width style text =
+  let sanitized = sanitize text in
+  let doc = Cmarkit.Doc.of_string ~strict:false ~layout:true sanitized in
+  let ctx =
+    { base = style; defs = Cmarkit.Doc.defs doc; width }
+  in
+  let block = Cmarkit.Doc.block doc in
+  let lines =
+    match block with
+    | Cmarkit.Block.Blocks (blocks, _) ->
+      render_blocks_pc ctx ~first:"" ~cont:"" blocks
+    | _ -> render_block_pc ctx ~first:"" ~cont:"" block
+  in
+  let lines =
+    List.map
+      (List.map (fun (span : span) ->
+           { span with text = sanitize_line span.text }))
+      lines
+  in
+  match width with
+  | None -> lines
+  | Some width -> wrap_lines ~width:(max 1 width) lines
+
+let render text = render_with_style default_style text
+
+
+let render_code_block style text =
+  let code_style = { style with code = true } in
+  sanitize text |> String.split_on_char '\n'
+  |> List.map (fun line ->
+       [ { text = "  "; style = code_style };
+         { text = line; style = code_style } ])
+
+let plain line =
+  List.fold_left (fun text span -> text ^ span.text) "" line
+
+let lines_text lines = List.map plain lines

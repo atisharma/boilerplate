@@ -13,7 +13,7 @@
     seconds when the override and environment variable are both absent.
     Invalid values are errors. The override is not written to the child
     environment. Tool-enabled children use [BOILERPLATE_SUBAGENT_MAX_TURNS],
-    falling back to [BOILERPLATE_MAX_TURNS], with default 20 when both are
+    falling back to [BOILERPLATE_MAX_TURNS], with default 100 when both are
     absent; invalid values are errors. The result contains
     [[Task N]]-labelled replies in task order. [role] and [role_prompt] are
     optional metadata/heading inputs supplied by the caller. [role_prompt] is
@@ -30,6 +30,11 @@ val execute_detailed :
   ?role_prompt:string ->
   session_dir:string -> parent_id:string -> provider_model:string -> models_path:string ->
   string list -> (Tool.output * Yojson.Basic.t, string) result
+
+(** Resolve the effective tool-enabled subagent turn limit from
+    [BOILERPLATE_SUBAGENT_MAX_TURNS], [BOILERPLATE_MAX_TURNS], or the default
+    of 100. Invalid values are errors. *)
+val subagent_max_turns : unit -> (int, string) result
 
 (** As [execute_detailed], with explicit profile and thinking selection.
     Successful details include top-level depth, maximum depth, lineage, parent,

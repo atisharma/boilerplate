@@ -139,7 +139,7 @@ let test_view_image_success () =
       assert (contains request_text "\"type\":\"image_url\"");
       assert (contains request_text "data:image/png;base64,");
       assert (contains request_text "Image loaded from pixel.png");
-      assert (summaries = [Some "view_image path=\"pixel.png\" (ok)"]);
+      assert (summaries = [Some "view_image \"pixel.png\" (ok)"]);
       let messages = ok (Context.messages session) in
       assert (List.map (fun message -> message.Context.role) messages
               = ["user"; "assistant"; "toolResult"; "user"; "assistant"]);
@@ -159,7 +159,7 @@ let test_view_image_failures () =
       in
       let _, requests, session, summaries = run_case "missing" ~supports_images:true "missing.png" in
       assert (List.length requests = 2);
-      assert (summaries = [Some "view_image path=\"missing.png\" (exit 1)"]);
+      assert (summaries = [Some "view_image \"missing.png\" (exit 1)"]);
       let messages = ok (Context.messages session) in
       assert (List.map (fun message -> message.Context.role) messages
               = ["user"; "assistant"; "toolResult"; "assistant"]);
@@ -171,7 +171,7 @@ let test_view_image_failures () =
       let _, _, _, unsupported_summaries =
         run_case "unsupported" ~supports_images:false "pixel.png"
       in
-      assert (unsupported_summaries = [Some "view_image path=\"pixel.png\" (exit 1)"]);
+      assert (unsupported_summaries = [Some "view_image \"pixel.png\" (exit 1)"]);
       let unsupported_raw =
         read_file (Store.session_path (Filename.concat directory "unsupported") "vision")
       in
@@ -209,10 +209,10 @@ let test_view_image_failures () =
         read_file (Store.session_path (Filename.concat directory "invalid") "vision")
       in
       assert (contains invalid_raw "unsupported image format");
-      assert (invalid_summaries = [Some "view_image path=\"pixel.png\" (exit 1)"]);
+      assert (invalid_summaries = [Some "view_image \"pixel.png\" (exit 1)"]);
       assert (List.length (ok (Context.messages invalid_session)) = 4))
 
-let test_view_image_nested_session_guard () =
+let test_view_image_allows_nested_session_paths () =
   with_temp_dir (fun directory ->
       let project = directory in
       let sessions = Filename.concat project "sessions" in
@@ -220,24 +220,24 @@ let test_view_image_nested_session_guard () =
       write (Filename.concat project "visible.png") png_raw;
       write (Filename.concat sessions "secret.png") png_raw;
       with_env "BOILERPLATE_PROJECT_DIR" (Some project) (fun () ->
-        with_env "BOILERPLATE_PROJECT_DEFAULT" (Some "true") (fun () ->
-          with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "false") (fun () ->
-            let _, _, _, secret_summaries =
-              run_view_case ~id:"secret" sessions ~supports_images:true
-                ~path:"sessions/secret.png"
-            in
-            assert
-              (secret_summaries
-               = [Some "view_image path=\"sessions/secret.png\" (exit 1)"]);
-            let raw = read_file (Store.session_path sessions "secret") in
-            assert (contains raw "image path is inside the session directory");
-            let _, _, _, visible_summaries =
-              run_view_case ~id:"visible" sessions ~supports_images:true
-                ~path:"visible.png"
-            in
-            assert
-              (visible_summaries
-               = [Some "view_image path=\"visible.png\" (ok)"])))))
+        with_env "BOILERPLATE_PROJECT_READ_ONLY" (Some "false") (fun () ->
+          let _, _, _, secret_summaries =
+            run_view_case ~id:"secret" sessions ~supports_images:true
+              ~path:"sessions/secret.png"
+          in
+          assert
+            (secret_summaries
+             = [Some "view_image \"sessions/secret.png\" (ok)"]);
+          let raw = read_file (Store.session_path sessions "secret") in
+          assert (contains raw "\"isError\":false");
+          assert (contains raw png_image.Image.data);
+          let _, _, _, visible_summaries =
+            run_view_case ~id:"visible" sessions ~supports_images:true
+              ~path:"visible.png"
+          in
+          assert
+            (visible_summaries
+             = [Some "view_image \"visible.png\" (ok)"]))))
 
 let test_view_image_allowlist () =
   with_temp_dir (fun directory ->
@@ -247,7 +247,7 @@ let test_view_image_allowlist () =
       let _, _, excluded_session, excluded_summaries =
         run_view_case ~tools:excluded excluded_dir ~supports_images:true ~path:"pixel.png"
       in
-      assert (excluded_summaries = [Some "view_image path=\"pixel.png\" (exit 125)"]);
+      assert (excluded_summaries = [Some "view_image \"pixel.png\" (exit 125)"]);
       let excluded_messages = ok (Context.messages excluded_session) in
       assert (List.map (fun message -> message.Context.role) excluded_messages
               = ["user"; "assistant"; "toolResult"; "assistant"]);
@@ -262,7 +262,7 @@ let test_view_image_allowlist () =
       let _, _, allowed_session, allowed_summaries =
         run_view_case ~tools:allowed allowed_dir ~supports_images:true ~path:"pixel.png"
       in
-      assert (allowed_summaries = [Some "view_image path=\"pixel.png\" (ok)"]);
+      assert (allowed_summaries = [Some "view_image \"pixel.png\" (ok)"]);
       let allowed_messages = ok (Context.messages allowed_session) in
       assert (List.length allowed_messages = 5);
       assert (contains (Yojson.Basic.to_string (List.nth allowed_messages 3).Context.content)
@@ -366,7 +366,7 @@ let test_view_image_schema_and_summary () =
       arguments = `Assoc ["path", `String "pixel.png"] }
   in
   assert (Agent_loop.tool_result_summary call output
-          = Some "view_image path=\"pixel.png\" (ok)");
+          = Some "view_image \"pixel.png\" (ok)");
   match
     Tools.execute_with_models ~provider_model:"" ~models_path:"" ~session_dir:"/tmp"
       ~id:"x" ~call
@@ -671,7 +671,7 @@ let () =
   Test_support.run_tests
     [test_view_image_success;
      test_view_image_failures;
-     test_view_image_nested_session_guard;
+     test_view_image_allows_nested_session_paths;
      test_view_image_allowlist;
      test_compact_context_allowlist;
      test_text_only_history_rejected_before_compaction;

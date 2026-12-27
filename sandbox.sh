@@ -85,6 +85,17 @@ if [ "$#" -eq 0 ]; then
     echo "sandbox.sh: no command supplied" >&2
     exit 2
 fi
+env_file=
+if [ -n "${BOILERPLATE_SANDBOX_ENV_FILE:-}" ]; then
+    if [ ! -f "$BOILERPLATE_SANDBOX_ENV_FILE" ]; then
+        echo "sandbox.sh: sandbox env file must be an existing regular file: $BOILERPLATE_SANDBOX_ENV_FILE" >&2
+        exit 1
+    fi
+    if ! env_file=$(realpath "$BOILERPLATE_SANDBOX_ENV_FILE"); then
+        echo "sandbox.sh: could not canonicalize sandbox env file" >&2
+        exit 1
+    fi
+fi
 session_dir=$(realpath "$session_dir")
 results_dir=""
 if [ -n "${BOILERPLATE_RESULTS_DIR:-}" ]; then
@@ -119,25 +130,6 @@ else
         echo "sandbox.sh: could not canonicalize project directory" >&2
         exit 1
     fi
-    if [ "$project_dir" = / ]; then
-        echo "sandbox.sh: project directory must not be the filesystem root" >&2
-        exit 1
-    fi
-    if [ "$project_dir" = "$session_dir" ]; then
-        echo "sandbox.sh: session directory must be outside the attached project" >&2
-        exit 1
-    fi
-    if [[ "$session_dir" == "$project_dir"/* ]]; then
-        case "${BOILERPLATE_PROJECT_DEFAULT:-false}" in
-            true|1)
-                session_relative="${session_dir#"$project_dir"/}"
-                ;;
-            *)
-                echo "sandbox.sh: session directory must be outside the attached project" >&2
-                exit 1
-                ;;
-        esac
-    fi
     if [ "$project_read_only" = true ]; then
         home=/tmp
     fi
@@ -153,63 +145,34 @@ case "$network_mode" in
         ;;
 esac
 args+=(--clearenv)
-mount_paths=""
+mount_records=""
 append_mounts() {
     local mode="$1"
     local list="$2"
-    local mount existing root
+    local mount depth rank slashes
     [ -n "$list" ] || return 0
     while IFS= read -r mount; do
         [ -n "$mount" ] || continue
-        if [ "$mount" = / ] || [ ! -e "$mount" ]; then
+        if [ ! -e "$mount" ]; then
             echo "sandbox.sh: invalid sandbox mount: $mount" >&2
             exit 1
         fi
         mount=$(realpath "$mount")
-        if [ "$mount" = / ]; then
-            echo "sandbox.sh: invalid sandbox mount: /" >&2
-            exit 1
-        fi
         if [ ! -f "$mount" ] && [ ! -d "$mount" ]; then
             echo "sandbox.sh: sandbox mount must be a regular file or directory: $mount" >&2
             exit 1
         fi
-        for root in /usr /bin /sbin /lib /lib64 /etc /proc /dev /tmp; do
-            if [ "$mount" = "$root" ] \
-                || [[ "$mount" == "$root"/* ]] \
-                || [[ "$root" == "$mount"/* ]]; then
-                echo "sandbox.sh: sandbox mount overlaps system mount: $mount" >&2
-                exit 1
-            fi
-        done
-        if [ -n "$project_dir" ] \
-            && { [ "$mount" = "$project_dir" ] \
-                 || [[ "$mount" == "$project_dir"/* ]] \
-                 || [[ "$project_dir" == "$mount"/* ]]; }; then
-            echo "sandbox.sh: sandbox mount overlaps the attached project" >&2
-            exit 1
+        slashes=${mount//[^\/]/}
+        depth=${#slashes}
+        if [ "$mount" = / ]; then
+            depth=0
         fi
-        if [ "$mount" = "$session_dir" ] \
-            || [[ "$mount" == "$session_dir"/* ]] \
-            || [[ "$session_dir" == "$mount"/* ]]; then
-            echo "sandbox.sh: sandbox mount overlaps the session directory" >&2
-            exit 1
-        fi
-        while IFS= read -r existing; do
-            [ -n "$existing" ] || continue
-            if [ "$mount" = "$existing" ] \
-                || [[ "$mount" == "$existing"/* ]] \
-                || [[ "$existing" == "$mount"/* ]]; then
-                echo "sandbox.sh: sandbox mounts overlap: $mount" >&2
-                exit 1
-            fi
-        done <<< "$mount_paths"
-        mount_paths="${mount_paths}${mount_paths:+$'\n'}$mount"
         if [ "$mode" = ro ]; then
-            args+=(--ro-bind "$mount" "$mount")
+            rank=0
         else
-            args+=(--bind "$mount" "$mount")
+            rank=1
         fi
+        mount_records="${mount_records}${mount_records:+$'\n'}$depth"$'\t'"$rank"$'\t'"$mode"$'\t'"$mount"
     done <<< "$list"
 }
 args+=(--ro-bind /usr /usr --ro-bind /lib /lib --ro-bind-try /lib64 /lib64)
@@ -234,9 +197,6 @@ if [ -n "$project_dir" ]; then
     else
         args+=(--bind "$project_dir" /workspace)
     fi
-    if [ -n "${session_relative:-}" ]; then
-        args+=(--tmpfs "/workspace/$session_relative")
-    fi
 else
     args+=(--bind "$workspace" /workspace)
 fi
@@ -254,6 +214,26 @@ if [ -n "${BOILERPLATE_DOCS_DIR:-}" ]; then
 fi
 append_mounts ro "${BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS:-}"
 append_mounts rw "${BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS:-}"
+if [ -n "$mount_records" ]; then
+    # Ancestors are mounted first, and read-only precedes read-write at the
+    # same destination. The final whole-line comparison breaks other ties.
+    tab=$'\t'
+    sorted_mounts=$(
+        printf '%s\n' "$mount_records" \
+            | LC_ALL=C sort -t "$tab" -k1,1n -k2,2n
+    )
+    while IFS="$tab" read -r _ _ mode mount; do
+        [ -n "$mount" ] || continue
+        if [ "$mode" = ro ]; then
+            args+=(--ro-bind "$mount" "$mount")
+        else
+            args+=(--bind "$mount" "$mount")
+        fi
+    done <<< "$sorted_mounts"
+fi
+if [ -n "$env_file" ]; then
+    args+=(--ro-bind "$env_file" /opt/boilerplate-env)
+fi
 sandbox_path=/usr/bin:/bin
 prepended=
 if [ -n "${BOILERPLATE_SANDBOX_PATH_PREPEND:-}" ]; then
@@ -269,7 +249,11 @@ args+=(--chdir /workspace)
 args+=(--setenv HOME "$home")
 args+=(--setenv PATH "$sandbox_path")
 args+=(--setenv LANG C.UTF-8)
-args+=(-- "$@")
+if [ -n "$env_file" ]; then
+    args+=(-- /bin/sh -c 'set -a; . /opt/boilerplate-env || exit 1; set +a; exec "$@"' sh "$@")
+else
+    args+=(-- "$@")
+fi
 case "$network_mode" in
     loopback|lan|public)
         exec pasta --config-net --no-map-gw -t none -u none -4 -- \

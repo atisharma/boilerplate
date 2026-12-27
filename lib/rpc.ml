@@ -1,5 +1,6 @@
 let ( let* ) = Result.bind
 
+
 let output_mutex = Mutex.create ()
 
 type queued_message = Steering.message = {
@@ -293,7 +294,8 @@ let handle_get_state ~server command =
   in
   let data =
     `Assoc
-      (["sessionId", `String id;
+      (["version", `String Version.version;
+       "sessionId", `String id;
        "sessionName",
        (match session_name with Some name -> `String name | None -> `Null);
        "projectDir",
@@ -615,6 +617,9 @@ let handle_prompt_request ~server command =
     let* session = Store.read ~session_dir:server.session_dir ~id:server.id in
     let* () = ensure_mutable session in
     let* () = validate_prompt_images ~server ~session ~pending:[] prompt_content images in
+    let* () =
+      Store.with_run_lock ~session_dir:server.session_dir ~id:server.id (fun () -> Ok ())
+    in
     start_prompt ~server ~command ~prompt_content
 
 let handle_rollback ~server command =

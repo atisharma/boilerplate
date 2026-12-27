@@ -10,6 +10,7 @@ module Tui = Boilerplate.Tui
 module Store = Boilerplate.Store
 module Latex = Boilerplate.Tui_latex
 module Style = Boilerplate.Terminal_style
+module Terminal_title = Boilerplate.Terminal_title
 
 let ok = function Ok value -> value | Error error -> failwith error
 let contains text fragment =
@@ -83,6 +84,203 @@ let test_markdown_blocks_and_inlines () =
   assert (List.exists (fun item -> item.Markdown.style.bold) spans);
   assert (List.exists (fun item -> item.Markdown.style.italic) spans);
   assert (List.exists (fun item -> item.Markdown.style.code) spans)
+
+let test_markdown_tables () =
+  let rendered =
+    Markdown.render
+      "| Name | Value |\n|------|-------|\n| Alpha | 1 |\n| Beta | 2 |"
+  in
+  let text = plain rendered in
+  assert (contains text "Name");
+  assert (contains text "Value");
+  assert (contains text "Alpha");
+  assert (contains text "Beta");
+  assert (contains text "|");
+  assert (contains text "-");
+  let lines = Markdown.lines_text rendered in
+  assert (List.length lines >= 4)
+
+let test_markdown_cmarkit_tables () =
+  let lines =
+    Markdown.lines_text
+      (Markdown.render "| L | C | R |\n|:--|:-:|--:|\n| a | b | c |\n| long | mid | x |")
+  in
+  assert (List.length lines = 4);
+  assert (List.nth lines 2 = " a    |  b  |   c ");
+  assert (List.nth lines 3 = " long | mid |   x ");
+  let escaped = Markdown.render "| A |\n|---|\n| a \\| b |" in
+  assert (List.length (Markdown.lines_text escaped) = 3);
+  assert (contains (plain escaped) "a | b");
+  let code_pipe =
+    Markdown.render "| Code |\n|------|\n| `a|b` |\n| x |"
+  in
+  assert (List.length (Markdown.lines_text code_pipe) = 4);
+  assert (contains (plain code_pipe) "a|b");
+  assert
+    (List.exists
+       (fun item -> item.Markdown.style.code && item.Markdown.text = "a|b")
+       (List.concat code_pipe))
+
+let test_markdown_width_aware_tables () =
+  let rendered =
+    Markdown.render_with_style ~width:24 Markdown.default_style
+      "| Name | Description |\n|---|-------------|\n| Alpha | a very long description here |\n| Beta | another long text value |"
+  in
+  let lines = Markdown.lines_text rendered in
+  assert (List.length lines > 4);
+  List.iter
+    (fun line -> assert (Markdown.display_width line <= 24))
+    lines;
+  let joined = String.concat "" lines in
+  List.iter
+    (fun fragment -> assert (contains joined fragment))
+    [ "Alpha"; "very"; "long"; "description"; "here"; "another"; "Beta" ];
+  let narrow =
+    Markdown.render_with_style ~width:5 Markdown.default_style
+      "| A | B | C | D |\n|---|---|---|---|\n| alpha | beta | gamma | delta |"
+  in
+  assert (List.length narrow > 0);
+  List.iter
+    (fun line -> assert (Markdown.display_width line <= 5))
+    (Markdown.lines_text narrow);
+  assert (contains (plain narrow) "|");
+  let lines = Markdown.lines_text (Markdown.render "first\nsecond") in
+  assert (lines = [ "first"; "second" ]);
+  let around =
+    Markdown.lines_text (Markdown.render "before\n$$\\alpha$$\nafter")
+  in
+  assert (List.length around = 3);
+  assert (List.hd around = "before");
+  assert (String.starts_with ~prefix:"  " (List.nth around 1));
+  assert (List.nth around 2 = "after");
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.add_entry state State.Assistant
+    "| Name | Description |\n|---|---|\n| Alpha | a very long description here |";
+  let transcript =
+    View.transcript_lines state ~width:20 |> List.map Markdown.plain
+  in
+  assert (List.length transcript > 3);
+  List.iter
+    (fun line -> assert (Markdown.display_width line <= 20))
+    transcript
+
+let test_markdown_dollar_and_fenced_math () =
+  let inline = Markdown.render "E = $\\alpha$" in
+  assert (contains (plain inline) "\xCE\xB1");
+  assert
+    (List.exists
+       (fun item -> item.Markdown.style.tone = Markdown.Math)
+       (List.concat inline));
+  let display = Markdown.render "$$\\alpha$$" in
+  assert (not (contains (plain display) "$$"));
+  assert (String.starts_with ~prefix:"  " (Markdown.plain (List.hd display)));
+  let fenced =
+    Markdown.render "```math\n\\alpha+\\beta\n```"
+  in
+  assert (contains (plain fenced) "\xCE\xB1");
+  assert
+    (List.exists
+       (fun item -> item.Markdown.style.tone = Markdown.Math)
+       (List.concat fenced));
+  let code = Markdown.render "`$\\alpha$`" in
+  assert (plain code = "$\\alpha$");
+  assert
+    (not (List.exists
+            (fun item -> item.Markdown.style.tone = Markdown.Math)
+            (List.concat code)));
+  let fenced_code = Markdown.render "```\n$\\alpha$\n```" in
+  assert (contains (plain fenced_code) "$\\alpha$");
+  let malformed = Markdown.render "$\\frac{a}{b$" in
+  assert (plain malformed = "$\\frac{a}{b$");
+  let malformed_display = Markdown.render "$$\n\\frac{a}{b\n$$" in
+  assert (plain malformed_display = "$$\n\\frac{a}{b\n$$");
+  assert
+    (not
+       (List.exists
+          (fun item -> item.Markdown.style.tone = Markdown.Math)
+          (List.concat malformed_display)));
+  let indented_malformed =
+    Markdown.lines_text
+      (Markdown.render "$$\n  \\frac{a}{b\n$$")
+  in
+  assert (indented_malformed = [ "$$"; "  \\frac{a}{b"; "$$" ]);
+  let quoted_malformed =
+    Markdown.lines_text
+      (Markdown.render "> $$\n> \\frac{a}{b\n> $$")
+  in
+  assert (quoted_malformed = [ "> $$"; "> \\frac{a}{b"; "> $$" ]);
+  let list_malformed =
+    Markdown.lines_text
+      (Markdown.render "- $$\n  \\frac{a}{b\n  $$")
+  in
+  assert (list_malformed = [ "- $$"; "  \\frac{a}{b"; "  $$" ]);
+  assert
+    (not
+       (List.exists
+          (fun item -> item.Markdown.style.tone = Markdown.Math)
+          (List.concat malformed)));
+  let currency = Markdown.render "$5$" in
+  assert (plain currency = "$5$");
+  assert
+    (not
+       (List.exists
+          (fun item -> item.Markdown.style.tone = Markdown.Math)
+          (List.concat currency)));
+  let entities = Markdown.render "&#27;[31m &#10;" in
+  let entity_text = plain entities in
+  assert (not (contains entity_text "\027"));
+  assert (not (contains entity_text "\n"));
+  assert (contains entity_text "\\x1B");
+  assert (contains entity_text "\\n");
+  let entity_link = Markdown.render "[x](https://example.com/&#27;)" in
+  assert (not (contains (plain entity_link) "\027"));
+  assert (contains (plain entity_link) "\\x1B");
+  let footnotes =
+    Markdown.render "A [^1] and [very special][^1]\n\n[^1]: note"
+  in
+  let footnote_text = plain footnotes in
+  assert (contains footnote_text "[^1]");
+  assert (contains footnote_text "very special");
+  assert (contains footnote_text "[^1]: note");
+  let blank = Markdown.lines_text (Markdown.render "first\n\nsecond") in
+  assert (blank = [ "first"; ""; "second" ]);
+  let quoted_blank =
+    Markdown.lines_text (Markdown.render "> first\n>\n> second")
+  in
+  assert (List.exists (fun line -> line = "> ") quoted_blank);
+  assert (List.exists (fun line -> line = "> second") quoted_blank);
+  let list_blank =
+    Markdown.lines_text (Markdown.render "- first\n\n  second")
+  in
+  assert (List.exists (fun line -> line = "  ") list_blank);
+  let list_footnote =
+    Markdown.lines_text
+      (Markdown.render "- [^1]: first\n\n  second")
+  in
+  assert (List.exists (fun line -> line = "  second") list_footnote);
+  assert
+    (not (List.exists (fun line -> line = "- second") list_footnote))
+
+let test_markdown_cmarkit_nested_structure () =
+  let lists = plain (Markdown.render "- outer\n  - inner\n- second") in
+  assert (contains lists "- outer");
+  assert (contains lists "  - inner");
+  assert (contains lists "- second");
+  let quotes = plain (Markdown.render "> outer\n> > inner") in
+  assert (contains quotes "> outer");
+  assert (contains quotes "> > inner");
+  let nested =
+    Markdown.render "**bold and *italic* end** [site](https://example.com) <https://example.com>"
+  in
+  let spans = List.concat nested in
+  assert (contains (plain nested) "bold and italic end");
+  assert (contains (plain nested) "site <https://example.com>");
+  assert (List.exists (fun item -> item.Markdown.style.bold) spans);
+  assert (List.exists (fun item -> item.Markdown.style.italic) spans);
+  assert
+    (List.exists
+       (fun item -> item.Markdown.style.tone = Markdown.Link)
+       spans)
 
 let test_markdown_underscore_identifiers () =
   let identifiers = "memory_delete memory_edit scratchpad_update" in
@@ -487,7 +685,7 @@ let test_editor_and_keys () =
   assert (Keys.of_event (`Key (`Arrow `Up, [ `Ctrl ])) = Keys.Scroll_up);
   assert (Keys.of_event (`Key (`ASCII 'B', [ `Ctrl ])) = Keys.Left);
   assert (Keys.of_event (`Key (`ASCII 'D', [ `Ctrl ])) = Keys.Quit);
-  assert (Keys.of_event (`Key (`ASCII 'Y', [ `Ctrl ])) = Keys.Toggle_theme);
+  assert (Keys.of_event (`Key (`ASCII 'Y', [ `Ctrl ])) = Keys.Yank);
   assert (Keys.of_event (`Key (`ASCII 'Y', [ `Ctrl; `Meta ])) = Keys.Ignore);
   assert (Keys.of_event (`Key (`ASCII 'D', [ `Ctrl; `Meta ])) = Keys.Ignore);
   assert (Keys.of_event (`Key (`ASCII 'Q', [ `Ctrl ])) = Keys.Ignore);
@@ -503,13 +701,11 @@ let test_editor_and_keys () =
   assert (not (contains Tui.help_text "Ctrl-Enter"));
   assert (not (contains Tui.help_text "Ctrl-Q"));
   assert (contains Tui.help_text "Alt-Enter: insert a newline");
-  assert (contains Tui.help_text "Ctrl-Y: toggle theme");
+  assert (contains Tui.help_text "Ctrl-Y: paste killed text");
   assert (contains Tui.help_text "/theme [light|dark]")
 
 let test_theme_helpers () =
   assert (Style.default_theme = Style.Dark);
-  assert (Style.opposite_theme Style.Dark = Style.Light);
-  assert (Style.opposite_theme Style.Light = Style.Dark);
   assert (Style.theme_name Style.Dark = "dark");
   assert (Style.theme_name Style.Light = "light");
   assert (Style.parse_theme "dark" = Some Style.Dark);
@@ -613,7 +809,19 @@ let test_view_layout () =
   State.add_entry state State.User "hello";
   let footer = View.footer_lines state ~image_count:2 ~width:120 in
   let text = plain footer in
-  assert (contains text "session:session");
+  assert (contains text "session");
+  assert (not (contains text "session:"));
+  assert
+    (List.exists
+       (fun (item : Markdown.span) -> item.text = "session" && item.style.bold)
+       (List.hd footer));
+  List.iter
+    (fun width ->
+      let first = plain [ List.hd (View.footer_lines state ~image_count:0 ~width) ] in
+      assert (contains first "session");
+      assert (not (contains first "session:"));
+      assert (not (contains first "s:")))
+    [ 30; 80; 120 ];
   state.profile <- Some "routine";
   state.model <- "provider/model";
   state.thinking <- "high";
@@ -674,11 +882,18 @@ let test_tui_theme_ansi () =
   in
   let heading = styled Markdown.Heading false "heading" in
   let code = styled Markdown.Tool true "code" in
+  let user = styled Markdown.User false "user" in
   let dark =
     render_ansi (View.lines_image ~width:40 [ heading; code ])
   in
   let light =
     render_ansi (View.lines_image ~theme:Style.Light ~width:40 [ heading; code ])
+  in
+  let light_user =
+    render_ansi (View.lines_image ~theme:Style.Light ~width:40 [ user ])
+  in
+  let dark_user =
+    render_ansi (View.lines_image ~width:40 [ user ])
   in
   assert (contains dark "\027[0;96m");
   assert (contains dark "\027[0;33m");
@@ -686,6 +901,18 @@ let test_tui_theme_ansi () =
   assert (contains light "\027[0;35m");
   assert (not (contains light "\027[0;96m"));
   assert (not (contains light "\027[0;33m"));
+  assert (contains light_user "\027[0;34m");
+  assert (not (contains light_user "\027[0;32m"));
+  assert (contains dark_user "\027[0;92m");
+  let assistant = styled Markdown.Assistant false "content" in
+  let default = styled Markdown.Default false "content" in
+  let light_assistant =
+    render_ansi (View.lines_image ~theme:Style.Light ~width:40 [ assistant ])
+  in
+  let light_default =
+    render_ansi (View.lines_image ~theme:Style.Light ~width:40 [ default ])
+  in
+  assert (light_assistant = light_default);
   let default_dark =
     render_ansi (View.lines_image ~width:40 [ heading ])
   in
@@ -849,6 +1076,43 @@ let with_runtime directory script f =
     ~finally:(fun () -> ignore (Rpc.close_connection (Tui.connection runtime)))
     (fun () -> f runtime)
 
+let test_ctrl_y_pastes_text_killed_by_ctrl_k () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nexit 0\n" (fun runtime ->
+              let editor = Tui.editor runtime in
+              let ctrl_k = Keys.of_event (`Key (`ASCII 'K', [ `Ctrl ])) in
+              let ctrl_y = Keys.of_event (`Key (`ASCII 'Y', [ `Ctrl ])) in
+              Editor.set_text editor "alpha beta";
+              Tui.handle_action runtime (fun () -> ()) Keys.Home;
+              Tui.handle_action runtime (fun () -> ()) ctrl_k;
+              assert (Editor.text editor = "");
+              Tui.handle_action runtime (fun () -> ()) ctrl_y;
+              assert (Editor.text editor = "alpha beta"))))
+
+let test_ctrl_y_pastes_text_killed_by_ctrl_u () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nexit 0\n" (fun runtime ->
+              let editor = Tui.editor runtime in
+              let ctrl_u = Keys.of_event (`Key (`ASCII 'U', [ `Ctrl ])) in
+              let ctrl_y = Keys.of_event (`Key (`ASCII 'Y', [ `Ctrl ])) in
+              Editor.set_text editor "hello world";
+              Tui.handle_action runtime (fun () -> ()) ctrl_u;
+              assert (Editor.text editor = "");
+              Tui.handle_action runtime (fun () -> ()) ctrl_y;
+              assert (Editor.text editor = "hello world"))))
+
+let test_ctrl_y_with_empty_clipboard_leaves_editor_unchanged () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nexit 0\n" (fun runtime ->
+              let editor = Tui.editor runtime in
+              let ctrl_y = Keys.of_event (`Key (`ASCII 'Y', [ `Ctrl ])) in
+              Editor.set_text editor "draft";
+              Tui.handle_action runtime (fun () -> ()) ctrl_y;
+              assert (Editor.text editor = "draft"))))
+
 let test_typing_requests_redraw () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
@@ -864,6 +1128,29 @@ let test_typing_requests_redraw () =
               assert (Editor.text (Tui.editor runtime) = "ab");
               assert (Tui.redraw_requested runtime))))
 
+let test_thinking_toggle_shows_in_footer_without_notice () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nexit 0\n" (fun runtime ->
+              let state = Tui.state runtime in
+              state.thinking <- "high";
+              let footer () =
+                plain (View.footer_lines state ~image_count:0 ~width:120)
+              in
+              assert (contains (footer ()) "high (hide)");
+              assert (State.entries state = []);
+              Tui.mark_drawn runtime;
+              Tui.handle_action runtime (fun () -> ()) Keys.Toggle_thinking;
+              assert state.show_thinking;
+              assert (contains (footer ()) "high (show)");
+              assert (State.entries state = []);
+              assert (Tui.redraw_requested runtime);
+              Editor.set_text (Tui.editor runtime) "/thinking off";
+              Tui.submit runtime ~follow_up:false;
+              assert (not state.show_thinking);
+              assert (contains (footer ()) "high (hide)");
+              assert (State.entries state = []))))
+
 let test_theme_runtime_commands () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
@@ -874,12 +1161,13 @@ let test_theme_runtime_commands () =
               in
               assert (Tui.theme runtime = Style.Dark);
               Tui.mark_drawn runtime;
-              Tui.handle_action runtime (fun () -> ()) Keys.Toggle_theme;
-              assert (Tui.theme runtime = Style.Light);
-              assert (Tui.redraw_requested runtime);
-              assert ((last_entry ()).State.text = "theme: light");
               Editor.set_text (Tui.editor runtime) "/theme";
               Tui.submit runtime ~follow_up:false;
+              assert ((last_entry ()).State.text = "theme: dark");
+              Editor.set_text (Tui.editor runtime) "/theme light";
+              Tui.submit runtime ~follow_up:false;
+              assert (Tui.theme runtime = Style.Light);
+              assert (Tui.redraw_requested runtime);
               assert ((last_entry ()).State.text = "theme: light");
               Editor.set_text (Tui.editor runtime) "/theme dark";
               Tui.submit runtime ~follow_up:false;
@@ -1397,6 +1685,28 @@ let test_active_rejections_restore_each_request () =
               assert (contains restored "follow draft");
               assert (List.length (Tui.images runtime) = 2))))
 
+let test_active_accepted_steer_and_follow_up_are_echoed () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let marker = Filename.concat directory "accepted-responses" in
+          Unix.putenv "RPC_RESPONSE_MARKER" marker;
+          with_runtime directory
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *steer*) printf '%s\\n' '{\"id\":\"tui-1\",\"type\":\"response\",\"command\":\"steer\",\"success\":true,\"data\":{\"disposition\":\"queued\"}}' ;;\n    *follow_up*) printf '%s\\n' '{\"id\":\"tui-2\",\"type\":\"response\",\"command\":\"follow_up\",\"success\":true,\"data\":{\"disposition\":\"queued\"}}' ;;\n  esac\n  printf 'x\\n' >> \"$RPC_RESPONSE_MARKER\"\ndone\n"
+            (fun runtime ->
+              (Tui.state runtime).active <- true;
+              Editor.set_text (Tui.editor runtime) "steer text";
+              Tui.submit runtime ~follow_up:false;
+              Editor.set_text (Tui.editor runtime) "follow text";
+              Tui.submit runtime ~follow_up:true;
+              wait_for_lines marker 2;
+              Tui.read_rpc runtime;
+              let texts =
+                State.visible_entries (Tui.state runtime)
+                |> List.filter (fun entry -> entry.State.kind = State.User)
+                |> List.map (fun entry -> entry.State.text)
+              in
+              assert (texts = ["steer text"; "follow text"]))))
+
 let test_out_of_order_responses_restore_only_rejected_request () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
@@ -1751,17 +2061,37 @@ let test_markdown_math_styles_and_wrapping () =
        wrapped)
 
 let test_spinner_step_active_frames () =
-  let frame, redraw = Tui.spinner_step ~active:true ~frame:0 in
+  let frame, redraw, deadline =
+    Tui.spinner_step ~now:0.0 ~deadline:0.0 ~active:true ~frame:0
+  in
   assert (frame = 1);
   assert redraw;
-  let frame, redraw = Tui.spinner_step ~active:true ~frame:3 in
+  assert (deadline > 0.0);
+  let frame, redraw, later =
+    Tui.spinner_step ~now:0.05 ~deadline ~active:true ~frame
+  in
+  assert (frame = 1);
+  assert (not redraw);
+  assert (later = deadline);
+  let frame, redraw, _ =
+    Tui.spinner_step ~now:deadline ~deadline ~active:true ~frame
+  in
+  assert (frame = 2);
+  assert redraw;
+  let frame, redraw, deadline =
+    Tui.spinner_step ~now:0.0 ~deadline:0.0 ~active:true ~frame:3
+  in
   assert (frame = 0);
-  assert redraw
+  assert redraw;
+  assert (deadline > 0.0)
 
 let test_spinner_step_inactive_reset () =
-  let frame, redraw = Tui.spinner_step ~active:false ~frame:2 in
+  let frame, redraw, deadline =
+    Tui.spinner_step ~now:5.0 ~deadline:5.0 ~active:false ~frame:2
+  in
   assert (frame = 0);
-  assert (not redraw)
+  assert (not redraw);
+  assert (deadline = 0.0)
 
 let test_viewport_plan_reserves_indicator_row () =
   let plan =
@@ -1901,10 +2231,40 @@ let test_tui_aesthetic_layout_helpers () =
   assert (contains narrow "q:0");
   assert (contains narrow "i:0")
 
+let test_terminal_title_sanitization () =
+  assert (Terminal_title.sanitize "demo\027]2;evil\007" = "demo]2;evil");
+  assert (Terminal_title.sanitize "\n\r\t  hi  " = "  hi  ");
+  assert (Terminal_title.sanitize "a\xC2\x9Bb\xC2\x9Cc" = "abc");
+  assert (String.length (Terminal_title.sanitize (String.make 400 'x')) = 256);
+  let nearly_full = String.make 255 'x' ^ "\xC3\xA9" in
+  let truncated = Terminal_title.sanitize nearly_full in
+  assert (String.length truncated = 255);
+  assert (Terminal_title.sanitize (String.make 254 'x' ^ "\xC3\xA9")
+          = String.make 254 'x' ^ "\xC3\xA9");
+  assert (Terminal_title.sanitize "\xE0\x1B[31m" = "[31m");
+  assert (Terminal_title.sanitize "\xE0\x07x" = "x");
+  assert (Terminal_title.sanitize "\xC0\xAF\xED\xA0\x80\xF4\x90\x80\x80" = "");
+  assert (Terminal_title.sanitize "\xE2\x82" = "");
+  assert (Terminal_title.sanitize "\xC2\x07" = "");
+  assert (Terminal_title.sanitize "\xC3\x07" = "");
+  assert (Terminal_title.sanitize "\xC3\x1B]2;evil" = "]2;evil");
+  assert (Terminal_title.sanitize "\xE1\x07\x80" = "");
+  assert (Terminal_title.sanitize "\xED\x1B\x80" = "");
+  assert (Terminal_title.sanitize "\xF4\x07\x80\x80" = "");
+  assert (Terminal_title.sanitize "\xC3\xA9" = "\xC3\xA9");
+  assert (Terminal_title.sanitize "\xE2\x82\xAC" = "\xE2\x82\xAC");
+  assert (Terminal_title.sanitize "\xF0\x9F\x98\x80" = "\xF0\x9F\x98\x80")
+
 let () =
   Test_support.run_tests
-    [ test_cancel_observes_clear_queue_before_settlement;
+    [ test_terminal_title_sanitization;
+      test_cancel_observes_clear_queue_before_settlement;
       test_markdown_blocks_and_inlines;
+      test_markdown_tables;
+      test_markdown_cmarkit_tables;
+      test_markdown_width_aware_tables;
+      test_markdown_dollar_and_fenced_math;
+      test_markdown_cmarkit_nested_structure;
       test_markdown_underscore_identifiers;
       test_markdown_multiple_backtick_code_spans;
       test_markdown_sanitises_controls_and_bad_utf8;
@@ -1923,7 +2283,11 @@ let () =
       test_image_staging;
       test_tui_image_project_root;
       test_editor_and_keys;
+      test_ctrl_y_pastes_text_killed_by_ctrl_k;
+      test_ctrl_y_pastes_text_killed_by_ctrl_u;
+      test_ctrl_y_with_empty_clipboard_leaves_editor_unchanged;
       test_typing_requests_redraw;
+      test_thinking_toggle_shows_in_footer_without_notice;
       test_theme_runtime_commands;
       test_slash_command_requests_redraw;
       test_multiline_submit;
@@ -1941,6 +2305,7 @@ let () =
       test_empty_clear_does_not_restore_draft;
       test_successful_prompt_does_not_restore;
       test_active_rejections_restore_each_request;
+      test_active_accepted_steer_and_follow_up_are_echoed;
       test_out_of_order_responses_restore_only_rejected_request;
       test_idle_ctrl_f_is_noop;
       test_rpc_burst_is_drained;

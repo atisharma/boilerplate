@@ -504,11 +504,14 @@ and parse_expression ~display text =
     Some rendered
   | _ -> None
 
+let render_inline_opt text = parse_expression ~display:false text
+let render_display_opt text = parse_expression ~display:true text
+
 let render_inline text =
-  Option.value (parse_expression ~display:false text) ~default:text
+  Option.value (render_inline_opt text) ~default:text
 
 let render_display text =
-  Option.value (parse_expression ~display:true text) ~default:text
+  Option.value (render_display_opt text) ~default:text
 
 let find_dollar text start display =
   let rec loop index =
