@@ -43,6 +43,7 @@ type queue_drain =
   append:(Yojson.Basic.t -> (unit, string) result) ->
   unit -> (bool, string) result
 
+val tool_call_summary : Model.tool_call -> string option
 val tool_result_summary : Model.tool_call -> Tool.output -> string option
 val estimate_tokens : Context.message list -> int
 
@@ -102,6 +103,7 @@ val run_tools_with_thinking_and_compaction_callbacks_content_and_queue_drain :
   model:Model.capability -> store:Store.capability -> tools:tool_capability ->
   provider_model:string -> models_path:string -> on_text_delta:(string -> unit) ->
   on_tool_result:(string * string * Yojson.Basic.t option * string option -> unit) ->
+  on_tool_call:(string * string * string -> unit) ->
   id:string -> prompt_content:Yojson.Basic.t -> max_turns:int ->
   (detailed_run, string) result
 

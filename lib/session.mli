@@ -2,12 +2,15 @@
     validates the header, entry ids, parent graph, and reference shapes;
     version 1 retains its file-order compatibility rules. *)
 
+type subagent = { parent_id : string; depth : int }
+
 type header = {
   raw : Jsonl.value;
   id : string;
   version : int;
   cwd : string option;
   network : string option;
+  subagent : subagent option;
 }
 
 type entry = {
@@ -58,10 +61,13 @@ val cwd : t -> string option
 (** Optional effective network policy recorded in a version-3 header. *)
 val network : t -> string option
 val header_version : t -> int
+
+(** Optional subagent marker recorded in a session header for child sessions. *)
+val subagent : t -> subagent option
 val header_json :
   id:string -> cwd:string -> timestamp:string -> ?parent_session:string ->
   ?project_dir:string -> ?project_read_only:bool -> ?network:string ->
-  unit -> Yojson.Basic.t
+  ?subagent:subagent -> unit -> Yojson.Basic.t
 val message_json :
   id:string -> parent_id:string option -> timestamp:string -> role:string -> text:string ->
   message_timestamp:int -> Yojson.Basic.t

@@ -432,6 +432,59 @@ let test_state_tool_turn_separation () =
   assert ((List.hd assistants).text = "first");
   assert ((List.nth assistants 1).text = "second")
 
+let test_state_live_tool_calls_and_subagent_count () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  state.active <- true;
+  let plain lines = String.concat "\n" (List.map Markdown.plain lines) in
+  State.handle_record state
+    (`Assoc ["type", `String "tool_call_start"; "toolCallId", `String "c1";
+             "toolName", `String "subagent"; "summary", `String "subagent tasks=2"]);
+  assert (List.length state.active_tool_calls = 1);
+  assert ((List.hd (State.entries state)).streaming);
+  assert
+    (plain (View.transcript_lines state ~width:80) = "> subagent tasks=2");
+  State.handle_record state
+    (`Assoc ["type", `String "subagent_count"; "active", `Int 2]);
+  assert (state.active_subagents = 2);
+  assert (contains (plain (View.transcript_lines ~spinner:"|" state ~width:80))
+           "subagents:2");
+  State.handle_record state
+    (`Assoc ["type", `String "tool_result"; "toolCallId", `String "c1";
+             "toolName", `String "subagent"; "summary", `String "subagent tasks=2 (ok)"]);
+  assert (state.active_tool_calls = []);
+  let results =
+    List.filter (fun entry -> entry.State.kind = State.Tool_result)
+      (State.entries state)
+  in
+  assert (List.length results = 1);
+  assert ((List.hd results).text = "subagent tasks=2 (ok)");
+  assert (not (List.hd results).streaming);
+  assert (not (contains (plain (View.transcript_lines state ~width:80)) "> "));
+  State.handle_record state
+    (`Assoc ["type", `String "tool_call_start"; "toolCallId", `String "c2";
+             "toolName", `String "shell"; "summary", `String "shell \"sleep 10\""]);
+  State.handle_record state
+    (`Assoc ["type", `String "agent_settled"; "aborted", `Bool true;
+             "error", `String "generation cancelled"]);
+  assert (state.active_tool_calls = []);
+  assert
+    (List.for_all (fun (item : State.entry) -> not item.streaming)
+       (State.entries state));
+  State.handle_record state
+    (`Assoc ["type", `String "subagent_count"; "active", `Int 0]);
+  assert (state.active_subagents = 0);
+  let start_call id =
+    `Assoc ["type", `String "tool_call_start"; "toolCallId", `String id;
+            "toolName", `String "shell"; "summary", `String "shell \"true\""]
+  in
+  State.handle_record state (start_call "c3");
+  State.handle_record state (start_call "c3");
+  assert (List.length state.active_tool_calls = 1);
+  assert
+    (List.length
+       (List.filter (fun (item : State.entry) -> item.streaming)
+          (State.entries state)) = 1)
+
 let test_messages_replay_tool_results_concisely () =
   let state = State.create ~session_id:"s" ~show_thinking:false in
   let long_line = String.make 200 'x' in
@@ -869,6 +922,290 @@ let test_resume_names () =
               ["projectDir", `String "/tmp/work";
                "sessionName", `String "Custom label"]]);
       assert (state.project_dir = Some "/tmp/work"))
+
+let mk_info ?name ?(mtime = 0.0) ?subagent id : Sessions.info =
+  { Sessions.id; Sessions.name = name; Sessions.cwd = Some "/tmp";
+    Sessions.readable = true; Sessions.detail = ""; Sessions.mtime = mtime;
+    Sessions.subagent }
+
+let entry_ids rows =
+  List.filter_map
+    (fun (row : Sessions.row) ->
+      match row.Sessions.kind with
+      | Sessions.Entry info -> Some info.Sessions.id
+      | Sessions.Unparented_group _ -> None)
+    rows
+
+let row_depths rows =
+  List.map (fun (row : Sessions.row) -> row.Sessions.depth) rows
+
+let row_by_id rows id =
+  List.find
+    (fun (row : Sessions.row) ->
+      match row.Sessions.kind with
+      | Sessions.Entry info -> info.Sessions.id = id
+      | Sessions.Unparented_group _ -> false)
+    rows
+
+let test_resume_subagent_grouping () =
+  let child ?parent ?(depth = 1) () : Sessions.subagent =
+    { Sessions.parent_id = parent; depth }
+  in
+  let infos =
+    [ mk_info "p" ~mtime:20.0 ~name:"Parent session";
+      mk_info "a" ~mtime:10.0 ~name:"Alpha";
+      mk_info "p-sub-0-111111" ~mtime:30.0 ~name:"Child one"
+        ~subagent:(child ~parent:"p" ());
+      mk_info "p-sub-1-222222" ~mtime:15.0 ~name:"Child two"
+        ~subagent:(child ~parent:"p" ());
+      mk_info "p-sub-0-111111-sub-0-333333" ~mtime:35.0 ~name:"Grandchild"
+        ~subagent:(child ~parent:"p-sub-0-111111" ~depth:2 ());
+      mk_info "ghost-sub-0-444444" ~mtime:40.0 ~name:"Orphan"
+        ~subagent:(child ()) ]
+  in
+  let selector = Sessions.selector ~height:20 infos in
+  let rows = Sessions.visible selector in
+  assert (List.length rows = 3);
+  assert (
+    match (List.nth rows 0).Sessions.kind with
+    | Sessions.Entry info ->
+      info.Sessions.id = "p"
+      && (List.nth rows 0).Sessions.child_count = 2
+      && (List.nth rows 0).Sessions.depth = 0
+      && not (List.nth rows 0).Sessions.expanded
+    | Sessions.Unparented_group _ -> false);
+  assert (
+    match (List.nth rows 1).Sessions.kind with
+    | Sessions.Entry info -> info.Sessions.id = "a"
+    | Sessions.Unparented_group _ -> false);
+  assert (
+    match (List.nth rows 2).Sessions.kind with
+    | Sessions.Unparented_group { count } -> count = 1
+    | Sessions.Entry _ -> false);
+  let expanded =
+    Sessions.expand (Sessions.selector ~current:"p" ~height:20 infos)
+  in
+  let rows = Sessions.visible expanded in
+  assert (entry_ids rows = [ "p"; "p-sub-0-111111"; "p-sub-1-222222"; "a" ]);
+  assert (row_depths rows = [ 0; 1; 1; 0; 0 ]);
+  assert ((row_by_id rows "p-sub-0-111111").Sessions.child_count = 1);
+  let expanded_child =
+    Sessions.expand (Sessions.move ~height:20 1 expanded)
+  in
+  let rows = Sessions.visible expanded_child in
+  assert
+    (entry_ids rows
+     = [ "p"; "p-sub-0-111111"; "p-sub-0-111111-sub-0-333333";
+         "p-sub-1-222222"; "a" ]);
+  assert (row_depths rows = [ 0; 1; 2; 1; 0; 0 ]);
+  let collapsed_grandchild =
+    Sessions.collapse (Sessions.move ~height:20 1 expanded_child)
+  in
+  assert
+    ((Option.get (Sessions.selected collapsed_grandchild)).Sessions.id
+     = "p-sub-0-111111");
+  (* Collapsing a child row selects its parent row without collapsing it. *)
+  assert
+    (entry_ids (Sessions.visible collapsed_grandchild)
+     = [ "p"; "p-sub-0-111111"; "p-sub-0-111111-sub-0-333333";
+         "p-sub-1-222222"; "a" ]);
+  let collapsed_child = Sessions.collapse collapsed_grandchild in
+  let rows = Sessions.visible collapsed_child in
+  assert (entry_ids rows = [ "p"; "p-sub-0-111111"; "p-sub-1-222222"; "a" ]);
+  assert (
+    match (row_by_id rows "p-sub-0-111111").Sessions.expanded with
+    | false -> true
+    | true -> false);
+  let parent_selected =
+    Sessions.collapse (Sessions.move ~height:20 1 collapsed_child)
+  in
+  assert ((Option.get (Sessions.selected parent_selected)).Sessions.id = "p");
+  let collapsed =
+    Sessions.toggle
+      (Sessions.expand (Sessions.selector ~current:"p" ~height:20 infos))
+  in
+  assert
+    (entry_ids (Sessions.visible collapsed)
+     = [ "p"; "a" ]);
+  let no_children = Sessions.expand (Sessions.move ~height:20 1 collapsed) in
+  assert
+    (entry_ids (Sessions.visible no_children) = [ "p"; "a" ]);
+  let on_group = Sessions.move ~height:20 2 (Sessions.selector ~height:20 infos) in
+  assert (Sessions.selected on_group = None);
+  assert (
+    match Option.get (Sessions.selected_row on_group) with
+    | { Sessions.kind = Sessions.Unparented_group { count }; _ } -> count = 1
+    | _ -> false);
+  let group_open = Sessions.toggle on_group in
+  let rows = Sessions.visible group_open in
+  assert (entry_ids rows = [ "p"; "a"; "ghost-sub-0-444444" ]);
+  assert (row_depths rows = [ 0; 0; 0; 1 ]);
+  let current_orphan =
+    Sessions.selector ~current:"ghost-sub-0-444444" ~height:20 infos
+  in
+  assert (
+    (Option.get (Sessions.selected current_orphan)).Sessions.id
+    = "ghost-sub-0-444444");
+  assert (
+    List.exists
+      (fun (row : Sessions.row) ->
+        match row.Sessions.kind with
+        | Sessions.Entry info -> info.Sessions.id = "ghost-sub-0-444444"
+        | Sessions.Unparented_group _ -> false)
+      (Sessions.visible current_orphan));
+  let current_grandchild =
+    Sessions.selector ~current:"p-sub-0-111111-sub-0-333333" ~height:20 infos
+  in
+  assert
+    ((Option.get (Sessions.selected current_grandchild)).Sessions.id
+     = "p-sub-0-111111-sub-0-333333");
+  assert (
+    List.mem 2 (row_depths (Sessions.visible current_grandchild)));
+  let cycle =
+    [ mk_info "x" ~subagent:(child ~parent:"y" ~depth:1 ());
+      mk_info "y" ~subagent:(child ~parent:"x" ~depth:1 ()) ]
+  in
+  let cycle_rows = Sessions.visible (Sessions.selector ~height:20 cycle) in
+  assert (List.length cycle_rows = 1);
+  assert (
+    match (List.hd cycle_rows).Sessions.kind with
+    | Sessions.Unparented_group { count } -> count = 2
+    | Sessions.Entry _ -> false);
+  let lines =
+    View.selector_lines expanded ~current_id:"p" ~width:120
+  in
+  assert (
+    contains (plain [ List.hd lines ]) "Right expand");
+  assert (contains (plain [ List.hd lines ]) "Left collapse");
+  let parent_line = plain [ List.nth lines 1 ] in
+  assert (contains parent_line "*> - ");
+  assert (contains parent_line " [2 sub]");
+  let child_line = plain [ List.nth lines 2 ] in
+  assert (contains child_line "+ ");
+  assert (contains child_line "sub: Child one");
+  let narrow =
+    View.selector_lines expanded ~current_id:"p" ~width:40
+  in
+  List.iter
+    (fun line -> assert (Markdown.display_width (plain [ line ]) <= 40))
+    narrow
+
+let test_resume_subagent_listing () =
+  with_temp_dir (fun directory ->
+      ignore (ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp/p"));
+      ignore (ok (Store.create ~session_dir:directory ~id:"old" ~cwd:"/tmp/o"));
+      ignore
+        (ok
+           (Store.create_subagent ~session_dir:directory ~id:"parent-sub-0-aaaaaa"
+              ~cwd:"/tmp/p" ~parent_id:"parent" ~depth:1));
+      (* Marker wins over the legacy id shape: the id looks like a child of
+         "old" but the header names "parent" and depth 2. *)
+      ignore
+        (ok
+           (Store.create_subagent
+              ~session_dir:directory ~id:"old-sub-0-dddddd" ~cwd:"/tmp/p"
+              ~parent_id:"parent" ~depth:2));
+      (* Marker naming a missing parent is still a subagent child. *)
+      ignore
+        (ok
+           (Store.create_subagent ~session_dir:directory ~id:"marked-orphan"
+              ~cwd:"/tmp/o" ~parent_id:"absent" ~depth:1));
+      (* Legacy foreground child with an existing parent. *)
+      ignore
+        (ok (Store.create ~session_dir:directory ~id:"old-sub-0-bbbbbb"
+               ~cwd:"/tmp/o"));
+      ignore
+        (ok
+           (Store.append_message ~session_dir:directory ~id:"old-sub-0-bbbbbb"
+              ~role:"user" ~text:"legacy child work"));
+      (* Legacy foreground child whose parent is missing. *)
+      ignore
+        (ok (Store.create ~session_dir:directory ~id:"ghost-sub-0-cccccc"
+               ~cwd:"/tmp/o"));
+      (* Legacy background child id. *)
+      ignore
+        (ok (Store.create ~session_dir:directory ~id:"sub-123-abcdef-0-123456"
+               ~cwd:"/tmp/o"));
+      let pin id mtime =
+        Unix.utimes (Store.session_path directory id) mtime mtime
+      in
+      pin "parent" 200.0;
+      pin "old" 300.0;
+      pin "parent-sub-0-aaaaaa" 500.0;
+      pin "old-sub-0-bbbbbb" 400.0;
+      let infos = ok (Sessions.list directory) in
+      let find id =
+        List.find (fun info -> info.Sessions.id = id) infos
+      in
+      assert ((find "parent").Sessions.subagent = None);
+      assert ((find "old").Sessions.subagent = None);
+      assert (
+        match (find "parent-sub-0-aaaaaa").Sessions.subagent with
+        | Some child ->
+          child.Sessions.parent_id = Some "parent" && child.Sessions.depth = 1
+        | None -> false);
+      assert (
+        match (find "old-sub-0-dddddd").Sessions.subagent with
+        | Some child ->
+          child.Sessions.parent_id = Some "parent" && child.Sessions.depth = 2
+        | None -> false);
+      assert (
+        match (find "marked-orphan").Sessions.subagent with
+        | Some child ->
+          child.Sessions.parent_id = Some "absent" && child.Sessions.depth = 1
+        | None -> false);
+      assert (
+        match (find "old-sub-0-bbbbbb").Sessions.subagent with
+        | Some child ->
+          child.Sessions.parent_id = Some "old" && child.Sessions.depth = 1
+        | None -> false);
+      assert (
+        match (find "ghost-sub-0-cccccc").Sessions.subagent with
+        | Some child -> child.Sessions.parent_id = None && child.Sessions.depth = 1
+        | None -> false);
+      assert (
+        match (find "sub-123-abcdef-0-123456").Sessions.subagent with
+        | Some child -> child.Sessions.parent_id = None && child.Sessions.depth = 1
+        | None -> false);
+      let mtimes = List.map (fun info -> info.Sessions.mtime) infos in
+      let rec non_increasing = function
+        | first :: (second :: _ as rest) ->
+          first >= second && non_increasing rest
+        | _ -> true
+      in
+      assert (non_increasing mtimes);
+      let earlier id1 id2 =
+        let position target =
+          let rec find index = function
+            | [] -> failwith ("missing session " ^ target)
+            | info :: rest ->
+              if info.Sessions.id = target then index else find (index + 1) rest
+          in
+          find 0 infos
+        in
+        position id1 < position id2
+      in
+      assert (earlier "old-sub-0-bbbbbb" "old");
+      assert (earlier "old" "parent");
+      let selector = Sessions.selector ~current:"old" ~height:20 infos in
+      let rows = Sessions.visible selector in
+      assert (entry_ids rows = [ "old"; "parent" ]);
+      assert ((List.nth rows 0).Sessions.child_count = 1);
+      assert ((List.nth rows 1).Sessions.child_count = 2);
+      assert (
+        match (List.nth rows 2).Sessions.kind with
+        | Sessions.Unparented_group { count } -> count = 3
+        | Sessions.Entry _ -> false);
+      let lines =
+        View.selector_lines selector ~current_id:"old" ~width:100
+      in
+      let text = plain lines in
+      assert (contains text "unparented subagents");
+      assert (contains text " [3 sub]");
+      let opened = Sessions.expand selector in
+      let lines = View.selector_lines opened ~current_id:"old" ~width:100 in
+      let text = plain lines in
+      assert (contains text "sub: legacy child work"))
 
 let test_view_layout () =
   let state = State.create ~session_id:"session" ~show_thinking:false in
@@ -1668,6 +2005,12 @@ let test_real_server_tui_session_switch_and_compact () =
               assert (json_field "sessionId" (Option.get (json_field "data" switched))
                       = Some (`String new_id));
               ignore (read_response runtime "get_messages");
+              (* The selector lists sessions newest first: pin mtimes so "old"
+                 sorts above the freshly created session. *)
+              let now = Unix.gettimeofday () in
+              Unix.utimes (Store.session_path directory "old") (now +. 10.)
+                (now +. 10.);
+              Unix.utimes (Store.session_path directory new_id) now now;
               Tui.open_resume runtime;
               Tui.handle_action runtime (fun () -> ()) Keys.Up;
               Tui.handle_action runtime (fun () -> ()) Keys.Submit;
@@ -1884,6 +2227,41 @@ let test_resume_selector_switches_session () =
               wait_for_lines log 2;
               assert (contains (read_file log) "--id new");
               assert (Sys.file_exists (Store.session_path directory "old")))))
+
+let test_resume_selector_subagent_keys () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          ignore (ok (Store.create ~session_dir:directory ~id:"old" ~cwd:"/tmp/old"));
+          ignore (ok (Store.create ~session_dir:directory ~id:"other" ~cwd:"/tmp/other"));
+          ignore
+            (ok
+               (Store.create_subagent ~session_dir:directory ~id:"old-sub-0-aaaaaa"
+                  ~cwd:"/tmp/old" ~parent_id:"old" ~depth:1));
+          ignore
+            (ok
+               (Store.create_subagent ~session_dir:directory ~id:"orphan-sub-0-bbbbbb"
+                  ~cwd:"/tmp/old" ~parent_id:"absent" ~depth:1));
+          let pin id mtime =
+            Unix.utimes (Store.session_path directory id) mtime mtime
+          in
+          pin "old" 300.0;
+          pin "other" 200.0;
+          with_runtime directory
+            "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              Tui.open_resume runtime;
+              Tui.handle_action runtime (fun () -> ()) Keys.Right;
+              Tui.handle_action runtime (fun () -> ()) Keys.Down;
+              Tui.handle_action runtime (fun () -> ()) Keys.Left;
+              Tui.handle_action runtime (fun () -> ()) Keys.Left;
+              Tui.handle_action runtime (fun () -> ()) Keys.Down;
+              Tui.handle_action runtime (fun () -> ()) Keys.Down;
+              Tui.handle_action runtime (fun () -> ()) Keys.Submit;
+              assert ((Tui.state runtime).session_id = "old");
+              Tui.handle_action runtime (fun () -> ()) Keys.Down;
+              Tui.handle_action runtime (fun () -> ()) Keys.Submit;
+              assert
+                ((Tui.state runtime).session_id = "orphan-sub-0-bbbbbb"))))
 
 let test_accepted_active_requests_do_not_restore () =
   Test_support.run_isolated (fun () ->
@@ -2366,6 +2744,7 @@ let () =
       test_markdown_wrap_and_clip;
       test_state_streaming_thinking_and_errors;
       test_state_tool_turn_separation;
+      test_state_live_tool_calls_and_subagent_count;
       test_messages_replay_tool_results_concisely;
       test_replayed_tool_call_entries_have_no_blank_separator;
       test_messages_preserve_active_transcript;
@@ -2394,6 +2773,9 @@ let () =
       test_handle_actions_paste_swallowed_by_selector;
       test_sessions_and_injected_reconnect;
       test_resume_names;
+      test_resume_subagent_grouping;
+      test_resume_subagent_listing;
+      test_resume_selector_subagent_keys;
       test_view_layout;
       test_active_subagents_display;
       test_tui_theme_ansi;

@@ -276,7 +276,7 @@ They do not provide per-command help.
   lint execution use the project bind. These tools accept optional positive
   `timeout_seconds` overriding `[sandbox] tool_timeout_seconds` /
   `BOILERPLATE_TOOL_TIMEOUT` for one call (schema default 30 seconds); the
-  `subagent` tool's optional `timeout_seconds` defaults to 60 seconds. Host-side
+  `subagent` tool's optional `timeout_seconds` defaults to 600 seconds. Host-side
   `edit_file` confinement uses the same canonical project root or a granted
   read-write mount, rejects traversal and symlink escapes, and returns
   `project is read-only` before
@@ -352,7 +352,7 @@ concise responses with paths. A replacement file replaces this base while the do
 - The `edit_file` tool accepts required string `path`, `oldText`, and `newText`, optional boolean `replaceAll` (default `false`), and optional string `lint`. The aliases `old_string`, `new_string`, and `replace_all` are accepted. It replaces exact, non-overlapping occurrences in a regular file in the attached project or isolated workspace, requires a unique match unless `replaceAll` is true, rejects empty search text and unsafe paths, and writes through a temporary file plus atomic rename while preserving permissions. Files are limited to 16 MiB. A non-empty `lint` command runs after the edit in the same project or session sandbox; lint failure is reported with the edit retained and does not roll back the write. A read-only project rejects the edit with `project is read-only`.
 - The `read_file`, `write_file`, `edit_file`, and `search_files` tools MAY accept `.` components such as `./note.txt` and `a/./b` in relative paths, canonicalised within the attached project or workspace; relative `..`, empty components, backslashes, NUL, and symlink escapes are rejected. They also accept absolute paths canonicalised inside a granted sandbox mount: `read-write` mounts for `write_file` and `edit_file`, and any configured `read-only`, `secrets`, or `read-write` mount for `read_file` and `search_files`. Absolute paths reject `..`, empty components, backslashes, NUL, symlink escapes, dangling final symlinks, and locations outside the granted mounts; the deepest matching canonical mount determines the effective access, with read-write winning at identical paths. A read-only project attachment still rejects relative project edits; absolute
 paths inside granted read-write mounts are unaffected.
-- `read_file` accepts optional zero-based non-negative `offset` (default 0) and `limit` (1..2000). Supplying either pages lines with default limit 400, no line-number prefixes, and a final `[read_file truncated: total_lines=N; next_offset=M]` trailer plus `truncated=true` when later lines exist. Offset at or beyond EOF is an explicit error (empty files allow offset 0 only); invalid types and bounds are errors. Omitting both options retains whole-file reads.
+- `read_file` accepts optional zero-based non-negative `offset` (default 0) and `limit` (1..2000). Supplying either pages whole lines with default limit 400, no line-number prefixes, and a final `[read_file truncated: total_lines=N; next_offset=M]` trailer plus `truncated=true` when later lines exist. Offset at or beyond EOF is an explicit error (empty files allow offset 0 only); invalid types and bounds are errors. Omitting all paging options retains whole-file reads. For long single lines, `read_file` also accepts optional zero-based non-negative `byteOffset` (default 0) and `byteLimit` (1..1000000, default 8000); supplying either pages raw bytes and cannot be combined with `offset`/`limit`. Byte paging uses the trailer `[read_file truncated: total_bytes=N; next_offset=M]` with `truncated=true` when later bytes exist, rejects an offset at or beyond EOF with `offset N is beyond end of file (total M bytes)`, and may split a UTF-8 code point. Line paging does not split lines, so retrieving the middle of a line longer than the per-stream capture bound requires byte paging.
 - `search_files` accepts optional boolean `regex` (default `false`), `mode`
   (`content`, `files_with_matches`, or `count`; default `content`), `contextLines`
   (0..5, content mode only), non-empty NUL-free `glob`, `limit` (1..200, default
@@ -371,17 +371,21 @@ paths inside granted read-write mounts are unaffected.
   path/mount validation are preserved; a non-string `path` is rejected. Invalid
   option values, including any `contextLines` outside content mode, return
   explicit errors without echoing the rejected value.
-- A tool whose combined `output_text` exceeds 4000 characters is saved in full
+- A tool whose combined `output_text` exceeds 16000 characters is saved in full
   under `<session_dir>/<id>.results/` using a unique mode-0600 file in a lazily
   created mode-0700 directory. Inline stdout contains only a notice with the
   virtual `.boilerplate-results/<filename>` path, original size, and a UTF-8-safe
-  head/tail excerpt (1000 characters each, with the omitted middle marked); exit
+  head/tail excerpt (2000 characters each, with the omitted middle marked); exit
   code is preserved, stderr is empty, and `truncated=true`. Save failure returns
   the original output unchanged, and outputs at or below the threshold are
-  unchanged. `fetch_content` calls with a `responseId` are exempt because they
-  are the explicit retained full-text retrieval path. `.boilerplate-results/`
+  unchanged. `fetch_content` calls with a non-empty `responseId` and `read_file`
+  calls on `.boilerplate-results/` paths are exempt from offloading because they
+  are the retained full-text retrieval paths; a direct read of a notice path
+  returns the saved text without creating another result file. `.boilerplate-results/`
   translates to the validated read-only `/opt/boilerplate-results/` mount for
-  `read_file` and `search_files`.
+  `read_file` and `search_files`. Byte paging retrieves middle sections of longer
+  results in bounded slices, while each output stream remains subject to the
+  per-stream capture bound.
 - `memory_read` supports long-term, scratchpad, daily, note, arbitrary root-file, and listing targets. Explicit `path` is accepted for note/file targets and rejected for fixed long-term, scratchpad, daily, and list targets. `memory_write` supports long-term, daily, and note targets with append or atomic overwrite; note paths are relative to `notes/`. Explicit `path` is accepted only for note targets and is rejected for long-term and daily targets. Daily logs use UTC dates by default and accept explicit valid `YYYY-MM-DD` dates. Appends preserve blank-line separation, writes are bounded, and atomic replacement preserves permissions.
 - `memory_edit` and `memory_forget` accept long-term, daily, or note targets with optional `date` and, for note targets only, `path`, required non-empty `oldText`, and optional `replaceAll` (default `false`). Edit requires string `newText`; forget replaces the match with an empty string. A unique match is required unless `replaceAll` is true. `memory_delete` accepts the same target selection, with `path` allowed only for note targets, and requires boolean `confirm = true`; it deletes the whole confined file. All three require an existing target and preserve permissions through atomic replacement.
 - Relative and symlinked memory roots are canonicalised before confinement checks. A final memory symlink is followed only when its target is a regular file inside the configured root; writes replace that target and leave the symlink in place, while escaping and dangling final symlinks are rejected rather than replaced. Atomic replacement uses a temporary file and rename but does not fsync the file or containing directory, so crash durability is not guaranteed. Read, list, search, and scratchpad operations create a missing memory root and treat it as an empty store. Long-term and scratchpad reads return empty output when `MEMORY.md` or `SCRATCHPAD.md` is absent; other missing files return `not found`. Writes and mutating scratchpad actions create missing roots and directories. Scratchpad `list` creates an empty `SCRATCHPAD.md` when the root is new; memory edit, forget, and delete require an existing target. Directory enumeration and collection-time metadata failures during memory traversal are fatal and returned as errors; candidate resolution and individual file read failures during search are diagnosed and skipped. Search re-resolves each candidate immediately before reading; an untrusted writer can still replace a path after that check, so this narrows but does not eliminate the TOCTOU window. `memory_write` confirmations and tool-result summaries report input content bytes, excluding append separators, rather than resulting file size.
@@ -796,8 +800,10 @@ Requirement R33 [state]:
   integer set by the parent for this invocation. It overrides
   `[subagent] timeout_seconds` and `BOILERPLATE_SUBAGENT_TIMEOUT` for that call;
   when omitted, the configured or environment value is validated and defaults
-  to 60 seconds. Zero, negative, floating-point, and other non-integer values are
-  rejected explicitly.
+  to 600 seconds. Zero, negative, floating-point, and other non-integer values are
+  rejected explicitly. Tool-enabled child runs use
+  `BOILERPLATE_SUBAGENT_MAX_TURNS`, falling back to `BOILERPLATE_MAX_TURNS`,
+  with a default of 250 turns when both are absent; invalid values are errors.
 - `status` returns process-scoped children owned by the calling parent session,
   optionally filtered by child id or session id. `steer` requires `id` and a
   non-empty message of at most 4096 bytes and queues at most 32 messages for a
@@ -1196,7 +1202,7 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
 
 - Tool output capture bounds stdout and stderr independently to 1_048_576 bytes per stream. When a stream exceeds the bound, retain the first `1_048_576 - length(marker)` bytes cut back to a valid UTF-8 boundary and append `\n[output truncated]`, so the retained stream is at most the bound. Output exactly at the bound is not truncated.
 - Truncation sets `Tool.output.truncated = true`, preserves the command's real exit status (including signal termination and timeout), returns `Ok`, and continues draining the child without killing it for output size alone. Aggregating tool surfaces propagate the truncated flag from their inputs and local bounds.
-- The 1 MiB per-stream capture bound remains the safety limit for non-model consumers. Model-visible output above 4000 characters uses the `.boilerplate-results` offload contract above.
+- The 1 MiB per-stream capture bound remains the safety limit for non-model consumers. Model-visible output above 16000 characters uses the `.boilerplate-results` offload contract above.
 
 ### Pi migration and branch/context-edit contract
 
@@ -1252,6 +1258,20 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   `+A/-R` only when the matching edit confirmation count and string old/new
   texts are present. It MUST NOT include old text, new text, file contents,
   lint output, or web response bodies.
+- Before executing a tool call, the RPC server emits an additive
+  `tool_call_start` event with `type`, `toolCallId`, `toolName`, and `summary`.
+  The summary uses the same compact argument-only formatting as `tool_result`
+  without output-derived fields or status. On completion, the matching
+  `tool_result` event carries the full summary. The TUI renders the in-flight
+  call as one `> `-prefixed line and replaces that line with the
+  completed `tool_result` summary when the matching result arrives; abort or
+  settlement marks remaining in-flight entries non-streaming and forgets their
+  call ids. These live-only entries are not written to session JSONL, so
+  reloaded sessions show only tool results.
+- Whenever the number of active subagent children changes, the RPC server emits
+  an additive `subagent_count` event with `type` and non-negative integer
+  `active`. The Tui updates `subagents:N` from this event and from `get_state`,
+  so the streaming and footer counters refresh during a prompt without polling.
 - `Rpc` exposes persistent connection operations with this contract: `type connection`; `open_connection : session_dir:string -> id:string -> provider_model:string -> models_path:string -> (connection, string) result` spawns one server process; `send_request : connection -> Yojson.Basic.t -> (unit, string) result` writes one JSON line and flushes; `read_line : connection -> (string option, string) result` returns `Ok (Some line)` for one complete line without its newline, `Ok None` at EOF, or `Error` for transport failure; `close_connection : connection -> (unit, string) result` closes stdin and reaps the process. One-shot client functions are wrappers that close stdin after the prompt, read to EOF, retain the 1 MiB capped transcript and marker with `check_response` validation, and preserve per-line callback delivery before process exit. Persistent connections do not cap across requests; each read returns one line before parsing.
 - The global `--version` option prints the application version from `VERSION` before loading configuration and is pre-command only, like `--help`.
 - The `terminal` command accepts the global `--session-dir` plus the same `--id`, `--provider-model`, and `--models-path` options as `rpc-client`, and accepts `--show-thinking`/`--hide-thinking` overrides. It opens one persistent RPC connection and uses no direct session file operations. It reads stdin lines: blank lines outside a continuation are ignored; `/quit` or stdin EOF closes the connection cleanly; an unknown slash command prints an error and continues; other input sends a prompt with a monotonically increasing unique string request id (`terminal-<n>`).
@@ -1332,7 +1352,9 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   boundaries. User, assistant, tool-result, and notice entries omit header rows
   and rely on tone colours and blank entry separators between entries, with no
   separator between consecutive tool results; thinking and error
-  entries keep explicit labels. Heading
+  entries keep explicit labels. An in-flight tool call appears as one
+  `> `-prefixed line and becomes the completed tool-result line when its result
+  arrives. Heading
   markers, indented code, U+2500 box-drawing editor/footer dividers, an
   empty-state hint, a single ASCII streaming hint in the transcript, and a
   scrolled-transcript indicator provide non-colour cues; the footer has no
@@ -1742,6 +1764,35 @@ Requirement R144 [event]:
     Expect durable usage metadata to contain the effective profile.
     Expect durable usage metadata to contain the effective thinking level.
 
+Requirement R145 [state]:
+  When a subagent child session is created, its version-3 header shall record an optional `subagent` object with `parentId` and `depth`, and parsing shall reject malformed markers.
+  Because resume grouping needs a durable parent link that child ids alone do not carry.
+
+  Verify session-header-subagent-marker:
+    Given `Store.create_subagent` with a parent id and depth.
+    When the child header is written and read.
+    Expect `Session.subagent` to return the parent id and depth.
+    Expect a malformed `subagent` header value to fail parsing.
+    Expect ordinary headers to omit the field and stay byte-identical.
+
+  Verify subagent-child-header:
+    Given a spawned subagent child session.
+    When the child session header is read.
+    Expect the marker parent id to equal the spawning session id.
+    Expect depth 1 for a first-level child.
+
+Requirement R146 [event]:
+  When `/resume` lists sessions, the selector shall list ordinary sessions newest first and nest subagent children under their parent rows, collapsed until expanded, with a trailing unparented group.
+  Because subagent runs are details of a parent session, not peer conversations.
+
+  Verify tui-resume-subagent-grouping:
+    Given ordinary sessions and marked, legacy, and unparented subagent children.
+    When the selector opens and Right or Left is pressed.
+    Expect children hidden until their parent row is expanded.
+    Expect legacy foreground ids to nest under an existing parent and missing-parent children under the trailing unparented group.
+    Expect Enter on the unparented group row to toggle expansion without reconnecting.
+    Expect a current child session to open with its ancestors expanded.
+
 ### Errors
 
 Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, reranker failures, and sandbox failures are reported to the caller. A tool execution failure is instead persisted and returned to the model as a failed tool result so the agent can retry or recover; fatal store, model, usage-append, and tool-loop failures still abort with an explicit error. SIGINT cancellation uses the explicit error `generation cancelled`. No partial result is presented as complete.
@@ -1890,299 +1941,10 @@ The commands above create a `boilerplate` switch; substitute any existing
 switch name for `boilerplate` in the `opam exec` commands. The EARS lint is
 an optional project-specific check, not part of the public required path:
 when an `ears-lint.py` script is available locally, run it as
-`python3 -I /path/to/ears-lint.py --strict SPEC.md`.
+`python3 -I /path/to/ears-lint.py --strict project/SPEC.md`.
 
 ## Boundaries
 
 In scope: config-driven OpenAI-compatible endpoints, read-only skills and pi JSONL inputs, confined memory read/write/edit/forget/delete and scratchpad CRUD, JSONL sessions, local models and configured HTTP endpoint reranking, Unix tools, and per-session sandboxes.
 
 Out of scope: MCP, interactive approval flows, cloud model providers, a complete pi clone, DeepSeek Harness or TypeScript Cordis runtime dependencies without a separate runtime decision, line-terminal Markdown rendering (deferred), native Readline, image resizing and OCR, a writable skill overlay or skill-write tools, `@file` expansion and prompt templates (skipped), and untrusted plugins or hot reload without the required provenance, isolation, approval, and active-run coordination. Kagi support is available only when `KAGI_API_KEY` is explicitly configured.
-
-## Changelog
-
-- 2026-12-27: Consolidated model, rerank, and web URL and authority parsing on
-  the existing `uri` dependency through the internal `Url` module. Raw checks
-  retain the existing malformed-port, userinfo, empty-host, duplicate-colon, and
-  bracketed-IPv6 rules and error fragments; web credential encoding now uses
-  ``Uri.pct_encode ~component:`Userinfo``. Address policies, default ports, and
-  fetch behaviour are unchanged.
-- 2026-12-25: Added optional `[sandbox] env_file` /
-  `BOILERPLATE_SANDBOX_ENV_FILE` support. The existing regular file is bound
-  read-only inside the sandbox after configured mounts and sourced after
-  `--clearenv`, exporting all its variables to sandboxed commands. Added
-  focused configuration, real-bwrap, failure, disabled-behavior, and argv
-  coverage plus documentation.
-- 2026-12-25: Removed the trusted-operator path-relationship guardrails for
-  project/session, documentation/system, configured mounts, and `/`, removed
-  session-directory tmpfs exclusions and the internal default-attachment marker,
-  and retained structural validation plus the `.boilerplate-docs` alias
-  collision check. Configured read-only, secrets, and read-write mounts now
-  follow built-in mounts and are ordered across all configured mounts by
-  canonical destination depth (ancestors first), with read-only before read-write
-  at identical paths so writable wins deterministically. Documented writable
-  project/configured-mount documentation access and the built-in read-only
-  `/opt/boilerplate-docs` view.
-- 2026-12-23: Release/docs cleanup: made the EARS lint optional and
-  project-specific, added `sandbox-network.sh` to the shellcheck verification,
-  replaced workspace-local `/pi` and host-specific provider/model names in
-  public examples, softened host-loopback reachability wording to what
-  `sandbox-network.sh` actually filters (`127.0.0.0/8` and `lo` via `pasta`),
-  and recorded the removal of the local Python reranker (see the superseded
-  2026-12-22 rerank entry). Local working files (`PLAN.md`, `feedback.md`,
-  `system.md`, caches, `memory/`, `skills/`) are excluded from releases via
-  `.gitignore`.
-- 2026-12-23: Clarified single-owner role resolution, caller-supplied prompts, and absent/empty environment precedence after review.
-- 2026-12-23: Added named subagent roles with strict TOML/JSON configuration, atomic environment application, field-level call precedence, bounded raw Markdown prompts, foreground/background execution metadata, and focused tests.
-- 2026-12-23: Review corrections made timeout and launch/exec statuses fail closed for non-blocking rules, moved validation checks before environment mutation, shared tilde expansion with environment JSON, and pinned matched-suffix temporary files and subagent inheritance.
-- 2026-12-23: Added strict named pre-write and pre-edit validation rules, normalized `BOILERPLATE_VALIDATION` configuration, bounded host execution, and blocking/warning integration for file and subagent tools.
-- 2026-12-23: Added normalized sandbox network policy configuration and CLI
-  metadata, opt-in read-only secrets mounts with security warnings, shared
-  mount/network/reranker visibility in state, RPC, and prompts, and hermetic
-  status and precedence regressions.
-- 2026-12-23: Added process-scoped live subagent start, status, steering, and
-  cancellation actions with bounded progress, child-only process control,
-  timeout/reaping cleanup, deterministic fake-curl tests, and tool documentation.
-- 2026-12-23: Addressed TUI feedback (footer project path and `K`/`M` token
-  units, field order, single streaming indicator, compact editor height),
-  consistent `~` expansion for path-valued configuration and documented
-  cwd-relative prompt files, the read-only `state` model tool, additive session
-  display names with `/resume` and `/name`, and embedded the revised base
-  prompt.
-- 2026-12-22: Fresh-eyes revisions preserved exact-length backtick code spans,
-  retained STREAMING in compact footers, factored pure spinner/viewport steps,
-  capped LaTeX group nesting at 64 levels, documented caller sanitisation, and
-  aligned TUI colour validation with the line terminal.
-- 2026-12-22: Added the full-screen TUI visual hierarchy and offline LaTeX
-  fallback contract, including conservative currency detection, code-boundary
-  protection, malformed-source fallback, Unicode script fallbacks, plain-mode
-  cues, and tiny-terminal clipping. The line terminal contract is unchanged.
-- 2026-12-22: Integrated the four reviewed quality branches on
-  `feature/quality-integration-2026-12-22` with `--no-ff`. Tightened regular
-  message content and custom-message image validation, preserved hidden-entry
-  Markdown spacing, confined memory-search symlink handling with diagnostics
-  and TOCTOU disclosure, propagated subagent result-write failures, allowed dot
-  file-tool paths, documented public-IPv4 fetching and web credential, error,
-  and statistics hardening, and preserved the main TUI redraw hotfix. The shared
-  `nothing to compact` helper is internal and has no user-facing behaviour
-  change. Full integration verification passes; `main` is unchanged until this
-  branch is merged.
-- 2026-12-22: Clarified global-option placement and top-level-only help to
-  match the CLI. (The `EARS_LINT` precondition described here is superseded by
-  the 2026-12-23 release-cleanup entry below, which makes the EARS lint
-  optional and project-specific.)
-- 2026-12-20: Initial specification.
-- 2026-12-21: Absorbed the Cordis-style design direction into the target architecture and invariants. Marked lifecycle, composition, plugin, and hot-reload work as planned rather than implemented, and added planned acceptance criteria.
-- 2026-12-21: Applied Ati's directives: removed the fixed model allowlist, added `BOILERPLATE_MAX_TURNS`, and adopted the directed skills/memory defaults and `BOILERPLATE_MEMORY` name. Endpoint restrictions and read-only-input requirements remain.
-- 2026-12-21: Clarified that explicit reranker weight provisioning through `scripts/fetch_rerank_model.py` is a separate manual setup operation allowed to download weights, while runtime search and reranking remain local and never download.
-- 2026-12-21: Recorded the SSE streaming contract, incremental `message_update` delivery, and configured-endpoint `[DONE]`/`delta` requirements. Documented the reranker weights directory default as cwd-relative with an environment override and repository ignore entry.
-- 2026-12-21: Defined the target component lifecycle states and transitions, ownership and disposer rules, dependency rollback, `ID.jsonl.lock` active-run locking, and fail-closed session-event recovery before implementation.
-- 2026-12-21: Refined the component contract after review: added `mounted -> failed` for activation rollback, defined deactivation as non-failing and registration-preserving, specified exactly-once disposer tracking and primary-error precedence, dependency teardown order, non-destructive recovery destination, and live/durable payload separation.
-- 2026-12-21: Defined the pure profiles and ordered configuration patch contract: shared profile/bundle namespace, immutable definitions, caller-supplied base, depth-first expansion with cycles/diamonds, conflict and value-secrecy policy, sorted resolved entries, and idempotence. Hot reload, reconciliation, and plugin loading remain gated.
-- 2026-12-21: Defined streaming RPC client callbacks and CLI `run-tools --stream`. Added replaceable in-process Model, Store, Tools, and Sandbox capability seams, plus Agent_loop extraction, while preserving existing APIs and JSONL authority; JSONL remains the sole persistence implementation.
-- 2026-12-22: Added optional `[rerank] endpoint`, `endpoint_model`, and `endpoint_api_key` configuration with curl-based HTTP reranking, validated loopback/private address pinning, bounded response parsing, secret-safe temporary credential files, and unchanged Python fallback. The endpoint path removes the Python venv and local weights requirement; web search uses the new dispatcher and hermetic endpoint tests cover the contract. (Superseded by the 2026-12-23 removal of the local Python reranker, recorded in the 2026-12-23 entry below: the Python fallback no longer exists.)
-- 2026-12-22: Defined bounded per-stream tool-output capture with UTF-8-safe truncation markers, real exit-status preservation, and truncated-flag propagation across aggregating tools.
-- 2026-12-22: Added per-query `fetches` metadata for multi-query/provider-array `includeContent` details while preserving top-level response/fetch IDs and the single-query shape.
-- 2026-12-22: Defined pi v1/v2/v3 migration, deterministic id/parent conversion, active-path/fork semantics, context-edit/branch-summary/custom-message creation, the frozen RPC mutation surface, and the RPC-only terminal client contract.
-- 2026-12-22: Implemented pi migration/import wiring, parse-time validation, v1 mutation guards, fork semantics, context-edit/branch-summary/custom-message operations, persistent RPC connections, mutation commands, and the terminal client. Full local verification passes.
-- 2026-12-22: Added the TOML configuration system and removed built-in `/pi`
-  and LLM provider, model, registry, and endpoint defaults. Configuration
-  discovery, key schema, environment-override precedence, and fail-closed
-  validation are specified above; the documented build steps produce a testing
-  binary copy at `./boilerplate`.
-- 2026-12-22: Created missing session directories for session-using commands and
-  auto-created absent RPC/terminal sessions server-side without overwriting
-  existing corrupt files.
-- 2026-12-22: Added optional one-line tool-result summaries to RPC events and
-  terminal notices, with legacy fallback and no tool-output bodies in summaries.
-- 2026-12-22: Made terminal slash-command state and message responses
-  human-readable, with pretty JSON retained as a defensive fallback for
-  malformed or unexpected data responses.
-- 2026-12-22: Added durable usage aggregation and streaming/state metrics,
-  terminal colour modes and readable streaming labels, recoverable tool-error
-  results, atomic `edit_file` writes with summaries, and the corresponding configuration
-  and documentation contract.
-- 2026-12-22: Implemented the agentskills.io-aligned read-only skill catalogue
-  using the restricted YAML frontmatter subset and confined
-  `skill_list`/`skill_read` tools, including validated
-  frontmatter, diagnostics, size bounds, and the stable `Skills.catalogue_section`
-  prompt hook. The roadmap integration connects that catalogue to system prompts.
-- 2026-12-22: Fixed same-indent `allowed-tools` sequences, added checked-in
-  frontmatter fixtures and boundary/corpus regression coverage, corrected
-  frontmatter byte accounting and YAML line numbers, and clarified parser
-  limits and shared-tree skill confinement.
-- 2026-12-22: Implemented confined model-facing memory read/write/search,
-  scratchpad, daily and note writes, and read-only session list/search/read
-  recall with bounded tests and tool-result summaries.
-- 2026-12-22: Integrated system prompts and early-context directories, named
-  model/thinking profiles, tool-capable subagent allowlists, the skills
-  catalogue, memory, and session recall into the CLI, RPC, and subagent paths.
-  Prompt snapshots, selected model metadata, filtered tool capabilities, and
-  durable usage metadata compose across those paths. Terminal Markdown,
-  additional web clients, pure architecture wiring, and hot reload remain
-  planned.
-- 2026-12-22: Fixed duplicate persisted system messages, selected-model metadata
-  in legacy-named system-prompt runner variants, effective subagent thinking,
-  and profile-name validation; aligned skills, memory, and roadmap documentation.
-- 2026-12-22: Filtered persisted system entries for every model call while
-  preserving durable projections, documented capability metadata exceptions,
-  and added empty-prompt, capability-usage, and validator regressions.
-- 2026-12-22: Implemented bounded nested subagent delegation with `max_depth`,
-  depth and lineage environment propagation, cycle rejection, per-child
-  timeout inheritance, additive capability metadata, and depth-aware summaries.
-- 2026-12-22: Recorded the pi-mem automatic-injection decision and added explicit
-  project attachment as a planned, unimplemented roadmap item.
-- 2026-12-22: Implemented explicit project attachment with TOML/environment and
-  global CLI selection, canonical validation and precedence, additive session
-  header metadata, read-write/read-only sandbox binds, project-aware
-  `edit_file` confinement, inherited RPC/subagent policy, focused tests, and
-  documentation. The isolated per-session workspace remains the default.
-- 2026-12-22: Review fixes preserved current project metadata on fork and pi
-  import, rejected project/session-directory overlap in CLI and sandbox paths,
-  normalized read-only parsing, allowed project edits without a session
-  workspace, added inheritance and path regressions, and documented
-  invocation-scoped metadata and TOCTOU residuals.
-- 2026-12-22: Added separate thinking observation, durable assistant reasoning metadata, registry-gated replay, RPC `thinking_update`, terminal display controls, context-edit invalidation, and safe redacted/opaque handling with focused regression tests.
-- 2026-12-22: Fixed nested timeout and abort cleanup to terminate procfs
-  descendant trees leaf-first with a process-group fallback, enforced strict
-  lineage invariants, and clarified per-level timeout and kill-tree semantics.
-- 2026-12-22: Added graceful Ctrl-C generation cancellation for persistent RPC
-  and terminal clients. Cancellation terminates model, tool, and subagent
-  process trees, emits one exact aborted settlement, preserves valid partial
-  JSONL state, releases the run lock, and leaves the server available for later
-  prompts. One-shot client signal behaviour and the remaining roadmap are
-  unchanged.
-- 2026-12-22: Re-collected descendant trees before SIGKILL and during bounded
-  waits, added late-child and explicit lock regressions, guarded settlement
-  after start-write failures, and documented idle Ctrl-C and procfs fallback
-  behaviour.
-- 2026-12-22: Replaced the provider-specific search integration with an
-  optional operator-configured argv command provider. Specified literal query
-  and limit placeholders, direct no-shell execution, bounded output, JSON result
-  shapes, timeout behavior, and automatic, fan-out, and explicit routing.
-- 2026-12-22: Applied harness report fixes: quiet non-skill discovery,
-  conservative missing-companion warnings, project-based skill editing without
-  a writable overlay, configurable `> `/empty terminal prompts, multiline
-  continuation with explicit EOF errors, prompt-source state metadata, and
-  documented Readline limitations. Memory read/list/search/scratchpad
-  operations now initialize a missing root as an empty store, with empty output
-  for absent long-term and scratchpad files.
-- 2026-12-22: Added optional per-invocation `timeout_seconds` overrides for the
-  `subagent` tool, with positive-integer validation, effective result metadata,
-  timeout-aware summaries, and environment-isolation and timing regressions.
-- 2026-12-22: Added confined exact-match memory edit, forget, and confirmed
-  whole-file delete tools with atomic preservation, bounded summaries,
-  missing-root behaviour, and focused tests. Automated retention pruning and
-  dedicated memory-maintenance audit records remain planned.
-- 2026-12-22: Replaced the scratchpad action queue with exactly `list`, `add`,
-  `update`, and `remove`, stable IDs, legacy migration, lock-file serialization,
-  atomic writes, and concurrent-process regression tests.
-- 2026-12-22: Consolidated model-facing web retrieval into `web_search` and
-  `fetch_content`. Added retained search/fetch retrieval through `responseId`,
-  pagination and find modes, restoration of truncated search handles, and
-  human-facing CLI compatibility while removing `get_search_*` model tools.
-- 2026-12-22: Added registry `contextWindow` metadata, automatic threshold-based
-  compaction, the `compact_context` tool, unlocked store compaction operations,
-  RPC `compact`, `context_compacted` events, and terminal `/compact`. Estimates
-  and summaries exclude assistant reasoning; combined thinking and compaction
-  callbacks preserve event ordering.
-- 2026-12-22: Integrated all ten reviewed feature branches on the roadmap
-  integration branch. Combined command search with HTTP/local reranking and
-  retained handles, cancellation with thinking and compaction events, report UX
-  with prompt-source state, and per-call subagent timeouts with profiles,
-  thinking, and combined tool schemas. Memory retention/audit policies, optional
-  session tool consolidation, terminal Markdown, a web client requiring an
-  individual requirement, pure module wiring, and hot reload remain deferred.
-- 2026-12-22: Added bounded multimodal user content, registry image capabilities,
-  RPC and terminal prompt images, safe session projections, compaction exclusion
-  for base64 payloads, and the confined `view_image` tool. PNG, JPEG, WebP, and GIF
-  are sniffed by magic bytes; resizing and OCR remain out of scope.
-- 2026-12-22: Fresh-eyes fixes enforced intercept allowlists, role-aware image
-  validation for projections and context edits, and pre-compaction request
-  capability checks. Added regressions for excluded tools, malformed edits,
-  historical images, and terminal path confinement.
-- 2026-12-22: Added asynchronous RPC steering and follow-up queues, bounded
-  FIFO delivery, additive prompt/streamingBehavior and get_state fields, queue
-  clearing and cancellation semantics, durable text/image delivery, and joined
-  prompt-worker shutdown. The line terminal remains without active-run steering
-  UI; existing RPC request and event shapes otherwise remain unchanged.
-- 2026-12-22: Review fixes made final-turn queue probing atomic, prevented
-  duplicate responses after command-response write failures, documented
-  asynchronous response ordering, and added deterministic queue-state and
-  final-turn regressions.
-- 2026-12-22: Added the separate notty/zed full-screen TUI with safe Markdown,
-  asynchronous RPC handling, steering and image request shapes, cancellation,
-  `/new` and `/resume` session switching, focused tests, and documentation. The
-  line terminal remains simple; the RPC server implements the shared vision and
-  steering operations.
-- 2026-12-22: Fresh-eyes review fixes preserved rejected submissions and images
-  across asynchronous responses, drained RPC bursts, made stderr EOF quiescent,
-  defined idle Ctrl-F as a no-op, and added runtime integration coverage for
-  submission, cancellation, switching, resume, and event draining.
-- 2026-12-22: Integrated the TUI with real vision and steering RPC validation,
-  including queued images, nested pending counts, clear/cancel restoration,
-  project-relative staging, and real session switching. Memory retention and
-  audit remain pending TTL design; skill resource restoration, `@file` expansion,
-  and prompt templates remain deferred or skipped as recorded in the roadmap.
-- 2026-12-22: Decided not to pursue pure component, service-context, and
-  profile-patch wiring or configuration hot reload. Process restart is the
-  reload mechanism; the pure modules remain tested design prototypes, and hot
-  reload or plugins require a concrete requirement and the gated lifecycle and
-  security contract.
-- 2026-12-23: Settled memory retention direction: forgetting means deleting the
-  memory entry, with recovery left to filesystem snapshots and Git history;
-  dedicated audit records and automated TTL/expiry pruning are intentionally not
-  added. The pi judgement-based memory-maintenance prompt and trigger will be
-  ported later; optional frontmatter dates remain advisory if adopted, and the
-  scratchpad remains a flat stable-ID queue.
-- 2026-12-23: Tightened TUI presentation with U+2500 box-drawing dividers,
-  compact user/assistant/tool-result/notice entries relying on tone and blank
-  separators, retained thinking/error labels, compact `K` footer token counts,
-  and literal intraword underscores so identifiers such as `memory_delete`
-  remain intact in Markdown.
-- 2026-12-23: Reworked `fetch_content` find mode to search the whole retained
-  text, page over ordered matches, report matched text with 0-based character
-  positions and bounded escaped context, and distinguish no matches, exhausted
-  pagination, and invalid parameters. Ctrl-D now quits the TUI.
-- 2026-12-23: Removed the TUI editor prompt prefix, cleared the editor after
-  slash commands so consecutive commands work, corrected help/docs to list only
-  Alt-Enter for newline insertion, rendered TUI tool-result entries as indented
-  code blocks without Markdown interpretation, removed Ctrl-Q, and made `/state`
-  display the same full readable state fields as the terminal client.
-- 2026-12-23: Made the invocation directory the CLI's default project, hiding
-  nested session directories from project sandboxes and host-side edit/image
-  paths; added optional per-call `timeout_seconds` to sandbox-backed tools and
-  documented the built-in defaults in their schemas.
-- 2026-12-23: Added configured read-only/read-write sandbox mounts and PATH
-  prepend policy, removed the local Python reranker in favor of Cohere/vLLM or
-  DeepInfra HTTP endpoints with public HTTPS support, and compacted TUI replay
-  of historical tool results to one-line summaries.
-- 2026-12-25: Derived default RPC/TUI/terminal session ids from the canonical
-  working directory and made run-lock contention fail fast with guidance to
-  launch a new session, rejecting busy prompts before activation.
-- 2026-12-26: Replaced the hand-written TUI Markdown parser with cmarkit's
-  CommonMark/extensions AST, added structured table alignment and
-  width-aware cell wrapping, documented dollar/fenced math constraints, and
-  instructed the model to emit outer-piped tables and dollar math.
-- 2026-12-26: Replaced the TUI thinking-toggle notice with a `(show)`/`(hide)`
-  suffix on the footer's thinking value.
-- 2026-12-26: Adopted `0.1.0` with `VERSION` as the single version source,
-  documented the SemVer policy over declared compatibility surfaces, and
-  exposed the version through `--version`, RPC `get_state`, and `/state`.
-- 2026-12-26: Removed the `session:` label from the TUI footer, showing the
-  bold session id directly, and kept the `(show)`/`(hide)` thinking display
-  suffix.
-- 2026-12-26: Switched the TUI terminal library from the unmaintained `notty`
-  0.2.3 (OCaml < 5.4) to `notty-community` 0.2.4 (`notty-community.unix`), so
-  builds are no longer pinned to an older OCaml compiler.
-- 2026-12-26: Added OSC 2 terminal titles for the active session name in the
-  TUI and line terminal, and raised the default subagent tool-loop turn limit
-  from 20 to 100 (`BOILERPLATE_SUBAGENT_MAX_TURNS` / `BOILERPLATE_MAX_TURNS`
-  still override it).
-- 2026-12-26: Closed ISSUE-2026-12-26-1 by adding the daily-log rule to the
-  embedded system prompt (`lib/prompt_runtime.ml`) and updating the decided
-  continuity scope.
-- 2026-12-26: Closed ISSUE-2026-12-26-2 by extending `read_file`, `write_file`,
-  `edit_file`, and `search_files` with canonicalised absolute paths inside
-  granted read-write or read-only sandbox mounts.
-- 2026-12-26: Resolved BUG-2026-12-26-1 by advancing the TUI spinner on a
-  fixed time deadline instead of per RPC event.

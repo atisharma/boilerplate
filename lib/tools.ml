@@ -45,17 +45,25 @@ let shell_schema =
 
 let read_schema =
   function_schema "read_file"
-    "Read a file from the attached project or session workspace, a granted sandbox mount, read-only .boilerplate-docs documentation, or .boilerplate-results; optional offset/limit pages lines without line-number prefixes"
+    "Read a file from the attached project or session workspace, a granted sandbox mount, read-only .boilerplate-docs documentation, or .boilerplate-results; optional offset/limit pages whole lines, and byteOffset/byteLimit pages raw bytes for long lines; cannot combine the two modes"
     (`Assoc
        ["path", string_property;
         "offset",
-        described "Zero-based line offset; default 0"
+        described "Zero-based line offset; default 0; cannot combine with byteOffset/byteLimit"
           (`Assoc ["type", `String "integer"; "minimum", `Int 0; "default", `Int 0]);
         "limit",
         described "Lines per page when offset or limit is supplied; 1..2000, default 400"
           (`Assoc
              ["type", `String "integer"; "minimum", `Int 1; "maximum", `Int 2000;
               "default", `Int 400]);
+        "byteOffset",
+        described "Zero-based byte offset for byte paging; default 0; cannot combine with offset/limit"
+          (`Assoc ["type", `String "integer"; "minimum", `Int 0; "default", `Int 0]);
+        "byteLimit",
+        described "Bytes per page when byteOffset or byteLimit is supplied; 1..1000000, default 8000"
+          (`Assoc
+             ["type", `String "integer"; "minimum", `Int 1; "maximum", `Int 1_000_000;
+              "default", `Int 8_000]);
         "timeout_seconds", timeout_property])
     [`String "path"]
 
@@ -366,7 +374,7 @@ let subagent_schema =
         `Assoc
           ["type", `String "integer"; "minimum", `Int 1;
            "description",
-           `String "Optional parent-set timeout in seconds for this subagent invocation; overrides [subagent] timeout_seconds and BOILERPLATE_SUBAGENT_TIMEOUT for this call (default 60 seconds)"]])
+           `String "Optional parent-set timeout in seconds for this subagent invocation; overrides [subagent] timeout_seconds and BOILERPLATE_SUBAGENT_TIMEOUT for this call (default 600 seconds)"]])
     []
 
 let skill_list_schema =
@@ -477,9 +485,13 @@ let docs_tool_path path =
   | Ok None -> Ok path
   | Ok (Some _) -> Ok (tool_path path)
 
+let is_results_path path =
+  path = results_mount_name
+  || String.starts_with ~prefix:(results_mount_name ^ "/") path
+
 let results_tool_path path =
   if path = results_mount_name then results_sandbox_mount
-  else if String.starts_with ~prefix:(results_mount_name ^ "/") path then
+  else if is_results_path path then
     results_sandbox_mount
     ^ String.sub path (String.length results_mount_name)
         (String.length path - String.length results_mount_name)
@@ -506,6 +518,19 @@ let optional_read_limit arguments =
   | None -> Ok None
   | Some (`Int value) when value >= 1 && value <= 2000 -> Ok (Some value)
   | Some _ -> Error "limit must be an integer between 1 and 2000"
+
+let byte_page_default = 8_000
+let byte_page_maximum = 1_000_000
+
+let optional_byte_limit arguments =
+  match Util.field "byteLimit" arguments with
+  | None -> Ok None
+  | Some (`Int value) when value >= 1 && value <= byte_page_maximum ->
+    Ok (Some value)
+  | Some _ ->
+    Error
+      (Printf.sprintf "byteLimit must be an integer between 1 and %d"
+         byte_page_maximum)
 
 let optional_string name arguments =
   match Util.field name arguments with
@@ -1490,8 +1515,8 @@ let output_text output =
   else if text = "" then Printf.sprintf "[exit %d]" output.Tool.exit_code
   else text ^ Printf.sprintf "\n[exit %d]" output.Tool.exit_code
 
-let inline_output_threshold = 4_000
-let excerpt_edge_characters = 1_000
+let inline_output_threshold = 16_000
+let excerpt_edge_characters = 2_000
 
 (* Count UTF-8 code points rather than bytes so the inline excerpt has the
    documented character bounds even for non-ASCII tool output. *)
@@ -1612,10 +1637,14 @@ let save_large_result ~session_dir ~id text =
     with Unix.Unix_error _ | Sys_error _ -> None)
 
 let exempt_from_offload (call : Model.tool_call) =
-  call.Model.name = "fetch_content"
-  && (match Util.field "responseId" call.Model.arguments with
-      | Some (`String id) -> id <> ""
-      | _ -> false)
+  (call.Model.name = "fetch_content"
+   && (match Util.field "responseId" call.Model.arguments with
+       | Some (`String id) -> id <> ""
+       | _ -> false))
+  || (call.Model.name = "read_file"
+      && (match Util.field "path" call.Model.arguments with
+          | Some (`String path) -> is_results_path path
+          | _ -> false))
 
 let offload_large_output ~session_dir ~id ~call output =
   if exempt_from_offload call then
@@ -1657,13 +1686,29 @@ let paged_read_script =
    fi\n\
    /usr/bin/sed -n \"${start},${end}p\" -- \"$path\""
 
-let execute_paged_read ~timeout_seconds ~session_dir ~id ~offset ~limit path =
-  let offset_text = string_of_int offset in
-  let argv =
-    ["/bin/sh"; "-c"; paged_read_script; "sh"; offset_text;
-     string_of_int limit; path]
-  in
-  match execute_tool ~timeout_seconds ~session_dir ~id ~argv with
+let byte_paged_read_script =
+  "offset=$1\n\
+   limit=$2\n\
+   path=$3\n\
+   total=$(/usr/bin/wc -c < \"$path\")\n\
+   status=$?\n\
+   if [ \"$status\" -ne 0 ]; then exit \"$status\"; fi\n\
+   total=$((total))\n\
+   if { [ \"$total\" -eq 0 ] && [ \"$offset\" -ne 0 ]; } || { [ \"$total\" -gt 0 ] && [ \"$offset\" -ge \"$total\" ]; }; then\n\
+     printf '%s offset %s is beyond end of file (total %d bytes)\\n' '__boilerplate_read_file_offset__: ' \"$offset\" \"$total\" >&2\n\
+     exit 42\n\
+   fi\n\
+   start=$((offset + 1))\n\
+   end=$((offset + limit))\n\
+   if [ \"$total\" -gt \"$end\" ]; then\n\
+     /usr/bin/tail -c +\"$start\" -- \"$path\" | /usr/bin/head -c \"$limit\" || exit $?\n\
+     printf '\\n[read_file truncated: total_bytes=%d; next_offset=%d]\\n' \"$total\" \"$end\"\n\
+     exit 43\n\
+   fi\n\
+   /usr/bin/tail -c +\"$start\" -- \"$path\""
+
+let paged_read_result result =
+  match result with
   | Ok output
     when output.Tool.exit_code = 42
          && String.starts_with ~prefix:offset_error_prefix output.Tool.stderr ->
@@ -1678,6 +1723,24 @@ let execute_paged_read ~timeout_seconds ~session_dir ~id ~offset ~limit path =
   | Ok output when output.Tool.exit_code = 43 ->
     Ok { output with Tool.exit_code = 0; truncated = true }
   | result -> result
+
+let execute_paged_read_with_script ~script ~timeout_seconds ~session_dir ~id
+    ~offset ~limit path =
+  let offset_text = string_of_int offset in
+  let argv =
+    ["/bin/sh"; "-c"; script; "sh"; offset_text;
+     string_of_int limit; path]
+  in
+  paged_read_result (execute_tool ~timeout_seconds ~session_dir ~id ~argv)
+
+let execute_paged_read ~timeout_seconds ~session_dir ~id ~offset ~limit path =
+  execute_paged_read_with_script ~script:paged_read_script ~timeout_seconds
+    ~session_dir ~id ~offset ~limit path
+
+let execute_byte_paged_read ~timeout_seconds ~session_dir ~id ~offset ~limit
+    path =
+  execute_paged_read_with_script ~script:byte_paged_read_script ~timeout_seconds
+    ~session_dir ~id ~offset ~limit path
 
 (* technical-debt: this dispatcher and its web_search argument parser are
    large; upgrade path: extract a private parser only with focused tests. *)
@@ -1720,13 +1783,34 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
     in
     let* offset = optional_int "offset" call.Model.arguments in
     let* limit = optional_read_limit call.Model.arguments in
-    let* () = valid_tool_path ~writable:false path in
-    let* path = file_tool_path path in
-    let paging =
+    let* byte_offset = optional_int "byteOffset" call.Model.arguments in
+    let* byte_limit = optional_byte_limit call.Model.arguments in
+    let line_paging =
       Util.field "offset" call.Model.arguments <> None
       || Util.field "limit" call.Model.arguments <> None
     in
-    if paging then
+    let byte_paging =
+      Util.field "byteOffset" call.Model.arguments <> None
+      || Util.field "byteLimit" call.Model.arguments <> None
+    in
+    let* () =
+      if line_paging && byte_paging then
+        Error "offset/limit cannot be combined with byteOffset/byteLimit"
+      else Ok ()
+    in
+    let byte_offset = Option.value ~default:0 byte_offset in
+    let byte_limit = Option.value ~default:byte_page_default byte_limit in
+    let* () =
+      if byte_offset > max_int - byte_limit then
+        Error "byteOffset is too large for byteLimit"
+      else Ok ()
+    in
+    let* () = valid_tool_path ~writable:false path in
+    let* path = file_tool_path path in
+    if byte_paging then
+      execute_byte_paged_read ~timeout_seconds ~session_dir ~id
+        ~offset:byte_offset ~limit:byte_limit path
+    else if line_paging then
       execute_paged_read ~timeout_seconds ~session_dir ~id
         ~offset:(Option.value ~default:0 offset)
         ~limit:(Option.value ~default:400 limit) path

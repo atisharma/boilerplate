@@ -58,7 +58,7 @@ positive depth it contains exactly `depth + 1` ids and ends at the current
 parent. Malformed or cyclic lineages are rejected before forking.
 
 `BOILERPLATE_SUBAGENT_MAX_TURNS` sets the subagent tool-loop turn limit. When
-both it and `BOILERPLATE_MAX_TURNS` are unset, the limit is `100`; otherwise
+both it and `BOILERPLATE_MAX_TURNS` are unset, the limit is `250`; otherwise
 `BOILERPLATE_SUBAGENT_MAX_TURNS` takes precedence over `BOILERPLATE_MAX_TURNS`.
 It must be a positive integer.
 
@@ -67,7 +67,7 @@ level, not a global budget shared with ancestors. The `subagent` tool accepts an
 optional positive integer `timeout_seconds` argument. It overrides
 `[subagent] timeout_seconds` and `BOILERPLATE_SUBAGENT_TIMEOUT` for that call;
 when omitted, the configured or environment value is validated and defaults to
-60 seconds. The effective value applies to every batch in the invocation. Nested
+600 seconds. The effective value applies to every batch in the invocation. Nested
 calls resolve their own argument or environment/config default, and expiry of a
 parent still terminates its descendants. An override is invocation state only;
 it is not written to the parent or child environment with `putenv`.

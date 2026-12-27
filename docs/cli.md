@@ -25,6 +25,13 @@ the model-visible context projection without rewriting earlier entries. An attac
 is recorded additively as `projectDir` and `projectReadOnly` in the session header; the
 header's `cwd` remains the process working directory. New headers also record the
 effective `network` policy string; older headers without it remain valid.
+Subagent child sessions record an additive `subagent` header field with
+`parentId` (the parent session id) and `depth` (an integer of at least 1);
+ordinary sessions omit it. Older child sessions without the marker remain
+readable and `/resume` classifies them from the legacy foreground
+(`<parent>-sub-<n>-<hex>`) and background (`sub-<pid>-<hex>-<n>-<hex>`) id
+shapes. Migrated and forked destinations drop the marker because they are
+ordinary sessions.
 
 Session-using commands create a missing session directory. `rpc`, `terminal`, and `tui` create an
 absent bound session file and workspace on the server; existing corrupt files are not
@@ -115,7 +122,7 @@ The `shell`, `read_file`, `write_file`, `edit_file` (post-edit lint), and
 `search_files` tools accept an optional positive `timeout_seconds` argument to
 override `[sandbox] tool_timeout_seconds` / `BOILERPLATE_TOOL_TIMEOUT` for that
 call; the tool schemas state the built-in 30-second default. The `subagent`
-tool similarly exposes optional `timeout_seconds` (default 60 seconds).
+tool similarly exposes optional `timeout_seconds` (default 600 seconds).
 
 `sandbox.read_only_mounts` and `sandbox.read_write_mounts` add explicit host
 directory/file mounts at the same absolute path inside the sandbox. Leading `~/`

@@ -840,6 +840,52 @@ let test_context_edit_null_rejects_unsupported_kind () =
   | Error _ -> ()
   | Ok _ -> failwith "null edit deleted an unsupported entry kind"
 
+let test_session_subagent_header () =
+  let json = Yojson.Basic.to_string in
+  let marker : Session.subagent = { parent_id = "parent"; depth = 2 } in
+  (* header_json emits the additive subagent field after the existing fields. *)
+  assert
+    (json
+       (Session.header_json ~id:"s" ~cwd:"/tmp/work" ~timestamp:"T"
+          ~subagent:marker ())
+     = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"T\",\"cwd\":\"/tmp/work\",\"subagent\":{\"parentId\":\"parent\",\"depth\":2}}");
+  (* Without the marker the output keeps its exact previous shape. *)
+  assert
+    (json (Session.header_json ~id:"s" ~cwd:"/tmp/work" ~timestamp:"T" ())
+     = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"T\",\"cwd\":\"/tmp/work\"}");
+  (* A header carrying the marker parses and exposes it. *)
+  let session =
+    parse
+      [ value
+          (`Assoc
+            ["type", `String "session"; "id", `String "s"; "version", `Int 3;
+             "subagent",
+             `Assoc ["parentId", `String "parent"; "depth", `Int 2]]) ]
+  in
+  (match Session.subagent session with
+   | Some parsed ->
+     assert (parsed.Session.parent_id = "parent");
+     assert (parsed.Session.depth = 2)
+   | None -> failwith "subagent header marker was not parsed");
+  (* An absent marker parses as None. *)
+  assert (Session.subagent (parse [ header "s" ]) = None);
+  (* Malformed markers are rejected with an explicit error. *)
+  let malformed subagent =
+    expect_parse_error
+      [ value
+          (`Assoc
+            ["type", `String "session"; "id", `String "s"; "version", `Int 3;
+             "subagent", subagent]) ]
+      "invalid session header subagent"
+  in
+  malformed (`String "child");
+  malformed (`Assoc ["parentId", `Int 1; "depth", `Int 1]);
+  malformed (`Assoc ["parentId", `String ""; "depth", `Int 1]);
+  malformed (`Assoc ["parentId", `String "parent"; "depth", `Int 0]);
+  malformed (`Assoc ["parentId", `String "parent"; "depth", `Int (-1)]);
+  malformed (`Assoc ["parentId", `String "parent"]);
+  malformed (`Assoc ["depth", `Int 1])
+
 let test_session_constructors () =
   let json = Yojson.Basic.to_string in
   assert
@@ -1200,6 +1246,7 @@ let () =
   test_compaction_previous_summary_keeps_next_step_after_quoted_header ();
   test_compaction_handoff_prompt_ceiling_wording ();
   test_session_constructors ();
+  test_session_subagent_header ();
   test_tool_message_constructors ();
   test_session_accessors ();
   test_version_one_session_behaviour ();

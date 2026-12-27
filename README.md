@@ -141,4 +141,4 @@ User documentation starts at [docs/index.md](docs/index.md).
 
 `boilerplate.example.toml` documents every supported configuration key.
 
-For the system specification, see [SPEC.md](SPEC.md).
+For the system specification, see [SPEC.md](project/SPEC.md).

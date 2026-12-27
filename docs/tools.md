@@ -21,14 +21,31 @@ lines)`; an empty file succeeds at offset 0 and rejects positive offsets.
 Wrong types and out-of-range values are explicit errors. Omitting both options
 retains the ordinary whole-file read.
 
+For long single lines, `read_file` also accepts `byteOffset` (a zero-based,
+non-negative byte index, default `0`) and `byteLimit` (1 through 1000000,
+default 8000). Supplying either pages raw bytes and cannot be combined with
+`offset`/`limit`. When later bytes remain, the final line is
+`[read_file truncated: total_bytes=N; next_offset=M]` and `truncated` is true;
+an offset at or beyond EOF returns `offset N is beyond end of file (total M
+bytes)`. Byte offsets may split a UTF-8 code point. Line paging returns whole
+lines, so a line longer than the per-stream capture bound needs byte paging to
+retrieve its middle.
+
 When a tool's combined `output_text` exceeds 16000 characters, the full text is
 saved beneath `<session_dir>/<id>.results/` in a unique mode-0600 file; the
 lazily created directory has mode 0700. The inline stdout is a notice naming
 `.boilerplate-results/<filename>`, the original size, and a UTF-8-safe excerpt
-of 8000 characters (4000 from the head and 4000 from the tail, with the omitted
+of 4000 characters (2000 from the head and 2000 from the tail, with the omitted
 middle marked). The exit code is preserved, `truncated` is true, and stderr is
 empty after the text is folded into the saved file and notice. If saving fails,
 the original output is returned unchanged. Small outputs are unchanged.
+
+`fetch_content` calls with a non-empty `responseId` and `read_file` calls on
+`.boilerplate-results/` paths are exempt from offloading. A direct `read_file`
+of a notice path therefore returns the saved text without creating another
+result file. Tool output capture still bounds stdout and stderr independently
+to 1048576 bytes per stream; byte paging retrieves middle sections of longer
+results in bounded slices.
 
 The virtual `.boilerplate-results/` prefix translates to the read-only
 `/opt/boilerplate-results/` mount for `read_file` and `search_files`, just as
@@ -377,7 +394,7 @@ text retained. Tool name/summary, result/error previews, and output fields are
 bounded and marked when truncated. Status stdout is capped at 16 KiB, details
 JSON uses bounded fields, and the registry retains at most 16 children. Control
 directories and temporary files are removed after terminal settlement or
-eviction. Background children use the same timeout policy as `run` (60 seconds
+eviction. Background children use the same timeout policy as `run` (600 seconds
 by default, with a positive per-call override), are reaped by their watcher or
 by polling, and are terminated and reaped during parent process exit.
 

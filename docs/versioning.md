@@ -25,7 +25,7 @@ The compatibility surfaces are:
 For a PATCH release, fix behaviour or change internals without altering any of
 those surfaces. For a MINOR release, add a compatible feature or extend a
 surface in a way existing clients can ignore. While `0.x`, bump MINOR for a
-breaking change as well, and record the break in the changelog in `SPEC.md`.
+breaking change as well, and say so in the commit message and release tag.
 For a MAJOR release, break one or more documented surfaces.
 
 OCaml's module system makes strict SemVer harder than in languages with a
@@ -46,10 +46,15 @@ compatibility handling, and keep the existing reader path for older headers.
 
 ## Releasing
 
-1. Update `VERSION` to the new number and add a dated entry to the changelog in
-   `SPEC.md`. No other file records the current version number.
+1. Update `VERSION` to the new number. No other file records the current version
+   number.
 2. Run `dune runtest --force` and rebuild `./boilerplate`.
-3. Commit, then tag `v<version>` matching `VERSION`.
+3. Commit, then create an annotated tag `v<version>` matching `VERSION` with the
+   release summary in the tag message.
+
+Change history lives in `git log`; `project/SPEC.md` carries no changelog. When a bug
+shows that a contract assumption was wrong, correct the affected requirement and
+record the correction inline beside it.
 
 If opam packaging is added later, derive the `(version ...)` field in
 `dune-project` from `VERSION` instead of maintaining a second copy.

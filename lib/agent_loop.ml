@@ -431,17 +431,25 @@ let subagent_output_status output =
   in
   find words
 
-let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
+let tool_summary ?output (call : Model.tool_call) =
   let arguments = call.Model.arguments in
-  let with_status fields =
+  let with_summary fields =
     let fields =
       match fields with
       | [field] -> [compact_summary_field field]
       | _ -> fields
     in
-    Some
-      (String.concat " "
-         (call.Model.name :: (fields @ [summary_status output])))
+    let status =
+      match output with
+      | Some output -> [summary_status output]
+      | None -> []
+    in
+    Some (String.concat " " (call.Model.name :: (fields @ status)))
+  in
+  let with_output fields output_fields =
+    match output with
+    | Some output -> fields @ output_fields output
+    | None -> fields
   in
   let string_field name = Util.string_field name arguments in
   let memory_target_fields () =
@@ -476,7 +484,7 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
         | Some path -> fields @ ["path=" ^ summary_argument path]
         | None -> fields
       in
-      with_status fields
+      with_summary fields
     | None -> None)
   | "memory_write" -> (
     match string_field "target", string_field "content" with
@@ -495,7 +503,7 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
       let mode =
         match string_field "mode" with Some mode -> mode | None -> "append"
       in
-      with_status
+      with_summary
         (fields @ ["mode=" ^ summary_argument mode;
                    Printf.sprintf "bytes=%d" (String.length content)])
     | _ -> None)
@@ -507,7 +515,7 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
         | Some (`Bool true) -> fields @ ["replaceAll=true"]
         | _ -> fields
       in
-      with_status fields
+      with_summary fields
     | None -> None)
   | "memory_delete" -> (
     match memory_target_fields () with
@@ -518,29 +526,37 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
           fields @ [Printf.sprintf "confirm=%b" value]
         | _ -> fields
       in
-      with_status fields
+      with_summary fields
     | None -> None)
   | "scratchpad" -> (
     match string_field "action" with
     | Some "list" ->
-      with_status
-        ["action=\"list\""; Printf.sprintf "count=%d" (scratchpad_list_count output)]
+      with_summary
+        (with_output ["action=\"list\""] (fun output ->
+           [Printf.sprintf "count=%d" (scratchpad_list_count output)]))
     | Some "add" ->
       let id =
         match string_field "id" with
         | Some id -> Some id
-        | None -> scratchpad_confirmation_id output "added "
+        | None -> (
+          match output with
+          | Some output -> scratchpad_confirmation_id output "added "
+          | None -> None)
       in
-      let id_field =
+      let fields = ["action=\"add\""] in
+      let fields =
         match id with
-        | Some id -> "id=" ^ summary_argument id
-        | None -> "id=unknown"
+        | Some id -> fields @ ["id=" ^ summary_argument id]
+        | None -> (
+          match output with
+          | Some _ -> fields @ ["id=unknown"]
+          | None -> fields)
       in
-      with_status ["action=\"add\""; id_field; "count=1"]
+      with_summary (fields @ ["count=1"])
     | Some "update" -> (
       match string_field "id" with
       | Some id ->
-        with_status
+        with_summary
           ["action=\"update\""; "id=" ^ summary_argument id; "count=1"]
       | None -> None)
     | Some "remove" -> (
@@ -553,7 +569,7 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
             | [] -> []
             | id :: _ -> ["id=" ^ summary_argument id]
           in
-          with_status
+          with_summary
             (["action=\"remove\""] @ id_fields
              @ [Printf.sprintf "ids=%d" (List.length ids);
                 Printf.sprintf "count=%d" (List.length ids)])
@@ -562,7 +578,7 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
       | None -> (
         match string_field "id" with
         | Some id ->
-          with_status
+          with_summary
             ["action=\"remove\""; "id=" ^ summary_argument id; "count=1"]
         | None -> None))
     | Some _ | None -> None)
@@ -570,19 +586,25 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
     match string_field "query" with
     | Some query ->
       let limit = match int_summary_field "limit" arguments with Some value -> value | None -> 5 in
-      with_status
-        ["query=" ^ summary_argument query; Printf.sprintf "limit=%d" limit;
-         Printf.sprintf "results=%d" (output_line_count output)]
+      with_summary
+        (with_output
+           ["query=" ^ summary_argument query; Printf.sprintf "limit=%d" limit]
+           (fun output ->
+             [Printf.sprintf "results=%d" (output_line_count output)]))
     | None -> None)
   | "session_list" ->
-    with_status [Printf.sprintf "sessions=%d" (output_line_count output)]
+    with_summary
+      (with_output [] (fun output ->
+         [Printf.sprintf "sessions=%d" (output_line_count output)]))
   | "session_search" -> (
     match string_field "query" with
     | Some query ->
       let limit = match int_summary_field "limit" arguments with Some value -> value | None -> 5 in
-      with_status
-        ["query=" ^ summary_argument query; Printf.sprintf "limit=%d" limit;
-         Printf.sprintf "results=%d" (output_line_count output)]
+      with_summary
+        (with_output
+           ["query=" ^ summary_argument query; Printf.sprintf "limit=%d" limit]
+           (fun output ->
+             [Printf.sprintf "results=%d" (output_line_count output)]))
     | None -> None)
   | "session_read" -> (
     match string_field "id" with
@@ -598,8 +620,9 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
         | Some limit -> fields @ [Printf.sprintf "limit=%d" limit]
         | None -> fields
       in
-      with_status
-        (fields @ [Printf.sprintf "bytes=%d" (String.length output.Tool.stdout)])
+      with_summary
+        (with_output fields (fun output ->
+           [Printf.sprintf "bytes=%d" (String.length output.Tool.stdout)]))
     | None -> None)
   | "compact_context" -> (
     let keep_user_turns =
@@ -611,24 +634,29 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
         | Some _ -> "invalid")
       | _ -> "invalid"
     in
-    with_status ["keep_user_turns=" ^ keep_user_turns])
+    with_summary ["keep_user_turns=" ^ keep_user_turns])
   | "shell" -> (
     match string_field "command" with
-    | Some command -> with_status ["command=" ^ summary_argument command]
+    | Some command -> with_summary ["command=" ^ summary_argument command]
     | None -> None)
   | "read_file" -> (
     match string_field "path" with
     | Some path ->
+      let fields = ["path=" ^ summary_argument path] in
       let fields =
-        ["path=" ^ summary_argument path;
-         Printf.sprintf "bytes=%d" (String.length output.Tool.stdout)]
+        with_output fields (fun output ->
+          [Printf.sprintf "bytes=%d" (String.length output.Tool.stdout)])
       in
-      with_status
-        (if output.Tool.truncated then fields @ ["truncated=true"] else fields)
+      let fields =
+        match output with
+        | Some output when output.Tool.truncated -> fields @ ["truncated=true"]
+        | _ -> fields
+      in
+      with_summary fields
     | None -> None)
   | "view_image" -> (
     match string_field "path" with
-    | Some path -> with_status ["path=" ^ summary_argument path]
+    | Some path -> with_summary ["path=" ^ summary_argument path]
     | None -> None)
   | "write_file" -> (
     match string_field "path", string_field "content" with
@@ -638,12 +666,15 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
          Printf.sprintf "bytes=%d" (String.length content)]
       in
       let fields =
-        match write_line_delta path output.Tool.stdout with
-        | Some (added, removed) ->
-          fields @ [Printf.sprintf "+%d/-%d" added removed]
+        match output with
+        | Some output -> (
+          match write_line_delta path output.Tool.stdout with
+          | Some (added, removed) ->
+            fields @ [Printf.sprintf "+%d/-%d" added removed]
+          | None -> fields)
         | None -> fields
       in
-      with_status fields
+      with_summary fields
     | _ -> None)
   | "edit_file" -> (
     match string_field "path" with
@@ -670,19 +701,25 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
       in
       let old_text = aliased_string_field "oldText" "old_string" in
       let new_text = aliased_string_field "newText" "new_string" in
+      let output_fields =
+        match output with
+        | Some output -> (
+          match replaced_occurrences path output.Tool.stdout, old_text, new_text with
+          | Some count, Some old_text, Some new_text ->
+            [Printf.sprintf "+%d/-%d" (Util.line_count new_text * count)
+               (Util.line_count old_text * count)]
+          | _ -> [])
+        | None -> []
+      in
       let fields =
         ["path=" ^ summary_argument path]
         @ (if replace_all then ["replaceAll=true"] else [])
         @ (match lint with
            | Some lint -> ["lint=" ^ summary_argument lint]
            | None -> [])
-        @ (match replaced_occurrences path output.Tool.stdout, old_text, new_text with
-           | Some count, Some old_text, Some new_text ->
-             [Printf.sprintf "+%d/-%d" (Util.line_count new_text * count)
-                (Util.line_count old_text * count)]
-           | _ -> [])
+        @ output_fields
       in
-      with_status fields
+      with_summary fields
     | _ -> None)
   | "search_files" -> (
     match string_field "pattern" with
@@ -690,32 +727,34 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
       let path =
         match string_field "path" with Some path -> path | None -> "."
       in
-      with_status
+      with_summary
         ["pattern=" ^ summary_argument pattern; "path=" ^ summary_argument path]
     | None -> None)
   | "web_search" -> (
     match collection_or_single "queries" "query" arguments with
     | Some (values, multiple) ->
-      with_status (collection_fields "query" "queries" values multiple)
+      with_summary (collection_fields "query" "queries" values multiple)
     | None -> None)
   | "fetch_content" -> (
     match Util.field "responseId" arguments with
-    | Some (`String id) -> with_status ["responseId=" ^ summary_argument id]
+    | Some (`String id) -> with_summary ["responseId=" ^ summary_argument id]
     | Some _ -> None
     | None -> (
       match collection_or_single "urls" "url" arguments with
       | Some (values, multiple) ->
-        with_status (collection_fields "url" "urls" values multiple)
+        with_summary (collection_fields "url" "urls" values multiple)
       | None -> None))
   | "skill_list" ->
-    with_status [Printf.sprintf "count=%d" (catalogue_entry_count output.Tool.stdout)]
+    with_summary
+      (with_output [] (fun output ->
+         [Printf.sprintf "count=%d" (catalogue_entry_count output.Tool.stdout)]))
   | "skill_read" -> (
     match string_field "name" with
     | Some name -> (
       match Util.field "path" arguments with
-      | None -> with_status [summary_argument (name ^ ":SKILL.md")]
+      | None -> with_summary [summary_argument (name ^ ":SKILL.md")]
       | Some (`String path) ->
-        with_status [summary_argument (name ^ ":" ^ path)]
+        with_summary [summary_argument (name ^ ":" ^ path)]
       | Some _ -> None)
     | None -> None)
   | "subagent" -> (
@@ -723,7 +762,7 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
       match Util.field "tasks" arguments with
       | Some (`List tasks) ->
         if List.for_all (function `String _ -> true | _ -> false) tasks then
-          with_status
+          with_summary
             (Printf.sprintf "tasks=%d" (List.length tasks)
              :: (extra @ subagent_tools_summary arguments
                  @ subagent_timeout_summary arguments
@@ -744,8 +783,11 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
         | None -> fields
       in
       let fields =
-        match subagent_output_status output with
-        | Some status -> fields @ [status]
+        match output with
+        | Some output -> (
+          match subagent_output_status output with
+          | Some status -> fields @ [status]
+          | None -> fields)
         | None -> fields
       in
       let fields =
@@ -755,9 +797,14 @@ let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
           fields @ [Printf.sprintf "tasks=%d" (List.length tasks)]
         | _ -> fields
       in
-      with_status fields
+      with_summary fields
     | Some _ -> None)
   | _ -> None
+
+let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
+  tool_summary ~output call
+
+let tool_call_summary (call : Model.tool_call) = tool_summary call
 
 let append_message_with_thinking store ~id ~role ~text ~thinking =
   store.Store.append_message_with_thinking_unlocked ~id ~role ~text ~thinking
@@ -1315,7 +1362,7 @@ let tool_allowed tools name =
 
 let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
     ~on_thinking_delta ~on_context_compacted ~system_prompt ~metadata ~model ~store
-    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id
+    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~on_tool_call ~id
     ~prompt_content ~max_turns ~drain_queues =
   let* settings = auto_compact_settings () in
   let* recovery_settings = tool_recovery_settings () in
@@ -1357,6 +1404,9 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
         | [] -> Ok ()
         | call :: rest -> (
           let* () = cancellation_check () in
+          (match tool_call_summary call with
+           | Some summary -> on_tool_call (call.Model.id, call.Model.name, summary)
+           | None -> ());
           let viewed_image_content = ref None in
           let output_details =
             if call.Model.name = "state" && tool_allowed tools call.Model.name then
@@ -1638,7 +1688,8 @@ let run_tools_with_system_prompt_and_metadata_and_compaction_callback
   run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback:false
     ~on_thinking_delta:(fun _ -> ()) ~on_context_compacted ~system_prompt ~metadata
     ~model ~store ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result
-    ~id ~prompt_content:(`String prompt) ~max_turns ~drain_queues:no_queue_drain
+    ~on_tool_call:(fun _ -> ()) ~id ~prompt_content:(`String prompt) ~max_turns
+    ~drain_queues:no_queue_drain
 
 let run_tools_with_system_prompt_and_metadata ~system_prompt ~metadata ~model ~store ~tools
     ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id ~prompt ~max_turns =
@@ -1651,8 +1702,9 @@ let run_tools_with_thinking_and_compaction_callbacks ~on_thinking_delta
     ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id ~prompt ~max_turns =
   run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback:true
     ~on_thinking_delta ~on_context_compacted ~system_prompt ~metadata ~model ~store
-    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id
-    ~prompt_content:(`String prompt) ~max_turns ~drain_queues:no_queue_drain
+    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result
+    ~on_tool_call:(fun _ -> ()) ~id ~prompt_content:(`String prompt) ~max_turns
+    ~drain_queues:no_queue_drain
 
 let run_tools_with_thinking_and_compaction_callbacks_content
     ~on_thinking_delta ~on_context_compacted ~system_prompt ~metadata ~model ~store
@@ -1660,16 +1712,17 @@ let run_tools_with_thinking_and_compaction_callbacks_content
     ~prompt_content ~max_turns =
   run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback:true
     ~on_thinking_delta ~on_context_compacted ~system_prompt ~metadata ~model ~store
-    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id
-    ~prompt_content ~max_turns ~drain_queues:no_queue_drain
+    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result
+    ~on_tool_call:(fun _ -> ()) ~id ~prompt_content ~max_turns
+    ~drain_queues:no_queue_drain
 
 let run_tools_with_thinking_and_compaction_callbacks_content_and_queue_drain
     ~drain_queues ~on_thinking_delta ~on_context_compacted ~system_prompt ~metadata
     ~model ~store ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result
-    ~id ~prompt_content ~max_turns =
+    ~on_tool_call ~id ~prompt_content ~max_turns =
   run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback:true
     ~on_thinking_delta ~on_context_compacted ~system_prompt ~metadata ~model ~store
-    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~id
+    ~tools ~provider_model ~models_path ~on_text_delta ~on_tool_result ~on_tool_call ~id
     ~prompt_content ~max_turns ~drain_queues
 
 let run_tools_with_thinking_callback ~on_thinking_delta ~system_prompt ~metadata ~model

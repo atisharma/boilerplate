@@ -1,5 +1,8 @@
 let ( let* ) = Result.bind
 
+let default_timeout_seconds = 600
+let default_max_turns = 250
+
 let random_state = Random.State.make_self_init ()
 
 let schema_name schema =
@@ -84,6 +87,21 @@ let tracked_children = ref []
 let registry_closing = ref false
 let active_children = Atomic.make 0
 let active_count () = Atomic.get active_children
+let active_count_listener = ref (fun _ -> ())
+let active_count_lock = ref (Mutex.create ())
+let set_active_count_listener listener = active_count_listener := listener
+
+let adjust_active_count delta =
+  let lock = !active_count_lock in
+  Mutex.lock lock;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock lock)
+    (fun () ->
+      ignore (Atomic.fetch_and_add active_children delta);
+      let count = active_count () in
+      !active_count_listener count;
+      count)
+
 let max_tracked_children = 16
 let max_progress_bytes = 16 * 1024
 let max_stdout_bytes = 16 * 1024
@@ -100,6 +118,8 @@ let with_registry f =
 
 let reset_inherited_registry () =
   registry_lock := Mutex.create ();
+  active_count_lock := Mutex.create ();
+  active_count_listener := (fun _ -> ());
   tracked_children := [];
   registry_closing := false;
   Atomic.set active_children 0
@@ -353,7 +373,7 @@ let append_role_prompt role role_prompt system_prompt =
 
 let background_child_main session_dir id provider_model models_path ~profile
     ~thinking ~role ~role_prompt prompt result_path error_path ~tool_capability
-    ~max_turns ~child_depth ~child_lineage ~control_dir =
+    ~max_turns ~parent_id ~child_depth ~child_lineage ~control_dir =
   let progress = new_progress () in
   let text = ref "" in
   let text_full = ref false in
@@ -424,7 +444,8 @@ let background_child_main session_dir id provider_model models_path ~profile
     Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" (string_of_int child_depth);
     Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE"
       (String.concat "," child_lineage);
-    match Store.create ~session_dir ~id ~cwd:(Sys.getcwd ()) with
+    match Store.create_subagent ~session_dir ~id ~cwd:(Sys.getcwd ()) ~parent_id
+          ~depth:child_depth with
     | Error error -> finish (Error error)
     | Ok _ -> (
       match Model.load_selected_capability ?profile ?thinking ~path:models_path
@@ -455,7 +476,7 @@ let background_child_main session_dir id provider_model models_path ~profile
                ~on_context_compacted:(fun _ -> ()) ~system_prompt
                ~metadata:(Some metadata) ~model:loaded.Model.capability ~store
                ~tools:capability ~provider_model ~models_path ~on_text_delta:append_text
-               ~on_tool_result ~id ~prompt_content:(`String prompt) ~max_turns
+               ~on_tool_result ~on_tool_call:(fun _ -> ()) ~id ~prompt_content:(`String prompt) ~max_turns
            with
            | Error error -> finish (Error error)
            | Ok run -> (
@@ -469,7 +490,7 @@ let background_child_main session_dir id provider_model models_path ~profile
 
 let child_main session_dir id provider_model models_path ~profile ~thinking ~role
     ~role_prompt prompt result_path error_path ~tools ~tool_capability ~max_turns
-    ~child_depth ~child_lineage =
+    ~parent_id ~child_depth ~child_lineage =
   let finish result =
     let path, text, status =
       match result with
@@ -490,7 +511,8 @@ let child_main session_dir id provider_model models_path ~profile ~thinking ~rol
     Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" (string_of_int child_depth);
     Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE"
       (String.concat "," child_lineage);
-    match Store.create ~session_dir ~id ~cwd:(Sys.getcwd ()) with
+    match Store.create_subagent ~session_dir ~id ~cwd:(Sys.getcwd ()) ~parent_id
+          ~depth:child_depth with
     | Error error -> finish (Error error)
     | Ok _ -> (
       match Model.load_selected_capability ?profile ?thinking ~path:models_path
@@ -618,12 +640,14 @@ let spawn_child session_dir provider_model models_path ~profile ~thinking ~role
         background_child_main session_dir spec.id provider_model models_path
           ~profile ~thinking ~role ~role_prompt prompt (Option.get !result_path)
           (Option.get !error_path) ~tool_capability
-          ~max_turns:(Option.get max_turns) ~child_depth:spec.depth
+          ~max_turns:(Option.get max_turns) ~parent_id:spec.parent_id
+          ~child_depth:spec.depth
           ~child_lineage:spec.lineage ~control_dir:directory
       | None ->
         child_main session_dir spec.id provider_model models_path ~profile ~thinking
           ~role ~role_prompt prompt (Option.get !result_path) (Option.get !error_path)
-          ~tools ~tool_capability ~max_turns ~child_depth:spec.depth
+          ~tools ~tool_capability ~max_turns ~parent_id:spec.parent_id
+          ~child_depth:spec.depth
           ~child_lineage:spec.lineage)
     else if pid < 0 then (
       remove (Option.get !result_path);
@@ -659,12 +683,12 @@ let abort_child child =
   child.untrack ();
   remove child.result_path;
   remove child.error_path;
-  ignore (Atomic.fetch_and_add active_children (-1))
+  ignore (adjust_active_count (-1))
 
 let wait_child_result child deadline =
   Fun.protect
     ~finally:(fun () ->
-      ignore (Atomic.fetch_and_add active_children (-1));
+      ignore (adjust_active_count (-1));
       child.untrack ();
       remove child.result_path;
       remove child.error_path)
@@ -781,7 +805,7 @@ let finalize_background_locked tracked ended_by =
             None)
     in
     tracked.progress.status <- status;
-    ignore (Atomic.fetch_and_add active_children (-1));
+    ignore (adjust_active_count (-1));
     tracked.progress.phase <- status_name status;
     tracked.progress.error <- error;
     tracked.progress.result_preview <- result_preview;
@@ -949,7 +973,7 @@ let run_batch session_dir parent_id provider_model models_path ~profile ~thinkin
         List.iter abort_child acc;
         Error error
       | Ok child ->
-        ignore (Atomic.fetch_and_add active_children 1);
+        ignore (adjust_active_count 1);
         spawn (child :: acc) rest)
   in
   let* children = spawn [] prepared in
@@ -1004,7 +1028,7 @@ let subagent_max_turns () =
     | Some _ -> "BOILERPLATE_SUBAGENT_MAX_TURNS"
     | None -> "BOILERPLATE_MAX_TURNS"
   in
-  Util.timeout_seconds ~env ~default:100
+  Util.timeout_seconds ~env ~default:default_max_turns
 
 let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds ?role
     ?role_prompt ~profile ~thinking ~session_dir ~parent_id ~provider_model ~models_path
@@ -1017,7 +1041,7 @@ let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_second
       match timeout_seconds with
       | Some seconds when seconds > 0 -> Ok seconds
       | Some _ -> Error "timeout_seconds must be a positive integer"
-      | None -> Util.timeout_seconds ~env:"BOILERPLATE_SUBAGENT_TIMEOUT" ~default:600
+      | None -> Util.timeout_seconds ~env:"BOILERPLATE_SUBAGENT_TIMEOUT" ~default:default_timeout_seconds
     in
     let* depth, max_depth, lineage =
       Subagent_depth.current_context ~parent_id
@@ -1245,7 +1269,7 @@ let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds 
       match timeout_seconds with
       | Some seconds when seconds > 0 -> Ok seconds
       | Some _ -> Error "timeout_seconds must be a positive integer"
-      | None -> Util.timeout_seconds ~env:"BOILERPLATE_SUBAGENT_TIMEOUT" ~default:600
+      | None -> Util.timeout_seconds ~env:"BOILERPLATE_SUBAGENT_TIMEOUT" ~default:default_timeout_seconds
     in
     let* depth, max_depth, lineage =
       Subagent_depth.current_context ~parent_id
@@ -1314,7 +1338,7 @@ let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds 
                         remove_tree control_dir;
                         Error error
                       | Ok child ->
-                        ignore (Atomic.fetch_and_add active_children 1);
+                        ignore (adjust_active_count 1);
                         let tracked =
                           { child; role; session_dir; control_dir; started_at;
                             deadline = started_at +. float_of_int timeout;

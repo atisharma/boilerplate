@@ -22,7 +22,10 @@ val editor_lines :
   ?framed:bool -> Tui_editor.t -> width:int -> height:int ->
   Tui_markdown.line list * (int * int) option
 
-(** [selector_lines] includes PageUp/PageDown navigation in its heading. *)
+(** [selector_lines] renders the resume selector: a heading naming the
+    Up/Down, PageUp/PageDown, Right/Left, Enter, and Esc keys, then one row per
+    visible selector row with the current marker, selection marker, indentation,
+    tree marker, clipped id column, and display name. *)
 val selector_lines :
   Tui_sessions.selector -> current_id:string -> width:int -> Tui_markdown.line list
 

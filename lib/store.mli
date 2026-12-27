@@ -118,6 +118,14 @@ val valid_id : string -> bool
 val create :
   session_dir:string -> id:string -> cwd:string -> (string, string) result
 
+(** Create a subagent child session: same file and workspace creation as
+    [create], but the header carries the subagent marker with [parent_id] and
+    [depth]. Rejects an invalid session id, an invalid parent id, or a depth
+    below 1. *)
+val create_subagent :
+  session_dir:string -> id:string -> cwd:string -> parent_id:string -> depth:int ->
+  (string, string) result
+
 (** Hold the cross-process run lock for [f]. Unlocked mutations must execute
     inside this callback. The lock is non-blocking: if another process holds
     it, returns an error telling the caller to launch a new session. *)

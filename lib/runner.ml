@@ -139,7 +139,7 @@ let run_tools_with_thinking_and_compaction_callbacks_and_system_prompt
 
 let run_tools_with_thinking_and_compaction_callbacks_and_system_prompt_content_and_queue_drain
     ~drain_queues ~on_thinking_delta ~on_context_compacted ~system_prompt ~profile ~thinking
-    ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path
+    ~on_text_delta ~on_tool_result ~on_tool_call ~session_dir ~id ~provider_model ~models_path
     ~prompt_content =
   try
     let* max_turns = max_turns () in
@@ -152,7 +152,7 @@ let run_tools_with_thinking_and_compaction_callbacks_and_system_prompt_content_a
       ~drain_queues ~on_thinking_delta ~on_context_compacted ~system_prompt
       ~metadata:(Some loaded.Model.effective.metadata)
       ~model:loaded.Model.capability ~store ~tools ~provider_model ~models_path
-      ~on_text_delta ~on_tool_result ~id ~prompt_content ~max_turns
+      ~on_text_delta ~on_tool_result ~on_tool_call ~id ~prompt_content ~max_turns
   with exn -> Error (Printexc.to_string exn)
 
 let run_tools_with_thinking_and_compaction_callbacks_and_system_prompt_content
@@ -162,8 +162,8 @@ let run_tools_with_thinking_and_compaction_callbacks_and_system_prompt_content
   run_tools_with_thinking_and_compaction_callbacks_and_system_prompt_content_and_queue_drain
     ~drain_queues:(fun ~include_follow_up:_ ~final_turn:_ ~append:_ () -> Ok false)
     ~on_thinking_delta ~on_context_compacted ~system_prompt ~profile ~thinking
-    ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model ~models_path
-    ~prompt_content
+    ~on_text_delta ~on_tool_result ~on_tool_call:(fun _ -> ()) ~session_dir ~id
+    ~provider_model ~models_path ~prompt_content
 
 let run_tools_with_thinking_callback_and_system_prompt ~on_thinking_delta ~system_prompt
     ~profile ~thinking ~on_text_delta ~on_tool_result ~session_dir ~id ~provider_model

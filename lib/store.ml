@@ -257,27 +257,36 @@ let fresh_entry_id session =
   in
   fresh_entry_id_against used
 
-let session_header ~id ~cwd ~timestamp ?parent_session () =
+let session_header ~id ~cwd ~timestamp ?parent_session ?subagent () =
   let* project = Project.of_env () in
   let* network = Network_policy.of_env () in
   let network = Network_policy.to_string network in
   match project with
   | None ->
-    Ok (Session.header_json ~id ~cwd ~timestamp ?parent_session ~network ())
+    Ok (Session.header_json ~id ~cwd ~timestamp ?parent_session ~network ?subagent ())
   | Some attachment ->
     Ok
-      (Session.header_json ~id ~cwd ~timestamp ?parent_session
+      (Session.header_json ~id ~cwd ~timestamp ?parent_session ?subagent
          ~project_dir:attachment.Project.directory
          ~project_read_only:attachment.Project.read_only ~network ())
 
-let create_jsonl ~session_dir ~id ~cwd =
+let create_jsonl ~session_dir ~id ~cwd ?subagent () =
   if not (valid_id id) then errorf "invalid session id %s" id
   else
-    let* header = session_header ~id ~cwd ~timestamp:(timestamp ()) () in
+    let* header = session_header ~id ~cwd ~timestamp:(timestamp ()) ?subagent () in
     let* () = ensure_dir session_dir in
     let path = session_path session_dir id in
     write_new_file_with_workspace ~session_dir ~id ~path
       ~contents:(Jsonl.encode header)
+
+let create_subagent ~session_dir ~id ~cwd ~parent_id ~depth =
+  if not (valid_id id) then errorf "invalid session id %s" id
+  else if not (valid_id parent_id) then
+    errorf "invalid subagent parent id %s" parent_id
+  else if depth < 1 then errorf "invalid subagent depth %d" depth
+  else
+    let subagent : Session.subagent = { parent_id; depth } in
+    create_jsonl ~session_dir ~id ~cwd ~subagent ()
 
 let with_run_lock_jsonl ~session_dir ~id f =
   if not (valid_id id) then errorf "invalid session id %s" id
@@ -821,7 +830,7 @@ let jsonl ~session_dir =
   { session_dir;
     session_path = session_path session_dir;
     workspace_path = workspace_path session_dir;
-    create = create_jsonl ~session_dir;
+    create = (fun ~id ~cwd -> create_jsonl ~session_dir ~id ~cwd ());
     with_run_lock = with_run_lock_jsonl ~session_dir;
     read = read_jsonl ~session_dir;
     append_message = append_message_jsonl ~session_dir;

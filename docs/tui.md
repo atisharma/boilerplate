@@ -144,11 +144,21 @@ display name while idle. A session without an explicit name uses its first
 user message as its display name. A session name is metadata only: the session
 ID, header ID, workspace, locks, and references do not change.
 `/resume` opens a keyboard selector with two-column rows: session id, then
-display name. Rows are clipped to the terminal width and never wrap: Up/Down
-chooses, PageUp/PageDown scrolls, Enter reconnects, and Esc cancels. Switching during an
-active generation cancels and settles the old generation before closing its
-connection; the target connection is opened first so an open failure leaves the
-current session connected.
+display name. Top-level rows are ordinary sessions ordered newest first; a
+session with subagent children shows a `[N sub]` count. Rows are clipped to the
+terminal width and never wrap: Up/Down chooses, PageUp/PageDown scrolls, Right
+expands the selected row's children in place, Left collapses an expanded row
+(or moves from a child row to its parent row), Enter reconnects to the selected
+session, and Esc cancels. Subagent child rows are indented, prefixed with
+`sub:` before the display name, and nest to the depth of their parent chain.
+Children whose parent session is missing, including older children without a
+header marker, are grouped under a trailing `unparented subagents` row that
+Right or Enter toggles like any parent row without reconnecting. The current
+session is marked with `*`, and opening the selector expands the ancestors of
+the current session when it is a subagent child. Switching during an active
+generation cancels and settles the old generation before closing its
+connection; the target connection is opened first so an open failure leaves
+the current session connected.
 
 Without `--id`, the TUI opens the session id derived from the canonical working
 directory. If another process holds that session's run lock, the prompt is

@@ -32,21 +32,27 @@ let transcript_lines ?spinner state ~width =
          | _ -> String.trim entry.Tui_state.text <> "")
   in
   let entry_lines entry =
-    let header_lines =
-      match header entry.Tui_state.kind with
-      | None -> []
-      | Some (text, style) -> [ [ span ~style text ] ]
-    in
-    let content_lines =
-      match entry.Tui_state.kind with
-      | Tool_result ->
-        Tui_markdown.render_code_block (content_style entry.kind)
-          entry.Tui_state.text
-      | _ ->
-        Tui_markdown.render_with_style ~width (content_style entry.kind)
-          entry.Tui_state.text
-    in
-    header_lines @ content_lines
+    match entry.Tui_state.kind with
+    | Tui_state.Tool_result when entry.Tui_state.streaming ->
+      [ [ span
+            ~style:{ Tui_markdown.default_style with tone = Tool; italic = true }
+            ("> " ^ entry.Tui_state.text) ] ]
+    | _ ->
+      let header_lines =
+        match header entry.Tui_state.kind with
+        | None -> []
+        | Some (text, style) -> [ [ span ~style text ] ]
+      in
+      let content_lines =
+        match entry.Tui_state.kind with
+        | Tool_result ->
+          Tui_markdown.render_code_block (content_style entry.kind)
+            entry.Tui_state.text
+        | _ ->
+          Tui_markdown.render_with_style ~width (content_style entry.kind)
+            entry.Tui_state.text
+      in
+      header_lines @ content_lines
   in
   let rec join = function
     | [] -> []
@@ -322,57 +328,88 @@ let selector_lines selector ~current_id ~width =
     else Tui_markdown.clip ~offset:0 ~width:(limit - 3) text ^ "..."
   in
   let title_text =
-    truncate width "resume session (Up/Down, PageUp/PageDown, Enter, Esc):"
+    truncate width
+      "resume session (Up/Down, PageUp/PageDown, Right expand, Left collapse, Enter, Esc):"
   in
   let title =
     [ span ~style:{ Tui_markdown.default_style with bold = true } title_text ]
   in
-  let selected_id =
-    match Tui_sessions.selected selector with
-    | Some info -> Some info.Tui_sessions.id
-    | None -> None
-  in
-  let items = Tui_sessions.visible selector in
+  let rows = Tui_sessions.visible selector in
+  let selected_index = selector.Tui_sessions.selected - selector.Tui_sessions.top in
   let max_id_width =
     List.fold_left
-      (fun maximum info ->
-        max maximum (Tui_markdown.display_width info.Tui_sessions.id))
-      0 items
+      (fun maximum row ->
+        match row.Tui_sessions.kind with
+        | Tui_sessions.Entry info ->
+          max maximum (Tui_markdown.display_width info.Tui_sessions.id)
+        | Tui_sessions.Unparented_group _ -> maximum)
+      0 rows
   in
-  let available = max 0 (width - 3) in
+  let available = max 0 (width - 5) in
   let id_column =
     if available = 0 then 0
     else min max_id_width (max 1 (available / 3))
   in
   let rows =
-    List.map
-      (fun info ->
-        let marker = if info.Tui_sessions.id = current_id then "*" else " " in
-        let selected = if Some info.Tui_sessions.id = selected_id then "> " else "  " in
-        let prefix = marker ^ selected in
-        let id_text = truncate id_column info.Tui_sessions.id in
-        let id_width = Tui_markdown.display_width id_text in
-        let id_padding = String.make (max 0 (id_column - id_width)) ' ' in
-        let name_text =
-          match info.name with
-          | Some name when name <> "" -> name
-          | _ ->
-            if info.readable then ""
-            else "unreadable: " ^ info.detail
+    List.mapi
+      (fun index row ->
+        let marker =
+          match row.Tui_sessions.kind with
+          | Tui_sessions.Entry info when info.Tui_sessions.id = current_id -> "*"
+          | _ -> " "
         in
-        let name_width =
-          max 0 (width - Tui_markdown.display_width prefix - id_column - 2)
+        let selected = if index = selected_index then "> " else "  " in
+        let depth_spaces = String.make (2 * row.Tui_sessions.depth) ' ' in
+        let tree_marker =
+          if row.Tui_sessions.child_count = 0 then "  "
+          else if row.Tui_sessions.expanded then "- "
+          else "+ "
         in
+        let prefix = marker ^ selected ^ depth_spaces ^ tree_marker in
+        let id_text, name_text, readable =
+          match row.Tui_sessions.kind with
+          | Tui_sessions.Entry info ->
+            let name_text =
+              match info.Tui_sessions.name with
+              | Some name when name <> "" -> name
+              | _ ->
+                if info.Tui_sessions.readable then ""
+                else "unreadable: " ^ info.Tui_sessions.detail
+            in
+            let name_text =
+              if info.Tui_sessions.subagent <> None then "sub: " ^ name_text
+              else name_text
+            in
+            (truncate id_column info.Tui_sessions.id, name_text,
+             info.Tui_sessions.readable)
+          | Tui_sessions.Unparented_group _ ->
+            (String.make id_column ' ', "unparented subagents", true)
+        in
+        let suffix =
+          if row.Tui_sessions.child_count > 0 then
+            Printf.sprintf " [%d sub]" row.Tui_sessions.child_count
+          else ""
+        in
+        let id_padding =
+          String.make
+            (max 0 (id_column - Tui_markdown.display_width id_text)) ' '
+        in
+        let reserved =
+          Tui_markdown.display_width prefix + id_column + 2
+          + Tui_markdown.display_width suffix
+        in
+        let name_width = max 0 (width - reserved) in
         let text =
           prefix ^ id_text ^ id_padding ^ "  "
-          ^ truncate name_width name_text
+          ^ truncate name_width name_text ^ suffix
         in
         let text = truncate width text in
-        [ span
-            ~style:(if info.readable then Tui_markdown.default_style
-                    else { Tui_markdown.default_style with tone = Error })
-            text ])
-      items
+        let style =
+          if readable then Tui_markdown.default_style
+          else { Tui_markdown.default_style with tone = Error }
+        in
+        [ span ~style text ])
+      rows
   in
   title :: rows
 

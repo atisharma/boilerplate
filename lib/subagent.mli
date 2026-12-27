@@ -9,12 +9,11 @@
 (** Execute tasks with an optional tool allowlist and capability.
 
     [timeout_seconds] must be positive. It overrides
-    [BOILERPLATE_SUBAGENT_TIMEOUT] for this invocation and defaults to 60
+    [BOILERPLATE_SUBAGENT_TIMEOUT] for this invocation and defaults to 600
     seconds when the override and environment variable are both absent.
     Invalid values are errors. The override is not written to the child
-    environment. Tool-enabled children use [BOILERPLATE_SUBAGENT_MAX_TURNS],
-    falling back to [BOILERPLATE_MAX_TURNS], with default 100 when both are
-    absent; invalid values are errors. The result contains
+    environment. Tool-enabled children use the turn limit resolved by
+    [subagent_max_turns]. The result contains
     [[Task N]]-labelled replies in task order. [role] and [role_prompt] are
     optional metadata/heading inputs supplied by the caller. [role_prompt] is
     caller-loaded raw Markdown; omitted means no role prompt. Subagent does
@@ -33,7 +32,7 @@ val execute_detailed :
 
 (** Resolve the effective tool-enabled subagent turn limit from
     [BOILERPLATE_SUBAGENT_MAX_TURNS], [BOILERPLATE_MAX_TURNS], or the default
-    of 100. Invalid values are errors. *)
+    of 250. Invalid values are errors. *)
 val subagent_max_turns : unit -> (int, string) result
 
 (** As [execute_detailed], with explicit profile and thinking selection.
@@ -60,6 +59,10 @@ val execute_with_options :
 
 (** Return the number of active child subagents owned by this process. *)
 val active_count : unit -> int
+
+(** Set the callback invoked with the new count whenever an active child is
+    added or removed. *)
+val set_active_count_listener : (int -> unit) -> unit
 
 (** Compatibility wrapper returning only the tool output. Depth and lineage
     are validated before spawning. At the root, depth is zero and lineage is

@@ -1141,6 +1141,83 @@ let test_tool_result_summary_status_and_safety () =
     assert (not (contains summary "secret-new"))
   | None -> failwith "memory_edit summary is missing"
 
+let test_tool_call_summary () =
+  let call name fields =
+    { Model.id = "call"; name; arguments = `Assoc fields }
+  in
+  (match
+     Agent_loop.tool_call_summary
+       (call "subagent"
+          ["tasks", `List [`String "one"; `String "two"]])
+   with
+   | Some summary ->
+     assert (String.starts_with ~prefix:"subagent tasks=2" summary);
+     assert (not (contains summary "(ok)"))
+   | None -> failwith "subagent start summary is missing");
+  assert
+    (Agent_loop.tool_call_summary
+       (call "shell"
+          ["command", `String "printf hello\nworld\t\001"])
+     = Some "shell \"printf hello\\nworld\\t\\x01\"");
+  assert
+    (Agent_loop.tool_call_summary
+       (call "shell" ["command", `String "printf hello"])
+     = Some "shell \"printf hello\"")
+
+let test_tool_call_start_callback () =
+  with_temp_dir (fun directory ->
+      let id = "tool-call-start" in
+      let store = Store.jsonl ~session_dir:directory in
+      let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+      let call =
+        { Model.id = "call-start"; name = "shell";
+          arguments = `Assoc ["command", `String "printf hello"] }
+      in
+      let responses =
+        ref
+          [ { Model.text = ""; thinking = None; tool_calls = [call];
+              usage = Model.empty_usage; finish_reason = None };
+            { Model.text = "done"; thinking = None; tool_calls = [];
+              usage = Model.empty_usage; finish_reason = None } ]
+      in
+      let completions = ref 0 in
+      let received_schemas = ref [] in
+      let received_messages = ref [] in
+      let model =
+        injected_model_capability ~responses ~completions ~received_schemas
+          ~received_messages
+      in
+      let events = ref [] in
+      let callbacks = ref [] in
+      let tools =
+        injected_tools_capability
+          ~execute_detailed:
+            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+              events := "execute" :: !events;
+              Ok
+                ({ Tool.stdout = "ok"; stderr = ""; exit_code = 0;
+                   truncated = false },
+                 None))
+      in
+      let _ =
+        ok
+          (Agent_loop.run_tools_with_thinking_and_compaction_callbacks_content_and_queue_drain
+             ~drain_queues:(fun ~include_follow_up:_ ~final_turn:_ ~append:_ () ->
+               Ok false)
+             ~on_thinking_delta:(fun _ -> ()) ~on_context_compacted:(fun _ -> ())
+             ~system_prompt:"" ~metadata:None ~model ~store ~tools
+             ~provider_model:"injected/model" ~models_path:"models.json"
+             ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+             ~on_tool_call:(fun (call_id, tool_name, summary) ->
+               events := "callback" :: !events;
+               callbacks := (call_id, tool_name, summary) :: !callbacks)
+             ~id ~prompt_content:(`String "go") ~max_turns:3)
+      in
+      assert
+        (List.rev !callbacks
+         = [("call-start", "shell", "shell \"printf hello\"")]);
+      assert (List.rev !events = ["callback"; "execute"]))
+
 let test_run_chat_system_prompt_replaces_persisted_system () =
   with_temp_dir (fun directory ->
       let id = "chat-persisted-system" in
@@ -2533,8 +2610,8 @@ let run_steering_case ~responses ~steering_texts ~follow_up_texts ~max_turns =
              ~on_thinking_delta:(fun _ -> ()) ~on_context_compacted:(fun _ -> ())
              ~system_prompt:"" ~metadata:None ~model ~store ~tools
              ~provider_model:"injected/model" ~models_path:"models.json"
-             ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ()) ~id
-             ~prompt_content:(`String "go") ~max_turns)
+             ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+             ~on_tool_call:(fun _ -> ()) ~id ~prompt_content:(`String "go") ~max_turns)
       in
       let session = ok (store.read ~id) in
       let durable_messages = ok (Context.messages session) in
@@ -3015,6 +3092,8 @@ let () =
   test_run_tools_max_turns_guard ();
   test_tool_result_summary_arguments ();
   test_tool_result_summary_status_and_safety ();
+  test_tool_call_summary ();
+  test_tool_call_start_callback ();
   test_auto_compact_chat_at_threshold ();
   test_auto_compact_chat_below_threshold ();
   test_auto_compact_default_max_tokens_zero_uses_percent ();

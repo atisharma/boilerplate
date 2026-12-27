@@ -47,6 +47,8 @@ val close_connection : connection -> (unit, string) result
 
 val tool_result_event :
   ?summary:string -> string -> string -> Yojson.Basic.t option -> Yojson.Basic.t
+val tool_call_start_event : string -> string -> string -> Yojson.Basic.t
+val subagent_count_event : int -> Yojson.Basic.t
 val thinking_update_event : string -> Yojson.Basic.t
 val context_compacted_event :
   entry_id:string -> keep_user_turns:int -> before_messages:int -> after_messages:int ->

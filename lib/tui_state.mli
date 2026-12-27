@@ -11,6 +11,7 @@ type entry = {
 
 type t = {
   mutable entries_rev : entry list;
+  mutable active_tool_calls : (string * entry) list;
   mutable session_id : string;
   mutable session_name : string option;
   mutable project_dir : string option;

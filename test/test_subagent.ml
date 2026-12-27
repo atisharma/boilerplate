@@ -5,6 +5,7 @@ module Store = Boilerplate.Store
 module Model = Boilerplate.Model
 module Subagent_depth = Boilerplate.Subagent_depth
 module Agent_loop = Boilerplate.Agent_loop
+module Session = Boilerplate.Session
 
 let ok = function
   | Ok value -> value
@@ -110,6 +111,16 @@ let test_parallel_subagents () =
         |> List.filter (fun name -> Filename.check_suffix name ".jsonl")
       in
       assert (List.length sessions = 5);
+      List.iter
+        (fun name ->
+          let id = Filename.remove_extension name in
+          let session = ok (Store.read ~session_dir:directory ~id) in
+          match Session.subagent session with
+          | Some marker ->
+            assert (marker.Session.parent_id = "parent");
+            assert (marker.Session.depth = 1)
+          | None -> failwith ("subagent child session lacks header marker: " ^ id))
+        sessions;
       let failing_curl = Filename.concat directory "failing-curl" in
       write failing_curl "#!/bin/sh\nprintf 'simulated failure\\n' >&2\nexit 22\n";
       Unix.chmod failing_curl 0o755;
@@ -145,6 +156,27 @@ let write_curl directory name script =
   Unix.chmod curl 0o755;
   Unix.putenv "CURL" curl;
   curl
+
+let test_subagent_active_count_listener () =
+  assert (Subagent.active_count () = 0);
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () -> Subagent.set_active_count_listener (fun _ -> ()))
+        (fun () ->
+          let config = write_config directory in
+          ignore
+            (write_curl directory "listener-curl"
+               "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"subagent reply\"}}]}' > \"$out\"\n");
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          let counts = ref [] in
+          Subagent.set_active_count_listener (fun count ->
+              counts := count :: !counts);
+          ignore
+            (ok
+               (Subagent.execute ~session_dir:directory ~parent_id:"parent"
+                  ~provider_model:"local/model-name" ~models_path:config ["one"]));
+          assert (List.rev !counts = [1; 0]);
+          assert (Subagent.active_count () = 0)))
 
 let model_response text calls =
   let call_json (id, name, arguments) =
@@ -2423,7 +2455,7 @@ let max_turns_in_env overrides =
   String.trim output
 
 let test_subagent_max_turns_default_and_fallback () =
-  assert (max_turns_in_env [||] = "100");
+  assert (max_turns_in_env [||] = "250");
   assert (max_turns_in_env [| "BOILERPLATE_MAX_TURNS=37" |] = "37");
   assert
     (max_turns_in_env
@@ -2437,6 +2469,7 @@ let run_standard_tests () =
       test_subagent_child_prompt_load_failure;
       test_subagent_endpoint_load_failure_stays_in_child;
       test_parallel_subagents;
+      test_subagent_active_count_listener;
       test_subagent_timeout_kills_child;
       test_subagent_signal_kill;
       test_subagent_invalid_timeout_values;

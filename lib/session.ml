@@ -1,9 +1,12 @@
+type subagent = { parent_id : string; depth : int }
+
 type header = {
   raw : Jsonl.value;
   id : string;
   version : int;
   cwd : string option;
   network : string option;
+  subagent : subagent option;
 }
 
 type entry = {
@@ -33,6 +36,21 @@ let optional_string_field name json =
   | Some (`String value) -> Ok (Some value)
   | _ -> Error (Printf.sprintf "field %s must be a string or null" name)
 
+let parse_subagent json =
+  match Util.field "subagent" json with
+  | None -> Ok None
+  | Some (`Assoc fields) -> (
+    match List.assoc_opt "parentId" fields with
+    | Some (`String parent_id) when parent_id <> "" -> (
+      match List.assoc_opt "depth" fields with
+      | Some (`Int depth) when depth >= 1 -> Ok (Some { parent_id; depth })
+      | _ ->
+        Error "invalid session header subagent: depth must be an integer >= 1")
+    | _ ->
+      Error "invalid session header subagent: parentId must be a non-empty string")
+  | Some _ ->
+    Error "invalid session header subagent: expected an object"
+
 let parse_header (value : Jsonl.value) =
   match Util.string_field "type" value.json with
   | Some "session" -> (
@@ -56,7 +74,8 @@ let parse_header (value : Jsonl.value) =
           | Error error -> Error ("invalid session header network: " ^ error))
         | None -> Ok ()
       in
-      Ok { raw = value; id; version; cwd; network })
+      let* subagent = parse_subagent value.json in
+      Ok { raw = value; id; version; cwd; network; subagent })
     | Some _, Some _ -> Error "unsupported session header version"
     | _ -> Error "session header requires string id and integer version")
   | _ -> Error "first JSONL record must be a session header"
@@ -527,9 +546,10 @@ let header_id session = session.header.id
 let cwd session = session.header.cwd
 let network session = session.header.network
 let header_version session = session.header.version
+let subagent session = session.header.subagent
 
 let header_json ~id ~cwd ~timestamp ?parent_session ?project_dir
-    ?project_read_only ?network () =
+    ?project_read_only ?network ?subagent () =
   let parent =
     match parent_session with
     | None -> []
@@ -547,10 +567,16 @@ let header_json ~id ~cwd ~timestamp ?parent_session ?project_dir
     | None -> []
     | Some mode -> ["network", `String mode]
   in
+  let subagent =
+    match subagent with
+    | None -> []
+    | Some { parent_id; depth } ->
+      ["subagent", `Assoc ["parentId", `String parent_id; "depth", `Int depth]]
+  in
   `Assoc
     (["type", `String "session"; "version", `Int 3; "id", `String id;
       "timestamp", `String timestamp; "cwd", `String cwd]
-     @ project @ network @ parent)
+     @ project @ network @ parent @ subagent)
 
 let message_content_json_with_thinking ~thinking ~id ~parent_id ~timestamp ~role
     ~content ~message_timestamp =

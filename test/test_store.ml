@@ -1991,7 +1991,40 @@ let test_session_names () =
          | Error error -> contains error "exceeds 256 bytes"
          | Ok _ -> false))
 
+let test_create_subagent_header () =
+  with_temp_dir (fun directory ->
+      ignore
+        (ok
+           (Store.create_subagent ~session_dir:directory
+              ~id:"parent-sub-0-aaaaaa" ~cwd:"/tmp/work" ~parent_id:"parent"
+              ~depth:2));
+      let session =
+        ok (Store.read ~session_dir:directory ~id:"parent-sub-0-aaaaaa")
+      in
+      (match Session.subagent session with
+       | Some marker ->
+         assert (marker.Session.parent_id = "parent");
+         assert (marker.Session.depth = 2)
+       | None -> failwith "subagent marker missing from created child header");
+      assert (Sys.file_exists (Store.workspace_path directory "parent-sub-0-aaaaaa"));
+      let plain_header =
+        Yojson.Basic.to_string (Session.header_json ~id:"plain" ~cwd:"/tmp/work"
+          ~timestamp:"T" ())
+      in
+      assert (not (contains plain_header "subagent"));
+      expect_store_error "invalid session id"
+        (Store.create_subagent ~session_dir:directory ~id:"bad/id"
+           ~cwd:"/tmp/work" ~parent_id:"parent" ~depth:1);
+      expect_store_error "invalid subagent parent id"
+        (Store.create_subagent ~session_dir:directory ~id:"child-1"
+           ~cwd:"/tmp/work" ~parent_id:"" ~depth:1);
+      expect_store_error "invalid subagent depth"
+        (Store.create_subagent ~session_dir:directory ~id:"child-2"
+           ~cwd:"/tmp/work" ~parent_id:"parent" ~depth:0);
+      assert (not (Sys.file_exists (Store.session_path directory "child-2"))))
+
 let () =
+  test_create_subagent_header ();
   test_normalize_entry_references ();
   test_session_names ();
   test_usage_metadata ();

@@ -9,6 +9,7 @@ type entry = {
 
 type t = {
   mutable entries_rev : entry list;
+  mutable active_tool_calls : (string * entry) list;
   mutable session_id : string;
   mutable session_name : string option;
   mutable project_dir : string option;
@@ -54,7 +55,8 @@ type command =
   | Invalid of string
 
 let create ~session_id ~show_thinking =
-  { entries_rev = []; session_id; session_name = None; project_dir = None;
+  { entries_rev = []; active_tool_calls = []; session_id; session_name = None;
+    project_dir = None;
     active = false; streaming = false; active_subagents = 0;
     show_thinking; model = "unknown"; profile = None; thinking = "off";
     total_tokens = None; prompt_tokens = None; completion_tokens = None;
@@ -82,6 +84,7 @@ let add_error state text = add_entry state Error text
 
 let reset_for_session state ~session_id =
   state.entries_rev <- [];
+  state.active_tool_calls <- [];
   state.session_id <- session_id;
   state.session_name <- None;
   state.project_dir <- None;
@@ -212,6 +215,38 @@ let handle_thinking state record =
   | Some text when text <> "" -> add_or_append state Thinking text
   | _ -> ()
 
+let handle_tool_call_start state record =
+  match string_field "toolCallId" record with
+  | None -> ()
+  | Some call_id ->
+    let summary =
+      match string_field "summary" record with
+      | Some summary when summary <> "" -> summary
+      | _ -> (
+        match string_field "toolName" record with
+        | Some name -> name
+        | None -> "tool")
+    in
+    List.iter
+      (fun (id, existing : string * entry) ->
+        if id = call_id then existing.streaming <- false)
+      state.active_tool_calls;
+    let entry =
+      { kind = Tool_result; text = summary; streaming = true; has_delta = false }
+    in
+    state.entries_rev <- entry :: state.entries_rev;
+    state.active_tool_calls <-
+      (call_id, entry)
+      :: List.filter (fun (id, _) -> id <> call_id) state.active_tool_calls;
+    touch state
+
+let handle_subagent_count state record =
+  match int_field "active" record with
+  | Some count when count >= 0 ->
+    state.active_subagents <- count;
+    touch state
+  | _ -> ()
+
 let handle_tool_result state record =
   let summary =
     match string_field "summary" record with
@@ -224,7 +259,21 @@ let handle_tool_result state record =
   (match state.entries_rev with
    | entry :: _ when entry.kind = Assistant -> entry.streaming <- false
    | _ -> ());
-  add_entry state Tool_result summary;
+  let call_id = string_field "toolCallId" record in
+  let matched =
+    match call_id with
+    | None -> None
+    | Some id -> List.find_opt (fun (existing, _) -> existing = id) state.active_tool_calls
+  in
+  (match matched with
+   | Some (_, entry) ->
+     entry.text <- summary;
+     entry.streaming <- false;
+     state.active_tool_calls <-
+       List.filter (fun (existing, _) -> Some existing <> call_id)
+         state.active_tool_calls;
+     touch state
+   | None -> add_entry state Tool_result summary);
   state.streaming <- false
 
 let handle_compaction state record =
@@ -504,9 +553,14 @@ let handle_record state record =
   | Some "message_update" -> handle_message_update state record
   | Some "message_end" -> handle_message_end state record
   | Some "thinking_update" -> handle_thinking state record
+  | Some "tool_call_start" -> handle_tool_call_start state record
   | Some "tool_result" -> handle_tool_result state record
+  | Some "subagent_count" -> handle_subagent_count state record
   | Some "context_compacted" -> handle_compaction state record
   | Some "agent_settled" ->
+    List.iter (fun (_, item : string * entry) -> item.streaming <- false)
+      state.active_tool_calls;
+    state.active_tool_calls <- [];
     state.active <- false;
     state.streaming <- false;
     state.pending_steer <- 0;

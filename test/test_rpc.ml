@@ -243,6 +243,20 @@ let test_tool_result_event () =
   assert (not (contains without_details "\"details\""));
   assert (not (contains without_details "\"summary\""))
 
+let test_live_status_events () =
+  let start =
+    Yojson.Basic.to_string
+      (Rpc.tool_call_start_event "call-1" "shell" "shell \"printf hello\"")
+  in
+  assert (contains start "\"type\":\"tool_call_start\"");
+  assert (contains start "\"toolCallId\":\"call-1\"");
+  assert (contains start "\"toolName\":\"shell\"");
+  assert (contains start "\"summary\":\"shell \\\"printf hello\\\"\"");
+  assert (not (contains start "(ok)"));
+  let count = Yojson.Basic.to_string (Rpc.subagent_count_event 3) in
+  assert (contains count "\"type\":\"subagent_count\"");
+  assert (contains count "\"active\":3")
+
 let test_context_compacted_event () =
   let event =
     Rpc.context_compacted_event ~entry_id:"compact-1" ~keep_user_turns:2
@@ -288,6 +302,10 @@ let test_rpc_tool_prompt () =
       let errors = read_all server_err in
       ignore (Unix.close_process_full (server_out, server_in, server_err));
       assert (contains output "\"type\":\"tool_result\"");
+      assert (contains output "\"type\":\"tool_call_start\"");
+      assert (contains output "\"summary\":\"web_search \\\"test\\\"\"");
+      assert (index_of output "\"type\":\"tool_call_start\""
+              < index_of output "\"type\":\"tool_result\"");
       assert (contains output "\"toolCallId\":\"call-1\"");
       assert (contains output "\"responseId\"");
       assert
@@ -4470,6 +4488,7 @@ let () =
   Test_support.run_tests
     [ test_read_all_bounds_output;
       test_tool_result_event;
+      test_live_status_events;
       test_context_compacted_event;
       test_rpc_process;
       test_rpc_system_prompt_reaches_request_only;

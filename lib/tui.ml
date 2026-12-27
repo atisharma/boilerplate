@@ -55,7 +55,7 @@ let help_text =
    Ctrl-C or Esc: cancel generation, or clear the editor while idle; Ctrl-D: quit\n\
    Ctrl-T: toggle thinking; F1: help; Ctrl-L: redraw; Ctrl-Z: undo\n\
    Bracketed paste: Enter inserts a newline until the paste ends\n\
-   /resume selector: Up/Down choose, PageUp/PageDown scroll, Enter reconnect, Esc cancel\n\
+   /resume selector: Up/Down choose, Right/Left expand/collapse, Enter reconnect, Esc cancel\n\
    /state /messages /compact [N] /thinking on|off /theme [light|dark]\n\
    /image [PATH...|clear]\n\
    /new /resume /name [NAME] /help /quit"
@@ -268,7 +268,7 @@ let open_resume runtime =
          (Tui_sessions.selector ~current:runtime.state.session_id
             ~height:(max 1 (runtime.transcript_height - 1)) infos);
      Tui_state.add_notice runtime.state
-       "resume selector: Up/Down choose, PageUp/PageDown scroll, Enter reconnect, Esc cancel");
+       "resume selector: Up/Down choose, Right/Left expand/collapse, Enter reconnect, Esc cancel");
   runtime.needs_draw <- true
 
 let request_quit runtime =
@@ -505,11 +505,13 @@ let select_resume runtime =
   match runtime.selector with
   | None -> ()
   | Some selector -> (
-    match Tui_sessions.selected selector with
+    match Tui_sessions.selected_row selector with
     | None -> runtime.selector <- None
-    | Some info ->
+    | Some { Tui_sessions.kind = Tui_sessions.Entry info; _ } ->
       runtime.selector <- None;
-      request_switch runtime info.id)
+      request_switch runtime info.Tui_sessions.id
+    | Some { Tui_sessions.kind = Tui_sessions.Unparented_group _; _ } ->
+      runtime.selector <- Some (Tui_sessions.toggle selector))
 
 let handle_selector_action runtime action =
   match runtime.selector with
@@ -524,6 +526,8 @@ let handle_selector_action runtime action =
       runtime.selector <- Some (Tui_sessions.move ~height:selector.height (-selector.height) selector)
     | Page_down ->
       runtime.selector <- Some (Tui_sessions.move ~height:selector.height selector.height selector)
+    | Right -> runtime.selector <- Some (Tui_sessions.expand selector)
+    | Left -> runtime.selector <- Some (Tui_sessions.collapse selector)
     | Submit -> select_resume runtime
     | Cancel -> runtime.selector <- None
     | Quit -> force_quit runtime

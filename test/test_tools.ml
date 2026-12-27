@@ -602,6 +602,84 @@ let test_read_file_paging_errors () =
           assert (unterminated.Tool.stdout = "one");
           assert (not unterminated.Tool.truncated))))
 
+let test_read_file_byte_paging () =
+  with_temp_dir (fun directory ->
+      let id = "byte-paging" in
+      let workspace = make_workspace directory id in
+      let content =
+        String.init 10_000 (fun index ->
+            Char.chr (Char.code 'a' + (index mod 26)))
+      in
+      write (Filename.concat workspace "long.txt") content;
+      write (Filename.concat workspace "empty.txt") "";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let read_file path fields =
+            Tools.execute ~session_dir:directory ~id
+              ~call:
+                (call "read_file"
+                   (`Assoc (("path", `String path) :: fields)))
+          in
+          let middle =
+            ok
+              (read_file "long.txt"
+                 ["byteOffset", `Int 1000; "byteLimit", `Int 1000])
+          in
+          assert
+            (middle.Tool.stdout
+            = String.sub content 1000 1000
+              ^ "\n[read_file truncated: total_bytes=10000; next_offset=2000]\n");
+          assert middle.Tool.truncated;
+          let tail =
+            ok
+              (read_file "long.txt"
+                 ["byteOffset", `Int 9500; "byteLimit", `Int 1000])
+          in
+          assert (tail.Tool.stdout = String.sub content 9500 500);
+          assert (not tail.Tool.truncated);
+          let exact =
+            ok
+              (read_file "long.txt"
+                 ["byteOffset", `Int 9000; "byteLimit", `Int 1000])
+          in
+          assert (exact.Tool.stdout = String.sub content 9000 1000);
+          assert (not exact.Tool.truncated);
+          let defaulted =
+            ok (read_file "long.txt" ["byteOffset", `Int 0])
+          in
+          assert
+            (defaulted.Tool.stdout
+            = String.sub content 0 8000
+              ^ "\n[read_file truncated: total_bytes=10000; next_offset=8000]\n");
+          assert defaulted.Tool.truncated;
+          let empty = ok (read_file "empty.txt" ["byteOffset", `Int 0]) in
+          assert (empty.Tool.stdout = "");
+          assert (not empty.Tool.truncated);
+          expect_error_exact "offset 1 is beyond end of file (total 0 bytes)"
+            (read_file "empty.txt" ["byteOffset", `Int 1]);
+          expect_error_exact "offset 10000 is beyond end of file (total 10000 bytes)"
+            (read_file "long.txt" ["byteOffset", `Int 10000]);
+          List.iter
+            (fun value ->
+              expect_error_exact "byteOffset must be a non-negative integer"
+                (read_file "long.txt" ["byteOffset", value]))
+            [`Int (-1); `String "0"; `Bool true];
+          List.iter
+            (fun value ->
+              expect_error_exact
+                "byteLimit must be an integer between 1 and 1000000"
+                (read_file "long.txt" ["byteLimit", value]))
+            [`Int 0; `Int 1000001; `Int (-1); `String "1"; `Bool true];
+          expect_error_exact
+            "offset/limit cannot be combined with byteOffset/byteLimit"
+            (read_file "long.txt" ["offset", `Int 0; "byteOffset", `Int 0]);
+          expect_error_exact
+            "offset/limit cannot be combined with byteOffset/byteLimit"
+            (read_file "long.txt" ["limit", `Int 1; "byteLimit", `Int 1]);
+          expect_error_exact "byteOffset is too large for byteLimit"
+            (read_file "long.txt"
+               ["byteOffset", `Int max_int; "byteLimit", `Int 1]))))
+
 let test_read_file_schema_paging () =
   let schema =
     List.find
@@ -615,7 +693,25 @@ let test_read_file_schema_paging () =
   let text = Yojson.Basic.to_string schema in
   List.iter
     (fun fragment -> assert (contains text fragment))
-    ["offset"; "limit"; "2000"; "400"; "Zero-based line offset"]
+    ["offset"; "limit"; "byteOffset"; "byteLimit"; "2000"; "400"; "8000";
+     "1000000"; "Zero-based line offset"; "Zero-based byte offset"];
+  let property =
+    match json_field "function" schema with
+    | Some function_json -> (
+      match json_field "parameters" function_json with
+      | Some parameters -> (
+        match json_field "properties" parameters with
+        | Some properties -> json_field "byteLimit" properties
+        | None -> None)
+      | None -> None)
+    | None -> None
+  in
+  assert
+    (match property with
+    | Some property ->
+      json_field "default" property = Some (`Int 8000)
+      && json_field "maximum" property = Some (`Int 1_000_000)
+    | None -> false)
 
 let test_results_path_alias () =
   with_temp_dir (fun directory ->
@@ -658,6 +754,64 @@ let test_results_path_alias () =
             assert
               (contains (read (Filename.concat directory "argv.log"))
                  "/opt/boilerplate-results/saved.txt"))))
+
+let test_results_pointer_read_exempt () =
+  with_temp_dir (fun directory ->
+      let id = "pointer-read" in
+      let workspace = make_workspace directory id in
+      let large = String.make 17000 'x' in
+      write (Filename.concat workspace "large.txt") large;
+      write (Filename.concat workspace ".boilerplate-results-other.txt") large;
+      let results = Filename.concat directory (id ^ ".results") in
+      let previous_sandbox = Sys.getenv_opt "BOILERPLATE_SANDBOX" in
+      use_results_fake_sandbox directory;
+      Fun.protect
+        ~finally:(fun () ->
+          match previous_sandbox with
+          | Some value -> Unix.putenv "BOILERPLATE_SANDBOX" value
+          | None -> Unix.putenv "BOILERPLATE_SANDBOX" "")
+        (fun () ->
+          with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+            let shell_output =
+              ok
+                (Tools.execute ~session_dir:directory ~id
+                   ~call:
+                     (call "shell"
+                        (`Assoc
+                           ["command",
+                            `String "printf '%17000s' '' | tr ' ' x"])))
+            in
+            assert shell_output.Tool.truncated;
+            let pointer =
+              List.find
+                (fun word ->
+                  String.starts_with ~prefix:".boilerplate-results/" word)
+                (String.split_on_char ' ' shell_output.Tool.stdout)
+            in
+            let read_file path extra_fields =
+              Tools.execute ~session_dir:directory ~id
+                ~call:
+                  (call "read_file"
+                     (`Assoc (("path", `String path) :: extra_fields)))
+            in
+            let restored = ok (read_file pointer []) in
+            assert (restored.Tool.stdout = large);
+            assert (not restored.Tool.truncated);
+            assert (Array.length (Sys.readdir results) = 1);
+            let page =
+              ok
+                (read_file pointer
+                   ["byteOffset", `Int 1000; "byteLimit", `Int 1000])
+            in
+            assert
+              (page.Tool.stdout
+              = String.make 1000 'x'
+                ^ "\n[read_file truncated: total_bytes=17000; next_offset=2000]\n");
+            assert page.Tool.truncated;
+            let other = ok (read_file ".boilerplate-results-other.txt" []) in
+            assert other.Tool.truncated;
+            assert (contains other.Tool.stdout "Full output saved to .boilerplate-results/");
+            assert (Array.length (Sys.readdir results) = 2))))
 
 let test_search_schema () =
   let schema =
@@ -927,7 +1081,7 @@ let test_large_output_offload () =
       let id = "large-output" in
       let workspace = make_workspace directory id in
       let large =
-        String.make 1000 'h' ^ String.make 15000 'm' ^ String.make 1000 't'
+        String.make 2000 'h' ^ String.make 13000 'm' ^ String.make 2000 't'
       in
       write (Filename.concat workspace "large.txt") large;
       with_fake_sandbox directory (fun () ->
@@ -944,10 +1098,16 @@ let test_large_output_offload () =
           assert (output.Tool.stderr = "");
           assert (contains output.Tool.stdout ".boilerplate-results/");
           assert (contains output.Tool.stdout "original size: 17000 characters");
-          assert (contains output.Tool.stdout "omitted middle: 15000 characters");
-          assert (contains output.Tool.stdout (String.make 1000 'h'));
-          assert (contains output.Tool.stdout (String.make 1000 't'));
-          assert (not (contains output.Tool.stdout (String.make 1000 'm')));
+          let newline = String.index output.Tool.stdout '\n' in
+          let excerpt =
+            String.sub output.Tool.stdout (newline + 1)
+              (String.length output.Tool.stdout - newline - 1)
+          in
+          assert
+            (excerpt
+            = String.make 2000 'h'
+              ^ "\n[... omitted middle: 13000 characters ...]\n"
+              ^ String.make 2000 't');
           assert (not (contains output.Tool.stdout directory));
           let results = Filename.concat directory (id ^ ".results") in
           assert ((Unix.lstat results).Unix.st_kind = Unix.S_DIR);
@@ -1055,25 +1215,25 @@ let test_output_threshold_boundary () =
               (Tools.execute ~session_dir:directory ~id
                  ~call:(call "shell" (`Assoc ["command", `String command])))
           in
-          let exact = run exact_id 4000 in
-          assert (exact.Tool.stdout = String.make 4000 'x');
+          let exact = run exact_id 16000 in
+          assert (exact.Tool.stdout = String.make 16000 'x');
           assert (not exact.Tool.truncated);
           assert
             (not
                (Sys.file_exists
                   (Filename.concat directory (exact_id ^ ".results"))));
-          let over = run over_id 4001 in
+          let over = run over_id 16001 in
           assert over.Tool.truncated;
-          assert (contains over.Tool.stdout "original size: 4001 characters");
-          assert (contains over.Tool.stdout "omitted middle: 2001 characters");
-          assert (contains over.Tool.stdout (String.make 1000 'x'));
-          assert (not (contains over.Tool.stdout (String.make 1001 'x'))))))
+          assert (contains over.Tool.stdout "original size: 16001 characters");
+          assert (contains over.Tool.stdout "omitted middle: 12001 characters");
+          assert (contains over.Tool.stdout (String.make 2000 'x'));
+          assert (not (contains over.Tool.stdout (String.make 2001 'x'))))))
 
 let test_output_threshold_utf8_boundary () =
   with_temp_dir (fun directory ->
       let id = "threshold-utf8" in
       let workspace = make_workspace directory id in
-      let accented = String.concat "" (List.init 1500 (fun _ -> "\xC3\xA9")) in
+      let accented = String.concat "" (List.init 7500 (fun _ -> "\xC3\xA9")) in
       let large = accented ^ String.make 2000 'm' ^ accented in
       write (Filename.concat workspace "utf8.txt") large;
       with_fake_sandbox directory (fun () ->
@@ -1084,11 +1244,16 @@ let test_output_threshold_utf8_boundary () =
                  ~call:(call "shell" (`Assoc ["command", `String "cat utf8.txt"])))
           in
           assert output.Tool.truncated;
-          assert (contains output.Tool.stdout "original size: 5000 characters");
-          assert (contains output.Tool.stdout "omitted middle: 3000 characters");
-          let head = String.concat "" (List.init 1000 (fun _ -> "\xC3\xA9")) in
-          assert (contains output.Tool.stdout head);
-          assert (not (contains output.Tool.stdout (head ^ "m"))))))
+          assert (contains output.Tool.stdout "original size: 17000 characters");
+          let newline = String.index output.Tool.stdout '\n' in
+          let excerpt =
+            String.sub output.Tool.stdout (newline + 1)
+              (String.length output.Tool.stdout - newline - 1)
+          in
+          let head = String.concat "" (List.init 2000 (fun _ -> "\xC3\xA9")) in
+          assert
+            (excerpt
+            = head ^ "\n[... omitted middle: 13000 characters ...]\n" ^ head))))
 
 let test_project_file_tools () =
   with_temp_dir (fun directory ->
@@ -2915,6 +3080,7 @@ let () =
   test_path_and_array_validation ();
   test_docs_path_alias ();
   test_results_path_alias ();
+  test_results_pointer_read_exempt ();
   test_search_schema ();
   test_search_default_argv ();
   test_search_regex ();
@@ -2928,6 +3094,7 @@ let () =
   test_read_file_schema_paging ();
   test_read_file_paging ();
   test_read_file_paging_errors ();
+  test_read_file_byte_paging ();
   test_large_output_offload ();
   test_large_output_offload_detailed ();
   test_large_output_save_failure ();

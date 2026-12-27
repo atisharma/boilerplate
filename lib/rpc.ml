@@ -82,6 +82,14 @@ let command_response id command success data =
 
 let event record = write_record record
 
+let tool_call_start_event call_id tool_name summary =
+  `Assoc
+    ["type", `String "tool_call_start"; "toolCallId", `String call_id;
+     "toolName", `String tool_name; "summary", `String summary]
+
+let subagent_count_event count =
+  `Assoc ["type", `String "subagent_count"; "active", `Int count]
+
 let tool_result_event ?summary call_id tool_name details =
   let fields =
     ["type", `String "tool_result"; "toolCallId", `String call_id;
@@ -536,6 +544,8 @@ let run_prompt_worker ~server ~command ~prompt_content =
                       ~after_messages:compaction.Agent_loop.after_messages)))
             ~on_thinking_delta:(fun delta ->
               if delta <> "" then ignore (event (thinking_update_event delta)))
+            ~on_tool_call:(fun (call_id, tool_name, summary) ->
+              ignore (event (tool_call_start_event call_id tool_name summary)))
             ~on_text_delta:(fun delta ->
               ignore
                 (event
@@ -1090,6 +1100,8 @@ let serve_with_options_and_system_prompt_and_sources ~system_prompt
     { system_prompt; system_prompt_sources; session_dir; id; provider_model;
       models_path; profile; thinking; current_metadata; context_window; state }
   in
+  Subagent.set_active_count_listener (fun count ->
+    ignore (event (subagent_count_event count)));
   let previous_sigint =
     Sys.signal Sys.sigint
       (Sys.Signal_handle (fun _ ->
