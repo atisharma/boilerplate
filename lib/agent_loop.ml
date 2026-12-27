@@ -207,12 +207,14 @@ let summary_argument value =
   Buffer.contents buffer
 
 let compact_summary_field field =
-  match String.index_opt field '=' with
-  | Some index
-    when index > 0 && index + 1 < String.length field
-         && field.[index + 1] = '"' ->
-    String.sub field (index + 1) (String.length field - index - 1)
-  | _ -> field
+  if String.length field > 0 && field.[0] = '"' then field
+  else
+    match String.index_opt field '=' with
+    | Some index
+      when index > 0 && index + 1 < String.length field
+           && field.[index + 1] = '"' ->
+      String.sub field (index + 1) (String.length field - index - 1)
+    | _ -> field
 
 let summary_status output =
   if output.Tool.exit_code = 0 then "(ok)"
@@ -642,7 +644,7 @@ let tool_summary ?output (call : Model.tool_call) =
   | "read_file" -> (
     match string_field "path" with
     | Some path ->
-      let fields = ["path=" ^ summary_argument path] in
+      let fields = [summary_argument path] in
       let fields =
         with_output fields (fun output ->
           [Printf.sprintf "bytes=%d" (String.length output.Tool.stdout)])
@@ -662,7 +664,7 @@ let tool_summary ?output (call : Model.tool_call) =
     match string_field "path", string_field "content" with
     | Some path, Some content ->
       let fields =
-        ["path=" ^ summary_argument path;
+        [summary_argument path;
          Printf.sprintf "bytes=%d" (String.length content)]
       in
       let fields =
@@ -712,7 +714,7 @@ let tool_summary ?output (call : Model.tool_call) =
         | None -> []
       in
       let fields =
-        ["path=" ^ summary_argument path]
+        [summary_argument path]
         @ (if replace_all then ["replaceAll=true"] else [])
         @ (match lint with
            | Some lint -> ["lint=" ^ summary_argument lint]

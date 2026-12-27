@@ -877,21 +877,21 @@ let test_tool_result_summary_arguments () =
   check "view_image" ["path", `String "pixel.png"] (output ())
     "view_image \"pixel.png\" (ok)";
   check "read_file" ["path", `String "note.txt"] (output ~stdout:"hello" ())
-    "read_file path=\"note.txt\" bytes=5 (ok)";
+    "read_file \"note.txt\" bytes=5 (ok)";
   check "read_file" ["path", `String "note.txt"]
     (output ~stdout:"hello\n[output truncated]" ~truncated:true ())
-    "read_file path=\"note.txt\" bytes=24 truncated=true (ok)";
+    "read_file \"note.txt\" bytes=24 truncated=true (ok)";
   check "write_file"
     ["path", `String "note.txt"; "content", `String "hello world"] (output ())
-    "write_file path=\"note.txt\" bytes=11 (ok)";
+    "write_file \"note.txt\" bytes=11 (ok)";
   check "write_file"
     ["path", `String "note.txt"; "content", `String "hello"]
     (output ~stdout:"wrote note.txt: +1/0\n" ())
-    "write_file path=\"note.txt\" bytes=5 +1/-0 (ok)";
+    "write_file \"note.txt\" bytes=5 +1/-0 (ok)";
   check "write_file"
     ["path", `String "note.txt"; "content", `String "hello\nworld"]
     (output ~stdout:"wrote note.txt: +2/1\n" ())
-    "write_file path=\"note.txt\" bytes=11 +2/-1 (ok)";
+    "write_file \"note.txt\" bytes=11 +2/-1 (ok)";
   check "search_files"
     ["pattern", `String "hello"; "path", `String "."] (output ())
     "search_files pattern=\"hello\" path=\".\" (ok)";
@@ -1023,23 +1023,23 @@ let test_tool_result_summary_arguments () =
     ["path", `String "note.txt"; "oldText", `String "old\nline";
      "newText", `String "new\nline"]
     (output ~stdout:"edited note.txt: replaced 2 occurrence(s); first at line 1\n" ())
-    "edit_file path=\"note.txt\" +4/-4 (ok)";
+    "edit_file \"note.txt\" +4/-4 (ok)";
   check "edit_file"
     ["path", `String "note.txt"; "oldText", `String "old";
      "newText", `String "new"; "replaceAll", `Bool true]
     (output ~stdout:"edited note.txt: replaced 3 occurrence(s); first at line 1\n" ())
-    "edit_file path=\"note.txt\" replaceAll=true +3/-3 (ok)";
+    "edit_file \"note.txt\" replaceAll=true +3/-3 (ok)";
   check "edit_file"
     ["path", `String "note.txt"; "oldText", `String "old";
      "newText", `String "new"; "lint", `String "false"]
     (output ~stdout:"edited note.txt: replaced 1 occurrence(s); first at line 1\n"
        ~exit_code:4 ())
-    "edit_file path=\"note.txt\" lint=\"false\" +1/-1 (exit 4)";
+    "edit_file \"note.txt\" lint=\"false\" +1/-1 (exit 4)";
   check "edit_file"
     ["path", `String "note.txt"; "oldText", `String "old\nline";
      "newText", `String ""]
     (output ~stdout:"edited note.txt: replaced 2 occurrence(s); first at line 1\n" ())
-    "edit_file path=\"note.txt\" +0/-4 (ok)";
+    "edit_file \"note.txt\" +0/-4 (ok)";
   check "edit_file" ["path", `String "note.txt"] (output ())
     "edit_file \"note.txt\" (ok)";
   check "edit_file" ["path", `String "note.txt"]
@@ -1049,6 +1049,8 @@ let test_tool_result_summary_arguments () =
     ["path", `String "note.txt"; "oldText", `Int 1; "newText", `String "new"]
     (output ~stdout:"edited note.txt: replaced 1 occurrence(s); first at line 1\n" ())
     "edit_file \"note.txt\" (ok)";
+  check "edit_file" ["path", `String "x="] (output ())
+    "edit_file \"x=\" (ok)";
   assert
     (Agent_loop.tool_result_summary
        (call "edit_file" ["oldText", `String "old"]) (output ())
@@ -1109,7 +1111,7 @@ let test_tool_result_summary_status_and_safety () =
       (output ~stdout:"wrote note.txt: +2/0\n" ())
   with
   | Some summary ->
-    assert (summary = "write_file path=\"note.txt\" bytes=19 +2/-0 (ok)");
+    assert (summary = "write_file \"note.txt\" bytes=19 +2/-0 (ok)");
     assert (not (contains summary "secret-content"))
   | None -> failwith "write_file summary is missing");
   (match
@@ -1123,7 +1125,7 @@ let test_tool_result_summary_status_and_safety () =
   with
   | Some summary ->
     assert
-      (summary = "edit_file path=\"note.txt\" lint=\"false\" +4/-4 (ok)");
+      (summary = "edit_file \"note.txt\" lint=\"false\" +4/-4 (ok)");
     assert (not (contains summary "secret-old"));
     assert (not (contains summary "secret-new"));
     assert (not (contains summary "secret-lint-output"))
