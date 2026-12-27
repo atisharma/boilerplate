@@ -28,5 +28,9 @@ val read_file : string -> (record list, string) result
     parse errors include the source line and byte offset. *)
 val parse_file : string -> (value list, string) result
 
+(** Read and parse only the first non-blank JSONL value. Returns [None] for an
+    empty file or a file containing only blank lines. *)
+val parse_first : string -> (value option, string) result
+
 (** Encode [json] as one JSONL line, including the trailing newline. *)
 val encode : Yojson.Basic.t -> string

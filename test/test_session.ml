@@ -698,6 +698,26 @@ let test_session_read_file () =
       expect_read_file_error path;
       expect_read_file_error (path ^ ".missing"))
 
+let test_session_read_header_ignores_later_entries () =
+  let path = Filename.temp_file "boilerplate-session-header" ".jsonl" in
+  Fun.protect
+    ~finally:(fun () -> try Sys.remove path with Sys_error _ -> ())
+    (fun () ->
+      let channel = open_out_bin path in
+      output_string channel
+        "\n{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"cwd\":\"/tmp/work\"}\nnot json\n";
+      close_out channel;
+      let header = ok (Session.read_header path) in
+      assert (header.Session.id = "s");
+      assert (header.Session.cwd = Some "/tmp/work");
+      (match Jsonl.parse_first path with
+      | Ok (Some value) ->
+          assert (Util.string_field "id" value.Jsonl.json = Some "s")
+      | _ -> failwith "parse_first did not return the session header");
+      match Jsonl.parse_file path with
+      | Ok _ -> failwith "parse_file accepted malformed content after the header"
+      | Error _ -> ())
+
 let expect_context_error values fragment =
   match Session.context_entries (parse values) with
   | Error error -> assert (contains error fragment)
@@ -1228,6 +1248,7 @@ let () =
   test_active_path_rejects_bad_parent_links ();
   test_rollback_selection_edges ();
   test_session_read_file ();
+  test_session_read_header_ignores_later_entries ();
   test_compaction_error_edges ();
   test_compaction_selection_edges ();
   test_context_edit_error_edges ();

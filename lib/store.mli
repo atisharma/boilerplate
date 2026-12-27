@@ -136,6 +136,9 @@ val with_run_lock :
     history but are excluded from the active path. *)
 val read : session_dir:string -> id:string -> (Session.t, string) result
 
+(** Read and validate only the session header, without parsing later entries. *)
+val read_header : session_dir:string -> id:string -> (Session.header, string) result
+
 val append_message :
   session_dir:string -> id:string -> role:string -> text:string -> (string, string) result
 

@@ -4,6 +4,8 @@ module Images = Boilerplate.Tui_images
 module Editor = Boilerplate.Tui_editor
 module Keys = Boilerplate.Tui_keys
 module Sessions = Boilerplate.Tui_sessions
+module Session = Boilerplate.Session
+module Jsonl = Boilerplate.Jsonl
 module View = Boilerplate.Tui_view
 module Rpc = Boilerplate.Rpc
 module Tui = Boilerplate.Tui
@@ -862,6 +864,146 @@ let test_sessions_and_injected_reconnect () =
   assert (match Sessions.reconnect ~open_connection ~close_connection ~current:"old"
                   ~target_id:"bad" with Error _ -> true | Ok _ -> false);
   assert (!log = [ "open:bad" ])
+
+let set_sandbox_env project read_only network =
+  Unix.putenv "BOILERPLATE_PROJECT_DIR" project;
+  Unix.putenv "BOILERPLATE_PROJECT_READ_ONLY" read_only;
+  Unix.putenv "BOILERPLATE_SANDBOX_NETWORK" network
+
+let test_resume_sandbox_notices_matching () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+      let project = Filename.concat directory "project" in
+      Unix.mkdir project 0o755;
+      set_sandbox_env project "true" "public";
+      ignore (ok (Store.create ~session_dir:directory ~id:"new" ~cwd:"/tmp/new"));
+      let notices =
+        ok (Sessions.resume_sandbox_notices ~session_dir:directory ~id:"new")
+      in
+      let project = Unix.realpath project in
+      assert
+        (notices =
+           [ "sandbox: project=" ^ project ^ " (read-only); network=public" ])))
+
+let test_resume_sandbox_notices_missing_header_fields () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+      let header =
+        Session.header_json ~id:"new" ~cwd:"/tmp/new"
+          ~timestamp:"2026-01-01T00:00:00Z" ()
+      in
+      write (Store.session_path directory "new")
+        (Jsonl.encode header ^ "not json\n");
+      let project = Filename.concat directory "project" in
+      Unix.mkdir project 0o755;
+      set_sandbox_env project "false" "public";
+      let notices =
+        ok (Sessions.resume_sandbox_notices ~session_dir:directory ~id:"new")
+      in
+      let project = Unix.realpath project in
+      assert
+        (notices =
+           [ "sandbox: project=" ^ project ^ " (read-write); network=public" ])))
+
+let test_resume_sandbox_notices_missing_read_only_is_not_mismatch () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+      let project = Filename.concat directory "project" in
+      Unix.mkdir project 0o755;
+      let project = Unix.realpath project in
+      let header =
+        match
+          Session.header_json ~id:"new" ~cwd:"/tmp/new"
+            ~timestamp:"2026-01-01T00:00:00Z" ~project_dir:project
+            ~network:"off" ()
+        with
+        | `Assoc fields ->
+            `Assoc
+              (List.filter
+                 (fun (name, _) -> name <> "projectReadOnly")
+                 fields)
+        | _ -> assert false
+      in
+      write (Store.session_path directory "new") (Jsonl.encode header);
+      set_sandbox_env project "true" "off";
+      let notices =
+        ok (Sessions.resume_sandbox_notices ~session_dir:directory ~id:"new")
+      in
+      assert
+        (notices =
+           [ "sandbox: project=" ^ project ^ " (read-only); network=off" ])))
+
+let test_resume_sandbox_notices_normalise_network_aliases () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+      let project = Filename.concat directory "project" in
+      Unix.mkdir project 0o755;
+      let project = Unix.realpath project in
+      let header =
+        Session.header_json ~id:"new" ~cwd:"/tmp/new"
+          ~timestamp:"2026-01-01T00:00:00Z" ~project_dir:project
+          ~project_read_only:false ~network:"loop" ()
+      in
+      write (Store.session_path directory "new") (Jsonl.encode header);
+      set_sandbox_env project "false" "loopback";
+      let notices =
+        ok (Sessions.resume_sandbox_notices ~session_dir:directory ~id:"new")
+      in
+      assert
+        (notices =
+           [ "sandbox: project=" ^ project ^ " (read-write); network=loopback" ])))
+
+let test_resume_sandbox_notices_reject_malformed_network () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+      let header =
+        Session.header_json ~id:"new" ~cwd:"/tmp/new"
+          ~timestamp:"2026-01-01T00:00:00Z" ~network:"invalid" ()
+      in
+      write (Store.session_path directory "new") (Jsonl.encode header);
+      set_sandbox_env "" "" "";
+      let notices =
+        ok (Sessions.resume_sandbox_notices ~session_dir:directory ~id:"new")
+      in
+      let text = String.concat "\n" notices in
+      assert (contains text "sandbox: project=none; network=off");
+      assert (contains text "warning: could not read session sandbox metadata");
+      assert (contains text "invalid session header network")))
+
+let test_resume_sandbox_notices_unreadable_session () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+      set_sandbox_env "" "" "";
+      let notices =
+        ok
+          (Sessions.resume_sandbox_notices ~session_dir:directory ~id:"missing")
+      in
+      let text = String.concat "\n" notices in
+      assert (contains text "sandbox: project=none; network=off");
+      assert (contains text "warning: could not read session sandbox metadata");
+      assert (contains text "launch settings are in use")))
+
+let test_resume_sandbox_notices_reject_malformed_metadata () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+      let header =
+        match
+          Session.header_json ~id:"new" ~cwd:"/tmp/new"
+            ~timestamp:"2026-01-01T00:00:00Z" ()
+        with
+        | `Assoc fields -> `Assoc (("projectDir", `Int 1) :: fields)
+        | _ -> assert false
+      in
+      write (Store.session_path directory "new") (Jsonl.encode header);
+      set_sandbox_env "" "" "";
+      let notices =
+        ok (Sessions.resume_sandbox_notices ~session_dir:directory ~id:"new")
+      in
+      let text = String.concat "\n" notices in
+      assert (contains text "sandbox: project=none; network=off");
+      assert (contains text "warning: could not parse session sandbox metadata");
+      assert (contains text "projectDir");
+      assert (contains text "launch settings are in use")))
 
 let test_resume_names () =
   with_temp_dir (fun directory ->
@@ -2228,6 +2370,50 @@ let test_resume_selector_switches_session () =
               assert (contains (read_file log) "--id new");
               assert (Sys.file_exists (Store.session_path directory "old")))))
 
+let test_resume_switch_reports_sandbox_mismatch () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+      let old_project = Filename.concat directory "old-project" in
+      let new_project = Filename.concat directory "new-project" in
+      Unix.mkdir old_project 0o755;
+      Unix.mkdir new_project 0o755;
+      set_sandbox_env old_project "true" "off";
+      ignore (ok (Store.create ~session_dir:directory ~id:"new" ~cwd:"/tmp/new"));
+      set_sandbox_env new_project "false" "public";
+      with_runtime directory
+        "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+        (fun runtime ->
+          Tui.request_switch runtime "new";
+          let messages_response =
+            `Assoc
+              ["type", `String "response"; "command", `String "get_messages";
+               "success", `Bool true;
+               "data",
+               `Assoc
+                 ["messages",
+                  `List
+                    [`Assoc ["role", `String "user"; "content", `String "hello"];
+                     `Assoc
+                       ["role", `String "assistant"; "content", `String "world"]]]]
+          in
+          Tui.handle_rpc_record runtime messages_response;
+          Tui.handle_rpc_record runtime messages_response;
+          let text =
+            State.entries (Tui.state runtime)
+            |> List.map (fun entry -> entry.State.text)
+            |> String.concat "\n"
+          in
+          let old_project = Unix.realpath old_project in
+          let new_project = Unix.realpath new_project in
+          assert (contains text "switched to session new");
+          assert (contains text "hello");
+          assert (contains text "world");
+          assert (contains text ("sandbox: project=" ^ new_project));
+          assert (contains text "warning: session header records");
+          assert (contains text ("project=" ^ old_project));
+          assert (contains text "network=off");
+          assert (contains text "launch settings are in use"))))
+
 let test_resume_selector_subagent_keys () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
@@ -2772,6 +2958,13 @@ let () =
       test_handle_actions_follow_up_suppressed_during_paste;
       test_handle_actions_paste_swallowed_by_selector;
       test_sessions_and_injected_reconnect;
+      test_resume_sandbox_notices_matching;
+      test_resume_sandbox_notices_missing_header_fields;
+      test_resume_sandbox_notices_missing_read_only_is_not_mismatch;
+      test_resume_sandbox_notices_normalise_network_aliases;
+      test_resume_sandbox_notices_reject_malformed_network;
+      test_resume_sandbox_notices_unreadable_session;
+      test_resume_sandbox_notices_reject_malformed_metadata;
       test_resume_names;
       test_resume_subagent_grouping;
       test_resume_subagent_listing;
@@ -2791,6 +2984,7 @@ let () =
       test_rpc_burst_is_drained;
       test_stderr_drains_and_eof_is_quiescent;
       test_resume_selector_switches_session;
+      test_resume_switch_reports_sandbox_mismatch;
       test_accepted_active_requests_do_not_restore;
       test_switch_waits_for_cancellation;
       test_real_server_tui_steering_and_images;

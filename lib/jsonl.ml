@@ -15,7 +15,7 @@ let max_line_bytes = 16 * 1024 * 1024
 
 exception Line_too_long of int
 
-let read_file path =
+let read_file_impl ?(first_nonblank = false) path =
   try
     let fd = Unix.openfile path [Unix.O_RDONLY] 0 in
     Fun.protect ~finally:(fun () -> Unix.close fd) (fun () ->
@@ -39,12 +39,15 @@ let read_file path =
             else if Bytes.get buffer index = '\n' then (
               let text = Buffer.contents current in
               Buffer.clear current;
-              records :=
-                { text; line = !line; offset = !record_offset } :: !records;
+              let record = { text; line = !line; offset = !record_offset } in
               incr line;
               offset := !offset + 1;
               record_offset := !offset;
-              scan (index + 1))
+              if first_nonblank && String.trim text = "" then scan (index + 1)
+              else (
+                records := record :: !records;
+                if first_nonblank then Ok (List.rev !records)
+                else scan (index + 1)))
             else (
               if Buffer.length current >= max_line_bytes then
                 raise (Line_too_long !record_offset);
@@ -60,6 +63,8 @@ let read_file path =
     Error (Printf.sprintf "%s: line exceeds %d bytes at byte %d" path max_line_bytes offset)
   | Unix.Unix_error (error, operation, argument) ->
     Error (Printf.sprintf "%s: %s %s: %s" path operation argument (Unix.error_message error))
+
+let read_file path = read_file_impl path
 
 let without_cr text =
   let length = String.length text in
@@ -87,5 +92,14 @@ let parse_file path =
          | Ok value -> loop (value :: acc) rest)
     in
     loop [] records
+
+let parse_first path =
+  match read_file_impl ~first_nonblank:true path with
+  | Error error -> Error error
+  | Ok [] -> Ok None
+  | Ok (record :: _) -> (
+      match parse_record record with
+      | Error error -> Error error
+      | Ok value -> Ok (Some value))
 
 let encode json = Yojson.Basic.to_string json ^ "\n"

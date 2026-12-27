@@ -217,7 +217,15 @@ let switch_now runtime target_id =
     runtime.quit_after_settlement <- false;
     runtime.scroll <- 0;
     runtime.follow_bottom <- true;
-    Tui_state.add_notice runtime.state ("switched to session " ^ id);
+    Tui_state.add_session_notice runtime.state ("switched to session " ^ id);
+    (match
+       Tui_sessions.resume_sandbox_notices
+         ~session_dir:runtime.options.session_dir ~id
+     with
+    | Ok notices -> List.iter (Tui_state.add_session_notice runtime.state) notices
+    | Error error ->
+        Tui_state.add_session_notice runtime.state
+          ("warning: could not determine launch sandbox: " ^ error));
     runtime.needs_draw <- true;
     send_state runtime;
     send_messages runtime

@@ -1793,6 +1793,29 @@ Requirement R146 [event]:
     Expect Enter on the unparented group row to toggle expansion without reconnecting.
     Expect a current child session to open with its ancestors expanded.
 
+Requirement R147 [event]:
+  When the TUI successfully switches sessions through `/resume` or `/new`, it
+  shall add a notice showing the launch project, including read-only mode, and
+  launch network.
+  If the target session header records a different project or network, the TUI
+  shall also add a warning naming the recorded values and stating that launch
+  settings are in use. Missing header fields shall not cause a warning.
+  Unreadable or malformed header metadata shall produce an explicit warning
+  alongside the effective sandbox notice. The notices shall remain visible when
+  session messages are loaded. The launch environment remains authoritative;
+  the notices shall not change it.
+
+  Verify tui-resume-sandbox-notices:
+    Given a target session whose header records a different project and network
+    from the launch environment.
+    When the switch completes.
+    Expect the transcript to show the effective project and network and a
+    warning containing the recorded values.
+    Given matching metadata, expect only the effective sandbox notice.
+    Given missing header fields, expect no mismatch warning.
+    Given malformed metadata, expect the effective sandbox notice plus an
+    explicit metadata warning.
+
 ### Errors
 
 Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, reranker failures, and sandbox failures are reported to the caller. A tool execution failure is instead persisted and returned to the model as a failed tool result so the agent can retry or recover; fatal store, model, usage-append, and tool-loop failures still abort with an explicit error. SIGINT cancellation uses the explicit error `generation cancelled`. No partial result is presented as complete.

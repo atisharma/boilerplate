@@ -160,6 +160,16 @@ generation cancels and settles the old generation before closing its
 connection; the target connection is opened first so an open failure leaves
 the current session connected.
 
+After a successful switch through `/resume` or `/new`, the TUI adds a notice
+showing the launch project, including its read-only mode, and the launch
+network. If the target session header records a different project or network,
+the TUI also adds a warning naming the recorded values and stating that the
+launch settings are in use. Missing header fields do not cause a warning. If
+the target header metadata cannot be read or parsed, the TUI adds an explicit
+warning alongside the effective sandbox notice. These notices remain visible
+when the session messages are loaded. They describe the current launch
+environment; they do not change the sandbox.
+
 Without `--id`, the TUI opens the session id derived from the canonical working
 directory. If another process holds that session's run lock, the prompt is
 rejected with an error advising `/new` or a different `--id`, and the editor

@@ -1,6 +1,13 @@
 (** Transcript, queue, and request-state handling for the full-screen client. *)
 
-type entry_kind = User | Assistant | Tool_result | Thinking | Error | Notice
+type entry_kind =
+  | User
+  | Assistant
+  | Tool_result
+  | Thinking
+  | Error
+  | Notice
+  | Session_notice
 
 type entry = {
   kind : entry_kind;
@@ -61,6 +68,9 @@ val entries : t -> entry list
 val visible_entries : t -> entry list
 val add_entry : t -> entry_kind -> string -> unit
 val add_notice : t -> string -> unit
+
+(** Add a session-switch notice that survives transcript reloads. *)
+val add_session_notice : t -> string -> unit
 val add_error : t -> string -> unit
 val reset_for_session : t -> session_id:string -> unit
 val toggle_thinking : t -> unit

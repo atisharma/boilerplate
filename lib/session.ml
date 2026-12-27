@@ -228,6 +228,12 @@ let read_file path =
   | Error error -> Error error
   | Ok values -> parse_values values
 
+let read_header path =
+  match Jsonl.parse_first path with
+  | Error error -> Error error
+  | Ok None -> Error "session has no header"
+  | Ok (Some value) -> parse_header value
+
 let find_entry id entries =
   List.find_opt (fun entry -> entry.id = Some id) entries
 

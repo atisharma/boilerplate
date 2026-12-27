@@ -31,6 +31,129 @@ type selector = {
 
 type switch_plan = Immediate_switch | Switch_after_settlement
 
+let ( let* ) = Result.bind
+
+type sandbox_metadata = {
+  project_dir : string option;
+  project_read_only : bool option;
+  network : string option;
+}
+
+let optional_string_field name json =
+  match Util.field name json with
+  | None | Some `Null -> Ok None
+  | Some (`String value) when value <> "" -> Ok (Some value)
+  | Some (`String _) -> Error (name ^ " must be a non-empty string")
+  | Some _ -> Error (name ^ " must be a string")
+
+let optional_bool_field name json =
+  match Util.field name json with
+  | None | Some `Null -> Ok None
+  | Some (`Bool value) -> Ok (Some value)
+  | Some _ -> Error (name ^ " must be a boolean")
+
+let session_sandbox_metadata (header : Session.header) =
+  let json = header.raw.json in
+  let* project_dir = optional_string_field "projectDir" json in
+  let* project_read_only = optional_bool_field "projectReadOnly" json in
+  let* network =
+    match header.network with
+    | None -> Ok None
+    | Some mode -> (
+        match Network_policy.parse mode with
+        | Ok policy -> Ok (Some (Network_policy.to_string policy))
+        | Error error ->
+            Error ("invalid session header network: " ^ error))
+  in
+  Ok { project_dir; project_read_only; network }
+
+let effective_sandbox_metadata () =
+  match Project.of_env (), Network_policy.of_env () with
+  | Ok project, Ok network ->
+      Ok
+        { project_dir =
+            Option.map (fun attachment -> attachment.Project.directory) project;
+          project_read_only =
+            Option.map (fun attachment -> attachment.Project.read_only) project;
+          network = Some (Network_policy.to_string network) }
+  | Error error, _ -> Error error
+  | _, Error error -> Error error
+
+let project_text metadata =
+  match metadata.project_dir with
+  | None -> "none"
+  | Some directory ->
+      let mode =
+        match metadata.project_read_only with
+        | Some true -> "read-only"
+        | Some false -> "read-write"
+        | None -> "mode unrecorded"
+      in
+      directory ^ " (" ^ mode ^ ")"
+
+let network_text metadata = Option.value metadata.network ~default:"unrecorded"
+
+let project_difference effective recorded =
+  match recorded.project_dir with
+  | None -> None
+  | Some _ ->
+      let same_directory =
+        match effective.project_dir, recorded.project_dir with
+        | Some left, Some right -> left = right
+        | _ -> false
+      in
+      let same_read_only =
+        match recorded.project_read_only with
+        | None -> true
+        | Some recorded_read_only ->
+            Option.value effective.project_read_only ~default:false
+            = recorded_read_only
+      in
+      if (not same_directory) || not same_read_only then
+        Some ("project=" ^ project_text recorded)
+      else None
+
+let network_difference effective recorded =
+  match recorded.network with
+  | None -> None
+  | Some recorded_network ->
+      if Some recorded_network <> effective.network then
+        Some ("network=" ^ recorded_network)
+      else None
+
+let resume_sandbox_notices ~session_dir ~id =
+  match effective_sandbox_metadata () with
+  | Error error -> Error error
+  | Ok effective ->
+      let effective_line =
+        "sandbox: project=" ^ project_text effective ^ "; network="
+        ^ network_text effective
+      in
+      let metadata_warning action error =
+        "warning: could not " ^ action
+        ^ " session sandbox metadata; launch settings are in use: " ^ error
+      in
+      (match Store.read_header ~session_dir ~id with
+      | Error error -> Ok [ effective_line; metadata_warning "read" error ]
+      | Ok header -> (
+          match session_sandbox_metadata header with
+          | Error error ->
+              Ok [ effective_line; metadata_warning "parse" error ]
+          | Ok recorded ->
+              let differences =
+                [ project_difference effective recorded;
+                  network_difference effective recorded ]
+                |> List.filter_map (fun value -> value)
+              in
+              match differences with
+              | [] -> Ok [ effective_line ]
+              | _ ->
+                  Ok
+                    [ effective_line;
+                      "warning: session header records "
+                      ^ String.concat "; " differences
+                      ^ "; launch settings are in use" ]))
+
 let compare_infos a b =
   let by_mtime = Float.compare b.mtime a.mtime in
   if by_mtime <> 0 then by_mtime else String.compare a.id b.id

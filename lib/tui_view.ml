@@ -12,7 +12,7 @@ let content_style = function
   | Tool_result -> { Tui_markdown.default_style with tone = Tool }
   | Thinking -> { Tui_markdown.default_style with tone = Thinking }
   | Error -> { Tui_markdown.default_style with tone = Error }
-  | Notice -> { Tui_markdown.default_style with tone = Tool }
+  | Notice | Session_notice -> { Tui_markdown.default_style with tone = Tool }
 
 let header (kind : Tui_state.entry_kind) =
   match kind with
@@ -20,7 +20,7 @@ let header (kind : Tui_state.entry_kind) =
     Some ("thinking: ", { Tui_markdown.default_style with tone = Thinking })
   | Error ->
     Some ("error: ", { Tui_markdown.default_style with bold = true; tone = Error })
-  | User | Assistant | Tool_result | Notice -> None
+  | User | Assistant | Tool_result | Notice | Session_notice -> None
 
 let transcript_lines ?spinner state ~width =
   let width = max 1 width in

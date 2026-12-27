@@ -94,6 +94,9 @@ header. A later CLI invocation
 without an explicit project uses its own invocation directory even when an
 older header contains project fields. Direct library or `sandbox.sh` callers
 with no attachment still use the isolated `<session_dir>/<id>.workspace`.
+The TUI session-switch flow (`/resume` and `/new`) keeps the current launch
+attachment and network. After switching, it reports those effective values and
+warns when the target header records different ones.
 
 When attached, `sandbox.sh` binds the canonical project at `/workspace` instead
 of the session workspace. Read-write mode uses a writable bind and

@@ -312,6 +312,19 @@ let read_checked ~session_dir ~id =
             (Session.header_id session) id
         else Ok session))
 
+let read_header ~session_dir ~id =
+  if not (valid_id id) then errorf "invalid session id %s" id
+  else (
+    let mutex = !session_io_mutex in
+    Mutex.lock mutex;
+    Fun.protect
+      ~finally:(fun () -> Mutex.unlock mutex)
+      (fun () ->
+        let* header = Session.read_header (session_path session_dir id) in
+        if header.id <> id then
+          errorf "session header id %s does not match requested id %s" header.id id
+        else Ok header))
+
 let read_jsonl ~session_dir ~id = read_checked ~session_dir ~id
 
 let target_on_path active id =

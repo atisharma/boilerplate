@@ -1,4 +1,11 @@
-type entry_kind = User | Assistant | Tool_result | Thinking | Error | Notice
+type entry_kind =
+  | User
+  | Assistant
+  | Tool_result
+  | Thinking
+  | Error
+  | Notice
+  | Session_notice
 
 type entry = {
   kind : entry_kind;
@@ -80,6 +87,7 @@ let add_entry state kind text =
   touch state
 
 let add_notice state text = add_entry state Notice text
+let add_session_notice state text = add_entry state Session_notice text
 let add_error state text = add_entry state Error text
 
 let reset_for_session state ~session_id =
@@ -408,7 +416,9 @@ let queued_text_from_json json =
 let add_messages state data =
   match field "messages" data with
   | Some (`List messages) ->
-    if not state.active then state.entries_rev <- [];
+    if not state.active then
+      state.entries_rev <-
+        List.filter (fun entry -> entry.kind = Session_notice) state.entries_rev;
     List.iter
       (fun message ->
         let role = string_field "role" message in

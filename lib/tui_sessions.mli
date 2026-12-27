@@ -41,6 +41,16 @@ type switch_plan = Immediate_switch | Switch_after_settlement
     legacy child id formats. *)
 val list : string -> (info list, string) result
 
+(** [resume_sandbox_notices] returns the effective launch project and network,
+    plus a warning when the target session header records different values.
+    Missing header fields are ignored. If the target metadata cannot be read or
+    parsed, the returned notices include an explicit warning alongside the
+    effective sandbox line. Only the target header is read; later session entries
+    are not parsed. Errors resolving the launch environment are returned as
+    [Error]. *)
+val resume_sandbox_notices :
+  session_dir:string -> id:string -> (string list, string) result
+
 (** [fresh_id] chooses an unused session id. *)
 val fresh_id : string -> (string, string) result
 val create : session_dir:string -> id:string -> (unit, string) result

@@ -28,6 +28,9 @@ type t = {
 val parse_values : Jsonl.value list -> (t, string) result
 val read_file : string -> (t, string) result
 
+(** Read and validate only the session header, without parsing later entries. *)
+val read_header : string -> (header, string) result
+
 (** Return the active ancestor chain, excluding usage entries. Version 1 uses
     file order. Versions 2 and 3 use file-order leaf selection; a rollback
     marker resets the leaf to its target and enables rollback-active mode,
