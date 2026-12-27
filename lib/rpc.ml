@@ -318,6 +318,7 @@ let handle_get_state ~server command =
         | Some metadata -> Model_profile.metadata_to_json metadata
         | None -> `Null);
        "isStreaming", `Bool prompt_active; "tokenStreaming", `Bool true;
+       "activeSubagents", `Int (Subagent.active_count ());
        "pendingQueue",
        `Assoc ["steer", `Int pending_steer; "followUp", `Int pending_follow_up];
        "modelCalls", `Int model_calls;

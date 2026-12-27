@@ -65,76 +65,8 @@ let ends_with suffix value =
   let value_length = String.length value in
   length <= value_length && String.sub value (value_length - length) length = suffix
 
-let authority_port_text url =
-  let scheme_end =
-    match String.index_opt url ':' with
-    | Some index -> index + 1
-    | None -> 0
-  in
-  let remainder = String.sub url scheme_end (String.length url - scheme_end) in
-  let remainder =
-    if starts_with "//" remainder then
-      String.sub remainder 2 (String.length remainder - 2)
-    else remainder
-  in
-  let rec authority_end index =
-    if index >= String.length remainder then index
-    else
-      match remainder.[index] with
-      | '/' | '?' | '#' -> index
-      | _ -> authority_end (index + 1)
-  in
-  let authority = String.sub remainder 0 (authority_end 0) in
-  if authority = "" then None
-  else if authority.[0] = '[' then
-    match String.index_opt authority ']' with
-    | Some close when close + 1 < String.length authority
-                      && authority.[close + 1] = ':' ->
-      Some (String.sub authority (close + 2) (String.length authority - close - 2))
-    | _ -> None
-  else
-    match String.rindex_opt authority ':' with
-    | Some index ->
-      Some (String.sub authority (index + 1) (String.length authority - index - 1))
-    | None -> None
-
-let valid_port_form url uri =
-  let path = Uri.path uri in
-  let path_valid = path = "" || path.[0] = '/' in
-  let port_valid =
-    match authority_port_text url with
-    | None -> true
-    | Some text ->
-      let rec digits index =
-        if index = String.length text then true
-        else
-          match text.[index] with
-          | '0'..'9' -> digits (index + 1)
-          | _ -> false
-      in
-      digits 0
-      && (match int_of_string_opt text with
-          | Some port -> port > 0 && port <= 65535
-          | None -> false)
-  in
-  path_valid && port_valid
-
-let valid_port url =
-  try valid_port_form url (Uri.of_string url) with _ -> false
-
-let valid_http_scheme value =
-  if String.contains value '\n' || String.contains value '\r'
-     || String.contains value '\000' || String.contains value ' ' then
-    false
-  else
-    try
-      let uri = Uri.of_string value in
-      valid_port_form value uri
-      &&
-      match Uri.scheme uri, Uri.host uri with
-      | Some ("http" | "https"), Some host -> host <> "" && Uri.userinfo uri = None
-      | _ -> false
-    with _ -> false
+let valid_port = Url.valid_port
+let valid_http_scheme = Url.valid_http_scheme
 
 let rec safe_cut text index =
   if index <= 0 then 0
@@ -195,20 +127,6 @@ let escape_curl_config value =
 
 let curl_header name value =
   "header = \"" ^ escape_curl_config (name ^ ": " ^ value) ^ "\"\n"
-
-let percent_encode value =
-  let buffer = Buffer.create (String.length value) in
-  String.iter
-    (fun character ->
-      let code = Char.code character in
-      if (code >= Char.code 'a' && code <= Char.code 'z')
-         || (code >= Char.code 'A' && code <= Char.code 'Z')
-         || (code >= Char.code '0' && code <= Char.code '9')
-         || character = '-' || character = '.' || character = '_' || character = '~'
-      then Buffer.add_char buffer character
-      else Buffer.add_string buffer (Printf.sprintf "%%%02X" code))
-    value;
-  Buffer.contents buffer
 
 let score_field result =
   match Util.field "score" result with
@@ -754,13 +672,14 @@ let execute_mojeek ~result_limit ~domain_filter ~query =
         Error "MOJEEK_API_KEY contains a NUL byte"
       else Ok ()
     in
+    let encoded_api_key = Uri.pct_encode ~component:`Userinfo api_key in
     let started = Unix.gettimeofday () in
     let* config_path = Util.temp_file "boilerplate-mojeek-config" ".conf" in
     Fun.protect
       ~finally:(fun () -> remove config_path)
       (fun () ->
         let url =
-          "https://www.mojeek.com/search?fmt=json&api_key=" ^ percent_encode api_key
+          "https://www.mojeek.com/search?fmt=json&api_key=" ^ encoded_api_key
         in
         let* () =
           Util.write_text ~chmod:0o600 config_path
@@ -781,7 +700,7 @@ let execute_mojeek ~result_limit ~domain_filter ~query =
         match output with
         | Ok value -> Ok (Some value)
         | Error error ->
-          Error (redact_secrets [api_key; percent_encode api_key] error))
+          Error (redact_secrets [api_key; encoded_api_key] error))
 
 let parse_command_template value =
   let rec string_arguments = function

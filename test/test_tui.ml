@@ -477,6 +477,50 @@ let test_messages_replay_tool_results_concisely () =
   assert
     (String.starts_with ~prefix:"shell: details summary" (List.nth tools 1).State.text)
 
+let test_replayed_tool_call_entries_have_no_blank_separator () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  let tool_call id command =
+    `Assoc
+       ["role", `String "assistant";
+        "content",
+        `List
+          [`Assoc ["type", `String "text"; "text", `String ""];
+           `Assoc
+             ["type", `String "toolCall"; "id", `String id;
+              "name", `String "shell";
+              "arguments", `Assoc ["command", `String command]]]]
+  in
+  let tool_result id summary =
+    `Assoc
+       ["role", `String "toolResult"; "toolCallId", `String id;
+        "toolName", `String "shell";
+        "content",
+        `List [`Assoc ["type", `String "text"; "text", `String "out"]];
+        "details", `Assoc ["summary", `String summary]]
+  in
+  State.handle_record state
+    (`Assoc
+       ["type", `String "response"; "command", `String "get_messages";
+        "success", `Bool true;
+        "data",
+        `Assoc
+          ["messages",
+           `List
+             [tool_call "c1" "true";
+              tool_result "c1" "shell \"true\" (ok)";
+              tool_call "c2" "false";
+              tool_result "c2" "shell \"false\" (ok)"]]]);
+  let lines = plain (View.transcript_lines state ~width:120) in
+  let lines = String.split_on_char '\n' lines in
+  assert (List.exists (fun line -> contains line "shell \"true\" (ok)") lines);
+  assert (List.exists (fun line -> contains line "shell \"false\" (ok)") lines);
+  assert (not (List.exists (fun line -> String.trim line = "") lines));
+  State.add_entry state State.User "after";
+  let with_user = plain (View.transcript_lines state ~width:120) in
+  assert (contains with_user "\n\nafter");
+  State.add_entry state State.Error "";
+  assert (contains (plain (View.transcript_lines state ~width:120)) "error:")
+
 let test_messages_preserve_active_transcript () =
   let state = State.create ~session_id:"s" ~show_thinking:false in
   State.handle_record state
@@ -516,6 +560,28 @@ let test_state_state_and_queue_fields () =
     (`Assoc ["type", `String "response"; "command", `String "clear_queue";
              "success", `Bool true; "data", `Assoc ["queuedText", `String "queued draft"]]);
   assert (state.queued_text = Some "queued draft")
+
+let test_state_active_subagents () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  assert (state.active_subagents = 0);
+  let update value =
+    State.handle_record state
+      (`Assoc ["type", `String "response"; "command", `String "get_state";
+               "success", `Bool true;
+               "data", `Assoc ["activeSubagents", value]])
+  in
+  update (`Int 2);
+  assert (state.active_subagents = 2);
+  List.iter
+    (fun value ->
+      update value;
+      assert (state.active_subagents = 2))
+    [`Int (-1); `String "3"; `Float 3.0; `Null];
+  update (`Int 0);
+  assert (state.active_subagents = 0);
+  update (`Int 2);
+  State.reset_for_session state ~session_id:"next";
+  assert (state.active_subagents = 0)
 
 let test_state_nested_queue_precedes_flat_aliases () =
   let state = State.create ~session_id:"s" ~show_thinking:false in
@@ -874,6 +940,35 @@ let test_view_layout () =
   let padded = View.viewport ~top:0 ~height:3 [ span "one" ] in
   assert (List.length padded = 3);
   assert (View.scroll_offset ~total_lines:10 ~height:4 ~offset:99 = 6)
+
+let test_active_subagents_display () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  let footer width = plain (View.footer_lines state ~image_count:0 ~width) in
+  List.iter
+    (fun width -> assert (contains (footer width) "subagents:0"))
+    [ 80; 120 ];
+  state.active_subagents <- 2;
+  List.iter
+    (fun width -> assert (contains (footer width) "subagents:2"))
+    [ 80; 120 ];
+  let narrow = footer 30 in
+  assert (contains narrow "  a:2");
+  assert (index_of narrow "q:" < index_of narrow "i:");
+  assert (index_of narrow "i:" < index_of narrow "a:2");
+  state.active_subagents <- 0;
+  assert (not (contains (footer 30) "a:"));
+  state.active_subagents <- 2;
+  state.active <- true;
+  let streaming_line =
+    View.transcript_lines ~spinner:"|" state ~width:120
+    |> List.find (fun line -> contains (plain [ line ]) "| streaming")
+  in
+  assert (contains (plain [ streaming_line ]) "subagents:2");
+  state.active_subagents <- 0;
+  let zero_streaming =
+    plain (View.transcript_lines ~spinner:"|" state ~width:120)
+  in
+  assert (not (contains zero_streaming "subagents:"))
 
 let test_tui_theme_ansi () =
   let styled tone code text =
@@ -2272,8 +2367,10 @@ let () =
       test_state_streaming_thinking_and_errors;
       test_state_tool_turn_separation;
       test_messages_replay_tool_results_concisely;
+      test_replayed_tool_call_entries_have_no_blank_separator;
       test_messages_preserve_active_transcript;
       test_state_state_and_queue_fields;
+      test_state_active_subagents;
       test_state_nested_queue_precedes_flat_aliases;
       test_state_clear_queue_and_settlement;
       test_state_queue_response_ordering;
@@ -2298,6 +2395,7 @@ let () =
       test_sessions_and_injected_reconnect;
       test_resume_names;
       test_view_layout;
+      test_active_subagents_display;
       test_tui_theme_ansi;
       test_nonblocking_rpc_and_cli_non_tty;
       test_fake_rpc_cancellation;

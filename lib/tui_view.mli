@@ -1,6 +1,7 @@
 (** Transcript, editor, selector, footer, and viewport layout for the TUI. *)
 
-(** [transcript_lines] renders compact entries with blank separators, explicit
+(** [transcript_lines] renders compact entries with blank separators between
+    entries except consecutive tool results, explicit
     thinking/error labels, raw tool-result code blocks, and an empty-state hint.
     When [spinner] is supplied during active generation, it adds a compact
     streaming hint. *)

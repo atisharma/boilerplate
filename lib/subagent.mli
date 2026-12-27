@@ -58,6 +58,9 @@ val execute_with_options :
   provider_model:string -> models_path:string -> tasks:string list ->
   (Tool.output, string) result
 
+(** Return the number of active child subagents owned by this process. *)
+val active_count : unit -> int
+
 (** Compatibility wrapper returning only the tool output. Depth and lineage
     are validated before spawning. At the root, depth is zero and lineage is
     empty; at positive depth, lineage contains exactly [depth + 1] IDs and ends

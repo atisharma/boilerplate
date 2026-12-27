@@ -16,12 +16,17 @@ val is_nothing_to_compact : string -> bool
 (** The single raw-history recovery note appended to every non-empty summary. *)
 val recovery_note : string
 
-(** Trim, remove any embedded recovery note, and append exactly one recovery
-    note when the result is non-empty. *)
+(** Maximum number of characters in a finalized summary, including the recovery
+    note. Truncation preserves UTF-8 boundaries. *)
+val max_summary_chars : int
+
+(** Trim, remove any embedded recovery note, bound the body, and append exactly
+    one recovery note when the result is non-empty. The complete result is at
+    most [max_summary_chars] characters. *)
 val finalize_summary : string -> string
 
 (** Instruction for a model rewriting a draft summary into a structured handoff
-    brief. *)
+    brief of under 14,000 characters. *)
 val handoff_prompt : string
 
 (** Prompt text containing the draft summary to hand to a model. *)

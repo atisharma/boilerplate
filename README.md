@@ -20,10 +20,11 @@ tools. Memory is writable only through the confined memory and scratchpad tools.
   unsupported; the sandbox wrapper assumes Linux Bubblewrap, procfs, and
   `nft` behaviour.
 - **Build:** OCaml with Dune 3.19 or newer, opam, and the packages declared in
-  `lib/dune`: `yojson`, `uri`, `zed`, `uucp`, `notty-community` (which provides
-  `notty-community.unix`), and `cmarkit`. `unix` and `threads` are standard
-  OCaml libraries supplied with the compiler (see the install commands under
-  Build and test).
+  `lib/dune`: `base64`, `yojson`, `uri`, `zed`, `uucp`, `notty-community` (which
+  provides `notty-community.unix`), `cmarkit`, `yaml`, and `otoml`. YAML uses
+  `ctypes`, `bos`, `fmt`, `logs`, `fpath`, and `rresult`. `unix` and `threads`
+  are standard OCaml libraries supplied with the compiler (see the install
+  commands under Build and test).
 - **Sandboxed execution:** Bubblewrap (`bwrap`) and standard Unix utilities.
 - **Filtered network modes:** `pasta` and `nft` are required for `loopback`,
   `lan`, and `public`. The default `off` and unrestricted `all` modes do not
@@ -69,7 +70,7 @@ packages, then build and test inside it:
 
 ```sh
 opam switch create boilerplate 5.3.0
-opam install --switch=boilerplate yojson uri zed uucp notty-community cmarkit dune
+opam install --switch=boilerplate base64 yojson uri zed uucp notty-community cmarkit yaml otoml ctypes bos fmt logs fpath rresult dune
 opam exec --switch=boilerplate -- dune build @all
 cp _build/default/bin/main.exe ./boilerplate
 opam exec --switch=boilerplate -- dune runtest --force
@@ -91,7 +92,7 @@ install the OCaml dependencies from opam rather than nixpkgs:
 
 ```sh
 opam switch create boilerplate ocaml-system
-opam install --switch=boilerplate yojson uri zed uucp notty-community cmarkit dune
+opam install --switch=boilerplate base64 yojson uri zed uucp notty-community cmarkit yaml otoml ctypes bos fmt logs fpath rresult dune
 opam exec --switch=boilerplate -- dune build @all
 cp _build/default/bin/main.exe ./boilerplate
 ```
@@ -115,8 +116,11 @@ local skill corpus, set `BOILERPLATE_SKILLS_CORPUS` to its root when running
 `test_skills`; no external corpus is required by the default test suite.
 
 The JSON dependency is `yojson` 3.0.0 (BSD-3-Clause), and URL parsing uses
-`uri` 4.4.0 (ISC). The full-screen TUI uses `notty-community` 0.2.4,
-`zed` 3.2.3, and `cmarkit` 0.4.0 (ISC).
+`uri` 4.4.0 (ISC). Base64 encoding and decoding use `base64` 3.5.2 (ISC). The
+full-screen TUI uses `notty-community` 0.2.4, `zed` 3.2.3, and `cmarkit` 0.4.0
+(ISC). YAML frontmatter parsing uses `yaml` 3.2.0 (ISC), with `ctypes`, `bos`,
+`fmt`, `logs`, `fpath`, and `rresult` supplied by opam. TOML parsing uses
+`otoml` 2.0.0 (MIT), which implements TOML 1.0.0 (not 1.1).
 
 ## Documentation
 

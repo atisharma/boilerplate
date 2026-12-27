@@ -24,7 +24,13 @@ let header (kind : Tui_state.entry_kind) =
 
 let transcript_lines ?spinner state ~width =
   let width = max 1 width in
-  let entries = Tui_state.visible_entries state in
+  let entries =
+    Tui_state.visible_entries state
+    |> List.filter (fun entry ->
+         match entry.Tui_state.kind with
+         | Tui_state.Thinking | Tui_state.Error -> true
+         | _ -> String.trim entry.Tui_state.text <> "")
+  in
   let entry_lines entry =
     let header_lines =
       match header entry.Tui_state.kind with
@@ -45,7 +51,14 @@ let transcript_lines ?spinner state ~width =
   let rec join = function
     | [] -> []
     | [ entry ] -> entry_lines entry
-    | entry :: rest -> entry_lines entry @ [ [] ] @ join rest
+    | entry :: (next :: _ as rest) ->
+      let separator =
+        if entry.Tui_state.kind = Tui_state.Tool_result
+           && next.Tui_state.kind = Tui_state.Tool_result
+        then []
+        else [ [] ]
+      in
+      entry_lines entry @ separator @ join rest
   in
   let empty =
     if entries = [] then
@@ -55,9 +68,16 @@ let transcript_lines ?spinner state ~width =
   let streaming =
     match spinner with
     | Some marker when state.Tui_state.active ->
-      [ [ span ~style:{ Tui_markdown.default_style with bold = true; tone = Assistant }
+      let active_subagents =
+        if state.Tui_state.active_subagents > 0 then
+          [ span
+              (Printf.sprintf "  subagents:%d" state.Tui_state.active_subagents) ]
+        else []
+      in
+      [ ([ span ~style:{ Tui_markdown.default_style with bold = true; tone = Assistant }
             (marker ^ " streaming");
-          span "  Enter: steer  Ctrl-F: follow up" ] ]
+          span "  Enter: steer  Ctrl-F: follow up" ]
+         @ active_subagents) ]
     | _ -> []
   in
   (empty @ join entries @ streaming) |> Tui_markdown.wrap_lines ~width
@@ -145,7 +165,9 @@ let footer_lines ?(separator=false) state ~image_count ~width =
       span "  pending:";
       span (string_of_int queue);
       span "  image count:";
-      span (string_of_int image_count) ]
+      span (string_of_int image_count);
+      span "  subagents:";
+      span (string_of_int state.Tui_state.active_subagents) ]
   in
   let first, second =
     if width < 40 then
@@ -155,7 +177,11 @@ let footer_lines ?(separator=false) state ~image_count ~width =
         [ span "q:";
           span (string_of_int queue);
           span "  i:";
-          span (string_of_int image_count) ] )
+          span (string_of_int image_count) ]
+        @ (if state.Tui_state.active_subagents > 0 then
+             [ span "  a:";
+               span (string_of_int state.Tui_state.active_subagents) ]
+           else []) )
     else if width < 100 then
       ( [ span ~style:{ Tui_markdown.default_style with bold = true } state.session_id;
           span "  ";
@@ -173,7 +199,9 @@ let footer_lines ?(separator=false) state ~image_count ~width =
           span "  pending:";
           span (string_of_int queue);
           span "  images:";
-          span (string_of_int image_count) ] )
+          span (string_of_int image_count);
+          span "  subagents:";
+          span (string_of_int state.Tui_state.active_subagents) ] )
     else first_full, second_full
   in
   let fit line =

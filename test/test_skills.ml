@@ -216,6 +216,82 @@ let test_malformed_yaml_is_an_error () =
                   && contains diagnostic.Skills.message "malformed YAML")
                 catalogue.Skills.diagnostics))
 
+let test_yaml_restricted_forms_and_line_numbers () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "skills" in
+      Unix.mkdir root 0o755;
+      let invalid =
+        [ "duplicate",
+          "---\nname: duplicate\ndescription: Duplicate\nname: again\n---\n";
+          "alias",
+          "---\nname: alias\ndescription: Alias\nlicense: *missing\n---\n";
+          "anchor",
+          "---\nname: anchor\ndescription: Anchor\nlicense: &x MIT\n---\n";
+          "tag",
+          "---\nname: tag\ndescription: Tag\nlicense: !!str MIT\n---\n";
+          "flow",
+          "---\nname: flow\ndescription: Flow\nmetadata: {author: example}\n---\n";
+          "complex-key",
+          "---\nname: complex-key\ndescription: Complex\n? [one, two]\n: value\n---\n";
+          "multiple",
+          "---\nname: multiple\ndescription: Multiple\n--- # second\nname: other\n---\n";
+          "unicode",
+          "---\nname: unicode\ndescription: Unicode\nlicense: \"\\u0041\"\n---\n";
+          "multiline",
+          "---\nname: multiline\ndescription: Multiline\nlicense: \"first\n  second\"\n---\n";
+          "block-indent",
+          "---\nname: block-indent\ndescription: Block\nlicense: |2\n  MIT\n---\n";
+          "sequence-block",
+          "---\nname: sequence-block\ndescription: Sequence\nallowed-tools:\n  - |\n    Read\n---\n";
+          "sentinel-exhausted",
+          "---\nname: sentinel-exhausted\ndescription: \"^~;=_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\"\nlicense: MIT: extra\n---\n" ]
+      in
+      List.iter (fun (name, frontmatter) -> make_skill root name frontmatter "") invalid;
+      make_skill root "plain-scalars"
+        "---\nname: plain-scalars\ndescription: yes\nlicense: on\nallowed-tools: off\n---\n" "";
+      let catalogue = ok (with_env "BOILERPLATE_SKILLS" (Some root) Skills.list) in
+      assert (List.map (fun entry -> entry.Skills.name) catalogue.Skills.entries =
+                ["plain-scalars"]);
+      assert
+        ((List.hd catalogue.Skills.entries).Skills.description = "yes");
+      let expect_diagnostic name fragment =
+        match
+          List.find_opt
+            (fun diagnostic -> diagnostic.Skills.skill = name)
+            catalogue.Skills.diagnostics
+        with
+        | Some diagnostic ->
+          assert (contains diagnostic.Skills.message fragment)
+        | None -> failwith ("missing diagnostic for " ^ name)
+      in
+      List.iter
+        (fun (name, _) ->
+          match
+            List.find_opt
+              (fun diagnostic -> diagnostic.Skills.skill = name)
+              catalogue.Skills.diagnostics
+          with
+          | Some _ -> ()
+          | None -> failwith ("unexpectedly accepted " ^ name))
+        invalid;
+      expect_diagnostic "duplicate" "duplicate mapping key: name";
+      expect_diagnostic "duplicate" "line 4";
+      expect_diagnostic "alias" "aliases are unsupported";
+      expect_diagnostic "alias" "line 4";
+      expect_diagnostic "anchor" "anchors and tags are unsupported";
+      expect_diagnostic "tag" "anchors and tags are unsupported";
+      expect_diagnostic "flow" "flow collections are unsupported";
+      expect_diagnostic "complex-key" "non-scalar mapping keys are unsupported";
+      expect_diagnostic "complex-key" "line 4";
+      expect_diagnostic "multiple" "multiple YAML documents are unsupported";
+      expect_diagnostic "unicode" "unsupported escape sequence";
+      expect_diagnostic "unicode" "line 4";
+      expect_diagnostic "multiline" "multiline quoted scalars are unsupported";
+      expect_diagnostic "multiline" "line 4";
+      expect_diagnostic "block-indent" "unsupported block scalar header";
+      expect_diagnostic "sequence-block" "block scalars are only supported as mapping values";
+      expect_diagnostic "sentinel-exhausted" "no available YAML sentinel")
+
 let test_missing_root_and_environment_default () =
   with_temp_dir (fun directory ->
       let missing = Filename.concat directory "missing" in
@@ -431,6 +507,7 @@ let () =
   test_invalid_skills_are_diagnostics ();
   test_quoted_blocks_metadata_and_allowed_tools ();
   test_malformed_yaml_is_an_error ();
+  test_yaml_restricted_forms_and_line_numbers ();
   test_missing_root_and_environment_default ();
   test_resource_confinement_and_types ();
   test_size_limits ();

@@ -81,6 +81,7 @@ let default_subagent_tool_names () =
   schema_names Tools.schemas |> List.filter (fun name -> name <> "subagent")
 
 let test_parallel_subagents () =
+  assert (Subagent.active_count () = 0);
   with_temp_dir (fun directory ->
       let config = Filename.concat directory "models.json" in
       write config
@@ -98,6 +99,7 @@ let test_parallel_subagents () =
              ~provider_model:"local/model-name" ~models_path:config
              ["one"; "two"; "three"; "four"; "five"])
       in
+      assert (Subagent.active_count () = 0);
       for index = 1 to 5 do
         assert (contains output.Tool.stdout (Printf.sprintf "[Task %d]" index))
       done;
@@ -1544,6 +1546,7 @@ let cleanup_control_children directory =
     | _ -> ())
 
 let test_subagent_start_status_and_partial_progress () =
+  assert (Subagent.active_count () = 0);
   with_temp_dir (fun directory ->
       Fun.protect
         ~finally:(fun () -> cleanup_control_children directory)
@@ -1563,6 +1566,7 @@ let test_subagent_start_status_and_partial_progress () =
           let output, details =
             ok (start_control directory config ["work"] [])
           in
+          assert (Subagent.active_count () = 1);
           assert (Unix.gettimeofday () -. started_at < 1.0);
           assert (contains output.Tool.stdout "status=running");
           let child = child_from_details details in
@@ -1585,6 +1589,7 @@ let test_subagent_start_status_and_partial_progress () =
            | Ok () -> ()
            | Error error -> failwith error);
           let completed = wait_for_status directory config id "completed" in
+          assert (Subagent.active_count () = 0);
           (match json_field "resultPreview" completed with
            | Some (`String preview) -> assert (contains preview "working")
            | _ -> failwith "completed result preview is missing"));

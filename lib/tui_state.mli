@@ -16,6 +16,7 @@ type t = {
   mutable project_dir : string option;
   mutable active : bool;
   mutable streaming : bool;
+  mutable active_subagents : int;
   mutable show_thinking : bool;
   mutable model : string;
   mutable profile : string option;

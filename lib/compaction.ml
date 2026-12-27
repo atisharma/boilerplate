@@ -6,6 +6,26 @@ let is_nothing_to_compact error = error = nothing_to_compact
 let recovery_note =
   "Recovery: use session_search and session_read to retrieve raw entries omitted by compaction; entry ids identify raw session entries."
 
+let max_summary_chars = 16_000
+let max_previous_summary_chars = 4_000
+let max_one_line_chars = 200
+let summary_separator = "\n\n"
+let summary_suffix = summary_separator ^ recovery_note
+let omitted_middle_marker = "\n[... omitted middle ...]\n"
+
+let max_summary_body_chars = max_summary_chars - Util.utf8_length summary_suffix
+
+let head_tail_excerpt text limit =
+  if Util.utf8_length text <= limit then text
+  else if limit <= Util.utf8_length omitted_middle_marker then
+    Util.clip_utf8 omitted_middle_marker limit
+  else
+    let available = limit - Util.utf8_length omitted_middle_marker in
+    let head_limit = available / 2 in
+    let tail_limit = available - head_limit in
+    Util.utf8_prefix text head_limit ^ omitted_middle_marker
+    ^ Util.utf8_suffix text tail_limit
+
 let entry_reference entry =
   match entry.Session.id with
   | Some id -> Printf.sprintf " (entry %s)" id
@@ -37,12 +57,15 @@ let scrub_recovery_note text =
   Buffer.contents buffer
 
 let finalize_summary summary =
-  let summary = String.trim (scrub_recovery_note summary) in
-  if summary = "" then "" else summary ^ "\n\n" ^ recovery_note
+  let body = String.trim (scrub_recovery_note summary) in
+  if body = "" then ""
+  else
+    let body = head_tail_excerpt body max_summary_body_chars in
+    body ^ summary_suffix
 
 let handoff_prompt =
   "Rewrite the draft conversation summary below as a concise handoff brief for the agent continuing this work.\n\n\
-   Keep exact paths, commands, identifiers, errors, and numbers. Preserve unfinished goals and the concrete next step. Do not invent facts, do not call tools, and return only the brief.\n\n\
+   Keep the brief under 14,000 characters. Keep exact paths, commands, identifiers, errors, and numbers. Preserve unfinished goals and the concrete next step. Do not invent facts, do not call tools, and return only the brief.\n\n\
    Use these headings when they have content:\n\
    ## Goals\n\
    ## Done and Working (Do Not Redo)\n\
@@ -108,17 +131,7 @@ let one_line text =
     |> List.filter (fun word -> word <> "")
     |> String.concat " "
   in
-  let length = String.length normalized in
-  if length <= 300 then normalized
-  else
-    let rec safe_cut index =
-      if index <= 0 then 0
-      else
-        let code = Char.code normalized.[index] in
-        if code land 0xc0 = 0x80 then safe_cut (index - 1) else index
-    in
-    let cut = safe_cut 297 in
-    String.sub normalized 0 cut ^ "..."
+  Util.clip_utf8 normalized max_one_line_chars
 
 let take_last count values =
   let length = List.length values in
@@ -134,16 +147,27 @@ let section title lines =
   if lines = [] then ""
   else title ^ "\n" ^ String.concat "\n" lines
 
+let is_extract_header line =
+  line = "[User Messages]" || line = "[Transcript]"
+
+let strip_extract_sections text =
+  let rec loop acc = function
+    | [] -> String.concat "\n" (List.rev acc)
+    | line :: _ when is_extract_header line -> String.concat "\n" (List.rev acc)
+    | line :: rest -> loop (line :: acc) rest
+  in
+  String.split_on_char '\n' text |> loop [] |> String.trim
+
 let summarize messages previous =
   let user_lines =
     messages
     |> List.filter (fun (_, role, _) -> role = "user")
-    |> take_last 15
+    |> take_last 8
     |> List.map (fun (entry, _, text) -> "- " ^ one_line text ^ entry_reference entry)
   in
   let transcript_lines =
     messages
-    |> take_last 120
+    |> take_last 40
     |> List.map (fun (entry, role, text) ->
       Printf.sprintf "- [%s] %s%s" role (one_line text) (entry_reference entry))
   in
@@ -152,14 +176,30 @@ let summarize messages previous =
     |> List.filter (fun section -> section <> "")
     |> String.concat "\n\n"
     |> scrub_recovery_note
+    |> fun text -> Util.clip_utf8 text max_summary_body_chars
+  in
+  let previous_body =
+    match previous with
+    | None -> ""
+    | Some previous ->
+      scrub_recovery_note (strip_trailing_recovery_note previous)
+      |> strip_extract_sections
+  in
+  let previous_excerpt =
+    head_tail_excerpt previous_body max_previous_summary_chars
   in
   let combined =
-    match previous with
-    | None | Some "" -> fresh
-    | Some previous ->
-      (match scrub_recovery_note (strip_trailing_recovery_note previous) with
-       | "" -> fresh
-       | stripped -> stripped ^ "\n\n" ^ fresh)
+    if previous_excerpt = "" then fresh
+    else if fresh = "" then previous_excerpt
+    else
+      let fresh_limit =
+        max 0
+          (max_summary_body_chars - Util.utf8_length previous_excerpt
+         - Util.utf8_length summary_separator)
+      in
+      let fresh = Util.clip_utf8 fresh fresh_limit in
+      if fresh = "" then previous_excerpt
+      else previous_excerpt ^ summary_separator ^ fresh
   in
   finalize_summary combined
 

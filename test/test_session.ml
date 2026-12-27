@@ -3,6 +3,7 @@ module Session = Boilerplate.Session
 module Context = Boilerplate.Context
 module Compaction = Boilerplate.Compaction
 module Content = Boilerplate.Content
+module Util = Boilerplate.Util
 
 let value json = { Jsonl.json = json; raw = ""; line = 1; offset = 0 }
 
@@ -49,6 +50,14 @@ let compaction id parent first_kept =
       ["type", `String "compaction"; "id", `String id;
        "parentId", (match parent with Some parent -> `String parent | None -> `Null);
        "timestamp", `String "2026-01-01T00:00:00Z"; "summary", `String "summary";
+       "firstKeptEntryId", `String first_kept])
+
+let compaction_with_summary id parent first_kept summary =
+  value
+    (`Assoc
+      ["type", `String "compaction"; "id", `String id;
+       "parentId", (match parent with Some parent -> `String parent | None -> `Null);
+       "timestamp", `String "2026-01-01T00:00:00Z"; "summary", `String summary;
        "firstKeptEntryId", `String first_kept])
 
 let parse values =
@@ -319,7 +328,7 @@ let test_compaction_plan_previous_summary_and_caps () =
   in
   let plan = ok (Compaction.plan session ~keep_user_turns:1) in
   assert (String.starts_with ~prefix:"summary\n\n" plan.summary);
-  (* The user-message section keeps only the last 15 user lines. *)
+  (* The user-message section keeps only the last 8 user lines. *)
   let entries =
     List.mapi
       (fun index parent ->
@@ -328,8 +337,8 @@ let test_compaction_plan_previous_summary_and_caps () =
       (None :: List.init 19 (fun index -> Some (Printf.sprintf "m%d" (index + 1))))
   in
   let plan = ok (Compaction.plan (parse (header "s" :: entries)) ~keep_user_turns:1) in
-  assert (contains plan.summary "- user 5");
-  assert (not (contains plan.summary "- user 4"));
+  assert (contains plan.summary "- user 12");
+  assert (not (contains plan.summary "- user 11"));
   (* Long lines are truncated with an ellipsis. *)
   let long = String.make 400 'x' in
   let plan =
@@ -477,6 +486,76 @@ let test_compaction_finalize_and_handoff_prompt () =
   assert (contains request "## Next Step");
   assert (contains request "first");
   assert (not (contains request recovery_note))
+
+let test_compaction_summary_ceiling_includes_recovery_note () =
+  let summary =
+    Compaction.finalize_summary (String.make (Compaction.max_summary_chars * 2) 'x')
+  in
+  assert (Util.utf8_length summary <= Compaction.max_summary_chars);
+  assert (String.ends_with ~suffix:recovery_note summary);
+  assert (count_occurrences summary recovery_note = 1);
+  assert (contains summary "...");
+  let unicode =
+    String.concat "" (List.init 6000 (fun _ -> "\226\128\172"))
+  in
+  let summary = Compaction.finalize_summary unicode in
+  assert (Util.utf8_length summary <= Compaction.max_summary_chars);
+  assert (String.ends_with ~suffix:recovery_note summary)
+
+let compaction_repeat_session previous =
+  parse
+    [ header "s";
+      message_entry "a" None "user" "old user";
+      message_entry "b" (Some "a") "assistant" "old answer";
+      compaction_with_summary "k" (Some "b") "a" previous;
+      message_entry "c" (Some "k") "user" "new user";
+      message_entry "d" (Some "c") "assistant" "new answer";
+      message_entry "e" (Some "d") "user" "last user" ]
+
+let test_compaction_repeated_summary_does_not_grow () =
+  let first =
+    ok (Compaction.plan (compaction_repeat_session "previous") ~keep_user_turns:1)
+  in
+  let second =
+    ok
+      (Compaction.plan (compaction_repeat_session first.Compaction.summary)
+         ~keep_user_turns:1)
+  in
+  assert (Util.utf8_length second.Compaction.summary
+          <= Util.utf8_length first.Compaction.summary);
+  assert (Util.utf8_length second.Compaction.summary <= Compaction.max_summary_chars);
+  assert (count_occurrences second.Compaction.summary recovery_note = 1)
+
+let test_compaction_previous_summary_is_bounded_excerpt () =
+  let previous = "HEAD-" ^ String.make 5000 'p' ^ "-TAIL" in
+  let plan =
+    ok
+      (Compaction.plan (compaction_repeat_session previous) ~keep_user_turns:1)
+  in
+  assert (contains plan.Compaction.summary "omitted middle");
+  assert (contains plan.Compaction.summary "HEAD-");
+  assert (contains plan.Compaction.summary "-TAIL");
+  assert (not (contains plan.Compaction.summary (String.make 5000 'p')));
+  assert (Util.utf8_length plan.Compaction.summary <= Compaction.max_summary_chars)
+
+let test_compaction_previous_summary_keeps_next_step_after_quoted_header () =
+  let previous =
+    "## Findings\nQuoted header: [User Messages]\n" ^ String.make 6000 'p'
+    ^ "\n## Next Step\nverify handoff\n"
+  in
+  let plan =
+    ok (Compaction.plan (compaction_repeat_session previous) ~keep_user_turns:1)
+  in
+  assert (contains plan.Compaction.summary "## Next Step\nverify handoff");
+  assert (contains plan.Compaction.summary "omitted middle");
+  assert (Util.utf8_length plan.Compaction.summary <= Compaction.max_summary_chars)
+
+let test_compaction_handoff_prompt_ceiling_wording () =
+  assert (contains Compaction.handoff_prompt "under 14,000 characters");
+  List.iter
+    (fun heading -> assert (contains Compaction.handoff_prompt heading))
+    ["## Goals"; "## Done and Working"; "## Tried and Rejected";
+     "## Findings"; "## Files and State"; "## Next Step"]
 
 let test_tool_call_text_preserves_name_and_arguments () =
   let message =
@@ -1115,6 +1194,11 @@ let () =
   test_compaction_summary_scrubs_embedded_recovery_note ();
   test_compaction_summary_previous_multiple_trailing_notes_not_duplicated ();
   test_compaction_finalize_and_handoff_prompt ();
+  test_compaction_summary_ceiling_includes_recovery_note ();
+  test_compaction_repeated_summary_does_not_grow ();
+  test_compaction_previous_summary_is_bounded_excerpt ();
+  test_compaction_previous_summary_keeps_next_step_after_quoted_header ();
+  test_compaction_handoff_prompt_ceiling_wording ();
   test_session_constructors ();
   test_tool_message_constructors ();
   test_session_accessors ();

@@ -66,53 +66,6 @@ let timeout_configuration () =
   | None | Some "" -> Ok 30
   | Some _ -> Util.timeout_seconds ~env:"BOILERPLATE_RERANK_TIMEOUT" ~default:30
 
-let parse_port value =
-  match int_of_string_opt value with
-  | Some port when port > 0 && port <= 65535 -> Some port
-  | _ -> None
-
-let authority_parts authority =
-  if authority = "" || String.contains authority '@' then
-    Error "rerank endpoint has an empty host or userinfo"
-  else if authority.[0] = '[' then (
-    match String.index_opt authority ']' with
-    | Some close ->
-      let host = String.sub authority 1 (close - 1) in
-      let rest =
-        String.sub authority (close + 1) (String.length authority - close - 1)
-      in
-      if host = "" then Error "rerank endpoint has an empty host or userinfo"
-      else if rest = "" then Ok (host, None)
-      else if rest.[0] <> ':' then
-        Error "rerank endpoint has trailing junk after the IPv6 host"
-      else
-        (match parse_port (String.sub rest 1 (String.length rest - 1)) with
-         | Some port -> Ok (host, Some port)
-         | None -> Error "rerank endpoint has an invalid port")
-    | None -> Error "rerank endpoint has an unterminated IPv6 host")
-  else
-    let rec colon_count index total =
-      if index = String.length authority then total
-      else
-        colon_count (index + 1)
-          (total + if authority.[index] = ':' then 1 else 0)
-    in
-    if colon_count 0 0 > 1 then
-      Error "rerank endpoint requires brackets around IPv6 hosts"
-    else
-      match String.index_opt authority ':' with
-      | Some index ->
-        let host = String.sub authority 0 index in
-        let port_text =
-          String.sub authority (index + 1) (String.length authority - index - 1)
-        in
-        if host = "" then Error "rerank endpoint has an empty host or userinfo"
-        else
-          (match parse_port port_text with
-           | Some port -> Ok (host, Some port)
-           | None -> Error "rerank endpoint has an invalid port")
-      | None -> Ok (authority, None)
-
 let endpoint_parts url =
   let unsupported_character character =
     Char.code character < 32 || Char.code character = 127 || character = ' '
@@ -122,30 +75,20 @@ let endpoint_parts url =
   else if String.contains url '?' || String.contains url '#' then
     Error "rerank endpoint must not contain a query or fragment"
   else
-    let scheme =
-      if starts_with "http://" url then Some (7, "http")
-      else if starts_with "https://" url then Some (8, "https")
-      else None
-    in
-    match scheme with
+    match Url.parse_http_url url with
     | None -> Error "rerank endpoint must use http or https"
-    | Some (scheme_length, scheme) ->
-      let remainder =
-        String.sub url scheme_length (String.length url - scheme_length)
+    | Some parts ->
+      let* authority =
+        Url.parse_authority ~empty_host_first:true ~uri:parts.Url.uri
+        parts.Url.authority
+        |> Result.map_error (Url.authority_error_message ~label:"rerank endpoint")
       in
-      let authority_end =
-        match String.index_opt remainder '/' with
-        | Some index -> index
-        | None -> String.length remainder
+      let port =
+        match authority.Url.port with
+        | Some port -> port
+        | None -> if parts.Url.scheme = "http" then 80 else 443
       in
-      let authority = String.sub remainder 0 authority_end in
-      let path =
-        String.sub remainder authority_end
-          (String.length remainder - authority_end)
-      in
-      let* host, port = authority_parts authority in
-      let port = match port with Some port -> port | None -> if scheme = "http" then 80 else 443 in
-      Ok (scheme, host, port, path)
+      Ok (parts.Url.scheme, authority.Url.host, port, parts.Url.path)
 
 let resolve_endpoint url =
   let* scheme, host, port, path = endpoint_parts url in

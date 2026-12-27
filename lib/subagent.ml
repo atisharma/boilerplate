@@ -82,6 +82,8 @@ type tracked_child = {
 let registry_lock = ref (Mutex.create ())
 let tracked_children = ref []
 let registry_closing = ref false
+let active_children = Atomic.make 0
+let active_count () = Atomic.get active_children
 let max_tracked_children = 16
 let max_progress_bytes = 16 * 1024
 let max_stdout_bytes = 16 * 1024
@@ -99,7 +101,8 @@ let with_registry f =
 let reset_inherited_registry () =
   registry_lock := Mutex.create ();
   tracked_children := [];
-  registry_closing := false
+  registry_closing := false;
+  Atomic.set active_children 0
 
 let status_name = function
   | Running -> "running"
@@ -655,11 +658,13 @@ let abort_child child =
   reap_child child.pid;
   child.untrack ();
   remove child.result_path;
-  remove child.error_path
+  remove child.error_path;
+  ignore (Atomic.fetch_and_add active_children (-1))
 
 let wait_child_result child deadline =
   Fun.protect
     ~finally:(fun () ->
+      ignore (Atomic.fetch_and_add active_children (-1));
       child.untrack ();
       remove child.result_path;
       remove child.error_path)
@@ -776,6 +781,7 @@ let finalize_background_locked tracked ended_by =
             None)
     in
     tracked.progress.status <- status;
+    ignore (Atomic.fetch_and_add active_children (-1));
     tracked.progress.phase <- status_name status;
     tracked.progress.error <- error;
     tracked.progress.result_preview <- result_preview;
@@ -942,7 +948,9 @@ let run_batch session_dir parent_id provider_model models_path ~profile ~thinkin
       | Error error ->
         List.iter abort_child acc;
         Error error
-      | Ok child -> spawn (child :: acc) rest)
+      | Ok child ->
+        ignore (Atomic.fetch_and_add active_children 1);
+        spawn (child :: acc) rest)
   in
   let* children = spawn [] prepared in
   let first_error = ref None in
@@ -1306,6 +1314,7 @@ let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds 
                         remove_tree control_dir;
                         Error error
                       | Ok child ->
+                        ignore (Atomic.fetch_and_add active_children 1);
                         let tracked =
                           { child; role; session_dir; control_dir; started_at;
                             deadline = started_at +. float_of_int timeout;

@@ -9,250 +9,202 @@ type document = assignment list
 
 let ( let* ) = Result.bind
 
-let is_ws = function ' ' | '\t' | '\r' -> true | _ -> false
+(* Otoml values do not carry source positions. These lookups run only for
+   errors: syntax errors already have positions, while duplicate and semantic
+   errors can be located by reparsing line prefixes with Otoml. *)
+let try_otoml text =
+  try Otoml.Parser.from_string_result text with
+  | Otoml.Type_error _ | Otoml.Duplicate_key _ | Otoml.Parse_error _
+  | Invalid_argument _ ->
+    Error "invalid TOML input"
 
-let rec skip_ws text index =
-  if index < String.length text && is_ws text.[index] then
-    skip_ws text (index + 1)
-  else index
+let rec path_exists path toml =
+  match path, toml with
+  | [], _ -> true
+  | key :: rest, Otoml.TomlTable entries -> (
+    match List.assoc_opt key entries with
+    | Some value -> path_exists rest value
+    | None -> false)
+  | _, _ -> false
 
-let valid_key_segment segment =
-  segment <> ""
-  && String.for_all
-       (function
-         | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' | '-' -> true
-         | _ -> false)
-       segment
+let line_where text predicate =
+  let length = String.length text in
+  let rec loop offset line_no =
+    if offset > length then None
+    else
+      let next =
+        match String.index_from_opt text offset '\n' with
+        | Some index -> index + 1
+        | None -> length
+      in
+      let prefix = String.sub text 0 next in
+      if predicate prefix then Some line_no
+      else if next = length then None
+      else loop next (line_no + 1)
+  in
+  loop 0 1
 
-let split_key key =
-  let segments = String.split_on_char '.' key in
-  if List.for_all valid_key_segment segments then Some segments else None
+let line_of_path text path =
+  line_where text (fun prefix ->
+      match try_otoml prefix with
+      | Ok toml -> path_exists path toml
+      | Error _ -> false)
 
-let parse_escape line text index =
-  if index >= String.length text then
-    Error (Printf.sprintf "line %d: unterminated string escape" line)
-  else
-    let decoded =
-      match text.[index] with
-      | '\\' -> Some '\\'
-      | '"' -> Some '"'
-      | 'n' -> Some '\n'
-      | 'r' -> Some '\r'
-      | 't' -> Some '\t'
-      | _ -> None
+let line_of_error text error =
+  line_where text (fun prefix ->
+      match try_otoml prefix with
+      | Error candidate -> candidate = error
+      | Ok _ -> false)
+
+let with_line line message =
+  match line with
+  | Some line -> Printf.sprintf "line %d: %s" line message
+  | None -> message
+
+let toml_value_error text path message =
+  let key = String.concat "." path in
+  let message = Printf.sprintf "%s: %s" key message in
+  Error (with_line (line_of_path text path) message)
+
+let scalar_of_toml text path = function
+  | Otoml.TomlString value -> Ok (String value)
+  | Otoml.TomlInteger value -> Ok (Integer value)
+  | Otoml.TomlBoolean value -> Ok (Boolean value)
+  | Otoml.TomlFloat _ -> toml_value_error text path "floats are not supported"
+  | Otoml.TomlOffsetDateTime _ | Otoml.TomlLocalDateTime _ ->
+    toml_value_error text path "datetimes are not supported"
+  | Otoml.TomlLocalDate _ | Otoml.TomlLocalTime _ ->
+    toml_value_error text path "dates and times are not supported"
+  | Otoml.TomlArray _ -> toml_value_error text path "nested arrays are not supported"
+  | Otoml.TomlTable _ -> toml_value_error text path "nested tables are not supported"
+  | Otoml.TomlInlineTable _ ->
+    toml_value_error text path "inline tables are not supported"
+  | Otoml.TomlTableArray _ ->
+    toml_value_error text path "arrays of tables are not supported"
+
+let value_of_toml text path = function
+  | Otoml.TomlArray elements ->
+    let rec convert_elements = function
+      | [] -> Ok []
+      | element :: rest ->
+        let* value = scalar_of_toml text path element in
+        Result.map (fun values -> value :: values) (convert_elements rest)
     in
-    match decoded with
-    | Some character -> Ok (character, index + 1)
-    | None ->
-      Error (Printf.sprintf "line %d: unsupported string escape" line)
+    Result.map (fun values -> Array values) (convert_elements elements)
+  | value -> scalar_of_toml text path value
 
-let parse_string line text index quote =
-  let buffer = Buffer.create 32 in
-  let rec loop index =
-    if index >= String.length text then
-      Error (Printf.sprintf "line %d: unterminated string" line)
-    else if text.[index] = quote then Ok (String (Buffer.contents buffer), index + 1)
-    else if quote = '"' && text.[index] = '\\' then
-      let* character, next = parse_escape line text (index + 1) in
-      Buffer.add_char buffer character;
-      loop next
-    else (
-      Buffer.add_char buffer text.[index];
-      loop (index + 1))
-  in
-  loop (index + 1)
-
-let rec parse_array line text index =
-  let rec loop index values =
-    let index = skip_ws text index in
-    if index >= String.length text then
-      Error (Printf.sprintf "line %d: unterminated array" line)
-    else if text.[index] = ']' then
-      Ok (Array (List.rev values), index + 1)
-    else
-      let* value, next = parse_value line text index in
-      let next = skip_ws text next in
-      if next >= String.length text then
-        Error (Printf.sprintf "line %d: unterminated array" line)
-      else
-        match text.[next] with
-        | ',' ->
-          let next = skip_ws text (next + 1) in
-          if next < String.length text && text.[next] = ']' then
-            Ok (Array (List.rev (value :: values)), next + 1)
-          else loop next (value :: values)
-        | ']' -> Ok (Array (List.rev (value :: values)), next + 1)
-        | _ -> Error (Printf.sprintf "line %d: expected ',' or ']' in array" line)
-  in
-  loop (index + 1) []
-
-and parse_bare_value line text index =
-  let rec finish cursor =
-    if cursor >= String.length text then cursor
-    else
-      match text.[cursor] with
-      | ' ' | '\t' | '\r' | ',' | ']' | '#' -> cursor
-      | _ -> finish (cursor + 1)
-  in
-  let end_index = finish index in
-  let token = String.sub text index (end_index - index) in
-  let value =
-    match token with
-    | "true" -> Ok (Boolean true)
-    | "false" -> Ok (Boolean false)
-    | _ -> (
-      match int_of_string_opt token with
-      | Some number -> Ok (Integer number)
-      | None -> Error (Printf.sprintf "line %d: invalid value" line))
-  in
-  let* value = value in
-  Ok (value, end_index)
-
-and parse_value line text index =
-  let index = skip_ws text index in
-  if index >= String.length text then
-    Error (Printf.sprintf "line %d: missing value" line)
-  else
-    match text.[index] with
-    | '"' | '\'' as quote -> parse_string line text index quote
-    | '[' -> parse_array line text index
-    | _ -> parse_bare_value line text index
-
-let strip_cr line =
-  let length = String.length line in
-  if length > 0 && line.[length - 1] = '\r' then
-    String.sub line 0 (length - 1)
-  else line
-
-let strip_bom line =
-  if String.starts_with ~prefix:"\239\187\191" line then
-    String.sub line 3 (String.length line - 3)
-  else line
-
-let parse_table line_no line =
-  let trimmed = String.trim line in
-  match String.index_opt trimmed ']' with
-  | None -> Error (Printf.sprintf "line %d: malformed table header" line_no)
-  | Some close ->
-    let tail =
-      String.sub trimmed (close + 1) (String.length trimmed - close - 1)
-      |> String.trim
-    in
-    if not (tail = "" || tail.[0] = '#') then
-      Error (Printf.sprintf "line %d: trailing data after table header" line_no)
-    else
-      let inner = String.sub trimmed 1 (close - 1) |> String.trim in
-      match split_key inner with
-      | Some segments -> Ok segments
-      | None -> Error (Printf.sprintf "line %d: invalid table name" line_no)
-
-let parse_assignment line_no current_table line =
-  match String.index_opt line '=' with
-  | None -> Error (Printf.sprintf "line %d: expected key = value" line_no)
-  | Some equals ->
-    let key = String.sub line 0 equals |> String.trim in
-    let* key_segments =
-      match split_key key with
-      | Some segments -> Ok segments
-      | None -> Error (Printf.sprintf "line %d: invalid key" line_no)
-    in
-    let value_start = skip_ws line (equals + 1) in
-    if value_start >= String.length line then
-      Error (Printf.sprintf "line %d: missing value" line_no)
-    else
-      let* value, next = parse_value line_no line value_start in
-      let next = skip_ws line next in
-      if next < String.length line && line.[next] <> '#' then
-        Error (Printf.sprintf "line %d: trailing data after value" line_no)
-      else
-        let full_key = String.concat "." (current_table @ key_segments) in
-        Ok (full_key, value)
-
-let empty_named_table table seen =
-  let has_assignments kind name =
-    not
-      (List.exists
-         (fun key ->
-           match String.split_on_char '.' key with
-           | candidate :: rule :: _ when candidate = kind -> rule = name
-           | _ -> false)
-         seen)
-  in
-  match table with
-  | ["profiles"; name] -> has_assignments "profiles" name
-  | ["validation"; name] -> has_assignments "validation" name
-  | ["subagents"; name] -> has_assignments "subagents" name
+let is_named_table = function
+  | "profiles" | "validation" | "subagents" -> true
   | _ -> false
 
-let validate_named_table line_no table =
-  match table with
-  | ["profiles"] ->
-    Error (Printf.sprintf "line %d: profiles table requires a name" line_no)
-  | "profiles" :: _ when List.length table <> 2 ->
-    Error (Printf.sprintf "line %d: profile table must be [profiles.<name>]" line_no)
-  | ["validation"] ->
-    Error (Printf.sprintf "line %d: validation table requires a name" line_no)
-  | "validation" :: _ when List.length table <> 2 ->
-    Error (Printf.sprintf "line %d: validation table must be [validation.<name>]" line_no)
-  | ["subagents"] ->
-    Error (Printf.sprintf "line %d: subagents table requires a name" line_no)
-  | "subagents" :: _ when List.length table <> 2 ->
-    Error
-      (Printf.sprintf "line %d: subagent role table must be [subagents.<name>]" line_no)
+let named_table_shape_error = function
+  | "profiles" -> "profile table must be [profiles.<name>]"
+  | "validation" -> "validation table must be [validation.<name>]"
+  | "subagents" -> "subagent role table must be [subagents.<name>]"
+  | _ -> assert false
+
+let named_table_description = function
+  | "profiles" -> "profile"
+  | "validation" -> "validation"
+  | "subagents" -> "subagent role"
+  | _ -> assert false
+
+let has_direct_values entries =
+  List.exists
+    (fun (_, value) ->
+      match value with Otoml.TomlTable _ -> false | _ -> true)
+    entries
+
+let validate_named_table text path entries =
+  let error message = Error (with_line (line_of_path text path) message) in
+  match path with
+  | [ kind ] when is_named_table kind ->
+    if entries = [] || has_direct_values entries then
+      error (kind ^ " table requires a name")
+    else Ok ()
+  | kind :: _ when is_named_table kind && List.length path <> 2 ->
+    error (named_table_shape_error kind)
+  | [ kind; _ ] when is_named_table kind && entries = [] ->
+    error
+      (Printf.sprintf "empty %s table %s" (named_table_description kind)
+         (String.concat "." path))
   | _ -> Ok ()
 
-let parse text =
-  let lines = String.split_on_char '\n' text in
-  let rec loop line_no current_table seen tables assignments = function
-    | [] ->
-      let* () =
-        if empty_named_table current_table seen then
-          let kind =
-            if List.hd current_table = "profiles" then "profile"
-            else if List.hd current_table = "validation" then "validation"
-            else "subagent role"
-          in
+let rec flatten text prefix entries =
+  match entries with
+  | [] -> Ok []
+  | (key, value) :: rest ->
+    let path = prefix @ [ key ] in
+    let flat_key = String.concat "." path in
+    match value with
+    | Otoml.TomlTable children ->
+      let* () = validate_named_table text path children in
+      let* nested = flatten text path children in
+      Result.map (fun tail -> nested @ tail) (flatten text prefix rest)
+    | _ ->
+      let* value = value_of_toml text path value in
+      Result.map (fun tail -> (flat_key, value) :: tail)
+        (flatten text prefix rest)
+
+(* Otoml does not retain whether a parent table was explicit. Repeating the
+   parent header distinguishes an explicit header from an implicit parent
+   created by a child header. *)
+let has_explicit_named_parent text kind =
+  match Otoml.Parser.from_string_result (text ^ "\n[" ^ kind ^ "]\n") with
+  | Error error ->
+    let rec contains_fragment fragment = function
+      | offset when offset + String.length fragment > String.length error -> false
+      | offset ->
+        String.sub error offset (String.length fragment) = fragment
+        || contains_fragment fragment (offset + 1)
+    in
+    contains_fragment "defined more than once" 0
+  | Ok _ -> false
+
+let validate_explicit_named_parents text entries =
+  let rec loop = function
+    | [] -> Ok ()
+    | kind :: rest -> (
+      match List.assoc_opt kind entries with
+      | Some (Otoml.TomlTable children)
+        when children <> [] && not (has_direct_values children) ->
+        if has_explicit_named_parent text kind then
           Error
-            (Printf.sprintf "line %d: empty %s table %s" line_no kind
-               (String.concat "." current_table))
-        else Ok ()
-      in
-      Ok (List.rev assignments)
-    | raw_line :: rest ->
-      let line = strip_cr raw_line |> strip_bom in
-      let trimmed = String.trim line in
-      if trimmed = "" || trimmed.[0] = '#' then
-        loop (line_no + 1) current_table seen tables assignments rest
-      else if trimmed.[0] = '[' then
-        let* table = parse_table line_no trimmed in
-        let* () = validate_named_table line_no table in
-        let* () =
-          if empty_named_table current_table seen then
-            let kind =
-              if List.hd current_table = "profiles" then "profile"
-              else if List.hd current_table = "validation" then "validation"
-              else "subagent role"
-            in
-            Error
-              (Printf.sprintf "line %d: empty %s table %s" line_no kind
-                 (String.concat "." current_table))
-          else Ok ()
-        in
-        if List.mem table tables then
-          Error
-            (Printf.sprintf "line %d: duplicate table %s" line_no
-               (String.concat "." table))
-        else
-          loop (line_no + 1) table seen (table :: tables) assignments rest
-      else
-        let* key, value = parse_assignment line_no current_table trimmed in
-        if List.mem key seen then
-          Error (Printf.sprintf "line %d: duplicate key %s" line_no key)
-        else
-          loop (line_no + 1) current_table (key :: seen) tables
-            ((key, value) :: assignments) rest
+            (with_line (line_of_path text [ kind ])
+               (kind ^ " table requires a name"))
+        else loop rest
+      | _ -> loop rest)
   in
-  loop 1 [] [] [] [] lines
+  loop [ "profiles"; "validation"; "subagents" ]
+
+let rec check_duplicate_keys text seen = function
+  | [] -> Ok ()
+  | (key, _) :: rest ->
+    if List.mem key seen then
+      Error
+        (with_line (line_of_path text (String.split_on_char '.' key))
+           (Printf.sprintf "duplicate configuration key %s" key))
+    else check_duplicate_keys text (key :: seen) rest
+
+let parse text =
+  try
+    match Otoml.Parser.from_string_result text with
+    | Error error ->
+      let error =
+        if String.starts_with ~prefix:"Syntax error on line" error then error
+        else with_line (line_of_error text error) error
+      in
+      Error error
+    | Ok (Otoml.TomlTable entries) ->
+      let* () = validate_explicit_named_parents text entries in
+      let* document = flatten text [] entries in
+      let* () = check_duplicate_keys text [] document in
+      Ok document
+    | Ok _ -> Error "configuration root must be a TOML table"
+  with
+  | Otoml.Type_error _ -> Error "invalid TOML value"
+  | Otoml.Duplicate_key error ->
+    Error (with_line (line_of_error text error) error)
 
 let parse_file path =
   try

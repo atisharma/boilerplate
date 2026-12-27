@@ -14,6 +14,7 @@ type t = {
   mutable project_dir : string option;
   mutable active : bool;
   mutable streaming : bool;
+  mutable active_subagents : int;
   mutable show_thinking : bool;
   mutable model : string;
   mutable profile : string option;
@@ -54,7 +55,7 @@ type command =
 
 let create ~session_id ~show_thinking =
   { entries_rev = []; session_id; session_name = None; project_dir = None;
-    active = false; streaming = false;
+    active = false; streaming = false; active_subagents = 0;
     show_thinking; model = "unknown"; profile = None; thinking = "off";
     total_tokens = None; prompt_tokens = None; completion_tokens = None;
     context_messages = None; context_tokens = None; context_window = None;
@@ -86,6 +87,7 @@ let reset_for_session state ~session_id =
   state.project_dir <- None;
   state.active <- false;
   state.streaming <- false;
+  state.active_subagents <- 0;
   state.model <- "unknown";
   state.profile <- None;
   state.thinking <- "off";
@@ -301,6 +303,8 @@ let apply_state state data =
      if not active then state.streaming <- false
    | None -> ());
   (match bool_field "tokenStreaming" data with Some streaming -> state.streaming <- streaming | None -> ());
+  set_pending "activeSubagents"
+    (fun value -> state.active_subagents <- value) data;
   (match int_field "totalTokens" data with Some value -> state.total_tokens <- Some value | None -> ());
   (match int_field "promptTokens" data with Some value -> state.prompt_tokens <- Some value | None -> ());
   (match int_field "completionTokens" data with

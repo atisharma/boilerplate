@@ -1102,9 +1102,12 @@ let prepare_chat_messages ~on_summary_call ~system_prompt ~model
     ~store ~id ~prompt ~settings ~on_context_compacted =
   let* session = store.Store.read ~id in
   let* durable_messages = Context.messages session in
+  let model_messages =
+    Context.compact_old_tool_results ~keep_recent_turns:3 durable_messages
+  in
   let user_message = make_user_message prompt in
   let estimate_messages =
-    with_system_prompt system_prompt (durable_messages @ [user_message])
+    with_system_prompt system_prompt (model_messages @ [user_message])
   in
   let* () =
     Image.validate_request
@@ -1123,7 +1126,10 @@ let prepare_chat_messages ~on_summary_call ~system_prompt ~model
   let* durable_messages =
     if compacted then Context.messages session else Ok durable_messages
   in
-  let messages = with_system_prompt system_prompt (durable_messages @ [user_message]) in
+  let model_messages =
+    Context.compact_old_tool_results ~keep_recent_turns:3 durable_messages
+  in
+  let messages = with_system_prompt system_prompt (model_messages @ [user_message]) in
   let* () =
     Image.validate_request
       ~supports_images:model.Model.config.Model.supports_images
@@ -1452,9 +1458,12 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
             last_prompt_tokens := last_prompt_tokens_from_session session;
             last_prompt_tokens_initialised := true);
           let* durable_messages = Context.messages session in
+          let model_messages =
+            Context.compact_old_tool_results ~keep_recent_turns:3 durable_messages
+          in
           let estimate_messages =
             let messages =
-              if first then durable_messages @ [user_message] else durable_messages
+              if first then model_messages @ [user_message] else model_messages
             in
             let messages = with_system_prompt system_prompt messages in
             with_ephemeral_feedback messages
@@ -1479,8 +1488,11 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
           let* durable_messages =
             if compacted then Context.messages session else Ok durable_messages
           in
+          let model_messages =
+            Context.compact_old_tool_results ~keep_recent_turns:3 durable_messages
+          in
           let messages =
-            if first then durable_messages @ [user_message] else durable_messages
+            if first then model_messages @ [user_message] else model_messages
           in
           let messages = with_system_prompt system_prompt messages in
           let messages = with_ephemeral_feedback messages in

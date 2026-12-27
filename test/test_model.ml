@@ -863,10 +863,15 @@ let test_validate_base_url_private_ranges () =
   in
   expect_url_error "ftp://127.0.0.1/v1" "must use http or https";
   expect_url_error "http:///v1" "empty host or userinfo";
+  expect_url_error "http://:80/v1" "empty host or userinfo";
+  expect_url_error "http://?x/v1" "empty host or userinfo";
   expect_url_error "http://[::1/v1" "unterminated IPv6 host";
   expect_url_error "http://::1/v1" "requires brackets around IPv6 hosts";
   expect_url_error "http://127.0.0.1:0/v1" "invalid port";
   expect_url_error "http://127.0.0.1:65536/v1" "invalid port";
+  expect_url_error "http://127.0.0.1:abc/v1" "invalid port";
+  expect_url_error "http://127.0.0.1:80:90/v1" "requires brackets around IPv6 hosts";
+  expect_url_error "http://[::1]:abc/v1" "invalid port";
   expect_url_error "http://172.32.0.1/v1" "loopback or private-network";
   expect_url_error "http://[::2]/v1" "loopback or private-network"
 
@@ -1110,6 +1115,192 @@ let test_stream_delivers_first_delta_before_process_exits () =
       match deltas with
       | ("first", false) :: _ -> ()
       | _ -> failwith "first text delta was delivered only after curl exited")
+
+let install_retry_curl directory =
+  let curl = Filename.concat directory "retry-curl" in
+  let count_file = Filename.concat directory "retry-count" in
+  let call_log = Filename.concat directory "retry-calls" in
+  write curl
+    "#!/bin/sh\n\
+     out=\n\
+     while [ $# -gt 0 ]; do\n\
+       case \"$1\" in\n\
+         --output) out=$2; shift 2 ;;\n\
+         *) shift ;;\n\
+       esac\n\
+     done\n\
+     count=0\n\
+     if [ -f \"$CURL_COUNT_FILE\" ]; then count=$(cat \"$CURL_COUNT_FILE\"); fi\n\
+     count=$((count + 1))\n\
+     printf '%s' \"$count\" > \"$CURL_COUNT_FILE\"\n\
+     printf '%s\\n' \"$count\" >> \"$CURL_CALL_LOG\"\n\
+     if [ \"${CURL_FAIL:-0}\" = \"1\" ]; then\n\
+       printf '%s\\n' 'simulated failure' >&2\n\
+       exit 22\n\
+     fi\n\
+     if [ \"$count\" -eq 1 ] && [ \"${CURL_HTTP_TRANSIENT:-0}\" = \"1\" ]; then\n\
+       printf '%s\\n' 'curl: (22) The requested URL returned error: 429' >&2\n\
+       exit 22\n\
+     fi\n\
+     if [ \"$count\" -eq 1 ] && [ \"${CURL_PARTIAL_THEN_RESET:-0}\" = \"1\" ]; then\n\
+       printf '%s\\n' 'data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}' '' > \"$out\"\n\
+       printf '%s\\n' 'simulated connection reset' >&2\n\
+       exit 56\n\
+     fi\n\
+     failures=${CURL_TRANSIENT_FAILURES:-0}\n\
+     if [ \"$count\" -le \"$failures\" ]; then\n\
+       printf '%s\\n' \"simulated connection reset $count\" >&2\n\
+       exit 56\n\
+     fi\n\
+     if [ -n \"${CURL_RESPONSE_FILE:-}\" ]; then\n\
+       cp \"$CURL_RESPONSE_FILE\" \"$out\"\n\
+     else\n\
+       printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"reply\"}}]}' > \"$out\"\n\
+     fi\n";
+  Unix.chmod curl 0o755;
+  write count_file "0";
+  write call_log "";
+  Unix.putenv "CURL" curl;
+  Unix.putenv "CURL_COUNT_FILE" count_file;
+  Unix.putenv "CURL_CALL_LOG" call_log;
+  Unix.putenv "CURL_FAIL" "0";
+  Unix.putenv "CURL_TRANSIENT_FAILURES" "0";
+  Unix.putenv "CURL_HTTP_TRANSIENT" "0";
+  Unix.putenv "CURL_PARTIAL_THEN_RESET" "0";
+  Unix.putenv "CURL_RESPONSE_FILE" "";
+  count_file, call_log
+
+let reset_retry_curl count_file call_log =
+  write count_file "0";
+  write call_log "";
+  Unix.putenv "CURL_FAIL" "0";
+  Unix.putenv "CURL_TRANSIENT_FAILURES" "0";
+  Unix.putenv "CURL_HTTP_TRANSIENT" "0";
+  Unix.putenv "CURL_PARTIAL_THEN_RESET" "0"
+
+let write_retry_response directory =
+  let path = Filename.concat directory "retry-response.sse" in
+  write path
+    ("data: {\"choices\":[{\"delta\":{\"content\":\"reply\"}}]}\n\n"
+     ^ "data: [DONE]\n\n");
+  Unix.putenv "CURL_RESPONSE_FILE" path
+
+let retry_config directory =
+  ok (Model.load ~path:(config_path directory) ~provider_model:"local/model-name")
+
+let test_transient_retries_return_one_reply_and_turn () =
+  with_temp_dir (fun directory ->
+      let config = retry_config directory in
+      let count_file, call_log = install_retry_curl directory in
+      write_retry_response directory;
+      Unix.putenv "CURL_TRANSIENT_FAILURES" "2";
+      let deltas = ref [] in
+      let response =
+        ok
+          (Model.complete_detailed
+             ~on_text_delta:(fun delta -> deltas := delta :: !deltas)
+             config ~messages:[] ~tools:[])
+      in
+      assert (response.Model.text = "reply");
+      assert (List.rev !deltas = ["reply"]);
+      assert (read count_file = "3");
+      reset_retry_curl count_file call_log;
+      Unix.putenv "CURL_TRANSIENT_FAILURES" "2";
+      let session_dir = Filename.concat directory "session" in
+      let _ = ok (Store.create ~session_dir ~id:"demo" ~cwd:"/tmp/work") in
+      let reply =
+        ok
+          (Runner.run ~session_dir ~id:"demo" ~provider_model:"local/model-name"
+             ~models_path:(config_path directory) ~prompt:"hello")
+      in
+      assert (reply = "reply");
+      assert (read count_file = "3");
+      let session = ok (Store.read ~session_dir ~id:"demo") in
+      assert (List.length session.Session.entries = 3);
+      let messages = ok (Context.messages session) in
+      assert (List.map (fun message -> message.Context.role) messages = ["user"; "assistant"]);
+      assert
+        (ok
+           (Boilerplate.Content.text
+              (`Assoc ["content", (List.nth messages 1).Context.content]))
+         = "reply"))
+
+let test_non_transient_model_failure_is_not_retried () =
+  with_temp_dir (fun directory ->
+      let config = retry_config directory in
+      let count_file, _ = install_retry_curl directory in
+      Unix.putenv "CURL_FAIL" "1";
+      match Model.complete config ~messages:[] with
+      | Error error ->
+        assert (error = "model request failed with status 22: simulated failure\n");
+        assert (read count_file = "1")
+      | Ok _ -> failwith "non-transient model failure was accepted")
+
+let test_http_429_is_retried () =
+  with_temp_dir (fun directory ->
+      let config = retry_config directory in
+      let count_file, _ = install_retry_curl directory in
+      write_retry_response directory;
+      Unix.putenv "CURL_HTTP_TRANSIENT" "1";
+      let reply = ok (Model.complete config ~messages:[]) in
+      assert (reply = "reply");
+      assert (read count_file = "2"))
+
+let test_exhausted_transient_model_failures_return_last_error () =
+  with_temp_dir (fun directory ->
+      let config = retry_config directory in
+      let count_file, _ = install_retry_curl directory in
+      Unix.putenv "CURL_TRANSIENT_FAILURES" "4";
+      match Model.complete config ~messages:[] with
+      | Error error ->
+        assert
+          (error = "model request failed with status 56: simulated connection reset 4\n");
+        assert (read count_file = "4")
+      | Ok _ -> failwith "exhausted transient failures were accepted")
+
+let test_transient_failure_after_partial_delta_is_not_retried () =
+  with_temp_dir (fun directory ->
+      let config = retry_config directory in
+      let count_file, _ = install_retry_curl directory in
+      Unix.putenv "CURL_PARTIAL_THEN_RESET" "1";
+      let deltas = ref [] in
+      match
+        Model.complete_detailed
+          ~on_text_delta:(fun delta -> deltas := delta :: !deltas)
+          config ~messages:[] ~tools:[]
+      with
+      | Error error ->
+        assert (contains error "model request failed with status 56");
+        assert (contains error "(after partial output; not retried)");
+        assert (List.rev !deltas = ["partial"]);
+        assert (read count_file = "1")
+      | Ok _ -> failwith "partial-output transport failure was accepted")
+
+let test_cancellation_during_model_retry_backoff () =
+  with_temp_dir (fun directory ->
+      let config = retry_config directory in
+      let count_file, _ = install_retry_curl directory in
+      Unix.putenv "CURL_TRANSIENT_FAILURES" "4";
+      Boilerplate.Cancel.reset_cancel ();
+      let previous_handler =
+        Sys.signal Sys.sigalrm
+          (Sys.Signal_handle (fun _ -> Boilerplate.Cancel.request_cancel ()))
+      in
+      let timer = { Unix.it_interval = 0.; it_value = 0.1 } in
+      ignore (Unix.setitimer Unix.ITIMER_REAL timer);
+      Fun.protect
+        ~finally:(fun () ->
+          ignore
+            (Unix.setitimer Unix.ITIMER_REAL
+               { Unix.it_interval = 0.; it_value = 0. });
+          ignore (Sys.signal Sys.sigalrm previous_handler);
+          Boilerplate.Cancel.reset_cancel ())
+        (fun () ->
+          match Model.complete config ~messages:[] with
+          | Error error ->
+            assert (error = Boilerplate.Cancel.cancellation_message);
+            assert (read count_file = "1")
+          | Ok _ -> failwith "cancelled model request was accepted"))
 
 let test_load_capability_preserves_config () =
   with_temp_dir (fun directory ->
@@ -1892,6 +2083,12 @@ let () =
       test_stream_handles_split_chunks;
       test_stream_ignores_metadata_before_data;
       test_complete_detailed_parses_streaming_responses;
+      test_transient_retries_return_one_reply_and_turn;
+      test_non_transient_model_failure_is_not_retried;
+      test_http_429_is_retried;
+      test_exhausted_transient_model_failures_return_last_error;
+      test_transient_failure_after_partial_delta_is_not_retried;
+      test_cancellation_during_model_retry_backoff;
       test_stream_finish_reason_uses_last_nonempty_value;
       test_stream_delivers_first_delta_before_process_exits;
       test_load_rejects_bad_provider_model;

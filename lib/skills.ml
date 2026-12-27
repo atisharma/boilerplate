@@ -102,108 +102,6 @@ let ignored line =
   let text = String.trim line.text in
   text = "" || (text <> "" && text.[0] = '#')
 
-let sequence_line line indent =
-  let length = String.length line.text in
-  length > indent
-  && line.text.[indent] = '-'
-  && (length = indent + 1
-      || line.text.[indent + 1] = ' '
-      || line.text.[indent + 1] = '\t')
-
-type parser = {
-  lines : source_line array;
-  mutable index : int;
-}
-
-let current parser = parser.lines.(parser.index)
-let finished parser = parser.index >= Array.length parser.lines
-
-let rec skip_ignored parser =
-  if not (finished parser) && ignored (current parser) then (
-    parser.index <- parser.index + 1;
-    skip_ignored parser)
-
-let find_colon text start =
-  let rec search index =
-    if index >= String.length text then None
-    else if text.[index] = ':' then Some index
-    else search (index + 1)
-  in
-  search start
-
-let plain_scalar text line =
-  let length = String.length text in
-  let rec comment index =
-    if index >= length then length
-    else if text.[index] = '#'
-            && (index = 0
-                || text.[index - 1] = ' '
-                || text.[index - 1] = '\t') then index
-    else comment (index + 1)
-  in
-  let finish = comment 0 in
-  String.trim (String.sub text 0 finish)
-  |> fun value ->
-  if value = "" then yaml_fail line "expected a scalar value";
-  value
-
-let single_quoted text line =
-  let length = String.length text in
-  let buffer = Buffer.create length in
-  let rec loop index =
-    if index >= length then yaml_fail line "unterminated single-quoted scalar"
-    else if text.[index] = '\'' then
-      if index + 1 < length && text.[index + 1] = '\'' then (
-        Buffer.add_char buffer '\'';
-        loop (index + 2))
-      else (
-        let rest = String.trim (String.sub text (index + 1) (length - index - 1)) in
-        if rest <> "" && rest.[0] <> '#' then
-          yaml_fail line "unexpected text after single-quoted scalar";
-        Buffer.contents buffer)
-    else (
-      Buffer.add_char buffer text.[index];
-      loop (index + 1))
-  in
-  loop 1
-
-let double_quoted text line =
-  let length = String.length text in
-  let buffer = Buffer.create length in
-  let escaped = function
-    | '0' -> Some '\000'
-    | 'b' -> Some '\b'
-    | 't' -> Some '\t'
-    | 'n' -> Some '\n'
-    | 'f' -> Some '\014'
-    | 'r' -> Some '\r'
-    | '"' -> Some '"'
-    | '/' -> Some '/'
-    | '\\' -> Some '\\'
-    | _ -> None
-  in
-  let rec loop index =
-    if index >= length then yaml_fail line "unterminated double-quoted scalar"
-    else
-      match text.[index] with
-      | '"' ->
-        let rest = String.trim (String.sub text (index + 1) (length - index - 1)) in
-        if rest <> "" && rest.[0] <> '#' then
-          yaml_fail line "unexpected text after double-quoted scalar";
-        Buffer.contents buffer
-      | '\\' ->
-        if index + 1 >= length then yaml_fail line "unterminated escape sequence";
-        (match escaped text.[index + 1] with
-         | Some character ->
-           Buffer.add_char buffer character;
-           loop (index + 2)
-         | None -> yaml_fail line "unsupported escape sequence")
-      | character ->
-        Buffer.add_char buffer character;
-        loop (index + 1)
-  in
-  loop 1
-
 let numeric_scalar text =
   let length = String.length text in
   let rec digits index count =
@@ -235,189 +133,338 @@ let numeric_scalar text =
     in
     index = length && integer_count + fraction_count + exponent_count > 0
 
-let scalar text line =
-  if text = "" then yaml_fail line "expected a scalar value"
-  else
-    match text.[0] with
-    | '\'' -> Scalar (single_quoted text line)
-    | '"' -> Scalar (double_quoted text line)
-    | '[' | '{' | '&' | '*' | '!' | '%' | '@' | '`' ->
-      yaml_fail line "unsupported or malformed YAML scalar"
-    | _ ->
-      let value = plain_scalar text line in
-      if value = "~" || value = "null" || value = "Null" || value = "NULL" then Null
-      else if value = "true" || value = "True" || value = "TRUE" then Boolean true
-      else if value = "false" || value = "False" || value = "FALSE" then Boolean false
-      else if numeric_scalar value then Number value
-      else Scalar value
+let sentinel_candidates =
+  [ '^'; '~'; ';'; '='; '_' ]
+  @ List.init 26 (fun index -> Char.chr (Char.code 'a' + index))
+  @ List.init 26 (fun index -> Char.chr (Char.code 'A' + index))
 
-let block_header text line =
-  if text = "" then yaml_fail line "empty block scalar header";
-  let style = text.[0] in
-  if style <> '>' && style <> '|' then yaml_fail line "invalid block scalar header";
-  let rest = String.trim (String.sub text 1 (String.length text - 1)) in
-  let chomp, rest =
-    if rest <> "" && (rest.[0] = '-' || rest.[0] = '+') then
-      rest.[0], String.trim (String.sub rest 1 (String.length rest - 1))
-    else ' ', rest
-  in
-  if rest <> "" && rest.[0] <> '#' then
-    yaml_fail line "unsupported block scalar header";
-  style, chomp
+let choose_sentinel text =
+  List.find_opt (fun candidate -> not (String.contains text candidate))
+    sentinel_candidates
 
-let remove_trailing_newlines text =
-  let rec last index =
-    if index < 0 then -1
-    else if text.[index] = '\n' then last (index - 1)
+let colon_needs_protection line index =
+  let length = String.length line in
+  index < length && line.[index] = ':'
+  && (index + 1 = length || line.[index + 1] = ' ' || line.[index + 1] = '\t')
+
+let sequence_item_line line =
+  let length = String.length line in
+  let rec skip index =
+    if index < length && (line.[index] = ' ' || line.[index] = '\t') then
+      skip (index + 1)
     else index
   in
-  let index = last (String.length text - 1) in
-  if index < 0 then "" else String.sub text 0 (index + 1)
+  let index = skip 0 in
+  index < length && line.[index] = '-'
+  && (index + 1 = length || line.[index + 1] = ' ' || line.[index + 1] = '\t')
 
-let fold lines =
-  let buffer = Buffer.create 256 in
-  let rec loop = function
-    | [] -> ()
-    | [line] -> Buffer.add_string buffer line
-    | line :: next :: rest ->
-      Buffer.add_string buffer line;
-      if line = "" then (
-        if next = "" then Buffer.add_char buffer '\n')
-      else if next = "" then Buffer.add_char buffer '\n'
-      else Buffer.add_char buffer ' ';
-      loop (next :: rest)
-  in
-  loop lines;
-  Buffer.contents buffer
-
-let parse_block parser parent_indent header header_line =
-  let style, chomp = block_header header header_line in
-  let rec collect acc =
-    if finished parser then List.rev acc
+let first_mapping_colon line =
+  let length = String.length line in
+  let rec loop index single double flow =
+    if index >= length then None
+    else if single then
+      if line.[index] = '\'' then
+        if index + 1 < length && line.[index + 1] = '\'' then
+          loop (index + 2) true false flow
+        else loop (index + 1) false false flow
+      else loop (index + 1) true false flow
+    else if double then
+      if line.[index] = '\\' && index + 1 < length then
+        loop (index + 2) false true flow
+      else if line.[index] = '"' then loop (index + 1) false false flow
+      else loop (index + 1) false true flow
     else
-      let line = current parser in
-      if String.trim line.text = "" then (
-        parser.index <- parser.index + 1;
-        collect ({ line with text = "" } :: acc))
-      else
-        let indent = indentation line in
-        if indent <= parent_indent then List.rev acc
-        else (
-          parser.index <- parser.index + 1;
-          collect (line :: acc))
+      match line.[index] with
+      | '\'' -> loop (index + 1) true false flow
+      | '"' -> loop (index + 1) false true flow
+      | '[' | '{' -> loop (index + 1) false false (flow + 1)
+      | ']' | '}' -> loop (index + 1) false false (max 0 (flow - 1))
+      | '#' when index = 0 || line.[index - 1] = ' ' || line.[index - 1] = '\t' ->
+        None
+      | ':' when flow = 0 && colon_needs_protection line index -> Some index
+      | _ -> loop (index + 1) false false flow
   in
-  let source_lines = collect [] in
-  let content_indent =
-    List.fold_left
-      (fun minimum line ->
-        if String.trim line.text = "" then minimum
-        else min minimum (indentation line))
-      max_int source_lines
-  in
-  if source_lines <> [] && content_indent <= parent_indent then
-    yaml_fail (current parser) "invalid block scalar indentation";
-  let lines =
-    List.map
-      (fun line ->
-        if String.trim line.text = "" then ""
-        else String.sub line.text content_indent
-          (String.length line.text - content_indent))
-      source_lines
-  in
-  let core =
-    match style with
-    | '|' -> String.concat "\n" lines
-    | '>' -> fold lines
-    | _ -> yaml_fail header_line "invalid block scalar header"
-  in
-  let with_final_newline = if lines = [] then "" else core ^ "\n" in
-  match chomp with
-  | '-' -> remove_trailing_newlines with_final_newline
-  | '+' -> with_final_newline
-  | _ ->
-    let stripped = remove_trailing_newlines with_final_newline in
-    if stripped = "" then "" else stripped ^ "\n"
+  loop 0 false false 0
 
-let rec parse_mapping parser indent =
-  skip_ignored parser;
-  let rec loop acc =
-    skip_ignored parser;
-    if finished parser then Mapping (List.rev acc)
+let protect_line sentinel line =
+  let bytes = Bytes.of_string line in
+  let rec protect index =
+    if index < Bytes.length bytes then (
+      if colon_needs_protection line index then Bytes.set bytes index sentinel;
+      protect (index + 1))
+  in
+  let () =
+    if sequence_item_line line then protect 0
     else
-      let line = current parser in
-      let line_indent = indentation line in
-      if line_indent < indent || sequence_line line indent then Mapping (List.rev acc)
-      else if line_indent > indent then yaml_fail line "unexpected indentation"
-      else
-        (match find_colon line.text indent with
-         | None -> yaml_fail line "expected a key followed by ':'"
-         | Some colon ->
-           let key =
-             String.trim (String.sub line.text indent (colon - indent))
-           in
-           if key = "" then yaml_fail line "empty mapping key";
-           if List.exists (fun (existing, _) -> existing = key) acc then
-             yaml_fail line ("duplicate mapping key: " ^ key);
-           let rest =
-             String.trim
-               (String.sub line.text (colon + 1) (String.length line.text - colon - 1))
-           in
-           parser.index <- parser.index + 1;
-           let value =
-             if rest = "" || rest.[0] = '#' then (
-               skip_ignored parser;
-               if finished parser then Null
-               else
-                 let next = current parser in
-                 let next_indent = indentation next in
-                 if next_indent > indent
-                    || (next_indent = indent && sequence_line next indent) then
-                   parse_node parser next_indent
-                 else Null)
-             else if rest.[0] = '>' || rest.[0] = '|' then
-               Scalar (parse_block parser indent rest line)
-             else scalar rest line
-           in
-           loop ((key, value) :: acc))
+      match first_mapping_colon line with
+      | Some colon -> protect (colon + 1)
+      | None -> protect 0
   in
-  loop []
+  Bytes.to_string bytes
 
-and parse_sequence parser indent =
-  skip_ignored parser;
-  let rec loop acc =
-    skip_ignored parser;
-    if finished parser then Sequence (List.rev acc)
-    else
-      let line = current parser in
-      let line_indent = indentation line in
-      if line_indent < indent || not (sequence_line line indent) then
-        Sequence (List.rev acc)
-      else if line_indent > indent then yaml_fail line "unexpected indentation"
-      else
-        let rest =
-          String.trim
-            (String.sub line.text (indent + 1) (String.length line.text - indent - 1))
-        in
-        parser.index <- parser.index + 1;
-        let value =
-          if rest = "" || rest.[0] = '#' then (
-            skip_ignored parser;
-            if finished parser then Null
-            else
-              let next = current parser in
-              let next_indent = indentation next in
-              if next_indent > indent then parse_node parser next_indent else Null)
-          else scalar rest line
-        in
-        loop (value :: acc)
+let normalize_yaml_text sentinel lines =
+  String.concat "\n"
+    (Array.to_list
+       (Array.map
+          (fun (line : source_line) -> protect_line sentinel line.text)
+          lines))
+
+type yaml_context =
+  | Root_context
+  | Mapping_value_context
+  | Sequence_item_context
+
+type event_parser = {
+  parser : Yaml.Stream.parser;
+  lines : source_line array;
+  first_line : int;
+  text : string;
+  sentinel : char;
+  mutable last_pos : Yaml.Stream.Event.pos option;
+}
+
+let restore_scalar state value =
+  String.map (fun character -> if character = state.sentinel then ':' else character) value
+
+let event_line state (mark : Yaml.Stream.Mark.t) =
+  if mark.line >= 0 && mark.line < Array.length state.lines then
+    state.lines.(mark.line)
+  else { number = state.first_line + mark.line; text = "" }
+
+let event_fail state (mark : Yaml.Stream.Mark.t) message =
+  yaml_fail (event_line state mark) message
+
+let line_fail state line message =
+  yaml_fail { number = state.first_line + line; text = "" } message
+
+let next_event state hint =
+  try
+    match Yaml.Stream.do_parse state.parser with
+    | Ok (event, pos) ->
+      state.last_pos <- Some pos;
+      event, pos
+    | Error (`Msg message) ->
+      line_fail state hint ("malformed YAML: " ^ message)
+  with Invalid_argument message -> line_fail state hint message
+
+let following_line (pos : Yaml.Stream.Event.pos) =
+  let mark = pos.end_mark in
+  if mark.column = 0 then mark.line else mark.line + 1
+
+let next_hint state fallback =
+  match state.last_pos with
+  | Some pos -> following_line pos
+  | None -> fallback
+
+let raw_event_text state (pos : Yaml.Stream.Event.pos) =
+  let start = pos.start_mark.index in
+  let finish = pos.end_mark.index in
+  if start >= 0 && start <= finish && finish <= String.length state.text then
+    Some (String.sub state.text start (finish - start))
+  else if pos.start_mark.line = pos.end_mark.line then
+    let line = (event_line state pos.start_mark).text in
+    let start = pos.start_mark.column in
+    let finish = pos.end_mark.column in
+    if start >= 0 && start <= finish && finish <= String.length line then
+      Some (String.sub line start (finish - start))
+    else None
+  else None
+
+let validate_double_quoted state (pos : Yaml.Stream.Event.pos) raw =
+  let length = String.length raw in
+  let rec loop index =
+    if index < length then
+      if raw.[index] = '\\' then
+        if index + 1 >= length then
+          event_fail state pos.start_mark "unterminated escape sequence"
+        else
+          match raw.[index + 1] with
+          | '0' | 'b' | 't' | 'n' | 'f' | 'r' | '"' | '/' | '\\' ->
+            loop (index + 2)
+          | _ -> event_fail state pos.start_mark "unsupported escape sequence"
+      else loop (index + 1)
   in
-  loop []
+  loop 0
 
-and parse_node parser indent =
-  skip_ignored parser;
-  if finished parser then Null
-  else if sequence_line (current parser) indent then parse_sequence parser indent
-  else parse_mapping parser indent
+let validate_block_header state (pos : Yaml.Stream.Event.pos) =
+  let line = event_line state pos.start_mark in
+  let column = pos.start_mark.column in
+  if column < 0 || column >= String.length line.text then
+    event_fail state pos.start_mark "empty block scalar header";
+  let text = String.sub line.text column (String.length line.text - column) in
+  if text = "" then event_fail state pos.start_mark "empty block scalar header";
+  let style = text.[0] in
+  if style <> '>' && style <> '|' then
+    event_fail state pos.start_mark "invalid block scalar header";
+  let rest = String.trim (String.sub text 1 (String.length text - 1)) in
+  let rest =
+    if rest <> "" && (rest.[0] = '-' || rest.[0] = '+') then
+      String.trim (String.sub rest 1 (String.length rest - 1))
+    else rest
+  in
+  if rest <> "" && rest.[0] <> '#' then
+    event_fail state pos.start_mark "unsupported block scalar header"
+
+let validate_scalar state context (pos : Yaml.Stream.Event.pos) (scalar : Yaml.scalar) =
+  if scalar.anchor <> None || scalar.tag <> None then
+    event_fail state pos.start_mark "anchors and tags are unsupported";
+  match scalar.style with
+  | (`Plain | `Single_quoted | `Double_quoted) as style ->
+    if pos.start_mark.line <> pos.end_mark.line then
+      event_fail state pos.start_mark
+        (match style with
+         | `Plain -> "multiline scalars are unsupported"
+         | _ -> "multiline quoted scalars are unsupported");
+    if style = `Double_quoted then
+      (match raw_event_text state pos with
+       | Some raw -> validate_double_quoted state pos raw
+       | None -> event_fail state pos.start_mark "unsupported or malformed YAML scalar")
+  | `Literal | `Folded ->
+    if context <> Mapping_value_context then
+      event_fail state pos.start_mark
+        "block scalars are only supported as mapping values";
+    validate_block_header state pos
+  | `Any -> event_fail state pos.start_mark "unsupported or malformed YAML scalar"
+
+let normalize_scalar state value (style : Yaml.scalar_style) =
+  let value = restore_scalar state value in
+  match style with
+  | `Plain ->
+    if value = "" || value = "~" || value = "null" || value = "Null"
+       || value = "NULL" then Null
+    else if value = "true" || value = "True" || value = "TRUE" then Boolean true
+    else if value = "false" || value = "False" || value = "FALSE" then Boolean false
+    else if numeric_scalar value then Number value
+    else Scalar value
+  | `Single_quoted | `Double_quoted | `Literal | `Folded -> Scalar value
+  | `Any -> assert false
+
+let explicit_mapping_key state (pos : Yaml.Stream.Event.pos) =
+  let line = event_line state pos.start_mark in
+  let column = pos.start_mark.column in
+  if column < 0 || column > String.length line.text then false
+  else
+    let prefix = String.trim (String.sub line.text 0 column) in
+    prefix = "?" || has_prefix "? " prefix
+
+let mapping_key state (pos : Yaml.Stream.Event.pos) (scalar : Yaml.scalar) =
+  validate_scalar state Root_context pos scalar;
+  (match scalar.style with
+   | `Plain | `Single_quoted | `Double_quoted -> ()
+   | _ -> event_fail state pos.start_mark "non-scalar mapping keys are unsupported");
+  if scalar.value = "" then event_fail state pos.start_mark "empty mapping key";
+  if explicit_mapping_key state pos then
+    event_fail state pos.start_mark "non-scalar mapping keys are unsupported";
+  restore_scalar state scalar.value
+
+let validate_collection state (pos : Yaml.Stream.Event.pos) anchor tag
+    (style : Yaml.layout_style) =
+  if anchor <> None || tag <> None then
+    event_fail state pos.start_mark "anchors and tags are unsupported";
+  match style with
+  | `Block -> ()
+  | `Flow -> event_fail state pos.start_mark "flow collections are unsupported"
+  | `Any -> event_fail state pos.start_mark "unsupported or malformed YAML collection"
+
+let rec parse_node state context event pos =
+  match event with
+  | Yaml.Stream.Event.Scalar scalar ->
+    validate_scalar state context pos scalar;
+    normalize_scalar state scalar.value scalar.style
+  | Yaml.Stream.Event.Mapping_start _ -> parse_mapping state event pos
+  | Yaml.Stream.Event.Sequence_start _ -> parse_sequence state event pos
+  | Yaml.Stream.Event.Alias _ ->
+    event_fail state pos.start_mark "aliases are unsupported"
+  | _ -> event_fail state pos.start_mark "unexpected YAML event"
+
+and parse_mapping state (event : Yaml.Stream.Event.t) pos =
+  let anchor, tag, style =
+    match event with
+    | Yaml.Stream.Event.Mapping_start fields ->
+      fields.anchor, fields.tag, fields.style
+    | _ -> assert false
+  in
+  validate_collection state pos anchor tag style;
+  let rec loop acc first =
+    let hint =
+      if first then pos.start_mark.line
+      else next_hint state pos.start_mark.line
+    in
+    let key_event, key_pos = next_event state hint in
+    match key_event with
+    | Yaml.Stream.Event.Mapping_end -> Mapping (List.rev acc)
+    | Yaml.Stream.Event.Scalar key_scalar ->
+      let key = mapping_key state key_pos key_scalar in
+      if List.exists (fun (existing, _) -> existing = key) acc then
+        event_fail state key_pos.start_mark ("duplicate mapping key: " ^ key);
+      let value_event, value_pos = next_event state key_pos.start_mark.line in
+      let value = parse_node state Mapping_value_context value_event value_pos in
+      loop ((key, value) :: acc) false
+    | Yaml.Stream.Event.Alias _ ->
+      event_fail state key_pos.start_mark "aliases are unsupported"
+    | Yaml.Stream.Event.Mapping_start _ | Yaml.Stream.Event.Sequence_start _ ->
+      event_fail state key_pos.start_mark "non-scalar mapping keys are unsupported"
+    | _ -> event_fail state key_pos.start_mark "expected a scalar mapping key"
+  in
+  loop [] true
+
+and parse_sequence state (event : Yaml.Stream.Event.t) pos =
+  let anchor, tag, style =
+    match event with
+    | Yaml.Stream.Event.Sequence_start fields ->
+      fields.anchor, fields.tag, fields.style
+    | _ -> assert false
+  in
+  validate_collection state pos anchor tag style;
+  let rec loop acc first =
+    let hint =
+      if first then pos.start_mark.line
+      else next_hint state pos.start_mark.line
+    in
+    let item_event, item_pos = next_event state hint in
+    match item_event with
+    | Yaml.Stream.Event.Sequence_end -> Sequence (List.rev acc)
+    | _ ->
+      let value = parse_node state Sequence_item_context item_event item_pos in
+      loop (value :: acc) false
+  in
+  loop [] true
+
+let parse_stream state =
+  let stream_event, _ = next_event state 0 in
+  match stream_event with
+  | Yaml.Stream.Event.Stream_start _ ->
+    let document_event, document_pos = next_event state 0 in
+    (match document_event with
+     | Yaml.Stream.Event.Document_start { version; implicit } ->
+       if version <> None || not implicit then
+         event_fail state document_pos.start_mark "unsupported YAML document";
+       let root_event, root_pos = next_event state 0 in
+       let value = parse_node state Root_context root_event root_pos in
+       (match value with
+        | Mapping _ -> ()
+        | _ -> event_fail state root_pos.start_mark "frontmatter must be a mapping");
+       let document_end, document_end_pos =
+         next_event state (next_hint state 0)
+       in
+       (match document_end with
+        | Yaml.Stream.Event.Document_end { implicit } when implicit -> ()
+        | Yaml.Stream.Event.Document_end _ ->
+          event_fail state document_end_pos.start_mark "unsupported YAML document"
+        | Yaml.Stream.Event.Document_start _ ->
+          event_fail state document_end_pos.start_mark
+            "multiple YAML documents are unsupported"
+        | _ -> event_fail state document_end_pos.start_mark "expected end of YAML document");
+       let stream_end, stream_end_pos = next_event state (next_hint state 0) in
+       (match stream_end with
+        | Yaml.Stream.Event.Stream_end -> value
+        | Yaml.Stream.Event.Document_start _ ->
+          event_fail state stream_end_pos.start_mark
+            "multiple YAML documents are unsupported"
+        | _ -> event_fail state stream_end_pos.start_mark "unexpected content after YAML document")
+     | Yaml.Stream.Event.Stream_end -> raise (Yaml_error "empty YAML frontmatter")
+     | _ -> event_fail state document_pos.start_mark "expected a YAML document")
+  | _ -> line_fail state 0 "expected a YAML stream"
 
 let parse_yaml ~first_line text =
   let lines =
@@ -432,17 +479,35 @@ let parse_yaml ~first_line text =
            { number = index + first_line; text = line })
     |> Array.of_list
   in
-  let parser = { lines; index = 0 } in
+  let sentinel = choose_sentinel text in
+  let rec first_content index =
+    if index = Array.length lines then None
+    else if ignored lines.(index) then first_content (index + 1)
+    else Some lines.(index)
+  in
   try
-    skip_ignored parser;
-    if finished parser then Error "empty YAML frontmatter"
-    else if indentation (current parser) <> 0 then Error "frontmatter must start at indentation zero"
-    else
-      let value = parse_mapping parser 0 in
-      skip_ignored parser;
-      if finished parser then Ok value
-      else Error (Printf.sprintf "line %d: unexpected content" (current parser).number)
-  with Yaml_error message -> Error message
+    match first_content 0 with
+    | None -> Error "empty YAML frontmatter"
+    | Some line ->
+      if indentation line <> 0 then
+        Error "frontmatter must start at indentation zero"
+      else
+        match sentinel with
+        | None -> Error (Printf.sprintf "line %d: no available YAML sentinel" first_line)
+        | Some sentinel ->
+          let text = normalize_yaml_text sentinel lines ^ "\n" in
+          (match Yaml.Stream.parser text with
+           | Error (`Msg message) ->
+             Error (Printf.sprintf "line %d: %s" first_line message)
+           | Ok parser ->
+             let state =
+               { parser; lines; first_line; text; sentinel; last_pos = None }
+             in
+             Ok (parse_stream state))
+  with
+  | Yaml_error message -> Error message
+  | Invalid_argument message ->
+    Error (Printf.sprintf "line %d: %s" first_line message)
 
 let utf8_length text =
   let length = String.length text in

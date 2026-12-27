@@ -20,6 +20,57 @@ let line_count text =
     in
     newlines + if text.[String.length text - 1] = '\n' then 0 else 1
 
+let utf8_continuation text index =
+  Char.code text.[index] land 0xc0 = 0x80
+
+let utf8_length text =
+  let length = String.length text in
+  let rec loop index count =
+    if index >= length then count
+    else
+      loop (index + 1)
+        (count + if utf8_continuation text index then 0 else 1)
+  in
+  loop 0 0
+
+let utf8_prefix text count =
+  let length = String.length text in
+  if count <= 0 then ""
+  else
+    let rec loop index seen =
+      if index >= length then length
+      else if utf8_continuation text index then loop (index + 1) seen
+      else if seen = count then index
+      else loop (index + 1) (seen + 1)
+    in
+    String.sub text 0 (loop 0 0)
+
+let utf8_suffix text count =
+  if count <= 0 then ""
+  else
+    let length = String.length text in
+    let rec skip_continuations index =
+      if index >= 0 && utf8_continuation text index then
+        skip_continuations (index - 1)
+      else index
+    in
+    let rec loop index remaining =
+      if index < 0 then 0
+      else
+        let index = skip_continuations index in
+        if index < 0 then 0
+        else if remaining <= 1 then index
+        else loop (index - 1) (remaining - 1)
+    in
+    let start = loop (length - 1) count in
+    String.sub text start (length - start)
+
+let clip_utf8 text limit =
+  if limit <= 0 then ""
+  else if utf8_length text <= limit then text
+  else if limit <= 3 then utf8_prefix "..." limit
+  else utf8_prefix text (limit - 3) ^ "..."
+
 let read_text ?max_bytes ?max_message path =
   try
     let channel = open_in_bin path in

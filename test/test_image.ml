@@ -53,9 +53,12 @@ let test_base64_and_sniffing () =
   let raw = "\000\001\002\253\254\255binary" in
   assert (ok (Image.decode_base64 (Image.encode_base64 raw)) = raw);
   assert (ok (Image.decode_base64 "AA==") = "\000");
+  expect_error (Image.decode_base64 "") "must not be empty";
   expect_error (Image.decode_base64 "A") "multiple of four";
   expect_error (Image.decode_base64 "!!!!") "invalid character";
   expect_error (Image.decode_base64 "AA=A") "padding";
+  expect_error (Image.decode_base64 "A===") "padding is only allowed at the end";
+  expect_error (Image.decode_base64 "====") "padding is only allowed at the end";
   expect_error (Image.decode_base64 "AB==") "canonical";
   expect_error (Image.decode_base64 (String.make (Image.max_base64_bytes + 4) 'A'))
     "exceeds";

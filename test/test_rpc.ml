@@ -1332,7 +1332,8 @@ let test_rpc_get_state_reports_version () =
       assert_clean_exit status;
       assert (errors = "");
       let data = get_state_data output in
-      assert (json_field "version" data = Some (`String Version.version)))
+      assert (json_field "version" data = Some (`String Version.version));
+      assert (json_field "activeSubagents" data = Some (`Int 0)))
 
 let test_rpc_session_name_command () =
   with_temp_dir (fun directory ->

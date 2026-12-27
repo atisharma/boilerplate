@@ -207,10 +207,6 @@ let find_model_config models model_id =
     List.find_opt (fun entry -> Util.string_field "id" entry = Some model_id) entries
   | _ -> None
 
-let starts_with prefix value =
-  let length = String.length prefix in
-  length <= String.length value && String.sub value 0 length = prefix
-
 let contains_substring needle value =
   let length = String.length needle in
   let rec loop index =
@@ -219,72 +215,29 @@ let contains_substring needle value =
   in
   length = 0 || loop 0
 
-let parse_port value =
-  match int_of_string_opt value with
-  | Some port when port > 0 && port <= 65535 -> Some port
-  | _ -> None
-
-let authority_parts authority =
-  if authority = "" || String.contains authority '@' then
-    Error "model baseUrl has an empty host or userinfo"
-  else if authority.[0] = '[' then (
-    match String.index_opt authority ']' with
-    | Some index ->
-      let rest = String.sub authority (index + 1) (String.length authority - index - 1) in
-      if rest = "" then Ok (String.sub authority 1 (index - 1), None)
-      else if rest.[0] <> ':' then Error "model baseUrl has trailing junk after the IPv6 host"
-      else (
-        match parse_port (String.sub rest 1 (String.length rest - 1)) with
-        | Some port -> Ok (String.sub authority 1 (index - 1), Some port)
-        | None -> Error "model baseUrl has an invalid port")
-    | None -> Error "model baseUrl has an unterminated IPv6 host")
-  else
-    let colon_count =
-      let rec count index total =
-        if index = String.length authority then total
-        else count (index + 1) (total + if authority.[index] = ':' then 1 else 0)
-      in
-      count 0 0
-    in
-    if colon_count > 1 then Error "model baseUrl requires brackets around IPv6 hosts"
-    else
-      match String.index_opt authority ':' with
-      | Some index -> (
-        match parse_port (String.sub authority (index + 1) (String.length authority - index - 1)) with
-        | Some port -> Ok (String.sub authority 0 index, Some port)
-        | None -> Error "model baseUrl has an invalid port")
-      | None -> Ok (authority, None)
-
 (* Resolve every address before returning; request-time curl --resolve uses
    this pinned set rather than performing a second host lookup. *)
 (* models.json is trusted operator configuration, so entries in it may target
    public HTTPS endpoints; HTTP remains restricted to loopback/private hosts. *)
 let resolve_base_url url =
-  let scheme_length =
-    if starts_with "http://" url then 7
-    else if starts_with "https://" url then 8
-    else 0
-  in
-  if scheme_length = 0 then Error "model baseUrl must use http or https"
-  else
-    let remainder = String.sub url scheme_length (String.length url - scheme_length) in
-    let authority_end =
-      match String.index_opt remainder '/' with
-      | Some index -> index
-      | None -> String.length remainder
+  match Url.parse_http_url url with
+  | None -> Error "model baseUrl must use http or https"
+  | Some parts ->
+    let* authority =
+      Url.parse_authority ~empty_host_first:false ~uri:parts.Url.uri
+        parts.Url.authority
+      |> Result.map_error (Url.authority_error_message ~label:"model baseUrl")
     in
-    let authority = String.sub remainder 0 authority_end in
-    let* host, port = authority_parts authority in
-    let host = String.lowercase_ascii host in
+    let host = String.lowercase_ascii authority.Url.host in
     let port =
-      match port with
+      match authority.Url.port with
       | Some port -> port
-      | None -> if scheme_length = 7 then 80 else 443
+      | None -> if parts.Url.scheme = "http" then 80 else 443
     in
     let* addresses = Net.resolve_addresses ~kind:"model" host in
     let private_ok = List.for_all Net.is_loopback_or_private addresses in
     let public_ok =
-      scheme_length = 8 && List.for_all Net.is_public_ipv4 addresses
+      parts.Url.scheme = "https" && List.for_all Net.is_public_ipv4 addresses
     in
     if private_ok || public_ok then Ok (host, port, addresses)
     else
@@ -1248,12 +1201,45 @@ let resolve_api_key = function
   | Some raw -> Ok (Some raw)
 
 
+let is_transient_model_failure status error =
+  List.mem status [7; 18; 28; 35; 52; 55; 56]
+  || (status = 22
+      && List.exists
+           (fun fragment -> contains_substring fragment error)
+           ["returned error: 429"; "returned error: 500";
+            "returned error: 502"; "returned error: 503";
+            "returned error: 504"])
+
+let sleep_cancellable seconds =
+  let deadline = Unix.gettimeofday () +. seconds in
+  let rec wait () =
+    if Cancel.cancel_requested () then Error Cancel.cancellation_message
+    else
+      let remaining = deadline -. Unix.gettimeofday () in
+      if remaining <= 0. then
+        if Cancel.cancel_requested () then Error Cancel.cancellation_message else Ok ()
+      else
+        let slice = min remaining 0.05 in
+        (try ignore (Unix.select [] [] [] slice)
+         with Unix.Unix_error (Unix.EINTR, _, _) -> ());
+        wait ()
+  in
+  wait ()
 
 let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
     ?(replay_thinking = true) ?(empty_reasoning_content = false)
     ?(developer_role = false) ?(stream_usage = true)
     ~on_text_delta config ~messages ~tools =
   let on_thinking_delta = Option.value ~default:(fun _ -> ()) on_thinking_delta in
+  let emitted_delta = ref false in
+  let on_text_delta chunk =
+    if chunk <> "" then emitted_delta := true;
+    on_text_delta chunk
+  in
+  let on_thinking_delta chunk =
+    if chunk <> "" then emitted_delta := true;
+    on_thinking_delta chunk
+  in
   let request_path = Filename.temp_file "boilerplate-request" ".json" in
   let headers_path = Filename.temp_file "boilerplate-headers" ".txt" in
   let error_path = Filename.temp_file "boilerplate-error" ".txt" in
@@ -1346,11 +1332,7 @@ let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
         @ resolve_args
         @ [config.base_url ^ "/chat/completions"]
       in
-      let* status = Process.run ~stderr:error_path ~on_stdout arguments in
-      if status <> 0 then
-        let* error = Util.read_text error_path in
-        Error (Printf.sprintf "model request failed with status %d: %s" status error)
-      else
+      let parse_attempt () =
         match !parse_error with
         | Some error -> Error error
         | None -> (
@@ -1365,7 +1347,35 @@ let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
               (match response.thinking with
                | Some thinking when thinking <> "" -> on_thinking_delta thinking
                | _ -> ());
-              Ok response))
+              Ok response)
+      in
+      let rec run_attempt backoff =
+        if Cancel.cancel_requested () then Error Cancel.cancellation_message
+        else (
+          Buffer.clear response;
+          stream_parser := None;
+          parse_error := None;
+          emitted_delta := false;
+          match Process.run ~stderr:error_path ~on_stdout arguments with
+          | Error error -> Error error
+          | Ok 0 -> parse_attempt ()
+          | Ok status ->
+            let* error = Util.read_text error_path in
+            let message =
+              Printf.sprintf "model request failed with status %d: %s" status error
+            in
+            if not (is_transient_model_failure status error) then Error message
+            else if !emitted_delta then
+              Error (message ^ " (after partial output; not retried)")
+            else
+              match backoff with
+              | [] -> Error message
+              | delay :: rest -> (
+                match sleep_cancellable delay with
+                | Error error -> Error error
+                | Ok () -> run_attempt rest))
+      in
+      run_attempt [0.25; 0.5; 1.0])
 
 let complete_with_config ?(request_fields = []) ?(replay_thinking = true)
     ?(empty_reasoning_content = false) ?(developer_role = false)

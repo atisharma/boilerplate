@@ -20,3 +20,16 @@ type message = {
     for assistant messages; image and content validation is performed during
     projection. *)
 val messages : Session.t -> (message list, string) result
+
+(** Reduce tool-result content before the retained recent user turns while
+    leaving all other messages and every metadata field unchanged. The boundary
+    is the first of the last [keep_recent_turns] user messages; those turns and
+    everything after them stay verbatim. If fewer user messages exist, the first
+    user message is the boundary; with no user messages, all tool results are
+    eligible. Zero or a negative count compacts all tool results. Summaries use
+    [details.summary] when it is a non-empty string,
+    otherwise the tool name and first content line, and are at most 300
+    UTF-8-safe characters. This projection does not change [messages] or durable
+    session entries. *)
+val compact_old_tool_results :
+  keep_recent_turns:int -> message list -> message list

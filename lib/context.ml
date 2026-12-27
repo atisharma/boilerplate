@@ -119,3 +119,79 @@ let rec collect acc = function
 let messages session =
   let* entries = Session.context_entries session in
   collect [] entries
+
+let max_tool_result_summary_chars = 300
+
+let one_line text =
+  let normalized =
+    String.map
+      (fun character ->
+        match character with
+        | '\n' | '\r' | '\t' -> ' '
+        | character -> character)
+      text
+    |> String.split_on_char ' '
+    |> List.filter (fun word -> word <> "")
+    |> String.concat " "
+  in
+  Util.clip_utf8 normalized max_tool_result_summary_chars
+
+let first_line text =
+  match String.index_opt text '\n' with
+  | None -> text
+  | Some index -> String.sub text 0 index
+
+let content_text content =
+  match Content.text (`Assoc ["content", content]) with
+  | Ok text -> text
+  | Error _ -> Yojson.Basic.to_string content
+
+let tool_result_summary (message : message) =
+  let summary_from_details =
+    match message.details with
+    | Some details -> (
+      match Util.field "summary" details with
+      | Some (`String summary) when String.trim summary <> "" -> Some summary
+      | _ -> None)
+    | None -> None
+  in
+  match summary_from_details with
+  | Some summary -> one_line summary
+  | None ->
+    let tool_name =
+      match message.tool_name with
+      | Some name -> name
+      | None -> "toolResult"
+    in
+    one_line (tool_name ^ ": " ^ first_line (content_text message.content))
+
+let compact_tool_result (message : message) =
+  if message.role <> "toolResult" then message
+  else { message with content = text_content (tool_result_summary message) }
+
+let user_indices messages =
+  let rec loop index acc = function
+    | [] -> List.rev acc
+    | message :: rest ->
+      let acc = if message.role = "user" then index :: acc else acc in
+      loop (index + 1) acc rest
+  in
+  loop 0 [] messages
+
+let compact_old_tool_results ~keep_recent_turns messages =
+  let keep_recent_turns = max 0 keep_recent_turns in
+  let users = user_indices messages in
+  let boundary =
+    if keep_recent_turns = 0 || users = [] then List.length messages
+    else
+      let user_count = List.length users in
+      List.nth users (max 0 (user_count - keep_recent_turns))
+  in
+  let rec split index old = function
+    | [] -> List.rev old, []
+    | message :: rest when index < boundary ->
+      split (index + 1) (message :: old) rest
+    | remaining -> List.rev old, remaining
+  in
+  let old, recent = split 0 [] messages in
+  List.map compact_tool_result old @ recent

@@ -1,6 +1,7 @@
 module Agent_loop = Boilerplate.Agent_loop
 module Store = Boilerplate.Store
 module Context = Boilerplate.Context
+module Content = Boilerplate.Content
 module Model = Boilerplate.Model
 module Tool = Boilerplate.Tool
 module Tools = Boilerplate.Tools
@@ -215,6 +216,176 @@ let roles messages =
 
 let tool_messages messages =
   List.filter (fun message -> message.Context.role = "toolResult") messages
+
+let test_text_content text =
+  `List [`Assoc ["type", `String "text"; "text", `String text]]
+
+let test_message role content =
+  { Context.role = role; content; tool_call_id = None; tool_name = None;
+    tool_calls = []; details = None; thinking = None }
+
+let test_message_text message =
+  match Content.text (`Assoc ["content", message.Context.content]) with
+  | Ok text -> text
+  | Error error -> failwith error
+
+let test_compact_old_tool_results_preserves_metadata_and_recent_turns () =
+  let details =
+    `Assoc
+      ["summary", `String "old concise summary";
+       "entryId", `String ".boilerplate-results/old.txt"]
+  in
+  let old_summary =
+    { (test_message "toolResult" (test_text_content "ignored raw output")) with
+      tool_call_id = Some "old-summary"; tool_name = Some "shell";
+      details = Some details }
+  in
+  let old_fallback =
+    { (test_message "toolResult"
+         (test_text_content "first line\nsecond line")) with
+      tool_call_id = Some "old-fallback"; tool_name = Some "read_file";
+      details = Some (`Assoc ["summary", `String ""]) }
+  in
+  let assistant =
+    { (test_message "assistant" (test_text_content "old answer")) with
+      thinking = Some "keep this reasoning" }
+  in
+  let recent_tool =
+    { (test_message "toolResult" (test_text_content "recent raw output")) with
+      tool_call_id = Some "recent"; tool_name = Some "shell" }
+  in
+  let messages =
+    [ test_message "user" (`String "u1"); old_summary; old_fallback; assistant;
+      test_message "user" (`String "u2"); recent_tool;
+      test_message "user" (`String "u3"); test_message "user" (`String "u4") ]
+  in
+  let compacted = Context.compact_old_tool_results ~keep_recent_turns:3 messages in
+  assert (List.length compacted = List.length messages);
+  let old_summary' = List.nth compacted 1 in
+  let old_fallback' = List.nth compacted 2 in
+  assert (test_message_text old_summary' = "old concise summary");
+  assert (test_message_text old_fallback' = "read_file: first line");
+  assert (String.length (test_message_text old_summary') <= 300);
+  assert (old_summary'.Context.tool_call_id = Some "old-summary");
+  assert (old_summary'.Context.tool_name = Some "shell");
+  assert (old_summary'.Context.details = Some details);
+  assert (List.nth compacted 3 = assistant);
+  assert ((List.nth compacted 3).Context.thinking = Some "keep this reasoning");
+  List.iteri
+    (fun index message ->
+      if index >= 4 then assert (List.nth compacted index = message))
+    messages
+
+let test_compact_old_tool_results_with_short_history () =
+  let old =
+    { (test_message "toolResult" (test_text_content "raw")) with
+      tool_call_id = Some "old"; tool_name = Some "shell";
+      details = Some (`Assoc ["summary", `String "short old summary"]) }
+  in
+  let messages =
+    [old; test_message "user" (`String "u1"); test_message "user" (`String "u2")]
+  in
+  let compacted = Context.compact_old_tool_results ~keep_recent_turns:3 messages in
+  assert (test_message_text (List.hd compacted) = "short old summary");
+  assert (List.nth compacted 1 = List.nth messages 1);
+  assert (List.nth compacted 2 = List.nth messages 2)
+
+let test_compact_old_tool_results_clips_multibyte_summary () =
+  let accented = String.concat "" (List.init 400 (fun _ -> "\xE2\x80\xAC")) in
+  let old =
+    { (test_message "toolResult" (test_text_content "raw")) with
+      tool_call_id = Some "old"; tool_name = Some "shell";
+      details = Some (`Assoc ["summary", `String ("shell " ^ accented ^ " (ok)")]) }
+  in
+  let compacted = Context.compact_old_tool_results ~keep_recent_turns:3 [ old ] in
+  let text = test_message_text (List.hd compacted) in
+  assert (Boilerplate.Util.utf8_length text <= 300);
+  assert (String.ends_with ~suffix:"..." text);
+  assert (contains text "shell ");
+  assert (not (contains text "raw"))
+
+let test_agent_loop_compacts_old_tool_results_only_for_model () =
+  with_temp_dir (fun directory ->
+      let id = "old-tool-projection" in
+      let store = Store.jsonl ~session_dir:directory in
+      let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+      let reasoning = "assistant reasoning stays replayed" in
+      let details =
+        `Assoc
+          ["summary", `String "old model summary";
+           "entryId", `String ".boilerplate-results/old.txt"]
+      in
+      let _ =
+        ok
+          (store.with_run_lock ~id (fun () ->
+               let _ =
+                 ok (store.append_message_unlocked ~id ~role:"user" ~text:"u1")
+               in
+               let _ =
+                 ok
+                   (store.append_tool_result_with_details_unlocked ~id
+                      ~tool_call_id:"old-call" ~tool_name:"shell"
+                      ~text:"OLD RAW CONTENT" ~is_error:false
+                      ~details:(Some details))
+               in
+               let _ =
+                 ok
+                   (store.append_message_with_thinking_unlocked ~id
+                      ~role:"assistant" ~text:"old answer"
+                      ~thinking:(Some reasoning))
+               in
+               let append_user text =
+                 let _ = ok (store.append_message_unlocked ~id ~role:"user" ~text) in
+                 ()
+               in
+               append_user "u2";
+               let _ =
+                 ok
+                   (store.append_tool_result_with_details_unlocked ~id
+                      ~tool_call_id:"recent-call" ~tool_name:"shell"
+                      ~text:"RECENT RAW CONTENT" ~is_error:false ~details:None)
+               in
+               append_user "u3";
+               append_user "u4";
+               Ok ()))
+      in
+      let received = ref [] in
+      let model = chat_capability injected_model_config received in
+      let _ = ok (Agent_loop.run_chat ~model ~store ~id ~prompt:"current") in
+      let old_results =
+        List.filter
+          (fun message ->
+            message.Context.tool_call_id = Some "old-call")
+          !received
+      in
+      assert (List.length old_results = 1);
+      let old_result = List.hd old_results in
+      assert (contains (test_message_text old_result) "old model summary");
+      assert (not (contains (test_message_text old_result) "OLD RAW CONTENT"));
+      assert (old_result.Context.details = Some details);
+      let recent_results =
+        List.filter
+          (fun message ->
+            message.Context.tool_call_id = Some "recent-call")
+          !received
+      in
+      assert (List.length recent_results = 1);
+      assert
+        (contains
+           (test_message_text (List.hd recent_results))
+           "RECENT RAW CONTENT");
+      assert
+        (List.exists
+           (fun message -> message.Context.thinking = Some reasoning)
+           !received);
+      let durable = ok (Context.messages (ok (store.read ~id))) in
+      let durable_old =
+        List.find
+          (fun message -> message.Context.tool_call_id = Some "old-call")
+          durable
+      in
+      assert (contains (test_message_text durable_old) "OLD RAW CONTENT");
+      assert (durable_old.Context.details = Some details))
 
 let test_run_chat_success () =
   with_temp_dir (fun directory ->
@@ -2816,6 +2987,10 @@ let test_tool_recovery_env_validation () =
   check "BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES"
 
 let () =
+  test_compact_old_tool_results_preserves_metadata_and_recent_turns ();
+  test_compact_old_tool_results_with_short_history ();
+  test_compact_old_tool_results_clips_multibyte_summary ();
+  test_agent_loop_compacts_old_tool_results_only_for_model ();
   test_tool_recovery_env_validation ();
   test_output_limit_retries_discard_tool_call ();
   test_output_limit_feedback_variants ();

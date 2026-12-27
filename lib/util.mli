@@ -9,6 +9,13 @@ val string_field : string -> Yojson.Basic.t -> string option
     newline characters and add one for a final unterminated line. *)
 val line_count : string -> int
 
+(** UTF-8 code-point helpers with boundary-safe clipping. [clip_utf8 text limit]
+    appends an ellipsis when [text] exceeds [limit] code points. *)
+val utf8_length : string -> int
+val utf8_prefix : string -> int -> string
+val utf8_suffix : string -> int -> string
+val clip_utf8 : string -> int -> string
+
 (** Read a whole file, optionally rejecting it above [max_bytes] before
     reading. [max_message] overrides the default size diagnostic. *)
 val read_text :

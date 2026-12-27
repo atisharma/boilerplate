@@ -298,7 +298,10 @@ let test_endpoint_url_policy () =
       expect_error "http://127.0.0.1:9/rerank?x=1" "query or fragment";
       expect_error "http://127.0.0.1:9/rerank#fragment" "query or fragment";
       expect_error "http://127.0.0.1:abc/rerank" "invalid port";
+      expect_error "http://[::1]:abc/rerank" "invalid port";
       expect_error "http://::1:9/rerank" "brackets around IPv6";
+      expect_error "http://127.0.0.1:9:10/rerank" "brackets around IPv6";
+      expect_error "http://:9/rerank" "empty host or userinfo";
       expect_error "http://user@127.0.0.1:9/rerank" "empty host or userinfo";
       expect_error "http://93.184.216.34:9/rerank" "loopback or private";
       let _ =

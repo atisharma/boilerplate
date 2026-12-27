@@ -12,40 +12,8 @@ let max_images_per_message = 4
 let max_images_per_request = 8
 let supported_mime_types = ["image/png"; "image/jpeg"; "image/webp"; "image/gif"]
 
-let base64_alphabet =
-  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-
-let encode_base64 raw =
-  let length = String.length raw in
-  let buffer = Buffer.create (4 * ((length + 2) / 3)) in
-  let add index =
-    if index < length then Char.code raw.[index] else 0
-  in
-  let rec loop offset =
-    if offset < length then (
-      let remaining = length - offset in
-      let a = add offset in
-      let b = add (offset + 1) in
-      let c = add (offset + 2) in
-      let value = (a lsl 16) lor (b lsl 8) lor c in
-      Buffer.add_char buffer base64_alphabet.[(value lsr 18) land 63];
-      Buffer.add_char buffer base64_alphabet.[(value lsr 12) land 63];
-      Buffer.add_char buffer
-        (if remaining > 1 then base64_alphabet.[(value lsr 6) land 63] else '=');
-      Buffer.add_char buffer
-        (if remaining > 2 then base64_alphabet.[value land 63] else '=');
-      loop (offset + 3))
-  in
-  loop 0;
-  Buffer.contents buffer
-
-let base64_value = function
-  | 'A' .. 'Z' as c -> Some (Char.code c - Char.code 'A')
-  | 'a' .. 'z' as c -> Some (Char.code c - Char.code 'a' + 26)
-  | '0' .. '9' as c -> Some (Char.code c - Char.code '0' + 52)
-  | '+' -> Some 62
-  | '/' -> Some 63
-  | _ -> None
+let base64_characters = Base64.alphabet Base64.default_alphabet
+let encode_base64 raw = Base64.encode_string raw
 
 let decode_base64 text =
   let length = String.length text in
@@ -63,7 +31,7 @@ let decode_base64 text =
     let rec validate_characters index =
       if index >= data_length then Ok ()
       else if text.[index] = '=' then Error "image base64 padding is only allowed at the end"
-      else if base64_value text.[index] = None then
+      else if not (String.contains base64_characters text.[index]) then
         Error "image base64 data contains an invalid character"
       else validate_characters (index + 1)
     in
@@ -79,27 +47,11 @@ let decode_base64 text =
     else if decoded_length > max_raw_bytes then
       Error (Printf.sprintf "image exceeds %d raw bytes" max_raw_bytes)
     else
-      let buffer = Buffer.create decoded_length in
-      let sextet index =
-        if index >= data_length then 0
-        else Option.get (base64_value text.[index])
+      let* raw =
+        match Base64.decode text with
+        | Ok raw -> Ok raw
+        | Error (`Msg _) -> Error "image base64 data decoded incorrectly"
       in
-      let rec loop offset =
-        if offset < length then (
-          let a = sextet offset in
-          let b = sextet (offset + 1) in
-          let c = sextet (offset + 2) in
-          let d = sextet (offset + 3) in
-          let value = (a lsl 18) lor (b lsl 12) lor (c lsl 6) lor d in
-          Buffer.add_char buffer (Char.chr ((value lsr 16) land 255));
-          if offset + 4 < length || padding < 2 then
-            Buffer.add_char buffer (Char.chr ((value lsr 8) land 255));
-          if offset + 4 < length || padding = 0 then
-            Buffer.add_char buffer (Char.chr (value land 255));
-          loop (offset + 4))
-      in
-      loop 0;
-      let raw = Buffer.contents buffer in
       if String.length raw <> decoded_length then Error "image base64 data decoded incorrectly"
       else if encode_base64 raw <> text then Error "image base64 data is not canonical"
       else Ok raw

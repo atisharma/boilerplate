@@ -159,19 +159,112 @@ dotted.key = "literal#hash"
 
 let expect_parse_error fragment text =
   match Config.parse text with
-  | Error error -> assert (contains error fragment)
+  | Error error ->
+    if not (contains error fragment) then
+      failwith (Printf.sprintf "expected %S in error %S" fragment error)
   | Ok _ -> failwith ("expected parse error: " ^ fragment)
 
 let test_parse_errors () =
-  expect_parse_error "duplicate key" "[agent]\nsession_dir = 'a'\nsession_dir = 'b'\n";
-  expect_parse_error "expected key = value" "[agent]\nnot-an-assignment\n";
-  expect_parse_error "invalid value" "[agent]\nmax_turns = nope\n";
-  expect_parse_error "unterminated string" "[agent]\nsession_dir = 'oops\n";
-  expect_parse_error "expected ',' or ']'" "[search]\nnames = ['a' 'b']\n";
-  expect_parse_error "trailing data" "[agent]\nmax_turns = 1 extra\n";
-  expect_parse_error "malformed table" "[agent\n";
-  expect_parse_error "duplicate table" "[agent]\n[agent]\n";
-  expect_parse_error "invalid key" "[agent]\n\"quoted.key\" = 1\n"
+  expect_parse_error "line 3: duplicate key" "[agent]\nsession_dir = 'a'\nsession_dir = 'b'\n";
+  expect_parse_error "Syntax error on line" "[agent]\nnot-an-assignment\n";
+  expect_parse_error "Syntax error on line" "[agent]\nmax_turns = nope\n";
+  expect_parse_error "Syntax error on line" "[agent]\nsession_dir = 'oops\n";
+  expect_parse_error "Syntax error on line" "[search]\nnames = ['a' 'b']\n";
+  expect_parse_error "Syntax error on line" "[agent]\nmax_turns = 1 extra\n";
+  expect_parse_error "Syntax error on line" "[agent\n";
+  expect_parse_error "line 2: table [agent] is defined more than once"
+    "[agent]\n[agent]\n"
+
+let test_parse_toml_1_0_strings () =
+  let document =
+    ok
+      (Config.parse
+         {|[agent]
+"session_dir" = """
+first
+second"""
+literal = '''
+third
+fourth'''
+escaped = "quote:\" backslash:\\ tab:\t unicode:\u0041"
+|})
+  in
+  assert
+    (List.assoc_opt "agent.session_dir" document
+    = Some (Config.String "first\nsecond"));
+  assert
+    (List.assoc_opt "agent.literal" document
+    = Some (Config.String "third\nfourth"));
+  assert
+    (List.assoc_opt "agent.escaped" document
+    = Some (Config.String "quote:\" backslash:\\ tab:\t unicode:A"))
+
+let test_parse_toml_1_0_keys_and_arrays () =
+  let document =
+    ok
+      (Config.parse
+         "agent.session_dir = \"./dotted\"\n\"agent\".\"max_turns\" = 1_000\n")
+  in
+  assert
+    (List.assoc_opt "agent.session_dir" document
+    = Some (Config.String "./dotted"));
+  assert (List.assoc_opt "agent.max_turns" document = Some (Config.Integer 1000));
+  let document =
+    ok
+      (Config.parse
+         {|[search]
+names = [
+  "a", # inline comment
+  'b',
+]
+|})
+  in
+  assert
+    (List.assoc_opt "search.names" document
+    = Some (Config.Array [ Config.String "a"; Config.String "b" ]))
+
+let test_parse_rejects_unsupported_values () =
+  let expect_error fragment text =
+    match Config.parse text with
+    | Error error -> assert (contains error fragment)
+    | Ok _ -> failwith ("expected parse error: " ^ fragment)
+  in
+  expect_error "line 2: agent.max_turns: floats are not supported"
+    "[agent]\nmax_turns=1.5\n";
+  expect_error "date" "[agent]\nsession_dir=1979-05-27\n";
+  expect_error "datetime" "[agent]\nsession_dir=1979-05-27T07:32:00Z\n";
+  expect_error "inline table" "[agent]\nsession_dir={path=\"x\"}\n";
+  expect_error "nested array" "[search]\nnames=[[\"a\"]]\n";
+  expect_error "arrays of tables" "[[agent]]\nmax_turns=1\n";
+  expect_error "profile table must be" "[profiles.x.y]\nprovider='p'\n";
+  expect_error "line 1: profiles table requires a name"
+    "[profiles]\n[profiles.routine]\nprovider='p'\nmodel='m'\nthinking='off'\n";
+  expect_error "validation table must be" "[validation.x.y]\nstdin=true\n";
+  expect_error "validation table requires a name"
+    "[validation]\n[validation.lint]\nextensions=[\".txt\"]\ncommand=[\"/bin/true\"]\n";
+  expect_error "subagent role table must be" "[subagents.x.y]\nprofile='p'\n";
+  expect_error "subagents table requires a name"
+    "[subagents]\n[subagents.reviewer]\nprofile='routine'\n";
+  let document = ok (Config.parse "[agent]\nunknown=1\n") in
+  match Config.mappings document with
+  | Error error -> assert (contains error "unknown configuration key agent.unknown")
+  | Ok _ -> failwith "unknown configuration key was accepted"
+
+let test_parse_toml_1_0_named_tables_and_diagnostics () =
+  let document =
+    ok
+      (Config.parse
+         "profiles.routine.provider = \"p\"\nprofiles.routine.model = \"m\"\nprofiles.routine.thinking = \"off\"\n")
+  in
+  (match Config.mappings document with
+   | Ok _ -> ()
+   | Error error -> failwith ("dotted named table was rejected: " ^ error));
+  expect_parse_error "duplicate configuration key"
+    "\"agent.max_turns\" = 1\n[agent]\nmax_turns = 2\n";
+  let secret = "SUPER_SECRET_TOKEN_123" in
+  match Config.parse ("[agent]\nsession_dir = \"" ^ secret ^ "\n") with
+  | Error error -> assert (not (contains error secret))
+  | Ok _ -> failwith "unterminated secret string was accepted"
 
 let test_mappings () =
   let document =
@@ -595,10 +688,10 @@ let test_profile_validation () =
   expect_error "unsupported thinking level"
     "[profiles.routine]\nprovider='p'\nmodel='m'\nthinking='HIGH'\n";
   (match Config.parse "[profiles.routine]\n" with
-   | Error error -> assert (contains error "empty profile table")
+   | Error error -> assert (contains error "line 1: empty profile table")
    | Ok _ -> failwith "empty profile table was accepted");
   (match Config.parse "[profiles]\nprovider='p'\n" with
-   | Error error -> assert (contains error "requires a name")
+   | Error error -> assert (contains error "line 1: profiles table requires a name")
    | Ok _ -> failwith "unnamed profiles table was accepted");
   ()
 
@@ -616,7 +709,7 @@ let test_profile_name_config_boundaries () =
   in
   expect_error "invalid profile name" "under_score";
   expect_error "profile table must be" "dot.name";
-  expect_error "invalid table name" "has space";
+  expect_error "Syntax error on line" "has space";
   expect_error "invalid profile name" (String.make 65 'a');
   let name = String.make 64 'a' in
   let document = ok (Config.parse (profile_document name)) in
@@ -1806,7 +1899,7 @@ let test_validation_config_errors () =
   expect_parse_error "empty validation table" "[validation.lint]\n";
   expect_parse_error "validation table must be"
     "[validation.lint.extra]\nextensions=[\".txt\"]\n";
-  expect_parse_error "duplicate table"
+  expect_parse_error "defined more than once"
     "[validation.lint]\nextensions=[\".txt\"]\n[validation.lint]\ncommand=[\"/bin/true\"]\n";
   expect_parse_error "duplicate key"
     "[validation.lint]\nextensions=[\".txt\"]\nextensions=[\".md\"]\n";
@@ -1876,7 +1969,7 @@ let test_subagent_mappings_and_errors () =
   expect_parse_error "empty subagent role table" "[subagents.reviewer]\n";
   expect_parse_error "subagent role table must be"
     "[subagents.reviewer.extra]\nprofile=\"routine\"\n";
-  expect_parse_error "duplicate table"
+  expect_parse_error "defined more than once"
     "[subagents.reviewer]\nprofile=\"routine\"\n[subagents.reviewer]\nthinking=\"low\"\n";
   expect_parse_error "duplicate key"
     "[subagents.reviewer]\nprofile=\"routine\"\nprofile=\"routine\"\n";
@@ -1920,6 +2013,10 @@ let () =
   else begin
     test_parse_valid ();
     test_parse_errors ();
+    test_parse_toml_1_0_strings ();
+    test_parse_toml_1_0_keys_and_arrays ();
+    test_parse_rejects_unsupported_values ();
+    test_parse_toml_1_0_named_tables_and_diagnostics ();
     test_mappings ();
     test_tilde_path_mappings ();
     test_auto_compact_mappings ();

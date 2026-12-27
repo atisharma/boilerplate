@@ -1227,9 +1227,13 @@ let test_domain_filter () =
   assert (not (Web.valid_http_scheme "http://user@example.com"));
   assert (not (Web.valid_http_scheme "http://exa mple.com"));
   assert (Web.valid_port "http://example.com:80");
+  assert (Web.valid_port "http://[::1]:80");
+  assert (not (Web.valid_port "http://[::1]:"));
   assert (not (Web.valid_port "http://example.com:abc"));
+  assert (not (Web.valid_port "http://example.com:80:90"));
   assert (not (Web.valid_port "http://example.com:0"));
   assert (not (Web.valid_port "http://example.com:99999"));
+  assert (not (Web.valid_http_scheme "http://[::1]junk"));
   assert (Web.domain_filter_allows ["example.com"] "https://example.com/path");
   assert (Web.domain_filter_allows ["example.com"] "https://sub.example.com/path");
   assert (not (Web.domain_filter_allows ["example.com"] "https://notexample.com"));

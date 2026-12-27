@@ -17,14 +17,18 @@ type value =
 type assignment = string * value
 type document = assignment list
 
-(** Parse a restricted, line-based TOML subset: tables, dotted keys,
-    single-line strings, integers, booleans, single-line arrays, comments,
-    and blank lines. Supported string escapes are backslash, double quote,
-    newline, carriage return, and tab. Arrays permit a trailing comma. A
-    UTF-8 BOM is ignored at the start of each input line, and a carriage
-    return immediately before LF is removed. Quoted keys and multiline
-    strings are not supported. Duplicate keys and duplicate table headers are rejected.
-    Errors include the line number and never echo credential values. *)
+(** Parse TOML 1.0.0 through Otoml 2.0.0 (not TOML 1.1): tables, dotted and
+    quoted keys, multiline basic and literal strings, standard escapes,
+    integers with underscores, booleans, comments, and single-line or
+    multiline arrays with trailing commas. Values are restricted to strings,
+    integers, booleans, and arrays of those scalars; floats, dates and times,
+    arrays of tables, nested arrays, inline tables, and tables nested inside
+    arrays are rejected. Ordinary tables are flattened to dotted keys. Duplicate
+    keys and tables, invalid named-table shapes, and empty named tables are
+    rejected, including flattened key collisions. Schema validation in
+    [mappings] remains fail-closed for unknown keys, invalid types and names,
+    and invalid values. Syntax errors include Otoml line and column diagnostics, and
+    errors never echo credential values. *)
 val parse : string -> (document, string) result
 
 (** Read and parse a TOML file, adding the path to parse errors. *)
