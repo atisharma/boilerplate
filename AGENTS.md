@@ -24,3 +24,26 @@ unmerged commits; get a fresh-eyes review before merging.
 - Progress: `project/PLAN.md`.
 - Defects: `bugs/`, one file per bug.
 - Non-defect work items: `issues/`.
+
+## Scope
+
+Small, well-scoped changes are invited. Features that add significant complexity
+are unlikely to be pursued. Discuss major features in `issues/` before
+implementation; see [CONTRIBUTING.md](CONTRIBUTING.md) for the full policy.
+
+## Issue and bug tracking
+
+Use `bugs/` for defects and `issues/` for non-defect work items, not GitHub
+Issues. Every bug report is a pull request adding a `bugs/BUG-YYYY-MM-DD-N-slug.md`
+file; non-defect items use `issues/ISSUE-YYYY-MM-DD-N-slug.md` in the same way.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the reporting process and lifecycle.
+
+## Contributor guidance
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full policy. LLM-assisted work
+is allowed, but a human must write the PR description, fully understand what
+is being proposed, and remain responsible for the agent's contribution.
+
+All AI-assisted pull requests require human review and approval. Agents must
+not merge, approve, or create releases; any such action requires explicit
+human direction.

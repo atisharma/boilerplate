@@ -3,6 +3,24 @@
 See [AGENTS.md](AGENTS.md) for repository commands and workflow, and
 [project/SPEC.md](project/SPEC.md) for the system contract.
 
+## Scope
+
+Small, well-scoped changes are invited. Features that add significant complexity
+are unlikely to be pursued. Discuss major features or design changes in
+`issues/` before implementing them.
+
+## Issues and bugs
+
+Use this repository's tracking system, not GitHub Issues.
+
+- `bugs/` is for defects. Every bug report is a pull request that adds a
+  `bugs/BUG-YYYY-MM-DD-N-slug.md` file. The report PR can contain only that
+  file; a later fix can be a separate PR.
+- `issues/` is for non-defect work items and decisions. Use a pull request
+  adding an `issues/ISSUE-YYYY-MM-DD-N-slug.md` file.
+- Follow the status and lifecycle conventions of the existing files. Resolved
+  bugs move to `bugs/resolved/`; closing an issue removes its file.
+
 ## AI-assisted contributions
 
 Work using large language models (LLMs) or other artificial intelligence (AI)
