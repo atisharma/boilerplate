@@ -129,6 +129,9 @@ full-screen TUI uses `notty-community` 0.2.4, `zed` 3.2.3, and `cmarkit` 0.4.0
 
 ## Documentation
 
+- [Contributing](CONTRIBUTING.md): contributor workflow and AI-assisted
+  contribution responsibilities.
+
 User documentation starts at [docs/index.md](docs/index.md).
 
 - [Configuration](docs/configuration.md): configuration, models, prompts,
