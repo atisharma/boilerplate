@@ -25,16 +25,19 @@ let output_truncated_marker = "\n[output truncated]"
 type bounded_accumulator = {
   buffer : Buffer.t;
   mutable overflow : bool;
+  mutable retained_bytes : int;
 }
 
 let make_bounded_accumulator () =
-  { buffer = Buffer.create 4096; overflow = false }
+  { buffer = Buffer.create 4096; overflow = false; retained_bytes = 0 }
 
 let add_bounded accumulator chunk =
   if not accumulator.overflow then (
     let available = max_output_bytes - Buffer.length accumulator.buffer in
     let count = min available (String.length chunk) in
-    if count > 0 then Buffer.add_substring accumulator.buffer chunk 0 count;
+    if count > 0 then (
+      Buffer.add_substring accumulator.buffer chunk 0 count;
+      accumulator.retained_bytes <- accumulator.retained_bytes + count);
     if count < String.length chunk then accumulator.overflow <- true)
 
 let rec safe_cut text index =
@@ -230,15 +233,14 @@ let visible_mounts ?session_dir () =
   Ok (List.map configured read_only @ List.map writable read_write
       @ List.map secret secrets)
 
-let run ~timeout_seconds ~session_dir ~id ~argv =
+type prepared_command = {
+  command_args : string list;
+  sandbox_env : (string * string) list;
+}
+
+let prepare_sandbox ~session_dir ~id ~argv =
   if argv = [] then Error "no command supplied"
   else
-    let* timeout =
-      match timeout_seconds with
-      | Some seconds when seconds > 0 -> Ok seconds
-      | Some _ -> Error "timeout_seconds must be a positive integer"
-      | None -> Util.timeout_seconds ~env:"BOILERPLATE_TOOL_TIMEOUT" ~default:30
-    in
     let* project = Project.of_env () in
     let* session_dir, workspace =
       match project with
@@ -278,6 +280,43 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
       | Some sandbox -> validate_sandbox sandbox
       | None -> Error "BOILERPLATE_SANDBOX is not set"
     in
+    let env_file_override =
+      match Sys.getenv_opt "BOILERPLATE_SANDBOX_ENV_FILE" with
+      | Some path when path <> "" ->
+        [ ("BOILERPLATE_SANDBOX_ENV_FILE", path) ]
+      | _ -> []
+    in
+    let sandbox_env =
+      [ ("BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS",
+         String.concat "\n" (read_only_mounts @ secrets_mounts));
+        ("BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS",
+         String.concat "\n" read_write_mounts);
+        ("BOILERPLATE_SANDBOX_SECRETS_MOUNTS",
+         Yojson.Basic.to_string
+           (`List (List.map (fun path -> `String path) secrets_mounts)));
+        ("BOILERPLATE_SANDBOX_NETWORK", Network_policy.to_string network);
+        ("BOILERPLATE_SANDBOX_PATH_PREPEND", String.concat "\n" path_prepend);
+        ("BOILERPLATE_RESULTS_DIR",
+         match results_dir with Some path -> path | None -> "") ]
+      @ env_file_override @
+      match docs_dir with
+      | Some root -> [ ("BOILERPLATE_DOCS_DIR", root) ]
+      | None -> []
+    in
+    Ok
+      { command_args = [sandbox; session_dir; workspace] @ argv;
+        sandbox_env }
+
+let run ~timeout_seconds ~session_dir ~id ~argv =
+  if argv = [] then Error "no command supplied"
+  else
+    let* timeout =
+      match timeout_seconds with
+      | Some seconds when seconds > 0 -> Ok seconds
+      | Some _ -> Error "timeout_seconds must be a positive integer"
+      | None -> Util.timeout_seconds ~env:"BOILERPLATE_TOOL_TIMEOUT" ~default:30
+    in
+    let* prepared = prepare_sandbox ~session_dir ~id ~argv in
     let* timeout_command =
       Util.validate_executable ~label:"/usr/bin/timeout" "/usr/bin/timeout"
     in
@@ -286,35 +325,12 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
       ~finally:(fun () -> remove stderr_path)
       (fun () ->
         let command_args =
-          [timeout_command; "--kill-after=5"; string_of_int timeout; sandbox; session_dir; workspace]
-          @ argv
+          [timeout_command; "--kill-after=5"; string_of_int timeout]
+          @ prepared.command_args
         in
         let stdout_accumulator = make_bounded_accumulator () in
-        let env_file_override =
-          match Sys.getenv_opt "BOILERPLATE_SANDBOX_ENV_FILE" with
-          | Some path when path <> "" ->
-            [ ("BOILERPLATE_SANDBOX_ENV_FILE", path) ]
-          | _ -> []
-        in
-        let sandbox_env =
-          [ ("BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS",
-             String.concat "\n" (read_only_mounts @ secrets_mounts));
-            ("BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS",
-             String.concat "\n" read_write_mounts);
-            ("BOILERPLATE_SANDBOX_SECRETS_MOUNTS",
-             Yojson.Basic.to_string
-               (`List (List.map (fun path -> `String path) secrets_mounts)));
-            ("BOILERPLATE_SANDBOX_NETWORK", Network_policy.to_string network);
-            ("BOILERPLATE_SANDBOX_PATH_PREPEND", String.concat "\n" path_prepend);
-            ("BOILERPLATE_RESULTS_DIR",
-             match results_dir with Some path -> path | None -> "") ]
-          @ env_file_override @
-          match docs_dir with
-          | Some root -> [ ("BOILERPLATE_DOCS_DIR", root) ]
-          | None -> []
-        in
         let* status =
-          Process.run ~env:sandbox_env
+          Process.run ~env:prepared.sandbox_env
             ~on_stdout:(add_bounded stdout_accumulator)
             ~stderr:stderr_path command_args
         in
@@ -323,6 +339,362 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
         Ok
           { stdout; stderr; exit_code = status;
             truncated = stdout_truncated || stderr_truncated })
+
+type persistent_status = Running | Exited | Timed_out | Stopped
+
+type persistent_snapshot = {
+  process_id : string;
+  process_status : persistent_status;
+  process_exit_code : int option;
+  process_stdout : string;
+  process_stderr : string;
+  process_truncated : bool;
+  stdout_bytes : int;
+  stderr_bytes : int;
+  process_timeout_seconds : int option;
+}
+
+type persistent_key = {
+  session_dir : string;
+  owner : string;
+}
+
+type persistent_entry = {
+  key : persistent_key;
+  process_id : string;
+  child : Process.child;
+  deadline : float option;
+  timeout_seconds : int option;
+  stdout_capture : bounded_accumulator;
+  stderr_capture : bounded_accumulator;
+  mutable process_status : persistent_status;
+  mutable process_exit_code : int option;
+}
+
+let max_persistent_entries = 8
+let persistent_read_chunk_cap = 64
+let persistent_entries = ref []
+let persistent_lock = ref (Mutex.create ())
+let persistent_owner_pid = ref (Unix.getpid ())
+let persistent_watcher = ref None
+let persistent_watcher_stop = ref false
+let persistent_closing = ref false
+
+let ensure_persistent_process () =
+  let pid = Unix.getpid () in
+  if pid <> !persistent_owner_pid then (
+    persistent_lock := Mutex.create ();
+    persistent_entries := [];
+    persistent_watcher := None;
+    persistent_watcher_stop := false;
+    persistent_closing := false;
+    persistent_owner_pid := pid)
+
+let with_persistent_registry f =
+  ensure_persistent_process ();
+  let lock = !persistent_lock in
+  Mutex.protect lock f
+
+let persistent_status_name = function
+  | Running -> "running"
+  | Exited -> "exited"
+  | Timed_out -> "timed_out"
+  | Stopped -> "stopped"
+
+let same_persistent_key left right =
+  left.session_dir = right.session_dir && left.owner = right.owner
+
+let find_persistent_locked key process_id =
+  List.find_opt
+    (fun entry ->
+       same_persistent_key entry.key key && entry.process_id = process_id)
+    !persistent_entries
+
+let close_persistent_output entry =
+  Process.close_stdout entry.child;
+  Process.close_stderr entry.child
+
+let read_persistent_fd entry ~stderr fd =
+  let buffer = Bytes.create 4096 in
+  let accumulator = if stderr then entry.stderr_capture else entry.stdout_capture in
+  let close () =
+    if stderr then Process.close_stderr entry.child
+    else Process.close_stdout entry.child
+  in
+  let rec loop remaining =
+    if remaining > 0 then
+      try
+        let count = Unix.read fd buffer 0 (Bytes.length buffer) in
+        if count = 0 then close ()
+        else (
+          add_bounded accumulator (Bytes.sub_string buffer 0 count);
+          loop (remaining - 1))
+      with
+      | Unix.Unix_error (Unix.EINTR, _, _) -> loop (remaining - 1)
+      | Unix.Unix_error (Unix.EAGAIN, _, _) -> ()
+      | Unix.Unix_error _ -> close ()
+  in
+  loop persistent_read_chunk_cap
+
+let drain_persistent_output entry =
+  (match Process.stdout_fd entry.child with
+   | Some fd -> read_persistent_fd entry ~stderr:false fd
+   | None -> ());
+  match Process.stderr_fd entry.child with
+  | Some fd -> read_persistent_fd entry ~stderr:true fd
+  | None -> ()
+
+let finish_persistent_locked entry status exit_code =
+  drain_persistent_output entry;
+  close_persistent_output entry;
+  entry.process_status <- status;
+  entry.process_exit_code <- exit_code
+
+let terminate_persistent_locked entry status =
+  Cancel.terminate_process_tree ~group_fallback:true (Process.child_pid entry.child);
+  let exit_code =
+    match Process.wait entry.child with
+    | Ok code -> Some code
+    | Error _ -> None
+  in
+  finish_persistent_locked entry status exit_code
+
+type persistent_process_state =
+  | Persistent_running
+  | Persistent_exited
+  | Persistent_unknown
+
+(* A zombie still owns its PID until waitpid reaps it. Observing that state
+   lets us signal the process group before the PID can be reused. *)
+let persistent_process_state pid =
+  let path = Printf.sprintf "/proc/%d/stat" pid in
+  try
+    let channel = open_in_bin path in
+    Fun.protect
+      ~finally:(fun () -> close_in_noerr channel)
+      (fun () ->
+        match input_line channel with
+        | line -> (
+          match String.rindex_opt line ')' with
+          | None -> Persistent_unknown
+          | Some close ->
+            let rest =
+              String.sub line (close + 1) (String.length line - close - 1)
+              |> String.trim
+            in
+            if rest = "" then Persistent_unknown
+            else
+              match rest.[0] with
+              | 'Z' | 'X' | 'x' -> Persistent_exited
+              | _ -> Persistent_running)
+        | exception End_of_file -> Persistent_unknown)
+  with Sys_error _ | Unix.Unix_error _ -> Persistent_unknown
+
+let enforce_persistent_deadline_locked entry =
+  match entry.deadline with
+  | Some deadline when Unix.gettimeofday () >= deadline ->
+    terminate_persistent_locked entry Timed_out
+  | Some _ | None -> ()
+
+let poll_persistent_entry_locked entry =
+  if entry.process_status <> Running then ()
+  else
+    match persistent_process_state (Process.child_pid entry.child) with
+    | Persistent_exited -> terminate_persistent_locked entry Exited
+    | Persistent_running -> enforce_persistent_deadline_locked entry
+    | Persistent_unknown -> (
+      (* Without procfs there is no safe way to inspect a child before
+         waitpid reaps it. Do not signal a possibly reused PID afterwards. *)
+      match Process.wait_nonblocking entry.child with
+      | Ok (Some exit_code) ->
+        finish_persistent_locked entry Exited (Some exit_code)
+      | Ok None -> enforce_persistent_deadline_locked entry
+      | Error _ -> finish_persistent_locked entry Exited None)
+
+let persistent_snapshot_locked entry =
+  let stdout, stdout_truncated = finish_bounded entry.stdout_capture in
+  let stderr, stderr_truncated = finish_bounded entry.stderr_capture in
+  { process_id = entry.process_id;
+    process_status = entry.process_status;
+    process_exit_code = entry.process_exit_code;
+    process_stdout = stdout;
+    process_stderr = stderr;
+    process_truncated = stdout_truncated || stderr_truncated;
+    stdout_bytes = entry.stdout_capture.retained_bytes;
+    stderr_bytes = entry.stderr_capture.retained_bytes;
+    process_timeout_seconds = entry.timeout_seconds }
+
+let persistent_snapshot_for_read_locked entry =
+  if entry.process_status = Running then drain_persistent_output entry;
+  persistent_snapshot_locked entry
+
+let remove_persistent_entry_locked entry =
+  close_persistent_output entry;
+  persistent_entries :=
+    List.filter (fun candidate -> candidate != entry) !persistent_entries
+
+let rec check_persistent_capacity_locked ?(evict = true) key =
+  let current =
+    List.filter (fun entry -> same_persistent_key entry.key key) !persistent_entries
+  in
+  if List.length current < max_persistent_entries then Ok ()
+  else
+    (* Entries are prepended on start, so the oldest terminal entry is the
+       first terminal entry in reverse start order. *)
+    match
+      List.find_opt
+        (fun entry -> entry.process_status <> Running)
+        (List.rev current)
+    with
+    | None ->
+      Error
+        (Printf.sprintf
+           "persistent process registry is full (%d entries for this session)"
+           max_persistent_entries)
+    | Some _ when not evict -> Ok ()
+    | Some oldest ->
+      remove_persistent_entry_locked oldest;
+      check_persistent_capacity_locked key
+
+let rec persistent_watch_loop () =
+  if not !persistent_watcher_stop then
+    try
+      with_persistent_registry (fun () ->
+          List.iter poll_persistent_entry_locked !persistent_entries;
+          let descriptors =
+            !persistent_entries
+            |> List.concat_map (fun entry ->
+                 match Process.stdout_fd entry.child, Process.stderr_fd entry.child with
+                 | Some stdout, Some stderr -> [stdout; stderr]
+                 | Some stdout, None -> [stdout]
+                 | None, Some stderr -> [stderr]
+                 | None, None -> [])
+          in
+          if descriptors <> [] then
+            try
+              let ready, _, _ = Unix.select descriptors [] [] 0.05 in
+              List.iter
+                (fun entry ->
+                   (match Process.stdout_fd entry.child with
+                    | Some fd when List.memq fd ready ->
+                      read_persistent_fd entry ~stderr:false fd
+                    | _ -> ());
+                   match Process.stderr_fd entry.child with
+                   | Some fd when List.memq fd ready ->
+                     read_persistent_fd entry ~stderr:true fd
+                   | _ -> ())
+                !persistent_entries
+            with Unix.Unix_error _ -> ());
+      Thread.delay 0.05;
+      persistent_watch_loop ()
+    with _ ->
+      if not !persistent_watcher_stop then (
+        (try Thread.delay 0.05 with _ -> ());
+        persistent_watch_loop ())
+
+let ensure_persistent_watcher_locked () =
+  if !persistent_closing then Error "persistent process registry is shutting down"
+  else if !persistent_watcher <> None then Ok ()
+  else
+    try
+      let thread = Thread.create persistent_watch_loop () in
+      persistent_watcher := Some thread;
+      Ok ()
+    with exn -> Error (Printexc.to_string exn)
+
+let start_persistent ~session_dir ~id ~process_id ~timeout_seconds ~argv =
+  if process_id = "" then Error "persistent process id must be non-empty"
+  else
+    let* timeout_seconds =
+      match timeout_seconds with
+      | Some seconds when seconds > 0 -> Ok (Some seconds)
+      | Some _ -> Error "timeout_seconds must be a positive integer"
+      | None -> Ok None
+    in
+    let* canonical_session_dir = canonical_directory session_dir in
+    let* prepared =
+      prepare_sandbox ~session_dir:canonical_session_dir ~id ~argv
+    in
+    let key = { session_dir = canonical_session_dir; owner = id } in
+    with_persistent_registry (fun () ->
+        List.iter poll_persistent_entry_locked !persistent_entries;
+        if !persistent_closing then Error "persistent process registry is shutting down"
+        else if find_persistent_locked key process_id <> None then
+          Error ("duplicate persistent process id: " ^ process_id)
+        else
+          match check_persistent_capacity_locked ~evict:false key with
+          | Error error -> Error error
+          | Ok () -> (
+            match
+              Process.start_captured ~stdin:"/dev/null"
+                ~env:prepared.sandbox_env prepared.command_args
+            with
+            | Error error -> Error error
+            | Ok child ->
+              let started_at = Unix.gettimeofday () in
+              let entry =
+                { key; process_id; child;
+                  deadline =
+                    (match timeout_seconds with
+                     | Some seconds -> Some (started_at +. float_of_int seconds)
+                     | None -> None);
+                  timeout_seconds;
+                  stdout_capture = make_bounded_accumulator ();
+                  stderr_capture = make_bounded_accumulator ();
+                  process_status = Running; process_exit_code = None }
+              in
+              (match ensure_persistent_watcher_locked () with
+               | Error error ->
+                 terminate_persistent_locked entry Stopped;
+                 Error error
+               | Ok () ->
+                 (match check_persistent_capacity_locked key with
+                  | Error error ->
+                    terminate_persistent_locked entry Stopped;
+                    Error error
+                  | Ok () ->
+                    persistent_entries := entry :: !persistent_entries;
+                    poll_persistent_entry_locked entry;
+                    Ok (persistent_snapshot_locked entry)))))
+
+let with_persistent_entry ~session_dir ~id ~process_id f =
+  let* canonical_session_dir = canonical_directory session_dir in
+  let key = { session_dir = canonical_session_dir; owner = id } in
+  with_persistent_registry (fun () ->
+      List.iter poll_persistent_entry_locked !persistent_entries;
+      match find_persistent_locked key process_id with
+      | None -> Error ("unknown persistent process: " ^ process_id)
+      | Some entry -> f entry)
+
+let persistent_status ~session_dir ~id ~process_id =
+  with_persistent_entry ~session_dir ~id ~process_id (fun entry ->
+      Ok (persistent_snapshot_for_read_locked entry))
+
+let persistent_output ~session_dir ~id ~process_id =
+  with_persistent_entry ~session_dir ~id ~process_id (fun entry ->
+      Ok (persistent_snapshot_for_read_locked entry))
+
+let stop_persistent ~session_dir ~id ~process_id =
+  with_persistent_entry ~session_dir ~id ~process_id (fun entry ->
+      if entry.process_status <> Running then
+        Ok (persistent_snapshot_locked entry, true)
+      else (
+        terminate_persistent_locked entry Stopped;
+        Ok (persistent_snapshot_locked entry, false)))
+
+let cleanup_persistent_on_exit () =
+  if Unix.getpid () = !persistent_owner_pid then
+    with_persistent_registry (fun () ->
+        persistent_closing := true;
+        persistent_watcher_stop := true;
+        List.iter
+          (fun entry ->
+             if entry.process_status = Running then terminate_persistent_locked entry Stopped
+             else close_persistent_output entry)
+          !persistent_entries;
+        persistent_entries := [])
+
+let () = at_exit cleanup_persistent_on_exit
 
 let execute ~session_dir ~id ~argv =
   run ~timeout_seconds:None ~session_dir ~id ~argv

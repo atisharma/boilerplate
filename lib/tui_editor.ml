@@ -77,3 +77,4 @@ let delete_word_right t = Zed_edit.delete_next_word (context t)
 let undo t = Zed_edit.undo (context t)
 
 let cursor_coordinates t = Zed_cursor.get_coordinates_display t.cursor
+let cursor_character_column t = Zed_cursor.get_column t.cursor

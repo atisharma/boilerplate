@@ -4,28 +4,57 @@
     entries except consecutive tool results, explicit
     thinking/error labels, raw tool-result code blocks, and an empty-state hint.
     When [spinner] is supplied during active generation, it adds a compact
-    streaming hint. *)
+    streaming hint. Active timed tool entries recompute their elapsed suffix on
+    each render; [now] supplies the display clock and defaults to the current
+    time. *)
 val transcript_lines :
-  ?spinner:string -> Tui_state.t -> width:int -> Tui_markdown.line list
+  ?spinner:string -> ?now:float -> Tui_state.t -> width:int ->
+  Tui_markdown.line list
+
+(** Opaque cache for rendered transcript lines without the spinner. *)
+type transcript_cache
+
+val transcript_cache_empty : unit -> transcript_cache
+
+(** [transcript_lines_cached ~cache ?spinner state ~width] returns rendered
+    lines and the cache to retain. An unchanged session, transcript revision,
+    thinking visibility, and width reuse the rendered transcript except while a
+    timed tool call is active; [spinner] is rendered for each call. *)
+val transcript_lines_cached :
+  cache:transcript_cache -> ?spinner:string -> ?now:float -> Tui_state.t ->
+  width:int -> Tui_markdown.line list * transcript_cache
 
 (** [footer_lines] labels the queue total and staged image count, formats token
     counts compactly in K from 1000 upward, and uses a compact status on narrow
-    terminals. [separator] adds a U+2500 box-drawing divider row. *)
+    terminals. The active-subagent count is rendered here, not by the spinner.
+    [separator] adds a U+2500 box-drawing divider row. *)
 val footer_lines :
   ?separator:bool -> Tui_state.t -> image_count:int -> width:int ->
   Tui_markdown.line list
 
 (** [editor_lines] renders the editor without a prompt prefix. [framed] adds a
-    U+2500 box-drawing divider when at least two rows are available. The
-    returned cursor coordinates include that divider. *)
+    U+2500 box-drawing divider when at least two rows are available. Wrapping
+    defaults to on; [wrap:false] retains clipping. The returned cursor
+    coordinates include that divider. *)
 val editor_lines :
-  ?framed:bool -> Tui_editor.t -> width:int -> height:int ->
+  ?framed:bool -> ?wrap:bool -> Tui_editor.t -> width:int -> height:int ->
   Tui_markdown.line list * (int * int) option
 
+(** [editor_line_count] returns the visual content-row count used to size the
+    input. With [wrap:false], it returns the logical line count. *)
+val editor_line_count :
+  ?wrap:bool -> Tui_editor.t -> width:int -> int
+
+(** [editor_input_height] returns the desired input rows, including the divider,
+    capped at eight content rows with wrapping and two without it. *)
+val editor_input_height :
+  ?wrap:bool -> Tui_editor.t -> width:int -> height:int -> int
+
 (** [selector_lines] renders the resume selector: a heading naming the
-    Up/Down, PageUp/PageDown, Right/Left, Enter, and Esc keys, then one row per
-    visible selector row with the current marker, selection marker, indentation,
-    tree marker, clipped id column, and display name. *)
+    Up/Down or j/k, n new session, PageUp/PageDown, Right/Left, Enter, and Esc
+    keys, then one row per visible selector row with the current marker,
+    selection marker, indentation, tree marker, clipped id column, and display
+    name. *)
 val selector_lines :
   Tui_sessions.selector -> current_id:string -> width:int -> Tui_markdown.line list
 

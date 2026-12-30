@@ -60,6 +60,14 @@ val parse_file : string -> (document, string) result
     again when configuration is applied. The first
     [search.command] executable must contain a non-whitespace character;
     command strings are validated but not trimmed or otherwise rewritten.
+    The [search.session_index] integer fields map to
+    [BOILERPLATE_SESSION_INDEX_CANDIDATES],
+    [BOILERPLATE_SESSION_INDEX_RECENCY_WEIGHT_PERCENT],
+    [BOILERPLATE_SESSION_INDEX_HALF_LIFE_DAYS], and
+    [BOILERPLATE_SESSION_INDEX_BUSY_TIMEOUT]. Candidate limit, half-life, and
+    busy timeout must be positive integers (candidate limit at most 1000,
+    half-life at most 36500, busy timeout at most 3600); recency weight must be
+    between 0 and 100 inclusive.
     [sandbox.network] is normalized through [Network_policy.parse];
     [sandbox.secrets_mounts] uses the same string-array and path expansion rules
     as the other mount arrays. *)

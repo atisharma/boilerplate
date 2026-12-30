@@ -54,3 +54,43 @@ val execute : session_dir:string -> id:string -> argv:string list -> (output, st
 val execute_with_timeout :
   session_dir:string -> id:string -> timeout_seconds:int -> argv:string list ->
   (output, string) result
+
+(** Process-scoped persistent command lifecycle. The registry is keyed by the
+    canonical session directory and [id], holds at most eight entries per key,
+    and is not shared across agent-process restarts. *)
+type persistent_status = Running | Exited | Timed_out | Stopped
+
+type persistent_snapshot = {
+  process_id : string;
+  process_status : persistent_status;
+  process_exit_code : int option;
+  process_stdout : string;
+  process_stderr : string;
+  process_truncated : bool;
+  stdout_bytes : int;
+  stderr_bytes : int;
+  process_timeout_seconds : int option;
+}
+
+val persistent_status_name : persistent_status -> string
+
+(** Start [argv] through the configured sandbox with EOF on stdin. An omitted
+    timeout means no deadline; a positive timeout is a total-runtime deadline. *)
+val start_persistent :
+  session_dir:string -> id:string -> process_id:string ->
+  timeout_seconds:int option -> argv:string list ->
+  (persistent_snapshot, string) result
+
+val persistent_status :
+  session_dir:string -> id:string -> process_id:string ->
+  (persistent_snapshot, string) result
+
+val persistent_output :
+  session_dir:string -> id:string -> process_id:string ->
+  (persistent_snapshot, string) result
+
+(** Stop a running command and return its final snapshot. The Boolean result is
+    true when the command had already reached a terminal state. *)
+val stop_persistent :
+  session_dir:string -> id:string -> process_id:string ->
+  (persistent_snapshot * bool, string) result

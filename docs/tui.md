@@ -31,20 +31,52 @@ footer token counts use compact `K` notation from 1000 upward and switch to
 `M` from 1,000,000 (`1M` for one million, `1.5M` for one and a half million).
 The first status line shows the session id, then the attached project directory
 (agent's working path, with `HOME` shortened to `~` and long paths clipped to a
-trailing `...` fragment), then the profile, model, and thinking values joined
+trailing `...` fragment), suffixed with `@<branch>` when the project is a git
+repository on a named branch, then the profile, model, and thinking values joined
 with ` • `; the line carries no `session:`, `project:`, `profile:`, `model:`, or
 `thinking:` labels. The thinking value carries a ` (show)` or ` (hide)` suffix
 showing the current reasoning display state; the indicator is shown when the
 status line is wide enough to include the thinking value. The second status line shows cumulative input/output tokens
-as `↑`/`↓`, current estimated context usage as `context:<current>/<window>`,
-pending work, and image count. The editor shows one input row when idle and
-grows to two rows for multiline input without trailing blank padding.
+as `↑`/`↓`, current estimated context usage as `<percent>%/<window>` when both
+values are known, cache hit rate as a rounded whole percent `CH:<percent>`
+(`n/a` when unavailable), cost as `cost:<USD>` with six decimal places or
+`cost:unknown`, pending work, and image count as `images:<count>` in the wide
+footer; medium and narrow footers omit cost to preserve compact status fields.
+The context percentage is rounded to the nearest whole percent with ties
+rounded up. Zero renders as `0%`; over-window usage is not capped at 100%.
+The `context:` label is omitted. Known tokens with an unknown
+window keep the bare compact token count; unknown tokens with a known window
+show `?%/<window>`; when both are unknown, the existing message-count fallback
+is retained. The readout appears in narrow, medium, and wide footer second
+lines; narrow footers retain their existing queue, image, and positive
+subagent fields.
+The separate known subtotal is available through `/state`, not the footer. The context readout refreshes from a fresh
+`get_state` after each `agent_settled` event, after `context_compacted`, and
+after a successful `/compact` response; intermediate message events do not
+trigger a state request. The editor shows one content row when idle. With
+wrapping enabled (the default), logical lines wrap at the terminal width without
+changing the submitted text; the input grows to at most eight content rows and
+scrolls to keep the cursor visible. `/wrap` toggles wrapping at runtime, while
+`/wrap on` and `/wrap off` set it explicitly. With wrapping disabled, lines
+clip and the input retains its two-content-row cap. The setting is in-memory.
 An empty transcript explains how to send a prompt. Active generation uses one
 ASCII spinner and steering hint in the transcript, with no duplicate footer
-indicator, and a scrolled transcript reserves a row for a
-`^ more above` indicator. Explicit labels, markers, dividers, and status cues
-remain available without colour, and resize redraws the layout within the
-available rows.
+indicator. The spinner does not show the active-subagent count; `footer_lines`
+is the only TUI surface that renders it. Medium and wide footers show
+`subagents:N`, while narrow footers show `a:N` when the count is positive. A
+scrolled transcript reserves a row for a `^ more above` indicator. Explicit
+labels, markers, dividers, and status cues remain available without colour, and
+resize redraws the layout within the available rows.
+
+Timeout-capable tool calls (`shell`, `read_file`, `write_file`, `search_files`,
+and `subagent`) carry a numeric `startedAt` in RPC `tool_call_start`. While the
+call is running, its `> `-prefixed transcript line shows a ` (<elapsed>)`
+suffix, recomputed on every redraw. Completion replaces it with a status such as
+`(ok 2s)` or `(exit 1 2s)` and stores the same final summary in
+`details.replaySummary`. `edit_file` and other tools do not show elapsed time.
+Below 60 seconds, values use the nearest whole second; at 60 seconds or above,
+they use the nearest whole minute, with ties rounded up. Streaming tool-result
+lines retain the Tool tone without italics.
 
 Markdown is parsed with cmarkit and rendered with restrained styling. The
 renderer supports CommonMark headings, emphasis, strong text, inline code,
@@ -114,6 +146,10 @@ Keybindings:
 - Alt-Enter inserts a newline.
 - Up/Down moves within the editor. Ctrl-Up/Ctrl-Down and PageUp/PageDown scroll
   the transcript.
+- Ctrl-P and Ctrl-N recall the previous and next user message from the current
+  session. The current draft is restored after moving past the newest message;
+  editing a recalled message ends recall and drops the stashed draft. Switching
+  sessions clears recall state.
 - Ctrl-C or Esc cancels an active generation; while idle it clears the editor.
   Cancellation sends `clear_queue` before signalling the RPC server with SIGINT.
 - Ctrl-D quits. Ctrl-T toggles thinking, F1 shows help, Ctrl-L redraws, and
@@ -133,9 +169,15 @@ available bursts, and stderr EOF stops further stderr polling while stdout remai
 monitored.
 
 Slash commands are `/state`, `/messages`, `/compact [N]`, `/thinking on|off`,
-`/theme [light|dark]`, `/image`, `/image clear`, `/image PATH...`, `/new`,
-`/resume`, `/name [NAME]`, `/help`, and `/quit`. `/theme` without an argument
-reports the current theme; `/theme light` and `/theme dark` select a theme.
+`/wrap [on|off]`, `/theme [light|dark]`, `/image`, `/image clear`, `/image PATH...`,
+`/scratchpad`, `/new`, `/resume`, `/fork [ENTRY_ID [NEW_ID]]`,
+`/rollback [ENTRY_ID]`, `/name [NAME]`, `/help`, and `/quit`.
+`/theme` without an argument reports the current theme; `/theme light` and
+`/theme dark` select a theme. `/scratchpad` reads `SCRATCHPAD.md` from the
+configured memory root without locking or rewriting the file, strips stable-ID
+metadata comments from valid checkbox item lines, and prints
+`Scratchpad is empty.` for an empty or missing scratchpad. A missing memory
+root is created. The line terminal supports the same command.
 `/state` displays the full readable `get_state` fields
 using the same labels and value formatting as the terminal client. `/new`
 creates a fresh session and reconnects a new RPC server child.
@@ -146,10 +188,10 @@ ID, header ID, workspace, locks, and references do not change.
 `/resume` opens a keyboard selector with two-column rows: session id, then
 display name. Top-level rows are ordinary sessions ordered newest first; a
 session with subagent children shows a `[N sub]` count. Rows are clipped to the
-terminal width and never wrap: Up/Down chooses, PageUp/PageDown scrolls, Right
-expands the selected row's children in place, Left collapses an expanded row
-(or moves from a child row to its parent row), Enter reconnects to the selected
-session, and Esc cancels. Subagent child rows are indented, prefixed with
+terminal width and never wrap: Up/Down or j/k chooses, n starts a new
+session, PageUp/PageDown scrolls, Right expands the selected row's children in
+place, Left collapses an expanded row (or moves from a child row to its parent
+row), Enter reconnects to the selected session, and Esc cancels. Subagent child rows are indented, prefixed with
 `sub:` before the display name, and nest to the depth of their parent chain.
 Children whose parent session is missing, including older children without a
 header marker, are grouped under a trailing `unparented subagents` row that
@@ -159,6 +201,28 @@ the current session when it is a subagent child. Switching during an active
 generation cancels and settles the old generation before closing its
 connection; the target connection is opened first so an open failure leaves
 the current session connected.
+
+`/fork [ENTRY_ID [NEW_ID]]` forks the current session at an entry and switches
+to the new session. With no entry id, it opens an entry selector titled
+`fork from entry (Up/Down or j/k, PageUp/PageDown, Right expand, Left collapse, Enter, Esc):`.
+The entry picker folds by turn: user prompts are collapsible roots with their
+assistant replies as children, and turns start collapsed. Tool calls and other
+non-message entries are not fork points. Right expands the selected turn and
+Left collapses it. Up/Down or j/k and PageUp/PageDown navigate, Enter chooses an
+entry, and Esc closes the selector. Selecting an entry forks at that entry. An explicit
+`/fork ENTRY_ID` skips the picker. `NEW_ID` is optional, and a fresh unused id is
+chosen when it is omitted. A fork requested during an active generation is
+deferred until cancellation settles; an omitted entry then uses the last active
+entry with an id.
+
+`/rollback [ENTRY_ID]` rolls back the current session in place without switching
+sessions. With no target id, it opens an entry selector titled
+`roll back to entry (Up/Down or j/k, PageUp/PageDown, Right expand, Left collapse, Enter, Esc):`
+with the same folding, navigation, and selection behaviour. Selecting an entry
+rolls back at that entry. An explicit target sends the rollback request directly.
+A successful response displays `rolled back to TARGET` using the requested target,
+not the response's marker entry id, then reloads state and messages so the
+transcript shows the new active path. Rollback is rejected while a prompt is active.
 
 After a successful switch through `/resume` or `/new`, the TUI adds a notice
 showing the launch project, including its read-only mode, and the launch
@@ -284,10 +348,11 @@ parameters win on conflicts, matching Pi. The effective `api` is model
 `api` overriding provider `api`, defaulting to `openai-completions`; unsupported
 effective API types fail explicitly. `$NAME` API-key
 interpolation is not implemented (`!command` and literal keys are). Metadata
-fields such as `name`, `cost`, `inputLimits`, `promptCache`, `supportsStore`,
+fields such as `name`, `inputLimits`, `promptCache`, `supportsStore`,
 `supportsLongCacheRetention`, `sendSessionAffinityHeaders`,
 `sessionAffinityFormat`, `headers`, and `modelOverrides` are not used by this
-harness. Usage records
+harness. A registry model may declare complete static cost rates; see
+[Token cost accounting](tools.md#token-cost-accounting). Usage records
 and `/state` include effective provider, model, profile, and thinking metadata,
 including `lastModel` for the latest durable usage entry. `/state` also reports
 `systemPromptSource` and `systemPromptDetails`: `embedded` identifies the built-in

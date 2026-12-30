@@ -12,6 +12,8 @@ type action =
   | Word_right
   | Up
   | Down
+  | History_previous
+  | History_next
   | Home
   | End
   | Bot
@@ -53,6 +55,8 @@ let of_event event =
     | `Enter, _ when meta_only -> Newline
     | `Escape, _ -> Cancel
     | `ASCII 'F', _ when ctrl_only -> Follow_up
+    | `ASCII 'P', _ when ctrl_only -> History_previous
+    | `ASCII 'N', _ when ctrl_only -> History_next
     | `ASCII 'C', _ when ctrl_only -> Cancel
     | `ASCII 'D', _ when ctrl_only -> Quit
     | `ASCII 'T', _ when ctrl_only -> Toggle_thinking

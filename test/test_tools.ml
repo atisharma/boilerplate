@@ -6,6 +6,8 @@ module Web = Boilerplate.Web
 module Rerank = Boilerplate.Rerank
 module Agent_loop = Boilerplate.Agent_loop
 module Search_store = Boilerplate.Search_store
+module Cancel = Boilerplate.Cancel
+module Sandbox = Boilerplate.Sandbox
 
 let ok = function
   | Ok value -> value
@@ -68,7 +70,7 @@ let contains text fragment =
   in
   loop 0
 
-let call name arguments = { Model.id = "call"; name; arguments }
+let call name arguments = { Model.argument_error = None; Model.id = "call"; name; arguments }
 
 let edit ~session_dir ~id arguments =
   Tools.execute ~session_dir ~id ~call:(call "edit_file" arguments)
@@ -128,6 +130,8 @@ let json_string_field name json =
   match json_field name json with
   | Some (`String value) -> value
   | _ -> failwith ("expected JSON string field: " ^ name)
+
+let output_json output = Yojson.Basic.from_string output.Tool.stdout
 
 let result_urls entry =
   List.map (fun result -> json_string_field "url" result)
@@ -2126,6 +2130,690 @@ let test_tool_timeout_override () =
             | Ok output -> assert (output.Tool.exit_code = 124)
             | Error error -> failwith error))))
 
+let test_persistent_process_validation () =
+  let find_schema schemas name =
+    List.find_opt
+      (fun schema ->
+        match json_field "function" schema with
+        | Some function_json -> json_string_field "name" function_json = name
+        | None -> false)
+      schemas
+  in
+  let properties schema =
+    let function_json =
+      match json_field "function" schema with
+      | Some value -> value
+      | None -> failwith "function schema is missing"
+    in
+    let parameters =
+      match json_field "parameters" function_json with
+      | Some value -> value
+      | None -> failwith "parameters schema is missing"
+    in
+    match json_field "properties" parameters with
+    | Some (`Assoc fields) -> fields
+    | _ -> failwith "properties schema is missing"
+  in
+  let shell_properties =
+    properties (Option.get (find_schema Tools.schemas "shell"))
+  in
+  assert (List.assoc_opt "persistent" shell_properties <> None);
+  assert (List.assoc_opt "id" shell_properties <> None);
+  let process_properties =
+    properties (Option.get (find_schema Tools.schemas "process"))
+  in
+  assert (List.assoc_opt "action" process_properties <> None);
+  assert (List.assoc_opt "id" process_properties <> None);
+  let subagent = ok (Tools.subagent_capability ~tools:["shell"]) in
+  let subagent_shell = Option.get (find_schema subagent.Agent_loop.schemas "shell") in
+  let subagent_properties = properties subagent_shell in
+  assert (List.assoc_opt "persistent" subagent_properties = None);
+  assert (List.assoc_opt "id" subagent_properties = None);
+  assert (find_schema subagent.Agent_loop.schemas "process" = None);
+  expect_error "unknown subagent tool: process"
+    (Tools.subagent_capability ~tools:["process"]);
+  with_temp_dir (fun directory ->
+      let id = "validation" in
+      ignore (make_workspace directory id);
+      with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+        with_env "BOILERPLATE_SANDBOX_NETWORK" (Some "off") (fun () ->
+          with_fake_sandbox directory (fun () ->
+            let execute name arguments =
+              Tools.execute ~session_dir:directory ~id ~call:(call name arguments)
+            in
+            let shell arguments = execute "shell" (`Assoc arguments) in
+            let process arguments = execute "process" (`Assoc arguments) in
+            expect_error "persistent shell requires a non-empty id"
+              (shell ["command", `String "true"; "persistent", `Bool true]);
+            expect_error "persistent shell requires a non-empty id"
+              (shell
+                 ["command", `String "true"; "persistent", `Bool true;
+                  "id", `String ""]);
+            expect_error "id is only valid when persistent is true"
+              (shell ["command", `String "true"; "id", `String "job"]);
+            expect_error "persistent must be a boolean"
+              (shell
+                 ["command", `String "true"; "persistent", `String "true";
+                  "id", `String "job"]);
+            expect_error "timeout_seconds must be a positive integer"
+              (shell
+                 ["command", `String "true"; "persistent", `Bool true;
+                  "id", `String "job"; "timeout_seconds", `Int 0]);
+            expect_error "shell does not accept pid"
+              (shell
+                 ["command", `String "true"; "persistent", `Bool true;
+                  "id", `String "job"; "pid", `Int 1]);
+            expect_error "process action must be status|output|stop"
+              (process ["action", `String "invalid"; "id", `String "job"]);
+            expect_error "process does not accept pid field"
+              (process
+                 ["action", `String "status"; "id", `String "job";
+                  "pid", `Int 1]);
+            expect_error "subagent tool is not allowed: shell"
+              (subagent.Agent_loop.execute_detailed ~provider_model:""
+                 ~models_path:"" ~session_dir:directory ~id
+                 ~call:
+                   (call "shell"
+                      (`Assoc
+                         ["command", `String "true"; "persistent", `Bool true;
+                          "id", `String "job"])));
+            expect_error "subagent tool is not allowed: process"
+              (subagent.Agent_loop.execute_detailed ~provider_model:""
+                 ~models_path:"" ~session_dir:directory ~id
+                 ~call:
+                   (call "process"
+                      (`Assoc ["action", `String "status"; "id", `String "job"])));
+            expect_error "unknown persistent process: missing"
+              (process ["action", `String "status"; "id", `String "missing"])))))
+
+let test_persistent_process_lifecycle () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let id = "lifecycle" in
+          ignore (make_workspace directory id);
+          ignore (make_workspace directory "other");
+          ignore (make_workspace directory "cap");
+          with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+            with_env "BOILERPLATE_SANDBOX_NETWORK" (Some "off") (fun () ->
+              with_fake_sandbox directory (fun () ->
+                let execute ~owner name arguments =
+                  Tools.execute ~session_dir:directory ~id:owner
+                    ~call:(call name arguments)
+                in
+                let start_for owner process_id command extra =
+                  ok
+                    (execute ~owner "shell"
+                       (`Assoc
+                          (["command", `String command;
+                            "persistent", `Bool true; "id", `String process_id]
+                           @ extra)))
+                in
+                let control_for owner action process_id =
+                  ok
+                    (execute ~owner "process"
+                       (`Assoc
+                          ["action", `String action; "id", `String process_id]))
+                in
+                let start = start_for id in
+                let control = control_for id in
+                let wait_for action process_id predicate =
+                  let deadline = Unix.gettimeofday () +. 5.0 in
+                  let rec loop () =
+                    let json = output_json (control action process_id) in
+                    if predicate json then json
+                    else if Unix.gettimeofday () >= deadline then
+                      failwith ("timed out waiting for process " ^ process_id)
+                    else (
+                      ignore (Unix.select [] [] [] 0.05);
+                      loop ())
+                  in
+                  loop ()
+                in
+                let wait_status process_id expected =
+                  wait_for "status" process_id (fun json ->
+                      json_string_field "status" json = expected)
+                in
+                ignore (start "job" "printf ready; sleep 30" []);
+                let output =
+                  wait_for "output" "job" (fun json ->
+                      contains (json_string_field "stdout" json) "ready")
+                in
+                assert (json_string_field "id" output = "job");
+                assert (json_field "stdout_bytes" output <> None);
+                expect_error "duplicate persistent process id"
+                  (execute ~owner:id "shell"
+                     (`Assoc
+                        ["command", `String "true"; "persistent", `Bool true;
+                         "id", `String "job"]));
+                expect_error "unknown persistent process: job"
+                  (Tools.execute ~session_dir:directory ~id:"other"
+                     ~call:
+                       (call "process"
+                          (`Assoc
+                             ["action", `String "status"; "id", `String "job"])));
+                let stopped = output_json (control "stop" "job") in
+                assert (json_string_field "status" stopped = "stopped");
+                assert (json_field "alreadyFinished" stopped = Some (`Bool false));
+                let stopped_again = output_json (control "stop" "job") in
+                assert (json_field "alreadyFinished" stopped_again = Some (`Bool true));
+                ignore (start "timeout" "sleep 30" ["timeout_seconds", `Int 1]);
+                ignore (wait_status "timeout" "timed_out");
+                ignore (start "cancel" "sleep 30" []);
+                Fun.protect ~finally:Cancel.reset_cancel (fun () ->
+                    Cancel.request_cancel ();
+                    let json = output_json (control "status" "cancel") in
+                    assert (json_string_field "status" json = "running"));
+                ignore (control "stop" "cancel");
+                with_env "BOILERPLATE_TOOL_TIMEOUT" (Some "1") (fun () ->
+                    ignore (start "no-deadline" "sleep 2" []);
+                    ignore (Unix.select [] [] [] 1.2);
+                    let json = output_json (control "status" "no-deadline") in
+                    assert (json_string_field "status" json = "running");
+                    ignore (control "stop" "no-deadline"));
+                let cap_ids = List.init 8 (fun index -> Printf.sprintf "cap-%d" index) in
+                List.iter
+                  (fun process_id -> ignore (start_for "cap" process_id "sleep 30" []))
+                  cap_ids;
+                expect_error "persistent process registry is full"
+                  (execute ~owner:"cap" "shell"
+                     (`Assoc
+                        ["command", `String "sleep 30"; "persistent", `Bool true;
+                         "id", `String "cap-8"]));
+                List.iter
+                  (fun process_id -> ignore (control_for "cap" "stop" process_id))
+                  cap_ids)))))
+
+let test_persistent_process_evicts_terminal_entries () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let id = "eviction" in
+          ignore (make_workspace directory id);
+          with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+            with_env "BOILERPLATE_SANDBOX_NETWORK" (Some "off") (fun () ->
+              with_fake_sandbox directory (fun () ->
+                let start process_id command =
+                  ok
+                    (Sandbox.start_persistent ~session_dir:directory ~id
+                       ~process_id ~timeout_seconds:None
+                       ~argv:(Boilerplate.Util.bash_argv command))
+                in
+                let status process_id =
+                  ok
+                    (Sandbox.persistent_status ~session_dir:directory ~id
+                       ~process_id)
+                in
+                let wait_exited process_id =
+                  let deadline = Unix.gettimeofday () +. 5.0 in
+                  let rec loop () =
+                    let snapshot = status process_id in
+                    match snapshot.Sandbox.process_status with
+                    | Sandbox.Exited -> ()
+                    | Sandbox.Running when Unix.gettimeofday () < deadline ->
+                      ignore (Unix.select [] [] [] 0.05);
+                      loop ()
+                    | Sandbox.Running ->
+                      failwith ("timed out waiting for " ^ process_id)
+                    | Sandbox.Timed_out | Sandbox.Stopped ->
+                      failwith ("unexpected terminal state for " ^ process_id)
+                  in
+                  loop ()
+                in
+                ignore (start "job-0" "sleep 30");
+                let stopped, already_finished =
+                  ok
+                    (Sandbox.stop_persistent ~session_dir:directory ~id
+                       ~process_id:"job-0")
+                in
+                assert (stopped.Sandbox.process_status = Sandbox.Stopped);
+                assert (not already_finished);
+                List.iter
+                  (fun index ->
+                    let process_id = Printf.sprintf "job-%d" index in
+                    ignore (start process_id "true");
+                    wait_exited process_id)
+                  (List.init 7 (fun index -> index + 1));
+                ignore (start "job-8" "sleep 30");
+                expect_error "unknown persistent process: job-0"
+                  (Sandbox.persistent_status ~session_dir:directory ~id
+                     ~process_id:"job-0");
+                ignore (start "job-0" "sleep 30");
+                expect_error "unknown persistent process: job-1"
+                  (Sandbox.persistent_status ~session_dir:directory ~id
+                     ~process_id:"job-1");
+                ignore
+                  (Sandbox.stop_persistent ~session_dir:directory ~id
+                     ~process_id:"job-8");
+                ignore
+                  (Sandbox.stop_persistent ~session_dir:directory ~id
+                     ~process_id:"job-0"))))))
+
+let with_exhausted_nofile f =
+  let pid = Unix.getpid () in
+  let read_soft () =
+    let channel =
+      Unix.open_process_in
+        (Printf.sprintf
+           "/usr/bin/prlimit --pid %d --nofile --output SOFT --noheadings" pid)
+    in
+    let value = input_line channel |> String.trim in
+    ignore (Unix.close_process_in channel);
+    int_of_string value
+  in
+  let set_soft value =
+    let status =
+      Sys.command
+        (Printf.sprintf "/usr/bin/prlimit --pid %d --nofile=%d:" pid value)
+    in
+    assert (status = 0)
+  in
+  let original = read_soft () in
+  let limit = min 64 original in
+  let descriptors = ref [] in
+  Fun.protect
+    ~finally:(fun () ->
+      List.iter
+        (fun fd ->
+          try Unix.close fd with Unix.Unix_error _ -> ())
+        !descriptors;
+      set_soft original)
+    (fun () ->
+      set_soft limit;
+      let rec fill () =
+        try
+          let fd = Unix.openfile "/dev/null" [Unix.O_RDONLY] 0 in
+          descriptors := fd :: !descriptors;
+          fill ()
+        with Unix.Unix_error ((Unix.EMFILE | Unix.ENFILE), _, _) -> ()
+      in
+      fill ();
+      f ())
+
+let test_persistent_process_failed_start_preserves_terminal_entries () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let id = "failed-start" in
+          ignore (make_workspace directory id);
+          with_envs
+            ["BOILERPLATE_PROJECT_DIR", None;
+             "BOILERPLATE_SANDBOX_NETWORK", Some "off"]
+            (fun () ->
+              with_fake_sandbox directory (fun () ->
+                  let start process_id =
+                    ok
+                      (Sandbox.start_persistent ~session_dir:directory ~id
+                         ~process_id ~timeout_seconds:None
+                         ~argv:(Boilerplate.Util.bash_argv "true"))
+                  in
+                  let status process_id =
+                    ok
+                      (Sandbox.persistent_status ~session_dir:directory ~id
+                         ~process_id)
+                  in
+                  let rec wait_exited process_id =
+                    let snapshot = status process_id in
+                    match snapshot.Sandbox.process_status with
+                    | Sandbox.Exited -> ()
+                    | Sandbox.Running ->
+                      ignore (Unix.select [] [] [] 0.05);
+                      wait_exited process_id
+                    | Sandbox.Timed_out | Sandbox.Stopped ->
+                      failwith ("unexpected terminal state for " ^ process_id)
+                  in
+                  List.iter
+                    (fun index ->
+                      let process_id = Printf.sprintf "job-%d" index in
+                      ignore (start process_id);
+                      wait_exited process_id)
+                    (List.init 8 (fun index -> index));
+                  with_exhausted_nofile (fun () ->
+                      match
+                        Sandbox.start_persistent ~session_dir:directory ~id
+                          ~process_id:"failed" ~timeout_seconds:None
+                          ~argv:(Boilerplate.Util.bash_argv "true")
+                      with
+                      | Error _ -> ()
+                      | Ok _ -> failwith "expected persistent start to fail");
+                  let snapshot = status "job-0" in
+                  assert (snapshot.Sandbox.process_status = Sandbox.Exited)))))
+
+let test_persistent_process_signals_group_before_reaping () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let id = "ordering" in
+          ignore (make_workspace directory id);
+          with_envs
+            ["BOILERPLATE_PROJECT_DIR", None;
+             "BOILERPLATE_SANDBOX_NETWORK", Some "off"]
+            (fun () ->
+              with_fake_sandbox directory (fun () ->
+                  let script = Filename.concat directory "ordering.sh" in
+                  let observed = Filename.concat directory "ordering.observed" in
+                  let ready = Filename.concat directory "ordering.ready" in
+                  write script
+                    {|#!/bin/sh
+if [ "$1" = descendant ]; then
+  leader=$2
+  observed=$3
+  ready=$4
+  trap 'if [ -e /proc/$leader/stat ]; then printf present > "$observed"; else printf absent > "$observed"; fi; exit 0' TERM
+  : > "$ready"
+  while :; do sleep 1; done
+fi
+observed=$1
+ready=$2
+leader=$$
+/bin/sh "$0" descendant "$leader" "$observed" "$ready" &
+while [ ! -e "$ready" ]; do sleep 0.01; done
+exit 0
+|};
+                  Unix.chmod script 0o755;
+                  ignore
+                    (Sandbox.start_persistent ~session_dir:directory ~id
+                       ~process_id:"ordered" ~timeout_seconds:None
+                       ~argv:["/bin/sh"; script; observed; ready]);
+                  let deadline = Unix.gettimeofday () +. 5.0 in
+                  let rec wait_for_observation () =
+                    if Sys.file_exists observed && read observed <> "" then ()
+                    else if Unix.gettimeofday () >= deadline then
+                      failwith "timed out waiting for process-group observation"
+                    else (
+                      ignore (Unix.select [] [] [] 0.05);
+                      wait_for_observation ())
+                  in
+                  wait_for_observation ();
+                  assert (read observed = "present");
+                  let snapshot =
+                    ok
+                      (Sandbox.persistent_status ~session_dir:directory ~id
+                         ~process_id:"ordered")
+                  in
+                  assert (snapshot.Sandbox.process_status = Sandbox.Exited)))))
+
+let test_persistent_process_terminal_drain_is_bounded () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let id = "drain" in
+          ignore (make_workspace directory id);
+          with_envs
+            ["BOILERPLATE_PROJECT_DIR", None;
+             "BOILERPLATE_SANDBOX_NETWORK", Some "off"]
+            (fun () ->
+              with_fake_sandbox directory (fun () ->
+                  let script = Filename.concat directory "drain.sh" in
+                  let writer_pid = Filename.concat directory "drain.writer.pid" in
+                  write script
+                    {|#!/bin/sh
+if [ "$1" = writer ]; then
+  pid_file=$2
+  trap '' TERM PIPE
+  echo $$ > "$pid_file"
+  while :; do printf x; done
+fi
+pid_file=$1
+/usr/bin/setsid /bin/sh "$0" writer "$pid_file" &
+while [ ! -s "$pid_file" ]; do sleep 0.01; done
+exit 0
+|};
+                  Unix.chmod script 0o755;
+                  let kill_writer () =
+                    try
+                      let pid = int_of_string (String.trim (read writer_pid)) in
+                      Unix.kill pid Sys.sigkill
+                    with _ -> ()
+                  in
+                  let writer_ready () =
+                    try String.trim (read writer_pid) <> "" with _ -> false
+                  in
+                  let main_pid = Unix.getpid () in
+                  match Unix.fork () with
+                  | 0 ->
+                    Unix.sleep 8;
+                    kill_writer ();
+                    (try Unix.kill main_pid Sys.sigkill with _ -> ());
+                    Unix._exit 0
+                  | watchdog ->
+                    Fun.protect
+                      ~finally:(fun () ->
+                        kill_writer ();
+                        (try Unix.kill watchdog Sys.sigkill with _ -> ());
+                        (try ignore (Unix.waitpid [] watchdog) with _ -> ()))
+                      (fun () ->
+                        ignore
+                          (Sandbox.start_persistent ~session_dir:directory ~id
+                             ~process_id:"escaped-writer" ~timeout_seconds:None
+                             ~argv:["/bin/sh"; script; writer_pid]);
+                        let deadline = Unix.gettimeofday () +. 5.0 in
+                        let rec wait_for_writer () =
+                          if writer_ready () then ()
+                          else if Unix.gettimeofday () >= deadline then
+                            failwith "timed out waiting for escaped writer"
+                          else (
+                            ignore (Unix.select [] [] [] 0.05);
+                            wait_for_writer ())
+                        in
+                        wait_for_writer ();
+                        let started = Unix.gettimeofday () in
+                        let snapshot =
+                          ok
+                            (Sandbox.persistent_status ~session_dir:directory ~id
+                               ~process_id:"escaped-writer")
+                        in
+                        assert (snapshot.Sandbox.process_status = Sandbox.Exited);
+                        assert (Unix.gettimeofday () -. started < 6.0))))))
+
+let with_injected_watcher_exception start f =
+  let main_thread = Thread.id (Thread.self ()) in
+  let signal_seen = ref false in
+  let handler _ =
+    if Thread.id (Thread.self ()) <> main_thread then (
+      signal_seen := true;
+      raise (Failure "injected persistent watcher failure"))
+  in
+  let previous_handler = Sys.signal Sys.sigusr1 (Sys.Signal_handle handler) in
+  let previous_mask = ref None in
+  Fun.protect
+    ~finally:(fun () ->
+      (match !previous_mask with
+       | Some mask -> ignore (Thread.sigmask Unix.SIG_SETMASK mask)
+       | None -> ());
+      Sys.set_signal Sys.sigusr1 previous_handler)
+    (fun () ->
+      ignore (start ());
+      previous_mask :=
+        Some (Thread.sigmask Unix.SIG_BLOCK [Sys.sigusr1]);
+      f signal_seen)
+
+let test_persistent_process_watcher_recovers_from_exception () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let id = "watcher" in
+          ignore (make_workspace directory id);
+          with_envs
+            ["BOILERPLATE_PROJECT_DIR", None;
+             "BOILERPLATE_SANDBOX_NETWORK", Some "off"]
+            (fun () ->
+              with_fake_sandbox directory (fun () ->
+                  let pid_file = Filename.concat directory "watcher.pid" in
+                  let main_thread = Thread.id (Thread.self ()) in
+                  let signal_seen = ref false in
+                  let handler _ =
+                    if Thread.id (Thread.self ()) <> main_thread then (
+                      signal_seen := true;
+                      raise (Failure "injected persistent watcher failure"))
+                  in
+                  let previous_handler =
+                    Sys.signal Sys.sigusr1 (Sys.Signal_handle handler)
+                  in
+                  ignore
+                    (ok
+                       (Sandbox.start_persistent ~session_dir:directory ~id
+                          ~process_id:"watched" ~timeout_seconds:(Some 2)
+                          ~argv:
+                            ["/bin/sh"; "-c";
+                             "echo $$ > \"$1\"; sleep 30"; "watcher-test"; pid_file]));
+                  let previous_mask =
+                    Thread.sigmask Unix.SIG_BLOCK [Sys.sigusr1]
+                  in
+                  Fun.protect
+                    ~finally:(fun () ->
+                      ignore (Thread.sigmask Unix.SIG_SETMASK previous_mask);
+                      Sys.set_signal Sys.sigusr1 previous_handler;
+                      ignore
+                        (Sandbox.stop_persistent ~session_dir:directory ~id
+                           ~process_id:"watched"))
+                    (fun () ->
+                      let pid_deadline = Unix.gettimeofday () +. 2.0 in
+                      let rec read_pid_when_ready () =
+                        match
+                          (try
+                             Some (int_of_string (String.trim (read pid_file)))
+                           with _ -> None)
+                        with
+                        | Some pid -> pid
+                        | None when Unix.gettimeofday () < pid_deadline ->
+                          ignore (Unix.select [] [] [] 0.01);
+                          read_pid_when_ready ()
+                        | None -> failwith "timed out waiting for watched PID"
+                      in
+                      let pid = read_pid_when_ready () in
+                      Unix.kill (Unix.getpid ()) Sys.sigusr1;
+                      let signal_deadline = Unix.gettimeofday () +. 2.0 in
+                      let rec wait_for_signal () =
+                        if !signal_seen then ()
+                        else if Unix.gettimeofday () >= signal_deadline then
+                          failwith "watcher did not receive injected exception"
+                        else (
+                          ignore (Unix.select [] [] [] 0.01);
+                          wait_for_signal ())
+                      in
+                      wait_for_signal ();
+                      let reap_deadline = Unix.gettimeofday () +. 5.0 in
+                      let rec wait_for_reap () =
+                        let alive =
+                          try
+                            Unix.kill pid 0;
+                            true
+                          with Unix.Unix_error (Unix.ESRCH, _, _) -> false
+                        in
+                        if not alive then ()
+                        else if Unix.gettimeofday () >= reap_deadline then
+                          failwith "watcher stopped enforcing the deadline"
+                        else (
+                          ignore (Unix.select [] [] [] 0.05);
+                          wait_for_reap ())
+                      in
+                      wait_for_reap ();
+                      let snapshot =
+                        ok
+                          (Sandbox.persistent_status ~session_dir:directory ~id
+                             ~process_id:"watched")
+                      in
+                      assert (snapshot.Sandbox.process_status = Sandbox.Timed_out))))))
+
+let test_persistent_process_running_output_snapshot_after_watcher_exception () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let id = "running-output" in
+          ignore (make_workspace directory id);
+          with_envs
+            ["BOILERPLATE_PROJECT_DIR", None;
+             "BOILERPLATE_SANDBOX_NETWORK", Some "off"]
+            (fun () ->
+              with_fake_sandbox directory (fun () ->
+                  let go = Filename.concat directory "running-output.go" in
+                  let written = Filename.concat directory "running-output.written" in
+                  let command =
+                    "while [ ! -e \"$1\" ]; do sleep 0.01; done; printf ready; : > \"$2\"; sleep 30"
+                  in
+                  with_injected_watcher_exception
+                    (fun () ->
+                      Sandbox.start_persistent ~session_dir:directory ~id
+                        ~process_id:"running" ~timeout_seconds:None
+                        ~argv:
+                          ["/bin/sh"; "-c"; command; "running-output-test"; go;
+                           written])
+                    (fun signal_seen ->
+                      Fun.protect
+                        ~finally:(fun () ->
+                          ignore
+                            (Sandbox.stop_persistent ~session_dir:directory ~id
+                               ~process_id:"running"))
+                        (fun () ->
+                          Unix.kill (Unix.getpid ()) Sys.sigusr1;
+                          let signal_deadline = Unix.gettimeofday () +. 2.0 in
+                          let rec wait_for_signal () =
+                            if !signal_seen then ()
+                            else if Unix.gettimeofday () >= signal_deadline then
+                              failwith "watcher did not receive output-test exception"
+                            else (
+                              ignore (Unix.select [] [] [] 0.01);
+                              wait_for_signal ())
+                          in
+                          wait_for_signal ();
+                          Thread.delay 0.1;
+                          write go "";
+                          let write_deadline = Unix.gettimeofday () +. 2.0 in
+                          let rec wait_for_write () =
+                            if Sys.file_exists written then ()
+                            else if Unix.gettimeofday () >= write_deadline then
+                              failwith "timed out waiting for running output"
+                            else (
+                              ignore (Unix.select [] [] [] 0.01);
+                              wait_for_write ())
+                          in
+                          wait_for_write ();
+                          let snapshot =
+                            ok
+                              (Sandbox.persistent_output ~session_dir:directory ~id
+                                 ~process_id:"running")
+                          in
+                          assert (contains snapshot.Sandbox.process_stdout "ready")))))))
+
+let test_persistent_process_output_bound () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let id = "bounded" in
+          ignore (make_workspace directory id);
+          with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+            with_env "BOILERPLATE_SANDBOX_NETWORK" (Some "off") (fun () ->
+              with_fake_sandbox directory (fun () ->
+                let start process_id command =
+                  ok
+                    (Sandbox.start_persistent ~session_dir:directory ~id
+                       ~process_id ~timeout_seconds:None
+                       ~argv:(Boilerplate.Util.bash_argv command))
+                in
+                let rec wait_for_exit process_id =
+                  let snapshot =
+                    ok
+                      (Sandbox.persistent_status ~session_dir:directory ~id
+                         ~process_id)
+                  in
+                  match snapshot.Sandbox.process_status with
+                  | Sandbox.Exited -> snapshot
+                  | Sandbox.Running ->
+                    ignore (Unix.select [] [] [] 0.05);
+                    wait_for_exit process_id
+                  | Sandbox.Timed_out | Sandbox.Stopped ->
+                    failwith ("unexpected terminal state for " ^ process_id)
+                in
+                ignore (start "stdin" "/bin/cat");
+                let stdin_result = wait_for_exit "stdin" in
+                assert (stdin_result.Sandbox.process_stdout = "");
+                ignore
+                  (start "large" "/usr/bin/head -c 1100000 /dev/zero");
+                ignore (wait_for_exit "large");
+                let output =
+                  ok
+                    (Sandbox.persistent_output ~session_dir:directory ~id
+                       ~process_id:"large")
+                in
+                assert output.Sandbox.process_truncated;
+                assert (output.Sandbox.stdout_bytes = Sandbox.max_output_bytes);
+                assert (String.length output.Sandbox.process_stdout
+                        <= Sandbox.max_output_bytes));
+              ))))
+
 let test_memory_recall_schemas () =
   let names =
     List.filter_map
@@ -2147,18 +2835,26 @@ let test_memory_recall_schemas () =
   assert (contains write_text "long_term");
   assert (contains write_text "overwrite");
   assert (contains write_text "content");
+  assert (contains write_text "subject");
+  assert (contains (Yojson.Basic.to_string Tools.memory_read_schema) "subject");
   let edit_text = Yojson.Basic.to_string Tools.memory_edit_schema in
   assert (contains edit_text "oldText");
   assert (contains edit_text "newText");
   assert (contains edit_text "replaceAll");
+  assert (contains edit_text "subject");
   let forget_text = Yojson.Basic.to_string Tools.memory_forget_schema in
   assert (contains forget_text "oldText");
   assert (contains forget_text "replaceAll");
+  assert (contains forget_text "subject");
   let delete_text = Yojson.Basic.to_string Tools.memory_delete_schema in
   assert (contains delete_text "confirm");
+  assert (contains delete_text "subject");
   let search_text = Yojson.Basic.to_string Tools.memory_search_schema in
   assert (contains search_text "minimum");
   assert (contains search_text "20");
+  let session_search_text = Yojson.Basic.to_string Tools.session_search_schema in
+  assert (contains session_search_text "\"since\"");
+  assert (contains session_search_text "\"until\"");
   let read_text = Yojson.Basic.to_string Tools.session_read_schema in
   assert (contains read_text "offset");
   assert (contains read_text "50");
@@ -2215,6 +2911,7 @@ let test_memory_recall_schemas () =
 
 let test_memory_recall_dispatch () =
   with_temp_dir (fun directory ->
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
       let root = Filename.concat directory "memory" in
       Unix.putenv "BOILERPLATE_MEMORY" root;
       let written =
@@ -2292,7 +2989,11 @@ let test_memory_recall_dispatch () =
       let searched =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:(call "session_search" (`Assoc ["query", `String "absent"])))
+             ~call:(call "session_search"
+                      (`Assoc
+                         ["query", `String "absent";
+                          "since", `String "2026-01-01";
+                          "until", `String "2026-01-02"])))
       in
       assert (searched.Tool.stdout = "No matches found.\nTotal matches: 0\nPage 1\n"))
 
@@ -2572,7 +3273,7 @@ let test_subagent_schema_allowlist_and_summary () =
              ~call:(call "subagent" (`Assoc [])));
         assert (not (Sys.file_exists marker)));
     let subagent_call tools =
-      { Model.id = "call"; name = "subagent";
+      { Model.argument_error = None; Model.id = "call"; name = "subagent";
         arguments =
           `Assoc
             ["tasks", `List [`String "one"; `String "two"];
@@ -2580,7 +3281,7 @@ let test_subagent_schema_allowlist_and_summary () =
     in
     let output = { Tool.stdout = ""; stderr = ""; exit_code = 0; truncated = false } in
     let timeout_call =
-      { Model.id = "call"; name = "subagent";
+      { Model.argument_error = None; Model.id = "call"; name = "subagent";
         arguments =
           `Assoc
             ["tasks", `List [`String "one"; `String "two"];
@@ -2588,22 +3289,22 @@ let test_subagent_schema_allowlist_and_summary () =
     in
     assert
       (Agent_loop.tool_result_summary timeout_call output
-       = Some "subagent tasks=2 timeout=5s depth=0 max_depth=1 (ok)");
+       = Some "subagent tasks=2 task=\"one\" timeout=5s depth=0 max_depth=1 (ok)");
     assert
       (Agent_loop.tool_result_summary
          (subagent_call [`String "read_file"; `String "edit_file"]) output
-       = Some "subagent tasks=2 tools=read_file,edit_file depth=0 max_depth=1 (ok)");
+       = Some "subagent tasks=2 task=\"one\" tools=read_file,edit_file depth=0 max_depth=1 (ok)");
     assert
       (Agent_loop.tool_result_summary (subagent_call []) output
-       = Some "subagent tasks=2 tools=0 depth=0 max_depth=1 (ok)");
+       = Some "subagent tasks=2 task=\"one\" tools=0 depth=0 max_depth=1 (ok)");
     assert
       (Agent_loop.tool_result_summary
          (subagent_call [`String "bad\\nname"]) output
-       = Some "subagent tasks=2 tools=invalid depth=0 max_depth=1 (ok)");
+       = Some "subagent tasks=2 task=\"one\" tools=invalid depth=0 max_depth=1 (ok)");
     assert
       (Agent_loop.tool_result_summary
          (subagent_call (List.init 20 (fun _ -> `String "shell"))) output
-       = Some "subagent tasks=2 tools=invalid depth=0 max_depth=1 (ok)");
+       = Some "subagent tasks=2 task=\"one\" tools=invalid depth=0 max_depth=1 (ok)");
     with_temp_dir (fun directory ->
         let execute tools =
           Tools.execute_with_models_detailed ~provider_model:""
@@ -2683,7 +3384,7 @@ let test_subagent_profile_validation () =
           Unix.chmod curl 0o755;
           Unix.putenv "CURL" curl;
           let call profile =
-            { Model.id = "call"; name = "subagent";
+            { Model.argument_error = None; Model.id = "call"; name = "subagent";
               arguments =
                 `Assoc
                   ["tasks", `List [`String "task"];
@@ -2729,7 +3430,7 @@ let test_skill_schemas () =
   in
   assert
     (names =
-       ["shell"; "read_file"; "view_image"; "write_file"; "edit_file"; "search_files";
+       ["shell"; "process"; "read_file"; "view_image"; "write_file"; "edit_file"; "search_files";
         "web_search"; "fetch_content"; "subagent"; "skill_list"; "skill_read";
         "memory_read"; "memory_write"; "memory_edit"; "memory_forget";
         "memory_delete"; "scratchpad"; "memory_search";
@@ -2865,7 +3566,7 @@ let test_state_tool () =
       let usage =
         { Boilerplate.Model.prompt_tokens = Some 10;
           completion_tokens = Some 5; total_tokens = Some 15;
-          cached_prompt_tokens = Some 1; cache_creation_tokens = Some 0 }
+          cached_prompt_tokens = Some 1; cache_creation_tokens = Some 0; cost = None }
       in
       let projected =
         ok
@@ -3142,6 +3843,23 @@ let () =
   test_fetch_retained_content ();
   test_fetch_retained_content_errors ();
   test_tool_timeout_override ();
+  print_endline "before validation";
+  test_persistent_process_validation ();
+  print_endline "before lifecycle";
+  test_persistent_process_lifecycle ();
+  print_endline "before eviction";
+  test_persistent_process_evicts_terminal_entries ();
+  test_persistent_process_failed_start_preserves_terminal_entries ();
+  print_endline "before ordering";
+  test_persistent_process_signals_group_before_reaping ();
+  print_endline "before drain";
+  test_persistent_process_terminal_drain_is_bounded ();
+  print_endline "before watcher";
+  test_persistent_process_watcher_recovers_from_exception ();
+  print_endline "before running output";
+  test_persistent_process_running_output_snapshot_after_watcher_exception ();
+  print_endline "before output bound";
+  test_persistent_process_output_bound ();
   test_subagent_schema_allowlist_and_summary ();
   test_memory_recall_schemas ();
   test_memory_recall_dispatch ();

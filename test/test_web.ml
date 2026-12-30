@@ -78,7 +78,7 @@ let response_id_of_details = function
 
 let fetch_retained directory id fields =
   Tools.execute ~session_dir:directory ~id:"demo"
-    ~call:{ Model.id = "retained-search"; name = "fetch_content";
+    ~call:{ Model.argument_error = None; Model.id = "retained-search"; name = "fetch_content";
             arguments = `Assoc (("responseId", `String id) :: fields) }
 
 let assert_retained_handle directory output =
@@ -154,7 +154,7 @@ let test_web_search () =
       let recency =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "recency"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "recency"; name = "web_search";
                      arguments =
                        `Assoc ["query", `String "test query";
                                "provider", `String "searxng";
@@ -164,7 +164,7 @@ let test_web_search () =
       assert (contains (read args_log) "time_range=week");
       (match
          Tools.execute ~session_dir:directory ~id:"demo"
-           ~call:{ Model.id = "recency-auto"; name = "web_search";
+           ~call:{ Model.argument_error = None; Model.id = "recency-auto"; name = "web_search";
                    arguments =
                      `Assoc ["query", `String "test query"; "recencyFilter", `String "day"] }
        with
@@ -172,7 +172,7 @@ let test_web_search () =
        | Ok _ -> failwith "automatic recency search was accepted");
       (match
          Tools.execute ~session_dir:directory ~id:"demo"
-           ~call:{ Model.id = "recency-invalid"; name = "web_search";
+           ~call:{ Model.argument_error = None; Model.id = "recency-invalid"; name = "web_search";
                    arguments =
                      `Assoc ["query", `String "test query";
                              "provider", `String "searxng";
@@ -182,7 +182,7 @@ let test_web_search () =
        | Ok _ -> failwith "invalid recency filter was accepted");
       (match
          Tools.execute ~session_dir:directory ~id:"demo"
-           ~call:{ Model.id = "recency-unknown-provider"; name = "web_search";
+           ~call:{ Model.argument_error = None; Model.id = "recency-unknown-provider"; name = "web_search";
                    arguments =
                      `Assoc ["query", `String "test query";
                              "provider", `String "bogus";
@@ -192,7 +192,7 @@ let test_web_search () =
        | Ok _ -> failwith "unknown provider was accepted");
       (match
          Tools.execute ~session_dir:directory ~id:"demo"
-           ~call:{ Model.id = "recency-other-provider"; name = "web_search";
+           ~call:{ Model.argument_error = None; Model.id = "recency-other-provider"; name = "web_search";
                    arguments =
                      `Assoc ["query", `String "test query";
                              "provider", `String "mwmbl";
@@ -203,7 +203,7 @@ let test_web_search () =
       let recency_fanout =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "recency-fanout"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "recency-fanout"; name = "web_search";
                      arguments =
                        `Assoc ["query", `String "test query";
                                "provider", `List [`String "searxng"; `String "mwmbl"];
@@ -219,7 +219,7 @@ let test_web_search () =
       let included =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "domain-include"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "domain-include"; name = "web_search";
                      arguments =
                        `Assoc ["query", `String "test query";
                                "domainFilter", `List [`String "example.com"]] })
@@ -231,7 +231,7 @@ let test_web_search () =
       let excluded =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "domain-exclude"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "domain-exclude"; name = "web_search";
                      arguments =
                        `Assoc ["query", `String "test query";
                                "domainFilter", `String "[\"-example.com\"]"] })
@@ -247,7 +247,7 @@ let test_web_search () =
       let fallback =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "domain-fallback"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "domain-fallback"; name = "web_search";
                      arguments =
                        `Assoc ["query", `String "test query";
                                "domainFilter", `List [`String "example.com"]] })
@@ -260,7 +260,7 @@ let test_web_search () =
       let with_content =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "with-content"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "with-content"; name = "web_search";
                      arguments =
                        `Assoc ["query", `String "test query"; "includeContent", `Bool true] })
       in
@@ -271,7 +271,7 @@ let test_web_search () =
         ok
           (Tools.execute_with_models_detailed ~provider_model:"test" ~models_path:"test"
              ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "detailed-content"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "detailed-content"; name = "web_search";
                      arguments =
                        `Assoc ["query", `String "test query"; "includeContent", `Bool true] })
       in
@@ -299,7 +299,7 @@ let test_web_search () =
         ok
           (Tools.execute_with_models_detailed ~provider_model:"test" ~models_path:"test"
              ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "detailed-tools"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "detailed-tools"; name = "web_search";
                      arguments = `Assoc ["query", `String "test query"] })
       in
       assert (contains detailed_output.Tool.stdout "Mwmbl result");
@@ -362,7 +362,7 @@ let test_web_search () =
       let selected =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "selected"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "selected"; name = "web_search";
                      arguments =
                        `Assoc
                          ["query", `String "test query"; "provider", `String "mwmbl";
@@ -373,7 +373,7 @@ let test_web_search () =
       let selected_many =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "selected-many"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "selected-many"; name = "web_search";
                      arguments =
                        `Assoc
                          ["queries",
@@ -388,7 +388,7 @@ let test_web_search () =
       let fanned_out =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "fanned-out"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "fanned-out"; name = "web_search";
                      arguments =
                        `Assoc
                          ["query", `String "test query";
@@ -402,7 +402,7 @@ let test_web_search () =
         ok
           (Tools.execute_with_models_detailed ~provider_model:"test" ~models_path:"test"
              ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "fanned-detailed"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "fanned-detailed"; name = "web_search";
                      arguments =
                        `Assoc ["query", `String "test query";
                                "provider", `List [`String "mwmbl"; `String "searxng"]] })
@@ -420,7 +420,7 @@ let test_web_search () =
       let fanned_many =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "fanned-many"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "fanned-many"; name = "web_search";
                      arguments =
                        `Assoc
                          ["queries", `List [`String "first query"; `String "second query"];
@@ -433,7 +433,7 @@ let test_web_search () =
       let string_queries =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "string-queries"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "string-queries"; name = "web_search";
                      arguments =
                        `Assoc
                          ["queries", `String "[\"first query\",\"second query\"]";
@@ -446,7 +446,7 @@ let test_web_search () =
       let string_query =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "string-query"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "string-query"; name = "web_search";
                      arguments =
                        `Assoc
                          ["query", `String "[\"first query\",\"second query\"]";
@@ -460,7 +460,7 @@ let test_web_search () =
       let content_many =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "content-multi-query"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "content-multi-query"; name = "web_search";
                      arguments =
                        `Assoc
                          ["queries", `List [`String "first query"; `String "second query"];
@@ -472,7 +472,7 @@ let test_web_search () =
       let content_providers =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "content-provider-array"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "content-provider-array"; name = "web_search";
                      arguments =
                        `Assoc
                          ["query", `String "x";
@@ -487,7 +487,7 @@ let test_web_search () =
         ok
           (Tools.execute_with_models_detailed ~provider_model:"test" ~models_path:"test"
              ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "content-provider-detailed"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "content-provider-detailed"; name = "web_search";
                      arguments =
                        `Assoc
                          ["query", `String "x";
@@ -506,7 +506,7 @@ let test_web_search () =
        | None -> failwith "content provider detailed result has no metadata");
       (match
          Tools.execute ~session_dir:directory ~id:"demo"
-           ~call:{ Model.id = "auto-provider-list"; name = "web_search";
+           ~call:{ Model.argument_error = None; Model.id = "auto-provider-list"; name = "web_search";
                    arguments =
                      `Assoc
                        ["query", `String "x";
@@ -535,7 +535,7 @@ let test_web_search () =
       assert (contains unavailable.Tool.stdout "mojeek: API key not configured");
       (match
          Tools.execute ~session_dir:directory ~id:"demo"
-           ~call:{ Model.id = "unconfigured-provider"; name = "web_search";
+           ~call:{ Model.argument_error = None; Model.id = "unconfigured-provider"; name = "web_search";
                    arguments =
                      `Assoc ["query", `String "test query"; "provider", `String "mojeek"] }
        with
@@ -554,7 +554,7 @@ let test_web_search () =
       let all_result =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "all-provider"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "all-provider"; name = "web_search";
                      arguments = `Assoc ["query", `String "test query"; "provider", `String "all"] })
       in
       assert (contains all_result.Tool.stdout "Example");
@@ -565,7 +565,7 @@ let test_web_search () =
         ok
           (Tools.execute_with_models_detailed ~provider_model:"test" ~models_path:"test"
              ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "all-detailed"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "all-detailed"; name = "web_search";
                      arguments = `Assoc ["query", `String "test query"; "provider", `String "all"] })
       in
       assert (contains all_detailed_output.Tool.stdout "Mojeek result");
@@ -583,7 +583,7 @@ let test_web_search () =
       let all_limited =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "all-limited"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "all-limited"; name = "web_search";
                      arguments =
                        `Assoc ["query", `String "test query"; "provider", `String "all";
                                "numResults", `Int 1] })
@@ -595,7 +595,7 @@ let test_web_search () =
         ok
           (Tools.execute_with_models_detailed ~provider_model:"test" ~models_path:"test"
              ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "all-limited-detailed"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "all-limited-detailed"; name = "web_search";
                      arguments =
                        `Assoc ["query", `String "test query"; "provider", `String "all";
                                "numResults", `Int 1] })
@@ -625,7 +625,7 @@ let test_web_search () =
       let duplicate_all =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "duplicate-all"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "duplicate-all"; name = "web_search";
                      arguments = `Assoc ["query", `String "test query"; "provider", `String "all"] })
       in
       assert (contains duplicate_all.Tool.stdout "Duplicate Mojeek");
@@ -640,7 +640,7 @@ let test_web_search () =
       let partial_all =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "partial-all"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "partial-all"; name = "web_search";
                      arguments = `Assoc ["query", `String "test query"; "provider", `String "all"] })
       in
       assert (contains partial_all.Tool.stdout "Mojeek result");
@@ -733,7 +733,7 @@ let test_web_search () =
       let filtered_empty =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "filtered-empty"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "filtered-empty"; name = "web_search";
                      arguments =
                        `Assoc ["query", `String "x";
                                "domainFilter", `List [`String "other.example"]] })
@@ -751,7 +751,7 @@ let test_web_search () =
       let limited =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "limited"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "limited"; name = "web_search";
                      arguments =
                        `Assoc ["query", `String "x"; "numResults", `Int 2] })
       in
@@ -760,7 +760,7 @@ let test_web_search () =
       assert (not (contains limited.Tool.stdout "Result 2"));
       (match
          Tools.execute ~session_dir:directory ~id:"demo"
-           ~call:{ Model.id = "invalid-limit"; name = "web_search";
+           ~call:{ Model.argument_error = None; Model.id = "invalid-limit"; name = "web_search";
                    arguments =
                      `Assoc ["query", `String "x"; "numResults", `Int 0] }
        with
@@ -768,7 +768,7 @@ let test_web_search () =
        | Ok _ -> failwith "zero numResults was accepted");
       (match
          Tools.execute ~session_dir:directory ~id:"demo"
-           ~call:{ Model.id = "excessive-limit"; name = "web_search";
+           ~call:{ Model.argument_error = None; Model.id = "excessive-limit"; name = "web_search";
                    arguments =
                      `Assoc ["query", `String "x"; "numResults", `Int 21] }
        with
@@ -777,7 +777,7 @@ let test_web_search () =
       let recency_limited =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "recency-limited"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "recency-limited"; name = "web_search";
                      arguments =
                        `Assoc ["query", `String "x"; "provider", `String "searxng";
                                "recencyFilter", `String "week"; "numResults", `Int 1] })
@@ -790,7 +790,7 @@ let test_web_search () =
       let filtered_limit =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "filtered-limit"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "filtered-limit"; name = "web_search";
                      arguments =
                        `Assoc ["query", `String "x"; "numResults", `Int 1;
                                "domainFilter", `List [`String "example.com"]] })
@@ -810,7 +810,7 @@ let test_web_search () =
       let multi =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "multi"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "multi"; name = "web_search";
                      arguments =
                        `Assoc
                          ["queries",
@@ -827,7 +827,7 @@ let test_web_search () =
         ok
           (Tools.execute_with_models_detailed ~provider_model:"test" ~models_path:"test"
              ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "multi-detailed"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "multi-detailed"; name = "web_search";
                      arguments =
                        `Assoc
                          ["queries", `List [`String "first query"; `String "second query"];
@@ -854,7 +854,7 @@ let test_web_search () =
       let single_list =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "single-list"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "single-list"; name = "web_search";
                      arguments =
                        `Assoc ["queries", `List [`String "only query"]] })
       in
@@ -865,7 +865,7 @@ let test_web_search () =
        | Ok _ -> failwith "empty query list was accepted");
       (match
          Tools.execute ~session_dir:directory ~id:"demo"
-           ~call:{ Model.id = "invalid-provider"; name = "web_search";
+           ~call:{ Model.argument_error = None; Model.id = "invalid-provider"; name = "web_search";
                    arguments =
                      `Assoc ["query", `String "x"; "provider", `String "unknown"] }
        with
@@ -1006,7 +1006,7 @@ let test_command_provider () =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
              ~call:
-               { Model.id = "command-array"; name = "web_search";
+               { Model.argument_error = None; Model.id = "command-array"; name = "web_search";
                  arguments =
                    `Assoc
                      ["query", `String "array";
@@ -1016,7 +1016,7 @@ let test_command_provider () =
       (match
          Tools.execute ~session_dir:directory ~id:"demo"
            ~call:
-             { Model.id = "command-recency"; name = "web_search";
+             { Model.argument_error = None; Model.id = "command-recency"; name = "web_search";
                arguments =
                  `Assoc
                    ["query", `String "recency"; "provider", `String "command";
@@ -1102,7 +1102,7 @@ let test_long_output () =
       let long_output =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "long-all"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "long-all"; name = "web_search";
                      arguments =
                        `Assoc ["query", `String "test query"; "numResults", `Int 20] })
       in
@@ -1122,7 +1122,7 @@ let test_long_output () =
       let aggregate_output =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "long-aggregate"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "long-aggregate"; name = "web_search";
                      arguments =
                        `Assoc
                          ["queries",
@@ -1156,7 +1156,7 @@ let test_long_output () =
       let provider_array_output =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "long-providers"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "long-providers"; name = "web_search";
                      arguments =
                        `Assoc
                          ["query", `String "provider handles";
@@ -1182,7 +1182,7 @@ let test_long_output () =
       let long_content =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "long-content"; name = "web_search";
+             ~call:{ Model.argument_error = None; Model.id = "long-content"; name = "web_search";
                      arguments =
                        `Assoc
                          ["query", `String "test query"; "provider", `String "searxng";

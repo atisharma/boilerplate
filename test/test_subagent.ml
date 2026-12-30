@@ -79,7 +79,8 @@ let schema_names schemas =
     schemas
 
 let default_subagent_tool_names () =
-  schema_names Tools.schemas |> List.filter (fun name -> name <> "subagent")
+  schema_names Tools.schemas
+  |> List.filter (fun name -> name <> "subagent" && name <> "process")
 
 let test_parallel_subagents () =
   assert (Subagent.active_count () = 0);
@@ -416,7 +417,7 @@ let test_subagent_allowed_tools_metadata_and_isolation () =
       Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
       let call =
-        { Model.id = "parent-call"; name = "subagent";
+        { Model.argument_error = None; Model.id = "parent-call"; name = "subagent";
           arguments =
             `Assoc
               ["tasks", `List [`String "work"];
@@ -528,7 +529,7 @@ let test_subagent_validation_inheritance () =
       Unix.putenv "BOILERPLATE_PROJECT_DIR" "";
       Unix.putenv "BOILERPLATE_PROJECT_READ_ONLY" "";
       let call =
-        { Model.id = "parent-call"; name = "subagent";
+        { Model.argument_error = None; Model.id = "parent-call"; name = "subagent";
           arguments =
             `Assoc
               ["tasks", `List [`String "work"];
@@ -578,7 +579,7 @@ let test_subagent_disallowed_call_is_returned_to_child () =
       Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
       let call =
-        { Model.id = "parent-call"; name = "subagent";
+        { Model.argument_error = None; Model.id = "parent-call"; name = "subagent";
           arguments =
             `Assoc
               ["tasks", `List [`String "work"];
@@ -623,7 +624,7 @@ let test_subagent_tool_turn_limit_and_validation () =
       Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "1";
       let call =
-        { Model.id = "parent-call"; name = "subagent";
+        { Model.argument_error = None; Model.id = "parent-call"; name = "subagent";
           arguments =
             `Assoc
               ["tasks", `List [`String "work"];
@@ -666,7 +667,7 @@ let run_subagent_result_write_failure_case () =
           Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
           Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
           let call =
-            { Model.id = "parent-call"; name = "subagent";
+            { Model.argument_error = None; Model.id = "parent-call"; name = "subagent";
               arguments =
                 `Assoc
                   ["tasks", `List [`String "work"];
@@ -857,7 +858,7 @@ let test_subagent_allowlist_profile_prompt_and_skills () =
       in
       let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
       let call =
-        { Model.id = "parent-call"; name = "subagent";
+        { Model.argument_error = None; Model.id = "parent-call"; name = "subagent";
           arguments =
             `Assoc
               ["tasks", `List [`String "work"];
@@ -989,7 +990,7 @@ let test_subagent_default_depth_rejects_nested_allowlist () =
           Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "";
           Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
           let call =
-            { Model.id = "parent-call"; name = "subagent";
+            { Model.argument_error = None; Model.id = "parent-call"; name = "subagent";
               arguments =
                 `Assoc
                   ["tasks", `List [`String "work"];
@@ -1093,7 +1094,7 @@ let test_subagent_nested_depth_lineage_and_metadata () =
           Unix.putenv "BOILERPLATE_PROFILE" "";
           Unix.putenv "BOILERPLATE_PROFILES" "";
           let call =
-            { Model.id = "parent-call"; name = "subagent";
+            { Model.argument_error = None; Model.id = "parent-call"; name = "subagent";
               arguments =
                 `Assoc
                   ["tasks", `List [`String "root task"];
@@ -1187,7 +1188,7 @@ let test_subagent_grandchild_depth_exhaustion_through_tools () =
           Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE" "root,child,grandchild";
           Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
           let call =
-            { Model.id = "grandchild-call"; name = "subagent";
+            { Model.argument_error = None; Model.id = "grandchild-call"; name = "subagent";
               arguments = `Assoc ["tasks", `List [`String "work"]] }
           in
           expect_error "subagent depth limit reached"
@@ -1201,7 +1202,7 @@ let test_subagent_child_summary_depth () =
       Unix.putenv "BOILERPLATE_SUBAGENT_MAX_DEPTH" "2";
       Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" "1";
       let call =
-        { Model.id = "child-call"; name = "subagent";
+        { Model.argument_error = None; Model.id = "child-call"; name = "subagent";
           arguments = `Assoc ["tasks", `List [`String "work"]] }
       in
       let output =
@@ -1209,7 +1210,7 @@ let test_subagent_child_summary_depth () =
       in
       assert
         (Boilerplate.Agent_loop.tool_result_summary call output
-         = Some "subagent tasks=1 depth=1 max_depth=2 (ok)"))
+         = Some "subagent tasks=1 task=\"work\" depth=1 max_depth=2 (ok)"))
 
 let test_subagent_custom_capability_preserves_nested_guard () =
   Test_support.run_isolated (fun () ->
@@ -1418,7 +1419,7 @@ let test_subagent_nested_timeout_kills_grandchild () =
               cleanup_pid_file grandchild_pid_path)
             (fun () ->
               let call =
-                { Model.id = "parent-call"; name = "subagent";
+                { Model.argument_error = None; Model.id = "parent-call"; name = "subagent";
                   arguments =
                     `Assoc
                       ["tasks", `List [`String "root task"];
@@ -1487,7 +1488,7 @@ let test_subagent_inherits_project_attachment () =
             | _ -> failwith "child session header is not an object"))))
 
 let control_call fields =
-  { Model.id = "control-call"; name = "subagent"; arguments = `Assoc fields }
+  { Model.argument_error = None; Model.id = "control-call"; name = "subagent"; arguments = `Assoc fields }
 
 let execute_control directory config fields =
   match
@@ -2143,7 +2144,7 @@ let test_subagent_default_tools_execute () =
       Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
       let call =
-        { Model.id = "parent-call"; name = "subagent";
+        { Model.argument_error = None; Model.id = "parent-call"; name = "subagent";
           arguments =
             `Assoc ["tasks", `List [`String "use a tool"]] }
       in
@@ -2179,7 +2180,7 @@ let test_subagent_no_role_empty_tools () =
       in
       Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
       let call =
-        { Model.id = "parent-call"; name = "subagent";
+        { Model.argument_error = None; Model.id = "parent-call"; name = "subagent";
           arguments =
             `Assoc ["tasks", `List [`String "reply"];
                     "tools", `List []] }

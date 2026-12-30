@@ -19,6 +19,7 @@ let with_temp_dir f =
   let path = Filename.temp_file "boilerplate-memory-recall" "" in
   Sys.remove path;
   Unix.mkdir path 0o755;
+  Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat path "cache");
   Fun.protect ~finally:(fun () -> remove_tree path) (fun () -> f path)
 
 let rec make_dirs path =
@@ -1433,7 +1434,7 @@ let test_session_raw_tool_payloads_are_searchable () =
       assert (contains found.Tool.stdout "tool-result-needle");
       assert (contains found.Tool.stdout "Total matches: 2"))
 
-let call name fields = { Model.id = "call"; name; arguments = arguments fields }
+let call name fields = { Model.argument_error = None; Model.id = "call"; name; arguments = arguments fields }
 
 let test_tool_dispatch_uses_memory_environment () =
   with_temp_dir (fun directory ->
@@ -1455,7 +1456,246 @@ let test_tool_dispatch_uses_memory_environment () =
       in
       assert (output.Tool.stdout = "through tools"))
 
+let test_scratchpad_display () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      assert (ok (Memory_runtime.scratchpad_display ~root) = "Scratchpad is empty.");
+      assert (Sys.is_directory root);
+      assert (not (Sys.file_exists (Filename.concat root "SCRATCHPAD.md")));
+      write (Filename.concat root "SCRATCHPAD.md")
+        (String.concat "\n"
+           ["# Queue";
+            "- [ ] <!-- scratchpad:first --> write the spec";
+            "- [X] <!-- scratchpad:second --> review the spec";
+            "- [ ] <!-- scratchpad: --> invalid empty id";
+            "- [ ] <!-- scratchpad:oops--> missing separator";
+            "note <!-- scratchpad:not-an-item --> stays verbatim";
+            ""]);
+      assert
+        (ok (Memory_runtime.scratchpad_display ~root) =
+         String.concat "\n"
+           ["# Queue";
+            "- [ ] write the spec";
+            "- [x] review the spec";
+            "- [ ] <!-- scratchpad: --> invalid empty id";
+            "- [ ] <!-- scratchpad:oops--> missing separator";
+            "note <!-- scratchpad:not-an-item --> stays verbatim"]);
+      assert
+        (read (Filename.concat root "SCRATCHPAD.md") =
+         String.concat "\n"
+           ["# Queue";
+            "- [ ] <!-- scratchpad:first --> write the spec";
+            "- [X] <!-- scratchpad:second --> review the spec";
+            "- [ ] <!-- scratchpad: --> invalid empty id";
+            "- [ ] <!-- scratchpad:oops--> missing separator";
+            "note <!-- scratchpad:not-an-item --> stays verbatim";
+            ""]);
+      write (Filename.concat root "SCRATCHPAD.md") "  raw note  \n\n";
+      assert (ok (Memory_runtime.scratchpad_display ~root) = "  raw note  ");
+      write (Filename.concat root "SCRATCHPAD.md") "\n\n";
+      assert
+        (ok (Memory_runtime.scratchpad_display ~root) = "Scratchpad is empty."))
+
+let test_memory_subject_crud_and_list () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      let path = Filename.concat root "subjects/topic.md" in
+      let written =
+        ok
+          (memory_write root
+             ["target", string "subject"; "path", string "topic.md";
+              "content", string "# Topic\n\nbody"; "mode", string "overwrite"])
+      in
+      assert (contains written.Tool.stdout "subjects/topic.md");
+      assert (written.Tool.stderr = "");
+      assert (read path = "# Topic\n\nbody");
+      let read_back =
+        ok (memory_read root ["target", string "subject"; "path", string "topic.md"])
+      in
+      assert (read_back.Tool.stdout = "# Topic\n\nbody");
+      let edited =
+        ok
+          (memory_edit root
+             ["target", string "subject"; "path", string "topic.md";
+              "oldText", string "body"; "newText", string "updated"])
+      in
+      assert (contains edited.Tool.stdout "subjects/topic.md");
+      assert (read path = "# Topic\n\nupdated");
+      ignore
+        (ok
+           (memory_forget root
+              ["target", string "subject"; "path", string "topic.md";
+               "oldText", string "updated"]));
+      assert (read path = "# Topic\n\n");
+      let listed = ok (memory_read root ["target", string "list"]) in
+      assert (contains listed.Tool.stdout "Subjects");
+      assert (contains listed.Tool.stdout "subjects/topic.md");
+      ignore
+        (ok
+           (memory_delete root
+              ["target", string "subject"; "path", string "topic.md";
+               "confirm", bool true]));
+      assert (not (Sys.file_exists path));
+      expect_error "not found"
+        (memory_read root ["target", string "subject"; "path", string "topic.md"]);
+      expect_error "not found"
+        (memory_edit root
+           ["target", string "subject"; "path", string "topic.md";
+            "oldText", string "x"; "newText", string "y"]);
+      expect_error "not found"
+        (memory_forget root
+           ["target", string "subject"; "path", string "topic.md";
+            "oldText", string "x"]);
+      expect_error "not found"
+        (memory_delete root
+           ["target", string "subject"; "path", string "topic.md";
+            "confirm", bool true]);
+      assert (not (Sys.file_exists (Filename.concat root "notes/topic.md"))))
+
+let test_memory_subject_rejects_unsafe_paths () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      let outside = Filename.concat directory "outside" in
+      make_dirs outside;
+      let secret = Filename.concat outside "secret.md" in
+      write secret "secret";
+      make_dirs (Filename.concat root "subjects");
+      Unix.symlink outside (Filename.concat root "subjects/escape");
+      Unix.symlink secret (Filename.concat root "subjects/link.md");
+      make_dirs (Filename.concat root "notes");
+      let notes_secret = Filename.concat root "notes/secret.md" in
+      let memory_file = Filename.concat root "MEMORY.md" in
+      write notes_secret "notes secret";
+      write memory_file "memory secret";
+      Unix.symlink "../notes/secret.md" (Filename.concat root "subjects/in-root.md");
+      Unix.symlink "../MEMORY.md" (Filename.concat root "subjects/memory-link.md");
+      expect_error "relative"
+        (memory_write root
+           ["target", string "subject"; "path", string "/tmp/absolute.md";
+            "content", string "bad"]);
+      expect_error "traversal"
+        (memory_write root
+           ["target", string "subject"; "path", string "../outside.md";
+            "content", string "bad"]);
+      expect_error ".md"
+        (memory_write root
+           ["target", string "subject"; "path", string "topic.txt";
+            "content", string "bad"]);
+      expect_error "symbolic links"
+        (memory_write root
+           ["target", string "subject"; "path", string "escape/secret.md";
+            "content", string "bad"]);
+      expect_error "escapes"
+        (memory_write root
+           ["target", string "subject"; "path", string "link.md";
+            "content", string "bad"]);
+      expect_error "escapes"
+        (memory_read root ["target", string "subject"; "path", string "link.md"]);
+      assert (read secret = "secret");
+      expect_error "escapes"
+        (memory_read root ["target", string "subject"; "path", string "in-root.md"]);
+      expect_error "escapes"
+        (memory_write root
+           ["target", string "subject"; "path", string "in-root.md";
+            "content", string "bad"]);
+      expect_error "escapes"
+        (memory_edit root
+           ["target", string "subject"; "path", string "in-root.md";
+            "oldText", string "x"; "newText", string "y"]);
+      expect_error "escapes"
+        (memory_forget root
+           ["target", string "subject"; "path", string "in-root.md";
+            "oldText", string "x"]);
+      expect_error "escapes"
+        (memory_delete root
+           ["target", string "subject"; "path", string "memory-link.md";
+            "confirm", bool true]);
+      assert (read notes_secret = "notes secret");
+      assert (read memory_file = "memory secret");
+      expect_error "relative"
+        (memory_read root ["target", string "subject"; "path", string "/tmp/x.md"]);
+      expect_error "traversal"
+        (memory_read root ["target", string "subject"; "path", string "../outside.md"]);
+      expect_error ".md"
+        (memory_read root ["target", string "subject"; "path", string "topic.txt"]);
+      expect_error "traversal"
+        (memory_edit root
+           ["target", string "subject"; "path", string "../outside.md";
+            "oldText", string "x"; "newText", string "y"]);
+      expect_error "traversal"
+        (memory_forget root
+           ["target", string "subject"; "path", string "../outside.md";
+            "oldText", string "x"]);
+      expect_error "traversal"
+        (memory_delete root
+           ["target", string "subject"; "path", string "../outside.md";
+            "confirm", bool true]);
+      expect_error "not found"
+        (memory_edit root
+           ["target", string "subject"; "path", string "missing.md";
+            "oldText", string "x"; "newText", string "y"]);
+      expect_error "not found"
+        (memory_forget root
+           ["target", string "subject"; "path", string "missing.md";
+            "oldText", string "x"]);
+      expect_error "not found"
+        (memory_delete root
+           ["target", string "subject"; "path", string "missing.md";
+            "confirm", bool true]);
+      let linked_root = Filename.concat directory "linked-memory" in
+      make_dirs linked_root;
+      Unix.symlink outside (Filename.concat linked_root "subjects");
+      expect_error "symbolic links"
+        (memory_write linked_root
+           ["target", string "subject"; "path", string "topic.md";
+            "content", string "bad"]);
+      expect_error "symbolic links"
+        (memory_read linked_root ["target", string "subject"; "path", string "topic.md"]);
+      expect_error "symbolic links"
+        (memory_edit linked_root
+           ["target", string "subject"; "path", string "topic.md";
+            "oldText", string "x"; "newText", string "y"]);
+      expect_error "symbolic links"
+        (memory_forget linked_root
+           ["target", string "subject"; "path", string "topic.md";
+            "oldText", string "x"]);
+      expect_error "symbolic links"
+        (memory_delete linked_root
+           ["target", string "subject"; "path", string "topic.md";
+            "confirm", bool true]);
+      expect_error "symbolic links"
+        (memory_read linked_root ["target", string "list"]);
+      assert (not (Sys.file_exists (Filename.concat outside "topic.md"))))
+
+let test_memory_subject_style_warnings () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      let bad =
+        ok
+          (memory_write root
+             ["target", string "subject"; "path", string "Bad_Name.md";
+              "content", string "no title"; "mode", string "overwrite"])
+      in
+      assert (contains bad.Tool.stderr "warning");
+      assert (contains bad.Tool.stderr "kebab-case");
+      assert (contains bad.Tool.stderr "first line");
+      let good =
+        ok
+          (memory_write root
+             ["target", string "subject"; "path", string "good-name.md";
+              "content", string "# Good\n"; "mode", string "overwrite"])
+      in
+      assert (good.Tool.stderr = "");
+      let edited =
+        ok
+          (memory_edit root
+             ["target", string "subject"; "path", string "Bad_Name.md";
+              "oldText", string "no"; "newText", string "yes"])
+      in
+      assert (contains edited.Tool.stderr "warning"))
+
 let () =
+  test_scratchpad_display ();
   test_memory_read_write_append_overwrite ();
   test_memory_daily_note_file_and_list ();
   test_memory_read_relative_and_symlinked_roots ();
@@ -1477,6 +1717,9 @@ let () =
   test_memory_search_diagnoses_escaping_symlink ();
   test_memory_search_follows_confined_symlink ();
   test_memory_rejects_path_for_fixed_targets ();
+  test_memory_subject_crud_and_list ();
+  test_memory_subject_rejects_unsafe_paths ();
+  test_memory_subject_style_warnings ();
   test_memory_rejects_unsafe_paths_and_preserves_mode ();
   test_memory_read_and_write_bounds ();
   test_memory_search_skips_unreadable_file ();

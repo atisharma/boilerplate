@@ -20,3 +20,24 @@ val run :
   ?stdin:string -> ?stdout:string -> ?stderr:string ->
   ?on_stdout:(string -> unit) -> ?env:(string * string) list ->
   string list -> (int, string) result
+
+(** A detached child with nonblocking captured output descriptors. Stdin
+    defaults to /dev/null. The child leads an isolated process group and is not
+    registered with prompt-wide cancellation. The caller must close both
+    streams and reap it. *)
+type child
+
+val start_captured :
+  ?stdin:string -> ?env:(string * string) list ->
+  string list -> (child, string) result
+
+val child_pid : child -> int
+val stdout_fd : child -> Unix.file_descr option
+val stderr_fd : child -> Unix.file_descr option
+val close_stdout : child -> unit
+val close_stderr : child -> unit
+
+(** Reap a detached child. [wait_nonblocking] returns [None] while it is
+    running and [Some exit_code] after it exits. *)
+val wait_nonblocking : child -> (int option, string) result
+val wait : child -> (int, string) result

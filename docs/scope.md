@@ -53,11 +53,13 @@ Implemented:
   with diagnostics, confined instruction/resource reads, and the read-only
   `skill_list` and `skill_read` model tools. The stable catalogue is included in
   CLI, RPC, and subagent system prompts.
-- Confined model-facing memory read/write/edit/forget/delete/search and
-  stable-ID scratchpad CRUD tools, plus read-only raw-entry session
-  list/search/read recall across earlier and subagent sessions: raw entry
-  counts regardless of file size, case-insensitive OR-term search with paging
-  and total-match reporting, and raw-entry reads by offset or `entry_id`.
+- Confined model-facing memory read/write/edit/forget/delete/search, including
+  `subjects/` Markdown subject files, and stable-ID scratchpad CRUD tools, plus
+  read-only session list/search/read recall across earlier and subagent
+  sessions: raw session counts, SQLite FTS5 search over rendered entries and
+  bounded workspace artifacts with incremental refresh, UTC `since`/`until`
+  filters, reranking with a bounded recency boost, timestamped labels, and raw
+  reads by offset or `entry_id`.
 - A JSONL RPC server and persistent client with correlated errors, frozen mutation commands, and streaming tool-result events. Model output streams incrementally as `message_update` text deltas; thinking has a separate additive `thinking_update` event, compaction has `context_compacted`, `message_end` carries only the final reply text, and `agent_settled` ends the prompt. The RPC client emits complete server lines through `Rpc.client_with_callback`, and `run-tools --stream` prints model deltas without duplicating the final reply.
 - Graceful Ctrl-C generation cancellation for the persistent RPC server and
   terminal, including model/tool/subagent tree termination, exact aborted

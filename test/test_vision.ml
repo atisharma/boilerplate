@@ -56,7 +56,7 @@ let config ?(context_window = None) supports_images =
   { Model.provider = "local"; model_id = "model";
     base_url = "http://127.0.0.1:9/v1"; host = "127.0.0.1"; port = 9;
     addresses = ["127.0.0.1"]; api_key = None; context_window;
-    supports_images }
+    supports_images; cost = None }
 
 let response ?(text = "") calls =
   { Model.text; thinking = None; tool_calls = calls; usage = Model.empty_usage; finish_reason = None }
@@ -67,7 +67,7 @@ let call ?arguments path =
     | Some arguments -> arguments
     | None -> `Assoc ["path", `String path]
   in
-  { Model.id = "view-1"; name = "view_image"; arguments }
+  { Model.argument_error = None; Model.id = "view-1"; name = "view_image"; arguments }
 
 let model_capability ?context_window ~supports_images ~responses ~requests () =
   let config = config ?context_window supports_images in
@@ -271,7 +271,7 @@ let test_view_image_allowlist () =
 let test_compact_context_allowlist () =
   with_temp_dir (fun directory ->
       let compact_call =
-        { Model.id = "compact-1"; name = "compact_context"; arguments = `Assoc [] }
+        { Model.argument_error = None; Model.id = "compact-1"; name = "compact_context"; arguments = `Assoc [] }
       in
       let excluded_dir = Filename.concat directory "excluded" in
       Unix.mkdir excluded_dir 0o755;
@@ -362,7 +362,7 @@ let test_view_image_schema_and_summary () =
     { Tool.stdout = ""; stderr = ""; exit_code = 0; truncated = false }
   in
   let call =
-    { Model.id = "v"; name = "view_image";
+    { Model.argument_error = None; Model.id = "v"; name = "view_image";
       arguments = `Assoc ["path", `String "pixel.png"] }
   in
   assert (Agent_loop.tool_result_summary call output

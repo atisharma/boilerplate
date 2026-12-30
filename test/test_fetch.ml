@@ -67,7 +67,7 @@ let test_fetch_content () =
        | Some id ->
          let execute fields =
            Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "retained-fetch"; name = "fetch_content";
+             ~call:{ Model.argument_error = None; Model.id = "retained-fetch"; name = "fetch_content";
                      arguments = `Assoc (("responseId", `String id) :: fields) }
          in
          let retained = ok (execute []) in
@@ -142,7 +142,7 @@ let test_fetch_content () =
       let multi =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "multi-fetch"; name = "fetch_content";
+             ~call:{ Model.argument_error = None; Model.id = "multi-fetch"; name = "fetch_content";
                      arguments =
                        `Assoc
                          ["urls",
@@ -156,7 +156,7 @@ let test_fetch_content () =
       let string_multi =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "string-fetch"; name = "fetch_content";
+             ~call:{ Model.argument_error = None; Model.id = "string-fetch"; name = "fetch_content";
                      arguments =
                        `Assoc
                          ["urls",
@@ -167,7 +167,7 @@ let test_fetch_content () =
       let url_array =
         ok
           (Tools.execute ~session_dir:directory ~id:"demo"
-             ~call:{ Model.id = "url-array"; name = "fetch_content";
+             ~call:{ Model.argument_error = None; Model.id = "url-array"; name = "fetch_content";
                      arguments =
                        `Assoc
                          ["url",

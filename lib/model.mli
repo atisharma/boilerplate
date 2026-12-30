@@ -6,6 +6,23 @@
     stdout becomes the key and nonzero-command stderr is returned. [CURL]
     names one executable, not shell command text. *)
 
+type cost_rates = {
+  input : float;
+  output : float;
+  cache_read : float;
+  cache_write : float;
+}
+
+type cost = {
+  input : float;
+  output : float;
+  cache_read : float;
+  cache_write : float;
+  total : float;
+}
+
+type cost_summary = { calls : cost option list }
+
 type config = {
   provider : string;
   model_id : string;
@@ -16,6 +33,7 @@ type config = {
   api_key : string option;
   context_window : int option;
   supports_images : bool;
+  cost : cost_rates option;
 }
 
 (** Validate an HTTP(S) base URL and resolve its host. HTTP is limited to
@@ -38,6 +56,7 @@ type tool_call = {
   id : string;
   name : string;
   arguments : Yojson.Basic.t;
+  argument_error : string option;
 }
 
 type usage = {
@@ -46,13 +65,33 @@ type usage = {
   total_tokens : int option;
   cached_prompt_tokens : int option;
   cache_creation_tokens : int option;
+  cost : cost_summary option;
 }
 
 val empty_usage : usage
+val empty_cost_summary : cost_summary
+val unknown_cost_summary : cost_summary
 
 (** Add corresponding fields across separate model calls. A missing field in
-    either value is retained from the other; this is not the streaming merge. *)
+    either value is retained from the other; this is not the streaming merge.
+    Cost summaries concatenate per-call entries. [empty_cost_summary] is neutral;
+    [None] contributes an unknown call. *)
 val add_usage : usage -> usage -> usage
+val add_cost_summary :
+  cost_summary option -> cost_summary option -> cost_summary option
+
+(** Return the cumulative total and the known subtotal. The total is [None]
+    when any call is unknown or when no cost information exists. *)
+val cost_totals : cost_summary option -> float option * float option
+
+(** Calculate one call's cost from normalized usage. Missing required prompt
+    or output counts return [Ok None]. Invalid or inconsistent counts return
+    [Error]. Cache counts are unknown when absent unless
+    [missing_cache_is_zero] is true for the provider contract. *)
+val calculate_cost :
+  ?missing_cache_is_zero:bool -> rates:cost_rates -> usage ->
+  (cost option, string) result
+
 val usage_of_json : Yojson.Basic.t -> usage
 val usage_to_json : usage -> Yojson.Basic.t
 val has_usage : usage -> bool
@@ -118,6 +157,12 @@ val load_selected_capability :
 val make_openai_compatible : config -> capability
 val make_loaded_capability : config -> effective -> capability
 val complete : config -> messages:Context.message list -> (string, string) result
+
+(** Process-wide listener invoked with the error message whenever a transient
+    model request failure is about to be retried, whether or not response deltas
+    were already emitted. The RPC server and command-line frontends set it to
+    surface retry errors; the default is a no-op. *)
+val set_attempt_error_listener : (string -> unit) -> unit
 
 (** Both detailed completion variants return the latest cumulative usage value
     per field; absent fields retain the previous value. Streaming usage chunks

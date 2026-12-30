@@ -11,19 +11,30 @@
 val execute_session_list :
   session_dir:string -> Yojson.Basic.t -> (Tool.output, string) result
 
-(** Search rendered raw session entries and workspace artifacts read-only.
-    The non-empty query is case-insensitive and whitespace-tokenised; terms are
-    OR-matched and scores are summed occurrences. [limit] is a page size from 1
-    through 20 (default 5), and [page] is a 1-based page number (default 1).
+(** Search rendered raw session entries and bounded workspace artifacts through
+    the persistent SQLite FTS5 session index.
 
-    Every valid session is parsed and searched without the artifact file-size
-    bounds. At most 100 workspace artifact sources are searched, with a
-    1,048,576-byte limit per artifact and a 16,777,216-byte aggregate artifact
-    read bound. At most 500 highest-scoring candidates are retained (ties by
-    label), with snippets clipped around 240 bytes. Results are sorted by
-    descending score then label, and every successful output reports the total
-    match count and requested page. Skipped sources, bounds, candidate caps,
-    and partial pages set [truncated]. *)
+    [query] is required and non-empty; whitespace-separated terms are quoted and
+    OR-matched with porter stemming. [limit] is a page size from 1 through 20
+    (default 5), and [page] is a 1-based page number (default 1). Optional
+    [since] and [until] are ISO 8601 UTC bounds: inclusive lower and exclusive
+    upper; invalid timestamps or [since >= until] return an error.
+
+    The index covers every rendered entry kind and at most 100 workspace
+    artifact sources, with a 1,048,576-byte limit per artifact and a
+    16,777,216-byte aggregate artifact read bound. Matching documents are
+    counted before the candidate cap; at most K candidates (default 50) are
+    retained by FTS5 BM25 ascending with [doc_id] tie-break. All candidates are
+    reranked in one request when configured; otherwise, or on failure, the same
+    single order uses normalised BM25. A bounded recency boost
+    ([w = 0.10], half-life 30 days by default) is added, with [doc_id] breaking
+    all ties. Result labels include the UTC timestamp and snippets are centred
+    around the best query-term match.
+
+    Every successful output reports the total match count and requested page.
+    Skipped sources, artifact bounds, candidate caps, stale/refresh-busy
+    warnings, and partial pages set [truncated]. SQLite/libsqlite3 with FTS5 is
+    required; there is no fallback to the old literal scan. *)
 val execute_session_search :
   session_dir:string -> Yojson.Basic.t -> (Tool.output, string) result
 

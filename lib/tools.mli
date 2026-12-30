@@ -6,6 +6,7 @@
 (** JSON schemas exposed to models. web_search numResults is bounded to
     1..20; recencyFilter is supported only for SearXNG. *)
 val shell_schema : Yojson.Basic.t
+val process_schema : Yojson.Basic.t
 val view_image_schema : Yojson.Basic.t
 val web_search_schema : Yojson.Basic.t
 val fetch_content_schema : Yojson.Basic.t

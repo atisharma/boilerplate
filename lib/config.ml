@@ -315,6 +315,10 @@ let schema =
     ("search.command_timeout_seconds", "BOILERPLATE_SEARCH_COMMAND_TIMEOUT", `Positive_int);
     ("search.kagi_api_key", "KAGI_API_KEY", `String);
     ("search.mojeek_api_key", "MOJEEK_API_KEY", `String);
+    ("search.session_index.candidate_limit", "BOILERPLATE_SESSION_INDEX_CANDIDATES", `Positive_int);
+    ("search.session_index.recency_weight_percent", "BOILERPLATE_SESSION_INDEX_RECENCY_WEIGHT_PERCENT", `Non_negative_int);
+    ("search.session_index.half_life_days", "BOILERPLATE_SESSION_INDEX_HALF_LIFE_DAYS", `Positive_int);
+    ("search.session_index.busy_timeout_seconds", "BOILERPLATE_SESSION_INDEX_BUSY_TIMEOUT", `Positive_int);
     ("rerank.endpoint", "BOILERPLATE_RERANK_URL", `String);
     ("rerank.endpoint_model", "BOILERPLATE_RERANK_MODEL", `String);
     ("rerank.endpoint_api_key", "BOILERPLATE_RERANK_API_KEY", `String);
@@ -330,6 +334,7 @@ let schema =
     ("terminal.color", "BOILERPLATE_COLOR", `Color);
     ("terminal.input_prompt", "BOILERPLATE_INPUT_PROMPT", `String);
     ("terminal.agent_prefix", "BOILERPLATE_AGENT_PREFIX", `String);
+    ("terminal.title_prefix", "BOILERPLATE_TITLE_PREFIX", `String);
     ("terminal.show_thinking", "BOILERPLATE_SHOW_THINKING", `Boolean);
   ]
 
@@ -631,6 +636,30 @@ let mappings document =
                     key = "rerank.format"
                     && not (List.mem mapped ["auto"; "cohere"; "deepinfra"])
                   then Error "rerank.format must be auto, cohere, or deepinfra"
+                  else if
+                    key = "search.session_index.recency_weight_percent"
+                    && int_of_string mapped > 100
+                  then
+                    Error
+                      "search.session_index.recency_weight_percent must be at most 100"
+                  else if
+                    key = "search.session_index.candidate_limit"
+                    && int_of_string mapped > 1000
+                  then
+                    Error
+                      "search.session_index.candidate_limit must be at most 1000"
+                  else if
+                    key = "search.session_index.half_life_days"
+                    && int_of_string mapped > 36500
+                  then
+                    Error
+                      "search.session_index.half_life_days must be at most 36500"
+                  else if
+                    key = "search.session_index.busy_timeout_seconds"
+                    && int_of_string mapped > 3600
+                  then
+                    Error
+                      "search.session_index.busy_timeout_seconds must be at most 3600"
                   else Ok ()
                 in
                 loop (key :: seen) profile_assignments validation_assignments

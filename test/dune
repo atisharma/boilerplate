@@ -21,6 +21,11 @@
  (libraries boilerplate unix))
 
 (test
+ (name test_git_branch)
+ (modules test_git_branch)
+ (libraries boilerplate unix))
+
+(test
  (name test_prompt_runtime)
  (modules test_prompt_runtime)
  (libraries boilerplate yojson unix test_support))
@@ -81,6 +86,11 @@
  (name test_memory_recall)
  (modules test_memory_recall)
  (libraries boilerplate yojson unix))
+
+(test
+ (name test_session_index)
+ (modules test_session_index)
+ (libraries boilerplate yojson unix sqlite3 test_support))
 
 (test
  (name test_tools)
@@ -181,3 +191,8 @@
  (name test_tui)
  (modules test_tui)
  (libraries boilerplate yojson unix test_support notty-community.unix zed))
+
+(test
+ (name test_tui_entries)
+ (modules test_tui_entries)
+ (libraries boilerplate yojson unix test_support))

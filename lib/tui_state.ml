@@ -12,6 +12,7 @@ type entry = {
   mutable text : string;
   mutable streaming : bool;
   mutable has_delta : bool;
+  started_at : float option;
 }
 
 type t = {
@@ -20,10 +21,12 @@ type t = {
   mutable session_id : string;
   mutable session_name : string option;
   mutable project_dir : string option;
+  mutable git_branch : string option;
   mutable active : bool;
   mutable streaming : bool;
   mutable active_subagents : int;
   mutable show_thinking : bool;
+  mutable wrap : bool;
   mutable model : string;
   mutable profile : string option;
   mutable thinking : string;
@@ -33,6 +36,8 @@ type t = {
   mutable context_messages : int option;
   mutable context_tokens : int option;
   mutable context_window : int option;
+  mutable cache_hit_rate : float option;
+  mutable cost : float option;
   mutable pending_steer : int;
   mutable pending_follow_up : int;
   mutable pending_steer_unacked : int;
@@ -50,12 +55,16 @@ type command =
   | Messages
   | Compact of int option
   | Thinking of bool
+  | Wrap of bool option
   | Theme of Terminal_style.theme option
   | Image_list
   | Image_clear
   | Image_add of string list
+  | Scratchpad
   | New
   | Resume
+  | Fork of string option * string option
+  | Rollback of string option
   | Name of string option
   | Help
   | Quit
@@ -64,16 +73,24 @@ type command =
 let create ~session_id ~show_thinking =
   { entries_rev = []; active_tool_calls = []; session_id; session_name = None;
     project_dir = None;
+    git_branch = None;
     active = false; streaming = false; active_subagents = 0;
-    show_thinking; model = "unknown"; profile = None; thinking = "off";
+    show_thinking; wrap = true; model = "unknown"; profile = None; thinking = "off";
     total_tokens = None; prompt_tokens = None; completion_tokens = None;
     context_messages = None; context_tokens = None; context_window = None;
+    cache_hit_rate = None; cost = None;
     pending_steer = 0; pending_follow_up = 0;
     pending_steer_unacked = 0; pending_follow_up_unacked = 0;
     pending_steer_accepted = 0; pending_follow_up_accepted = 0;
     pending_clear = 0; pending_total = None; queued_text = None; revision = 0 }
 
 let entries state = List.rev state.entries_rev
+
+let user_messages state =
+  entries state
+  |> List.filter_map (fun entry ->
+       if entry.kind = User then Some entry.text else None)
+
 let visible_entries state =
   List.filter
     (fun entry -> entry.kind <> Thinking || state.show_thinking)
@@ -83,7 +100,8 @@ let touch state = state.revision <- state.revision + 1
 
 let add_entry state kind text =
   state.entries_rev <-
-    { kind; text; streaming = false; has_delta = false } :: state.entries_rev;
+    { kind; text; streaming = false; has_delta = false; started_at = None }
+    :: state.entries_rev;
   touch state
 
 let add_notice state text = add_entry state Notice text
@@ -96,6 +114,7 @@ let reset_for_session state ~session_id =
   state.session_id <- session_id;
   state.session_name <- None;
   state.project_dir <- None;
+  state.git_branch <- None;
   state.active <- false;
   state.streaming <- false;
   state.active_subagents <- 0;
@@ -108,6 +127,8 @@ let reset_for_session state ~session_id =
   state.context_messages <- None;
   state.context_tokens <- None;
   state.context_window <- None;
+  state.cache_hit_rate <- None;
+  state.cost <- None;
   state.pending_steer <- 0;
   state.pending_follow_up <- 0;
   state.pending_steer_unacked <- 0;
@@ -139,6 +160,15 @@ let string_field name json =
 
 let int_field name json =
   match field name json with Some (`Int value) -> Some value | _ -> None
+
+let float_field name json =
+  match field name json with Some (`Float value) -> Some value | _ -> None
+
+let number_field name json =
+  match field name json with
+  | Some (`Float value) when value >= 0. && value <= max_float -> Some value
+  | Some (`Int value) when value >= 0 -> Some (float_of_int value)
+  | _ -> None
 
 let bool_field name json =
   match field name json with Some (`Bool value) -> Some value | _ -> None
@@ -177,17 +207,34 @@ let add_or_append state kind text =
     append_entry_text entry text;
     touch state
   | _ ->
-    let entry = { kind; text; streaming = true; has_delta = text <> "" } in
+    let entry =
+      { kind; text; streaming = true; has_delta = text <> ""; started_at = None }
+    in
     state.entries_rev <- entry :: state.entries_rev;
     touch state
+
+let finish_thinking_entries state =
+  List.iter
+    (fun entry -> if entry.kind = Thinking then entry.streaming <- false)
+    state.entries_rev
+
+let finish_message_entries state =
+  List.iter
+    (fun entry ->
+      if entry.kind = Assistant || entry.kind = Thinking then
+        entry.streaming <- false)
+    state.entries_rev
 
 let handle_message_start state record =
   let role, texts, _ = message_parts record in
   (match role with
-   | Some "user" -> add_entry state User (String.concat "" texts)
+   | Some "user" ->
+     finish_thinking_entries state;
+     add_entry state User (String.concat "" texts)
    | Some "assistant" ->
      state.active <- true;
      state.streaming <- true;
+     finish_thinking_entries state;
      add_or_append state Assistant (String.concat "" texts)
    | _ -> ());
   touch state
@@ -198,12 +245,14 @@ let handle_message_update state record =
   if text <> "" then (
     state.active <- true;
     state.streaming <- true;
+    finish_thinking_entries state;
     add_or_append state Assistant text;
     touch state)
 
 let handle_message_end state record =
   let _, texts, _ = message_parts record in
   let text = String.concat "" texts in
+  finish_message_entries state;
   (match state.entries_rev with
    | entry :: _ when entry.kind = Assistant && entry.has_delta ->
      entry.streaming <- false
@@ -213,9 +262,17 @@ let handle_message_end state record =
    | _ ->
      if text <> "" then
        state.entries_rev <-
-         { kind = Assistant; text; streaming = false; has_delta = false }
+         { kind = Assistant; text; streaming = false; has_delta = false;
+           started_at = None }
          :: state.entries_rev);
   state.streaming <- false;
+  touch state
+
+let handle_request_error state record =
+  finish_message_entries state;
+  add_error state
+    (Option.value (string_field "error" record)
+       ~default:"model request failed; retrying");
   touch state
 
 let handle_thinking state record =
@@ -224,6 +281,7 @@ let handle_thinking state record =
   | _ -> ()
 
 let handle_tool_call_start state record =
+  finish_message_entries state;
   match string_field "toolCallId" record with
   | None -> ()
   | Some call_id ->
@@ -240,7 +298,8 @@ let handle_tool_call_start state record =
         if id = call_id then existing.streaming <- false)
       state.active_tool_calls;
     let entry =
-      { kind = Tool_result; text = summary; streaming = true; has_delta = false }
+      { kind = Tool_result; text = summary; streaming = true; has_delta = false;
+        started_at = number_field "startedAt" record }
     in
     state.entries_rev <- entry :: state.entries_rev;
     state.active_tool_calls <-
@@ -264,9 +323,7 @@ let handle_tool_result state record =
       | Some name -> name
       | None -> "unknown tool")
   in
-  (match state.entries_rev with
-   | entry :: _ when entry.kind = Assistant -> entry.streaming <- false
-   | _ -> ());
+  finish_message_entries state;
   let call_id = string_field "toolCallId" record in
   let matched =
     match call_id with
@@ -343,6 +400,7 @@ let apply_state state data =
    | Some (`String path) when path <> "" -> state.project_dir <- Some path
    | Some (`String _) | Some `Null -> state.project_dir <- None
    | _ -> ());
+  state.git_branch <- string_field "gitBranch" data;
   (match field "model" data with
    | Some model ->
      state.model <- model_text model;
@@ -377,6 +435,8 @@ let apply_state state data =
    | Some (`Int value) when value > 0 -> state.context_window <- Some value
    | Some `Null -> state.context_window <- None
    | _ -> ());
+  state.cache_hit_rate <- float_field "cacheHitRate" data;
+  state.cost <- number_field "cost" data;
   apply_pending_queue state data;
   touch state
 
@@ -413,6 +473,38 @@ let queued_text_from_json json =
   in
   from_value json
 
+let replay_preview text =
+  let lines = String.split_on_char '\n' text in
+  let rec first = function
+    | [] -> ""
+    | line :: rest ->
+        let trimmed = String.trim line in
+        if trimmed = "" then first rest else trimmed
+  in
+  let line = first lines in
+  if String.length line <= 120 then line
+  else
+    let rec cut index =
+      if index <= 0 then 0
+      else if Char.code line.[index] land 0xC0 = 0x80 then cut (index - 1)
+      else index
+    in
+    String.sub line 0 (cut 120) ^ "..."
+
+let replay_summary_preview text =
+  let normalized =
+    String.map
+      (fun character ->
+        match character with
+        | '\n' | '\r' | '\t' -> ' '
+        | character -> character)
+      text
+    |> String.split_on_char ' '
+    |> List.filter (fun word -> word <> "")
+    |> String.concat " "
+  in
+  replay_preview normalized
+
 let add_messages state data =
   match field "messages" data with
   | Some (`List messages) ->
@@ -430,40 +522,33 @@ let add_messages state data =
          | Some "user" -> add_entry state User text
          | Some "assistant" -> add_entry state Assistant text
          | Some "toolResult" ->
-           let source =
+           let summary =
+             let valid = function
+               | Some (`String summary) when String.trim summary <> "" ->
+                   Some summary
+               | _ -> None
+             in
              match field "details" message with
              | Some (`Assoc fields) -> (
-               match List.assoc_opt "summary" fields with
-               | Some (`String summary) when summary <> "" -> summary
-               | _ -> text)
-             | _ -> text
-           in
-           let preview =
-             let lines = String.split_on_char '\n' source in
-             let rec first = function
-               | [] -> ""
-               | line :: rest ->
-                 let trimmed = String.trim line in
-                 if trimmed = "" then first rest else trimmed
-             in
-             let line = first lines in
-             if String.length line <= 120 then line
-             else
-               let rec cut index =
-                 if index <= 0 then 0
-                 else if Char.code line.[index] land 0xC0 = 0x80 then
-                   cut (index - 1)
-                 else index
-               in
-               String.sub line 0 (cut 120) ^ "..."
+                 match valid (List.assoc_opt "replaySummary" fields) with
+                 | Some _ as summary -> summary
+                 | None -> valid (List.assoc_opt "summary" fields))
+             | _ -> None
            in
            let name =
              Option.value (string_field "toolName" message) ~default:"tool"
            in
-           let label =
-             if preview = "" then name else name ^ ": " ^ preview
-           in
-           add_entry state Tool_result label
+           (match summary with
+           | Some summary ->
+               let preview = replay_summary_preview summary in
+               add_entry state Tool_result
+                 (if preview = "" then name else preview)
+           | None ->
+               let preview = replay_preview text in
+               let label =
+                 if preview = "" then name else name ^ ": " ^ preview
+               in
+               add_entry state Tool_result label)
          | _ -> add_entry state Notice (Yojson.Basic.to_string message));
         (match string_field "reasoning_content" message with
          | Some thinking when thinking <> "" -> add_entry state Thinking thinking
@@ -562,12 +647,14 @@ let handle_record state record =
   | Some "message_start" -> handle_message_start state record
   | Some "message_update" -> handle_message_update state record
   | Some "message_end" -> handle_message_end state record
+  | Some "request_error" -> handle_request_error state record
   | Some "thinking_update" -> handle_thinking state record
   | Some "tool_call_start" -> handle_tool_call_start state record
   | Some "tool_result" -> handle_tool_result state record
   | Some "subagent_count" -> handle_subagent_count state record
   | Some "context_compacted" -> handle_compaction state record
   | Some "agent_settled" ->
+    finish_message_entries state;
     List.iter (fun (_, item : string * entry) -> item.streaming <- false)
       state.active_tool_calls;
     state.active_tool_calls <- [];
@@ -623,6 +710,10 @@ let compact_request ~id ~keep_user_turns =
         | Some keep -> ["keepUserTurns", `Int keep]
         | None -> []))
 
+let rollback_request ~id ~target_id =
+  `Assoc
+    ["id", `String id; "type", `String "rollback"; "targetId", `String target_id]
+
 let split_words line =
   let length = String.length line in
   let rec skip index =
@@ -655,6 +746,9 @@ let parse_slash line =
     | _ -> Invalid "keep count must be a non-negative integer")
   | ["/thinking"; "on"] -> Thinking true
   | ["/thinking"; "off"] -> Thinking false
+  | ["/wrap"] -> Wrap None
+  | ["/wrap"; "on"] -> Wrap (Some true)
+  | ["/wrap"; "off"] -> Wrap (Some false)
   | ["/theme"] -> Theme None
   | ["/theme"; value] -> (
     match Terminal_style.parse_theme value with
@@ -664,15 +758,23 @@ let parse_slash line =
   | ["/image"; "clear"] -> Image_clear
   | "/image" :: "clear" :: _ -> Invalid "invalid arguments for /image"
   | "/image" :: paths when paths <> [] -> Image_add paths
+  | ["/scratchpad"] -> Scratchpad
   | ["/new"] -> New
   | ["/resume"] -> Resume
+  | ["/fork"] -> Fork (None, None)
+  | ["/fork"; entry_id] when entry_id <> "" -> Fork (Some entry_id, None)
+  | ["/fork"; entry_id; new_id] when entry_id <> "" && new_id <> "" ->
+    Fork (Some entry_id, Some new_id)
+  | ["/rollback"] -> Rollback None
+  | ["/rollback"; target_id] when target_id <> "" -> Rollback (Some target_id)
   | ["/name"] -> Name None
   | "/name" :: words -> Name (Some (String.concat " " words))
   | ["/help"] -> Help
   | ["/quit"] -> Quit
   | command :: _ when List.mem command
-                        ["/state"; "/messages"; "/compact"; "/thinking"; "/theme";
-                         "/image"; "/new"; "/resume"; "/name"; "/help"; "/quit"] ->
+                        ["/state"; "/messages"; "/compact"; "/thinking"; "/wrap"; "/theme";
+                         "/image"; "/scratchpad"; "/new"; "/resume"; "/fork";
+                         "/rollback"; "/name"; "/help"; "/quit"] ->
     Invalid ("invalid arguments for " ^ command)
   | command :: _ -> Invalid ("unknown tui command: " ^ command)
   | [] -> Invalid "empty command"

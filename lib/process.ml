@@ -39,6 +39,30 @@ let status_code status =
 
 let close_noerr fd = try Unix.close fd with _ -> ()
 
+type child = {
+  pid : int;
+  mutable stdout_fd : Unix.file_descr option;
+  mutable stderr_fd : Unix.file_descr option;
+}
+
+let child_pid child = child.pid
+let stdout_fd child = child.stdout_fd
+let stderr_fd child = child.stderr_fd
+
+let close_stdout child =
+  match child.stdout_fd with
+  | None -> ()
+  | Some fd ->
+    close_noerr fd;
+    child.stdout_fd <- None
+
+let close_stderr child =
+  match child.stderr_fd with
+  | None -> ()
+  | Some fd ->
+    close_noerr fd;
+    child.stderr_fd <- None
+
 let environment_with overrides =
   let names = List.map fst overrides in
   let inherited =
@@ -68,21 +92,31 @@ let resolve_executable path executable =
     in
     search (String.split_on_char ':' path)
 
+let prepare_command env argv =
+  let child_environment = Option.map environment_with env in
+  let argv =
+    match env, argv with
+    | Some overrides, executable :: rest -> (
+      match List.assoc_opt "PATH" overrides with
+      | Some path -> resolve_executable path executable :: rest
+      | None -> argv)
+    | _ -> argv
+  in
+  child_environment, argv
+
+let exec_command child_environment argv =
+  match child_environment with
+  | Some environment ->
+    Unix.execvpe (List.hd argv) (Array.of_list argv) environment
+  | None -> Unix.execvp (List.hd argv) (Array.of_list argv)
+
 let run ?stdin ?stdout ?stderr ?on_stdout ?env argv =
   if Cancel.cancel_requested () then Error Cancel.cancellation_message
   else if argv = [] then Error "no command supplied"
   else if stdout <> None && on_stdout <> None then
     Error "stdout file and on_stdout cannot be combined"
   else
-    let child_environment = Option.map environment_with env in
-    let argv =
-      match env, argv with
-      | Some overrides, executable :: rest -> (
-        match List.assoc_opt "PATH" overrides with
-        | Some path -> resolve_executable path executable :: rest
-        | None -> argv)
-      | _ -> argv
-    in
+    let child_environment, argv = prepare_command env argv in
     try
       let pipe =
         match on_stdout with
@@ -119,10 +153,7 @@ let run ?stdin ?stdout ?stderr ?on_stdout ?env argv =
               (match stderr with
                | Some path -> redirect_to_file Unix.stderr path 0o600
                | None -> ());
-              (match child_environment with
-               | Some environment ->
-                 Unix.execvpe (List.hd argv) (Array.of_list argv) environment
-               | None -> Unix.execvp (List.hd argv) (Array.of_list argv))
+              exec_command child_environment argv
             with exn ->
               (try write_all Unix.stderr (Printexc.to_string exn ^ "\n")
                with _ -> ());
@@ -169,4 +200,92 @@ let run ?stdin ?stdout ?stderr ?on_stdout ?env argv =
               let _, status = wait_for_pid pid in
               if Cancel.cancel_requested () then Error Cancel.cancellation_message
               else Ok (status_code status))
+    with Unix.Unix_error (error, _, _) -> Error (Unix.error_message error)
+
+let rec waitpid_nonblocking pid =
+  try Unix.waitpid [Unix.WNOHANG] pid with
+  | Unix.Unix_error (Unix.EINTR, _, _) -> waitpid_nonblocking pid
+
+let wait_nonblocking child =
+  try
+    let waited, status = waitpid_nonblocking child.pid in
+    if waited = 0 then Ok None else Ok (Some (status_code status))
+  with Unix.Unix_error (error, _, _) -> Error (Unix.error_message error)
+
+let wait child =
+  try
+    let _, status = wait_for_pid child.pid in
+    Ok (status_code status)
+  with Unix.Unix_error (error, _, _) -> Error (Unix.error_message error)
+
+(* Start a detached child with EOF-capable stdin and bounded-capture pipes.
+   The caller owns reaping and explicit termination. In particular, this child
+   is not registered with prompt-wide cancellation. *)
+let start_captured ?stdin ?env argv =
+  if argv = [] then Error "no command supplied"
+  else
+    let stdin = Option.value ~default:"/dev/null" stdin in
+    let child_environment, argv = prepare_command env argv in
+    try
+      let stdout_read, stdout_write = Unix.pipe () in
+      let stderr_read, stderr_write =
+        try Unix.pipe () with exn ->
+          close_noerr stdout_read;
+          close_noerr stdout_write;
+          raise exn
+      in
+      (try
+         List.iter Unix.set_close_on_exec
+           [stdout_read; stdout_write; stderr_read; stderr_write]
+       with exn ->
+         List.iter close_noerr
+           [stdout_read; stdout_write; stderr_read; stderr_write];
+         raise exn);
+      let pid =
+        try Unix.fork () with exn ->
+          List.iter close_noerr
+            [stdout_read; stdout_write; stderr_read; stderr_write];
+          raise exn
+      in
+      if pid = 0 then (
+        Cancel.clear_active ();
+        (try ignore (Unix.setsid ()) with _ -> ());
+        (try Sys.set_signal Sys.sigint Sys.Signal_default with _ -> ());
+        let attempt : unit -> unit =
+          fun () ->
+            try
+              redirect_to_file Unix.stdin stdin 0o644;
+              Unix.close stdout_read;
+              Unix.close stderr_read;
+              Unix.dup2 stdout_write Unix.stdout;
+              if stdout_write <> Unix.stdout then Unix.close stdout_write;
+              Unix.dup2 stderr_write Unix.stderr;
+              if stderr_write <> Unix.stderr then Unix.close stderr_write;
+              exec_command child_environment argv
+            with exn ->
+              (try write_all Unix.stderr (Printexc.to_string exn ^ "\n")
+               with _ -> ());
+              Unix._exit 127
+        in
+        attempt ();
+        Unix._exit 127)
+      else (
+        close_noerr stdout_write;
+        close_noerr stderr_write;
+        match
+          (try
+             Unix.set_nonblock stdout_read;
+             Unix.set_nonblock stderr_read;
+             Ok ()
+           with Unix.Unix_error (error, _, _) ->
+             Error (Unix.error_message error))
+        with
+        | Ok () ->
+          Ok { pid; stdout_fd = Some stdout_read; stderr_fd = Some stderr_read }
+        | Error error ->
+          close_noerr stdout_read;
+          close_noerr stderr_read;
+          Cancel.terminate_process_tree ~group_fallback:true pid;
+          (try ignore (wait_for_pid pid) with _ -> ());
+          Error error)
     with Unix.Unix_error (error, _, _) -> Error (Unix.error_message error)

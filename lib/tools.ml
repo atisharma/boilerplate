@@ -38,10 +38,42 @@ let edit_timeout_property =
     "Optional positive timeout in seconds for the post-edit lint command; overrides [sandbox] tool_timeout_seconds / BOILERPLATE_TOOL_TIMEOUT (default 30 seconds)"
     (`Assoc ["type", `String "integer"; "minimum", `Int 1])
 
-let shell_schema =
+let shell_timeout_property =
+  described
+    "Optional positive timeout in seconds; persistent calls have no deadline when omitted, while one-shot calls override [sandbox] tool_timeout_seconds / BOILERPLATE_TOOL_TIMEOUT (default 30 seconds)"
+    (`Assoc ["type", `String "integer"; "minimum", `Int 1])
+
+let one_shot_shell_schema =
   function_schema "shell" "Run a shell command in the attached project or session workspace"
     (`Assoc ["command", string_property; "timeout_seconds", timeout_property])
     [`String "command"]
+
+let shell_schema =
+  function_schema "shell" "Run a shell command in the attached project or session workspace"
+    (`Assoc
+       ["command", string_property;
+        "timeout_seconds", shell_timeout_property;
+        "persistent",
+        described
+          "Start a session-scoped persistent command and return immediately; requires a non-empty id and has no default timeout"
+          (`Assoc ["type", `String "boolean"; "default", `Bool false]);
+        "id",
+        described
+          "Required non-empty stable ID for a persistent command; invalid for one-shot calls"
+          string_property])
+    [`String "command"]
+
+let process_schema =
+  function_schema "process"
+    "Inspect output from, or stop, a persistent shell command"
+    (`Assoc
+       ["action",
+        `Assoc
+          ["type", `String "string";
+           "enum", `List (List.map (fun action -> `String action) ["status"; "output"; "stop"])];
+        "id",
+        described "ID of a persistent command owned by this session" string_property])
+    [`String "action"; `String "id"]
 
 let read_schema =
   function_schema "read_file"
@@ -212,18 +244,18 @@ let bounded_int_property ~default ~minimum ~maximum =
 
 let memory_read_schema =
   function_schema "memory_read"
-    "Read confined memory, notes, daily UTC logs, arbitrary root files, or list the memory tree"
+    "Read confined memory, notes, subjects, daily UTC logs, arbitrary root files, or list the memory tree"
     (`Assoc
        ["target",
-        enum_property ["long_term"; "scratchpad"; "daily"; "note"; "file"; "list"];
+        enum_property ["long_term"; "scratchpad"; "daily"; "note"; "subject"; "file"; "list"];
         "date", string_property; "path", string_property])
     [`String "target"]
 
 let memory_write_schema =
   function_schema "memory_write"
-    "Append or atomically overwrite confined long-term, daily UTC, or notes/ memory content"
+    "Append or atomically overwrite confined long-term, daily UTC, notes/, or subjects/ memory content"
     (`Assoc
-       ["target", enum_property ["long_term"; "daily"; "note"];
+       ["target", enum_property ["long_term"; "daily"; "note"; "subject"];
         "content", string_property;
         "mode",
         `Assoc
@@ -235,9 +267,9 @@ let memory_write_schema =
 
 let memory_edit_schema =
   function_schema "memory_edit"
-    "Replace exact text in confined long-term, daily UTC, or notes/ memory; requires a unique match unless replaceAll is true"
+    "Replace exact text in confined long-term, daily UTC, notes/, or subjects/ memory; requires a unique match unless replaceAll is true"
     (`Assoc
-       ["target", enum_property ["long_term"; "daily"; "note"];
+       ["target", enum_property ["long_term"; "daily"; "note"; "subject"];
         "date", string_property; "path", string_property;
         "oldText", string_property; "newText", string_property;
         "replaceAll",
@@ -248,7 +280,7 @@ let memory_forget_schema =
   function_schema "memory_forget"
     "Remove exact text from confined memory by replacing it with an empty string; requires a unique match unless replaceAll is true"
     (`Assoc
-       ["target", enum_property ["long_term"; "daily"; "note"];
+       ["target", enum_property ["long_term"; "daily"; "note"; "subject"];
         "date", string_property; "path", string_property;
         "oldText", string_property;
         "replaceAll",
@@ -257,9 +289,9 @@ let memory_forget_schema =
 
 let memory_delete_schema =
   function_schema "memory_delete"
-    "Delete an entire confined long-term, daily UTC, or notes/ memory file; confirm must be true"
+    "Delete an entire confined long-term, daily UTC, notes/, or subjects/ memory file; confirm must be true"
     (`Assoc
-       ["target", enum_property ["long_term"; "daily"; "note"];
+       ["target", enum_property ["long_term"; "daily"; "note"; "subject"];
         "date", string_property; "path", string_property;
         "confirm", `Assoc ["type", `String "boolean"]])
     [`String "target"; `String "confirm"]
@@ -294,14 +326,20 @@ let session_list_schema =
 
 let session_search_schema =
   function_schema "session_search"
-    "Search rendered raw session entries and text workspace artifacts read-only with case-insensitive OR terms and paging"
+    "Search rendered raw session entries and text workspace artifacts read-only with SQLite FTS5, optional UTC bounds, reranking, recency boost, and paging"
     (`Assoc
        ["query", string_property;
         "limit", bounded_int_property ~default:(Some 5) ~minimum:1 ~maximum:20;
         "page",
         described "1-based result page (default 1)"
           (`Assoc
-             ["type", `String "integer"; "minimum", `Int 1; "default", `Int 1])])
+             ["type", `String "integer"; "minimum", `Int 1; "default", `Int 1]);
+        "since",
+        described "Inclusive lower bound as an ISO 8601 UTC timestamp"
+          string_property;
+        "until",
+        described "Exclusive upper bound as an ISO 8601 UTC timestamp"
+          string_property])
     [`String "query"]
 
 let session_read_schema =
@@ -360,7 +398,7 @@ let subagent_schema =
         `Assoc
           ["type", `String "array"; "items", string_property;
            "description",
-           `String "Optional allowlist for run/start; omitted uses the agent role allowlist when present, otherwise all standard tools except subagent; explicit empty grants no tools"];
+           `String "Optional allowlist for run/start; omitted uses the agent role allowlist when present, otherwise all standard tools except subagent and process; persistent shell calls are rejected; explicit empty grants no tools"];
         "agent",
         described
           "Optional named subagent role for run/start; explicit tools, profile, and thinking override role defaults"
@@ -387,7 +425,7 @@ let skill_read_schema =
     [`String "name"]
 
 let schemas =
-  [shell_schema; read_schema; view_image_schema; write_schema; edit_schema; search_schema;
+  [shell_schema; process_schema; read_schema; view_image_schema; write_schema; edit_schema; search_schema;
    web_search_schema; fetch_content_schema; subagent_schema; skill_list_schema; skill_read_schema;
    memory_read_schema; memory_write_schema; memory_edit_schema; memory_forget_schema;
    memory_delete_schema; scratchpad_schema; memory_search_schema;
@@ -402,7 +440,7 @@ let schema_name schema =
 let subagent_tool_names =
   schemas
   |> List.filter_map schema_name
-  |> List.filter (fun name -> name <> "subagent")
+  |> List.filter (fun name -> name <> "subagent" && name <> "process")
 
 let parse_subagent_tools_values values =
   let rec parse = function
@@ -1515,6 +1553,44 @@ let output_text output =
   else if text = "" then Printf.sprintf "[exit %d]" output.Tool.exit_code
   else text ^ Printf.sprintf "\n[exit %d]" output.Tool.exit_code
 
+let persistent_snapshot_json ~include_output snapshot =
+  let optional_int value =
+    match value with Some value -> `Int value | None -> `Null
+  in
+  let fields =
+    ["id", `String snapshot.Sandbox.process_id;
+     "status", `String (Sandbox.persistent_status_name snapshot.Sandbox.process_status);
+     "exit_code", optional_int snapshot.Sandbox.process_exit_code;
+     "timeout_seconds", optional_int snapshot.Sandbox.process_timeout_seconds]
+  in
+  let fields =
+    if include_output then
+      fields
+      @ ["stdout", `String snapshot.Sandbox.process_stdout;
+         "stderr", `String snapshot.Sandbox.process_stderr;
+         "truncated", `Bool snapshot.Sandbox.process_truncated;
+         "stdout_bytes", `Int snapshot.Sandbox.stdout_bytes;
+         "stderr_bytes", `Int snapshot.Sandbox.stderr_bytes]
+    else fields
+  in
+  `Assoc fields
+
+let persistent_tool_output ~include_output ?already_finished snapshot =
+  let json = persistent_snapshot_json ~include_output snapshot in
+  let json =
+    match already_finished with
+    | None -> json
+    | Some already_finished ->
+      (`Assoc
+         (match json with
+          | `Assoc fields -> fields @ ["alreadyFinished", `Bool already_finished]
+          | _ -> assert false))
+  in
+  { Tool.stdout = Yojson.Basic.to_string json;
+    stderr = "";
+    exit_code = 0;
+    truncated = include_output && snapshot.Sandbox.process_truncated }
+
 let inline_output_threshold = 16_000
 let excerpt_edge_characters = 2_000
 
@@ -1771,11 +1847,90 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
         stderr = ""; exit_code = 0; truncated = false }
   | "shell" -> (
     let* command = required_string "command" call.Model.arguments in
+    let* persistent =
+      match Util.field "persistent" call.Model.arguments with
+      | None -> Ok false
+      | Some (`Bool value) -> Ok value
+      | Some _ -> Error "persistent must be a boolean"
+    in
+    let* process_id = optional_string "id" call.Model.arguments in
+    let* () =
+      match persistent, process_id with
+      | true, None -> Error "persistent shell requires a non-empty id"
+      | true, Some "" -> Error "persistent shell requires a non-empty id"
+      | false, Some _ -> Error "id is only valid when persistent is true"
+      | _ -> Ok ()
+    in
+    let* () =
+      match Util.field "pid" call.Model.arguments with
+      | Some _ -> Error "shell does not accept pid"
+      | None -> Ok ()
+    in
     let* timeout_seconds =
       optional_positive_int "timeout_seconds" call.Model.arguments
     in
-    execute_tool ~timeout_seconds ~session_dir ~id
-      ~argv:(Util.bash_argv command))
+    let* () =
+      let* depth = Subagent_depth.current_depth () in
+      if persistent && depth > 0 then
+        Error "persistent shell commands are not allowed in subagent tools"
+      else Ok ()
+    in
+    if persistent then
+      let process_id =
+        match process_id with Some process_id -> process_id | None -> assert false
+      in
+      let* snapshot =
+        Sandbox.start_persistent ~session_dir ~id ~process_id ~timeout_seconds
+          ~argv:(Util.bash_argv command)
+      in
+      Ok (persistent_tool_output ~include_output:false snapshot)
+    else
+      execute_tool ~timeout_seconds ~session_dir ~id
+        ~argv:(Util.bash_argv command))
+  | "process" -> (
+    let* action = required_string "action" call.Model.arguments in
+    let* () =
+      if List.mem action ["status"; "output"; "stop"] then Ok ()
+      else Error "process action must be status|output|stop"
+    in
+    let* process_id = required_string "id" call.Model.arguments in
+    let* () =
+      if process_id = "" then Error "process id must be non-empty" else Ok ()
+    in
+    let* () =
+      match call.Model.arguments with
+      | `Assoc fields -> (
+        match
+          List.find_opt
+            (fun (name, _) -> not (List.mem name ["action"; "id"]))
+            fields
+        with
+        | Some (name, _) -> Error ("process does not accept " ^ name ^ " field")
+        | None -> Ok ())
+      | _ -> Ok ()
+    in
+    let* () =
+      let* depth = Subagent_depth.current_depth () in
+      if depth > 0 then Error "process is not allowed in subagent tools" else Ok ()
+    in
+    match action with
+    | "status" -> (
+      let* snapshot =
+        Sandbox.persistent_status ~session_dir ~id ~process_id
+      in
+      Ok (persistent_tool_output ~include_output:false snapshot))
+    | "output" -> (
+      let* snapshot =
+        Sandbox.persistent_output ~session_dir ~id ~process_id
+      in
+      Ok (persistent_tool_output ~include_output:true snapshot))
+    | "stop" -> (
+      let* snapshot, already_finished =
+        Sandbox.stop_persistent ~session_dir ~id ~process_id
+      in
+      Ok
+        (persistent_tool_output ~include_output:true ~already_finished snapshot))
+    | _ -> assert false)
   | "read_file" -> (
     let* path = required_string "path" call.Model.arguments in
     let* timeout_seconds =
@@ -2125,9 +2280,12 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
     match Skills.list () with
     | Error error -> Error error
     | Ok catalogue ->
+      let stdout = Skills.format_catalogue catalogue in
+      if utf8_length stdout > inline_output_threshold then
+        details_out :=
+          Some (`Assoc ["skillCount", `Int (List.length catalogue.entries)]);
       Ok
-        { Tool.stdout = Skills.format_catalogue catalogue;
-          stderr = ""; exit_code = 0; truncated = false })
+        { Tool.stdout = stdout; stderr = ""; exit_code = 0; truncated = false })
   | "skill_read" -> (
     let* name = required_string "name" call.Model.arguments in
     let* path = optional_string "path" call.Model.arguments in
@@ -2290,15 +2448,26 @@ and execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~
 and subagent_capability ~tools =
   let* () = validate_subagent_tools tools in
   let filtered_schemas =
-    List.filter
+    List.filter_map
       (fun schema ->
         match schema_name schema with
-        | Some name -> List.mem name tools
-        | None -> false)
+        | Some "process" -> None
+        | Some "shell" when List.mem "shell" tools -> Some one_shot_shell_schema
+        | Some name when List.mem name tools -> Some schema
+        | _ -> None)
       schemas
   in
   let execute_detailed ~provider_model ~models_path ~session_dir ~id ~call =
-    if List.mem call.Model.name tools then
+    let persistent_shell =
+      call.Model.name = "shell"
+      &&
+      match Util.field "persistent" call.Model.arguments with
+      | Some (`Bool true) -> true
+      | _ -> false
+    in
+    if call.Model.name = "process" || persistent_shell then
+      Error ("subagent tool is not allowed: " ^ call.Model.name)
+    else if List.mem call.Model.name tools then
       execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~call
     else Error ("subagent tool is not allowed: " ^ call.Model.name)
   in

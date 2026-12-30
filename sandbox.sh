@@ -245,6 +245,58 @@ fi
 if [ -n "$prepended" ]; then
     sandbox_path="$prepended:$sandbox_path"
 fi
+# Expose a Wayland display socket (e.g. from waypipe ssh) to the sandbox.
+# The sandbox gets its own writable XDG_RUNTIME_DIR; only the display socket
+# is mounted from the host, so host runtime sockets stay out of the sandbox.
+wayland_display=${WAYLAND_DISPLAY:-}
+if [ -n "$wayland_display" ]; then
+    if [[ "$wayland_display" = /* ]]; then
+        host_socket=$wayland_display
+        socket_name=${host_socket##*/}
+    else
+        if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+            echo "sandbox.sh: WAYLAND_DISPLAY is set but XDG_RUNTIME_DIR is empty" >&2
+            exit 1
+        fi
+        host_socket="$XDG_RUNTIME_DIR/$wayland_display"
+        socket_name=$wayland_display
+    fi
+    case "$socket_name" in
+        ''|.|..|*/*)
+            echo "sandbox.sh: invalid WAYLAND_DISPLAY: $wayland_display" >&2
+            exit 1
+            ;;
+    esac
+    if [ ! -S "$host_socket" ]; then
+        echo "sandbox.sh: Wayland socket not found: $host_socket" >&2
+        exit 1
+    fi
+    sandbox_runtime=/tmp/wayland-runtime
+    args+=(--dir "$sandbox_runtime" --chmod 0700 "$sandbox_runtime")
+    args+=(--ro-bind "$host_socket" "$sandbox_runtime/$socket_name")
+    args+=(--setenv XDG_RUNTIME_DIR "$sandbox_runtime")
+    args+=(--setenv WAYLAND_DISPLAY "$socket_name")
+    args+=(--setenv XDG_SESSION_TYPE "${XDG_SESSION_TYPE:-wayland}")
+    args+=(--setenv GDK_BACKEND "${GDK_BACKEND:-wayland}")
+    args+=(--setenv QT_QPA_PLATFORM "${QT_QPA_PLATFORM:-wayland}")
+    args+=(--setenv SDL_VIDEODRIVER "${SDL_VIDEODRIVER:-wayland}")
+    args+=(--setenv MOZ_ENABLE_WAYLAND "${MOZ_ENABLE_WAYLAND:-1}")
+    # Pass a local X11 display (e.g. from xwayland-satellite) into the sandbox.
+    if [[ "${DISPLAY:-}" =~ ^:([0-9]+)(\.[0-9]+)?$ ]]; then
+        x11_socket=/tmp/.X11-unix/X${BASH_REMATCH[1]}
+        if [ ! -S "$x11_socket" ]; then
+            echo "sandbox.sh: X11 socket not found: $x11_socket" >&2
+            exit 1
+        fi
+        args+=(--dir /tmp/.X11-unix)
+        args+=(--ro-bind "$x11_socket" "$x11_socket")
+        args+=(--setenv DISPLAY "$DISPLAY")
+        if [[ "${XAUTHORITY:-}" = /* ]] && [ -f "$XAUTHORITY" ]; then
+            args+=(--ro-bind "$XAUTHORITY" "$XAUTHORITY")
+            args+=(--setenv XAUTHORITY "$XAUTHORITY")
+        fi
+    fi
+fi
 args+=(--chdir /workspace)
 args+=(--setenv HOME "$home")
 args+=(--setenv PATH "$sandbox_path")

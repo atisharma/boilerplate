@@ -92,7 +92,7 @@ val run_tools_with_thinking_and_compaction_callbacks_and_system_prompt_content_a
   system_prompt:string -> profile:string option -> thinking:string option ->
   on_text_delta:(string -> unit) ->
   on_tool_result:(string * string * Yojson.Basic.t option * string option -> unit) ->
-  on_tool_call:(string * string * string -> unit) ->
+  on_tool_call:(string * string * string * float option -> unit) ->
   session_dir:string -> id:string -> provider_model:string -> models_path:string ->
   prompt_content:Yojson.Basic.t -> (detailed_run, string) result
 

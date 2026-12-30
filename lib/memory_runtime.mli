@@ -9,8 +9,10 @@ val root : unit -> string
 
 (** Read a memory target without modifying file contents.
 
-    Targets are [long_term], [scratchpad], [daily], [note], [file], and [list].
-    Explicit [path] is accepted only for [note] and [file]. Individual reads
+    Targets are [long_term], [scratchpad], [daily], [note], [subject], [file],
+    and [list]. Explicit [path] is accepted only for [note], [subject], and
+    [file]. [subject] paths are relative to [subjects/] and confined there.
+    Individual reads
     are limited to 1,048,576 bytes. Missing long-term and scratchpad files
     return empty output; other missing files return an error. Listing examines
     at most 500 files per directory enumeration and truncates output at 65,536
@@ -18,8 +20,9 @@ val root : unit -> string
 val execute_read :
   root:string -> Yojson.Basic.t -> (Tool.output, string) result
 
-(** Write a long-term, daily, or note target with append or overwrite.
+(** Write a long-term, daily, note, or subject target with append or overwrite.
 
+    [subject] requires a relative Markdown path confined to [subjects/].
     Input content and the resulting file are each limited to 1,048,576 bytes.
     The operation creates missing root directories. Lock acquisition waits up
     to five seconds, and the target's advisory lock is held for the duration
@@ -29,7 +32,8 @@ val execute_read :
 val execute_write :
   root:string -> Yojson.Basic.t -> (Tool.output, string) result
 
-(** Replace exact text in an existing memory file.
+(** Replace exact text in an existing memory file. The [subject] target is
+    confined to [subjects/].
 
     [oldText] must be non-empty and occur once unless [replaceAll] is true.
     The input and updated files are limited to 1,048,576 bytes. Lock
@@ -39,11 +43,13 @@ val execute_edit :
   root:string -> Yojson.Basic.t -> (Tool.output, string) result
 
 (** Remove exact text from an existing memory file using the same validation,
-    locking, bounds, and atomic-replacement rules as [execute_edit]. *)
+    locking, bounds, and atomic-replacement rules as [execute_edit]. The
+    [subject] target is confined to [subjects/]. *)
 val execute_forget :
   root:string -> Yojson.Basic.t -> (Tool.output, string) result
 
-(** Delete an existing memory file after [confirm] is true.
+(** Delete an existing memory file after [confirm] is true. The [subject]
+    target is confined to [subjects/].
 
     Lock acquisition waits up to five seconds, and the target lock is held for
     the duration of the operation, which unlinks the file. Edit-style atomic
@@ -62,6 +68,13 @@ val execute_delete :
     the first successful list or mutation. *)
 val execute_scratchpad :
   root:string -> Yojson.Basic.t -> (Tool.output, string) result
+
+(** Read SCRATCHPAD.md for display without locking or rewriting the file.
+
+    A missing memory root is created. Stable-ID metadata comments are removed
+    from valid checkbox item lines, and an empty or missing scratchpad is
+    reported as [Scratchpad is empty.]. *)
+val scratchpad_display : root:string -> (string, string) result
 
 (** Search non-hidden lowercase [.md] files recursively, including confined
     symlinks to regular files. A missing root is created.

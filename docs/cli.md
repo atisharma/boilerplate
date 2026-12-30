@@ -20,7 +20,10 @@ Sessions use versioned headers and `id`/`parentId` entry links. Session display
 names are additive `session_info` entries; when no non-empty name is set, the
 first user message is used for `/resume` and state display. Names do not change
 the session ID or files. Rollback appends a custom
-navigation marker instead of deleting history. Compaction appends a checkpoint and changes
+navigation marker instead of deleting history.
+`/fork [ENTRY_ID [NEW_ID]]` forks the current session at an entry, defaulting
+to the active leaf and generating a new session id when omitted.
+Compaction appends a checkpoint and changes
 the model-visible context projection without rewriting earlier entries. An attached project
 is recorded additively as `projectDir` and `projectReadOnly` in the session header; the
 header's `cwd` remains the process working directory. New headers also record the
@@ -236,9 +239,14 @@ Build the executable with `dune build @all` (see
 ./boilerplate --session-dir ./sessions --project ./project new project-demo
 ./boilerplate --session-dir ./sessions --project-read-only ./project shell project-demo 'dune build'
 ./boilerplate web-search 'OCaml JSONL'
+./boilerplate session-index rebuild
 ./boilerplate get-search-results SEARCH_ID
 ./boilerplate get-search-content RESPONSE_ID [OFFSET] [LIMIT] [FIND_TEXT] [FIND_MODE]
 ```
+
+Use `boilerplate session-index rebuild` to delete and rebuild the SQLite FTS5
+session index from the current eligible sources. The command can be scheduled
+with cron; normal searches refresh changed sources incrementally.
 
 The `shell` command runs its argument through the same non-interactive bash
 invocation as the model shell tool; see
@@ -302,4 +310,9 @@ Failed tool executions are returned to the model as failed tool results so the
 agent can retry or recover. Fatal store, model, usage-record, and tool-loop
 errors still abort. Model requests use SSE streaming with
 `stream_options.include_usage=true`; each tool run with a model call appends an
-aggregate durable usage record.
+aggregate durable usage record. Every new model call persists per-call cost
+entries in `usage.cost`, with JSON `null` entries for unpriced or incomplete
+calls. RPC `get_state` reports cumulative `cost` and known
+`costSubtotal` in USD, using `null` for an unknown total or subtotal. Terminal
+`/state` displays those values as USD amounts or `unknown`; old usage records
+without cost remain readable and make the cumulative total unknown.

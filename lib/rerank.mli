@@ -9,6 +9,18 @@ type result = {
   position : int;
 }
 
+(** Ranking result for plain document strings. [Disabled] means no endpoint is
+    configured; [Ranked] contains one finite score per input document, in input
+    order. Scores are raw endpoint values and may fall outside [0,1]. *)
+type rank_result = Disabled | Ranked of float list
+
+(** Rank plain documents in one endpoint request. An unset or empty
+    [BOILERPLATE_RERANK_URL] returns [Ok Disabled] without an HTTP request.
+    Missing, duplicate, out-of-range, or non-finite scores are errors; partial
+    score responses are never returned. *)
+val rank_documents :
+  query:string -> string list -> (rank_result, string) Stdlib.result
+
 (** Rank deduplicated results. A non-empty [BOILERPLATE_RERANK_URL] selects
     the HTTP endpoint; an unset or empty endpoint preserves input order without
     reranking. Cohere/vLLM and DeepInfra request/response shapes are selected by

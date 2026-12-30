@@ -246,13 +246,21 @@ let test_tool_result_event () =
 let test_live_status_events () =
   let start =
     Yojson.Basic.to_string
-      (Rpc.tool_call_start_event "call-1" "shell" "shell \"printf hello\"")
+      (Rpc.tool_call_start_event ~started_at:123.5 "call-1" "shell"
+         "shell \"printf hello\"")
   in
   assert (contains start "\"type\":\"tool_call_start\"");
   assert (contains start "\"toolCallId\":\"call-1\"");
   assert (contains start "\"toolName\":\"shell\"");
   assert (contains start "\"summary\":\"shell \\\"printf hello\\\"\"");
+  assert (contains start "\"startedAt\":123.5");
   assert (not (contains start "(ok)"));
+  let edit =
+    Yojson.Basic.to_string
+      (Rpc.tool_call_start_event ~started_at:123.5 "call-edit" "edit_file"
+         "edit_file \"note.txt\"")
+  in
+  assert (not (contains edit "\"startedAt\":"));
   let count = Yojson.Basic.to_string (Rpc.subagent_count_event 3) in
   assert (contains count "\"type\":\"subagent_count\"");
   assert (contains count "\"active\":3")
@@ -595,6 +603,42 @@ let write_sequence_curl directory responses =
      ^ "  *) printf '%s' '" ^ List.hd (List.rev responses) ^ "' > \"$out\" ;;\nesac\n");
   Unix.chmod curl 0o755;
   curl
+
+let test_rpc_timed_tool_call_events () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let counter = Filename.concat directory "curl-count" in
+      let response =
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+        ^ "{\"id\":\"call-shell\",\"function\":{\"name\":\"shell\",\"arguments\":{\"command\":\"true\"}}},"
+        ^ "{\"id\":\"call-edit\",\"function\":{\"name\":\"edit_file\",\"arguments\":{\"path\":\"note.txt\",\"oldText\":\"old\",\"newText\":\"new\"}}}"
+        ^ "]}}]}"
+      in
+      let curl = write_sequence_curl directory [response; ok_reply] in
+      let fake_sandbox = Filename.concat directory "fake-sandbox" in
+      write fake_sandbox
+        "#!/bin/sh\nworkspace=$2\nshift 2\ncd \"$workspace\"\nexec \"$@\"\n";
+      Unix.chmod fake_sandbox 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_CALL_COUNT" counter;
+      Unix.putenv "BOILERPLATE_SANDBOX" fake_sandbox;
+      let _ =
+        ok (Store.create ~session_dir:directory ~id:"timed-events" ~cwd:"/tmp/work")
+      in
+      let output, errors, status =
+        run_rpc_commands ~id:"timed-events" ~directory ~config
+          ~commands:
+            [ "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"go\"}";
+              "{\"id\":\"2\",\"type\":\"get_messages\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (occurrences output "\"type\":\"tool_call_start\"" = 2);
+      assert (occurrences output "\"startedAt\":" = 1);
+      assert (contains output "\"toolCallId\":\"call-shell\"");
+      assert (contains output "\"toolCallId\":\"call-edit\"");
+      assert (contains output "\"replaySummary\":\"shell \\\"true\\\" (ok ");
+      assert (contains output "ok reply"))
 
 let test_rpc_system_prompt_reaches_request_only () =
   with_temp_dir (fun directory ->
@@ -1295,7 +1339,7 @@ let get_state_data output =
 let test_usage prompt completion total cached creation =
   { Model.prompt_tokens = prompt; completion_tokens = completion;
     total_tokens = total; cached_prompt_tokens = cached;
-    cache_creation_tokens = creation }
+    cache_creation_tokens = creation; cost = None }
 
 let write_raw_session directory id entries =
   let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
@@ -1352,6 +1396,34 @@ let test_rpc_get_state_reports_version () =
       let data = get_state_data output in
       assert (json_field "version" data = Some (`String Version.version));
       assert (json_field "activeSubagents" data = Some (`Int 0)))
+
+let test_rpc_get_state_git_branch () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let _ =
+        ok (Store.create ~session_dir:directory ~id:"git-branch" ~cwd:"/tmp/work")
+      in
+      let dot_git = Filename.concat directory ".git" in
+      Unix.mkdir dot_git 0o755;
+      let head = Filename.concat dot_git "HEAD" in
+      let env =
+        Array.append (Unix.environment ())
+          [| "BOILERPLATE_PROJECT_DIR=" ^ directory |]
+      in
+      let request () =
+        let output, errors, status =
+          run_rpc_commands_with_provider_env ~env
+            ~provider_model:"local/model-name" ~id:"git-branch" ~directory
+            ~config ~commands:[ "{\"id\":\"1\",\"type\":\"get_state\"}" ]
+        in
+        assert_clean_exit status;
+        assert (errors = "");
+        json_field "gitBranch" (get_state_data output)
+      in
+      write head "ref: refs/heads/main\n";
+      assert (request () = Some (`String "main"));
+      write head "0123456789abcdef0123456789abcdef01234567\n";
+      assert (request () = Some `Null))
 
 let test_rpc_session_name_command () =
   with_temp_dir (fun directory ->
@@ -1482,6 +1554,8 @@ let test_rpc_get_state_empty_metrics () =
       assert (json_field "cachedPromptTokens" data = Some (`Int 0));
       assert (json_field "cacheCreationTokens" data = Some (`Int 0));
       assert (json_field "cacheHitRate" data = Some `Null);
+      assert (json_field "cost" data = Some `Null);
+      assert (json_field "costSubtotal" data = Some `Null);
       assert (json_field "contextMessages" data = Some (`Int 0));
       assert (json_field "sessionEntries" data = Some (`Int 0));
       assert (json_field "usageRecords" data = Some (`Int 0));
@@ -1547,6 +1621,83 @@ let test_rpc_get_state_derives_total_tokens () =
       assert (json_field "completionTokens" data = Some (`Int 7));
       assert (json_field "totalTokens" data = Some (`Int 22));
       assert (json_field "cacheHitRate" data = Some `Null))
+
+let test_rpc_get_state_cost_aggregation () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let cost1 : Model.cost =
+        { input = 0.1; output = 0.2; cache_read = 0.03;
+          cache_write = 0.04; total = 0.37 }
+      in
+      let cost2 : Model.cost =
+        { input = 0.2; output = 0.3; cache_read = 0.04;
+          cache_write = 0.09; total = 0.63 }
+      in
+      let priced cost =
+        { (test_usage (Some 10) (Some 2) (Some 12) None None) with
+          Model.cost = Some { calls = [Some cost] } }
+      in
+      let priced_pair =
+        { (test_usage (Some 10) (Some 2) (Some 12) None None) with
+          Model.cost = Some { calls = [Some cost1; Some cost2] } }
+      in
+      let request id =
+        let output, errors, status =
+          run_rpc_commands ~id ~directory ~config
+            ~commands:[ "{\"id\":\"1\",\"type\":\"get_state\"}" ]
+        in
+        assert_clean_exit status;
+        assert (errors = "");
+        get_state_data output
+      in
+      write_raw_session directory "priced-cost"
+        [ raw_message "u1" None "user" "hello";
+          raw_usage "cost-1" (Some "u1") 1 (priced cost1);
+          raw_usage "cost-2" (Some "u1") 1 (priced cost2) ];
+      let data = request "priced-cost" in
+      (match json_field "cost" data, json_field "costSubtotal" data with
+       | Some (`Float total), Some (`Float subtotal) ->
+         assert (abs_float (total -. 1.0) < 0.0000001);
+         assert (abs_float (subtotal -. 1.0) < 0.0000001)
+       | _ -> failwith "fully priced session did not report a numeric cost");
+      write_raw_session directory "mixed-cost"
+        [ raw_message "u1" None "user" "hello";
+          raw_usage "cost-1" (Some "u1") 1 (priced cost1);
+          raw_usage "legacy" (Some "u1") 1
+            (test_usage (Some 5) (Some 1) (Some 6) None None);
+          raw_usage "cost-2" (Some "u1") 1 (priced cost2) ];
+      let data = request "mixed-cost" in
+      assert (json_field "cost" data = Some `Null);
+      (match json_field "costSubtotal" data with
+       | Some (`Float subtotal) -> assert (abs_float (subtotal -. 1.0) < 0.0000001)
+       | _ -> failwith "mixed session lost its known subtotal");
+      write_raw_session directory "mismatched-cost"
+        [ raw_message "u1" None "user" "hello";
+          raw_usage "mismatch" (Some "u1") 2 (priced cost1);
+          raw_usage "cost-2" (Some "u1") 1 (priced cost2) ];
+      let data = request "mismatched-cost" in
+      assert (json_field "cost" data = Some `Null);
+      (match json_field "costSubtotal" data with
+       | Some (`Float subtotal) -> assert (abs_float (subtotal -. 0.63) < 0.0000001)
+       | _ -> failwith "mismatched call count lost the other call's subtotal");
+      write_raw_session directory "too-many-cost-calls"
+        [ raw_message "u1" None "user" "hello";
+          raw_usage "too-many" (Some "u1") 1 priced_pair ];
+      let data = request "too-many-cost-calls" in
+      assert (json_field "cost" data = Some `Null);
+      assert (json_field "costSubtotal" data = Some `Null);
+      write_raw_session directory "zero-cost-calls"
+        [ raw_message "u1" None "user" "hello";
+          raw_usage "zero" (Some "u1") 0 (priced cost1) ];
+      let data = request "zero-cost-calls" in
+      assert (json_field "cost" data = Some `Null);
+      assert (json_field "costSubtotal" data = Some `Null);
+      let text =
+        Boilerplate.State_report.text
+          (`Assoc ["cost", `Float 0.25; "costSubtotal", `Null])
+      in
+      assert (contains text "cost (USD): $0.250000");
+      assert (contains text "cost subtotal (USD): unknown"))
 
 let test_rpc_prompt_multiple_tool_failures_allow_recovery () =
   (* Two unknown tools in one turn both produce failed results; the model can
@@ -1672,6 +1823,69 @@ let test_rpc_get_messages_details_serialization () =
       assert (contains output "\"toolName\":\"shell\"");
       assert (occurrences output "\"details\":" = 1);
       assert (contains output "\"details\":null"))
+
+let test_rpc_get_messages_derives_legacy_tool_summary () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let _ =
+        ok
+          (Store.create ~session_dir:directory ~id:"legacy-summary"
+             ~cwd:"/tmp/work")
+      in
+      let stamp = "\"timestamp\":\"2026-12-21T00:00:00.000Z\"" in
+      write (Store.session_path directory "legacy-summary")
+        ("{\"type\":\"session\",\"version\":3,\"id\":\"legacy-summary\","
+         ^ stamp ^ ",\"cwd\":\"/tmp/work\"}\n"
+         ^ "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,"
+         ^ stamp
+         ^ ",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"shell\",\"arguments\":{\"command\":\"printf hello\"}}],"
+         ^ stamp ^ "}}\n"
+         ^ "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\","
+         ^ stamp
+         ^ ",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"c1\",\"toolName\":\"shell\",\"content\":[{\"type\":\"text\",\"text\":\"raw output\"}],\"isError\":false,"
+         ^ stamp ^ "}}\n");
+      let output, errors, status =
+        run_rpc_commands ~id:"legacy-summary" ~directory ~config
+          ~commands:[ "{\"id\":\"1\",\"type\":\"get_messages\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (contains output "\"replaySummary\":\"shell \\\"printf hello\\\"\""))
+
+let test_rpc_get_messages_derives_summary_for_null_and_other_details () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let _ =
+        ok
+          (Store.create ~session_dir:directory ~id:"legacy-details"
+             ~cwd:"/tmp/work")
+      in
+      let stamp = "\"timestamp\":\"2026-12-21T00:00:00.000Z\"" in
+      write (Store.session_path directory "legacy-details")
+        ("{\"type\":\"session\",\"version\":3,\"id\":\"legacy-details\","
+         ^ stamp ^ ",\"cwd\":\"/tmp/work\"}\n"
+         ^ "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,"
+         ^ stamp
+         ^ ",\"message\":{\"role\":\"assistant\",\"content\":["
+         ^ "{\"type\":\"toolCall\",\"id\":\"c1\",\"name\":\"shell\",\"arguments\":{\"command\":\"printf one\"}},"
+         ^ "{\"type\":\"toolCall\",\"id\":\"c2\",\"name\":\"shell\",\"arguments\":{\"command\":\"printf two\"}}]"
+         ^ "," ^ stamp ^ "}}\n"
+         ^ "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\","
+         ^ stamp
+         ^ ",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"c1\",\"toolName\":\"shell\",\"content\":[{\"type\":\"text\",\"text\":\"raw one\"}],\"isError\":false,\"details\":null,"
+         ^ stamp ^ "}}\n"
+         ^ "{\"type\":\"message\",\"id\":\"m3\",\"parentId\":\"m2\","
+         ^ stamp
+         ^ ",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"c2\",\"toolName\":\"shell\",\"content\":[{\"type\":\"text\",\"text\":\"raw two\"}],\"isError\":false,\"details\":{\"other\":1},"
+         ^ stamp ^ "}}\n");
+      let output, errors, status =
+        run_rpc_commands ~id:"legacy-details" ~directory ~config
+          ~commands:[ "{\"id\":\"1\",\"type\":\"get_messages\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (contains output "\"replaySummary\":\"shell \\\"printf one\\\"\"");
+      assert (contains output "\"replaySummary\":\"shell \\\"printf two\\\"\""))
 
 let test_rpc_prompt_empty_message_and_id_handling () =
   (* An empty message is a valid prompt; response id handling echoes string
@@ -2011,7 +2225,7 @@ let injected_model_config : Model.config =
     addresses = ["127.0.0.1"];
     api_key = None;
     context_window = None;
-    supports_images = true }
+    supports_images = true; cost = None }
 
 let injected_model_capability ~responses ~completions ~received_schemas :
     Model.capability =
@@ -2051,7 +2265,7 @@ let test_run_tools_injected_capabilities () =
       let id = "injected-success" in
       let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
       let tool_call =
-        { Model.id = "call-1"; name = "injected"; arguments = `Assoc [] }
+        { Model.argument_error = None; Model.id = "call-1"; name = "injected"; arguments = `Assoc [] }
       in
       let responses =
         ref
@@ -2118,7 +2332,7 @@ let test_run_tools_injected_tool_error_allows_retry () =
       let id = "injected-error" in
       let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
       let tool_call =
-        { Model.id = "call-1"; name = "injected"; arguments = `Assoc [] }
+        { Model.argument_error = None; Model.id = "call-1"; name = "injected"; arguments = `Assoc [] }
       in
       let responses =
         ref
@@ -4518,9 +4732,12 @@ let () =
       test_rpc_get_state_empty_metrics;
       test_rpc_get_state_usage_metrics;
       test_rpc_get_state_derives_total_tokens;
+      test_rpc_get_state_cost_aggregation;
       test_rpc_prompt_multiple_tool_failures_allow_recovery;
       test_rpc_prompt_tool_failure_then_recovery;
       test_rpc_get_messages_details_serialization;
+      test_rpc_get_messages_derives_legacy_tool_summary;
+      test_rpc_get_messages_derives_summary_for_null_and_other_details;
       test_rpc_compact_command;
       test_rpc_automatic_compaction_event;
       test_rpc_prompt_empty_message_and_id_handling;
@@ -4560,6 +4777,7 @@ let () =
       test_rpc_client_missing_models_error;
       test_rpc_multi_content_details;
       test_rpc_tool_prompt;
+      test_rpc_timed_tool_call_events;
       test_rpc_provider_model_slashes;
       test_main_cli_context_edit_mutations;
       test_main_cli_branch_summary_and_custom_message;
@@ -4589,6 +4807,7 @@ let () =
       test_terminal_empty_prompt_has_no_extra_spacing;
       test_terminal_early_error_and_eof;
       test_rpc_get_state_reports_version;
+      test_rpc_get_state_git_branch;
       test_rpc_profile_state_metadata;
       test_rpc_sigint_cancels_and_continues;
       test_rpc_sigint_cancels_tool_tree;

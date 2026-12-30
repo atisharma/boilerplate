@@ -7,4 +7,4 @@
 
 (library
  (name boilerplate)
- (libraries base64 yojson unix uri threads zed uucp notty-community.unix cmarkit yaml otoml))
+ (libraries base64 yojson unix uri threads zed uucp notty-community.unix cmarkit yaml otoml sqlite3))

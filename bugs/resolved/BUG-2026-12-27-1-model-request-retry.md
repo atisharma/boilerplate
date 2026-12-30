@@ -22,3 +22,5 @@ Commit `fix: retry transient model request failures (BUG-2026-12-27-1)` retries 
 
 **Verification**
 Five fake-curl tests cover retry success and single durable turn, non-transient failure, HTTP 429 retry, exhausted retries, partial-output no-retry, and cancellation during backoff; `dune build`, `dune runtest`, `git diff --check`, and a local fresh-eyes review passed.
+
+**Superseded 2026-12-28**: transient failures are now retried even after partial output. `Model.complete_detailed_with_config` retries every transient failure with cancellable backoff and reports each retry through the process-wide attempt-error listener; the RPC server emits a `request_error` event and clients end the current assistant message so the retried stream starts a new one. See branch `feature/model-retry-2026-12-28` and `project/SPEC.md`.

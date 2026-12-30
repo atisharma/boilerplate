@@ -1,3 +1,22 @@
+type cost_rates = {
+  input : float;
+  output : float;
+  cache_read : float;
+  cache_write : float;
+}
+
+type cost = {
+  input : float;
+  output : float;
+  cache_read : float;
+  cache_write : float;
+  total : float;
+}
+
+type cost_summary = { calls : cost option list }
+
+let ( let* ) = Result.bind
+
 type config = {
   provider : string;
   model_id : string;
@@ -8,6 +27,7 @@ type config = {
   api_key : string option;
   context_window : int option;
   supports_images : bool;
+  cost : cost_rates option;
 }
 
 type effective = {
@@ -23,6 +43,7 @@ type tool_call = {
   id : string;
   name : string;
   arguments : Yojson.Basic.t;
+  argument_error : string option;
 }
 
 type usage = {
@@ -31,11 +52,21 @@ type usage = {
   total_tokens : int option;
   cached_prompt_tokens : int option;
   cache_creation_tokens : int option;
+  cost : cost_summary option;
 }
+
+let empty_cost_summary = { calls = [] }
 
 let empty_usage =
   { prompt_tokens = None; completion_tokens = None; total_tokens = None;
-    cached_prompt_tokens = None; cache_creation_tokens = None }
+    cached_prompt_tokens = None; cache_creation_tokens = None;
+    cost = Some empty_cost_summary }
+
+let unknown_cost_summary = { calls = [None] }
+
+let add_cost_summary a b =
+  let calls = function Some summary -> summary.calls | None -> [None] in
+  Some { calls = calls a @ calls b }
 
 let add_optional_int a b =
   match a, b with
@@ -51,7 +82,8 @@ let add_usage a b =
     cached_prompt_tokens =
       add_optional_int a.cached_prompt_tokens b.cached_prompt_tokens;
     cache_creation_tokens =
-      add_optional_int a.cache_creation_tokens b.cache_creation_tokens }
+      add_optional_int a.cache_creation_tokens b.cache_creation_tokens;
+    cost = add_cost_summary a.cost b.cost }
 
 (* Stream usage is cumulative: the newest present field replaces the old
    value, while an absent field retains the previous value. *)
@@ -65,12 +97,383 @@ let merge_usage current next =
     cached_prompt_tokens =
       choose current.cached_prompt_tokens next.cached_prompt_tokens;
     cache_creation_tokens =
-      choose current.cache_creation_tokens next.cache_creation_tokens }
+      choose current.cache_creation_tokens next.cache_creation_tokens;
+    cost = None }
 
 let has_usage usage =
   List.exists (fun value -> value <> None)
     [usage.prompt_tokens; usage.completion_tokens; usage.total_tokens;
      usage.cached_prompt_tokens; usage.cache_creation_tokens]
+
+let zero_cost =
+  { input = 0.; output = 0.; cache_read = 0.; cache_write = 0.; total = 0. }
+
+let add_cost a b =
+  { input = a.input +. b.input;
+    output = a.output +. b.output;
+    cache_read = a.cache_read +. b.cache_read;
+    cache_write = a.cache_write +. b.cache_write;
+    total = a.total +. b.total }
+
+let finite_cost cost =
+  List.for_all
+    (fun value -> value >= 0. && value <= max_float)
+    [cost.input; cost.output; cost.cache_read; cost.cache_write; cost.total]
+
+let valid_cost cost =
+  if not (finite_cost cost) then false
+  else
+    let calculated = cost.input +. cost.output +. cost.cache_read +. cost.cache_write in
+    let tolerance = 0.000001 *. abs_float cost.total in
+    abs_float (calculated -. cost.total) <= tolerance
+
+let cost_summary_parts summary =
+  let known =
+    List.filter_map
+      (function Some cost when valid_cost cost -> Some cost | _ -> None)
+      summary.calls
+  in
+  let subtotal =
+    match known with
+    | [] -> None
+    | _ :: _ -> (
+      let subtotal = List.fold_left add_cost zero_cost known in
+      if valid_cost subtotal then Some subtotal else None)
+  in
+  let complete =
+    summary.calls <> [] && subtotal <> None
+    && List.for_all
+         (function Some cost -> valid_cost cost | None -> false)
+         summary.calls
+  in
+  subtotal, complete
+
+let cost_totals summary =
+  match summary with
+  | None -> None, None
+  | Some summary ->
+    let subtotal, complete = cost_summary_parts summary in
+    let total =
+      if complete then Option.map (fun cost -> cost.total) subtotal else None
+    in
+    total, Option.map (fun cost -> cost.total) subtotal
+
+let nullable_float_json = function
+  | Some value when value >= 0. && value <= max_float -> `Float value
+  | _ -> `Null
+
+let cost_to_json cost =
+  if not (valid_cost cost) then `Null
+  else
+    `Assoc
+      ["input", nullable_float_json (Some cost.input);
+       "output", nullable_float_json (Some cost.output);
+       "cacheRead", nullable_float_json (Some cost.cache_read);
+       "cacheWrite", nullable_float_json (Some cost.cache_write);
+       "total", nullable_float_json (Some cost.total)]
+
+let cost_summary_to_json summary =
+  let subtotal, complete = cost_summary_parts summary in
+  let category select = nullable_float_json (Option.map select subtotal) in
+  let total =
+    if complete then Option.map (fun cost -> cost.total) subtotal else None
+  in
+  `Assoc
+    ["input", category (fun cost -> cost.input);
+     "output", category (fun cost -> cost.output);
+     "cacheRead", category (fun cost -> cost.cache_read);
+     "cacheWrite", category (fun cost -> cost.cache_write);
+     "total", nullable_float_json total;
+     "subtotal", nullable_float_json (Option.map (fun cost -> cost.total) subtotal);
+     "complete", `Bool complete;
+     "calls",
+     `List
+       (List.map
+          (function Some cost -> cost_to_json cost | None -> `Null)
+          summary.calls)]
+
+let finite_nonnegative_json = function
+  | `Int value when value >= 0 -> Some (float_of_int value)
+  | `Float value when value >= 0. && value <= max_float -> Some value
+  | _ -> None
+
+let cost_of_json json =
+  match json with
+  | `Assoc fields ->
+    let number name =
+      match List.assoc_opt name fields with
+      | Some value -> finite_nonnegative_json value
+      | None -> None
+    in
+    (match
+       number "input", number "output", number "cacheRead",
+       number "cacheWrite", number "total"
+     with
+     | Some input, Some output, Some cache_read, Some cache_write, Some total ->
+       let cost = { input; output; cache_read; cache_write; total } in
+       if valid_cost cost then Some cost else None
+     | _ -> None)
+  | _ -> None
+
+let cost_summary_of_json json =
+  match json with
+  | `Assoc fields when List.mem_assoc "calls" fields -> (
+    match List.assoc_opt "calls" fields with
+    | Some (`List calls) ->
+      Some
+        { calls =
+            List.map
+              (function `Null -> None | value -> cost_of_json value)
+              calls }
+    | _ -> Some unknown_cost_summary)
+  | `Assoc _ -> (
+    match cost_of_json json with
+    | Some cost -> Some { calls = [Some cost] }
+    | None -> Some unknown_cost_summary)
+  | `Null -> Some unknown_cost_summary
+  | _ -> Some unknown_cost_summary
+
+let validate_usage_counts (usage : usage) =
+  let validate name = function
+    | Some value when value < 0 -> Error (name ^ " must be non-negative")
+    | _ -> Ok ()
+  in
+  let* () = validate "prompt_tokens" usage.prompt_tokens in
+  let* () = validate "completion_tokens" usage.completion_tokens in
+  let* () = validate "total_tokens" usage.total_tokens in
+  let* () = validate "cached_prompt_tokens" usage.cached_prompt_tokens in
+  validate "cache_creation_tokens" usage.cache_creation_tokens
+
+let calculate_cost ?(missing_cache_is_zero = false) ~(rates : cost_rates)
+    (usage : usage) =
+  let validate_rate name value =
+    if value >= 0. && value <= max_float then Ok ()
+    else Error ("cost rate " ^ name ^ " must be finite and non-negative")
+  in
+  let* () = validate_rate "input" rates.input in
+  let* () = validate_rate "output" rates.output in
+  let* () = validate_rate "cacheRead" rates.cache_read in
+  let* () = validate_rate "cacheWrite" rates.cache_write in
+  let* () = validate_usage_counts usage in
+  let* () =
+    match usage.total_tokens, usage.prompt_tokens, usage.completion_tokens with
+    | Some total, Some prompt, _ when total < prompt ->
+      Error "total_tokens is inconsistent with prompt and completion tokens"
+    | Some total, _, Some completion when total < completion ->
+      Error "total_tokens is inconsistent with prompt and completion tokens"
+    | _ -> Ok ()
+  in
+  match usage.prompt_tokens, usage.completion_tokens with
+  | Some prompt, Some output ->
+    let check_total () =
+      match usage.total_tokens with
+      | None -> Ok ()
+      | Some total ->
+        let expected = Int64.add (Int64.of_int prompt) (Int64.of_int output) in
+        if Int64.of_int total <> expected then
+          Error "total_tokens is inconsistent with prompt and completion tokens"
+        else Ok ()
+    in
+    let* () = check_total () in
+    let check_cache_bound value =
+      match value with
+      | Some value when value > prompt ->
+        Error "cached token counts exceed prompt_tokens"
+      | _ -> Ok ()
+    in
+    let* () = check_cache_bound usage.cached_prompt_tokens in
+    let* () = check_cache_bound usage.cache_creation_tokens in
+    let cache_count = function
+      | Some value -> Ok (Some value)
+      | None when missing_cache_is_zero -> Ok (Some 0)
+      | None -> Ok None
+    in
+    let* cached_read = cache_count usage.cached_prompt_tokens in
+    let* cache_write = cache_count usage.cache_creation_tokens in
+    (match cached_read, cache_write with
+     | Some cached_read, Some cache_write ->
+       let cache_total =
+         Int64.add (Int64.of_int cached_read) (Int64.of_int cache_write)
+       in
+       let uncached =
+         Int64.sub (Int64.of_int prompt) cache_total
+       in
+       if Int64.compare uncached Int64.zero < 0 then
+         Error "cached token counts exceed prompt_tokens"
+       else if Int64.compare uncached (Int64.of_int max_int) > 0 then
+         Error "uncached input token count is too large"
+       else
+         let uncached = Int64.to_int uncached in
+         let amount tokens rate =
+           (float_of_int tokens /. 1_000_000.) *. rate
+         in
+         let input_cost = amount uncached rates.input in
+         let output_cost = amount output rates.output in
+         let cache_read_cost = amount cached_read rates.cache_read in
+         let cache_write_cost = amount cache_write rates.cache_write in
+         let total =
+           input_cost +. output_cost +. cache_read_cost +. cache_write_cost
+         in
+         let cost =
+           { input = input_cost; output = output_cost;
+             cache_read = cache_read_cost; cache_write = cache_write_cost;
+             total }
+         in
+         (if valid_cost cost then Ok (Some cost)
+          else Error "calculated cost is not finite")
+     | _ -> Ok None)
+  | _ -> Ok None
+
+let validate_nonnegative_field name json =
+  match Util.field name json with
+  | None | Some `Null -> Ok ()
+  | Some (`Int value) when value >= 0 -> Ok ()
+  | Some _ -> Error (name ^ " must be a non-negative integer")
+
+let validate_details_field name json =
+  match Util.field name json with
+  | None | Some `Null -> Ok ()
+  | Some (`Assoc _ as details) ->
+    let* () = validate_nonnegative_field "cached_tokens" details in
+    validate_nonnegative_field "cache_write_tokens" details
+  | Some _ -> Error (name ^ " must be an object")
+
+let alias_value name json =
+  match Util.field name json with
+  | Some (`Int value) when value >= 0 -> Some value
+  | _ -> None
+
+let nested_alias_value container name json =
+  match Util.field container json with
+  | Some (`Assoc _ as details) -> alias_value name details
+  | _ -> None
+
+let validate_values_agree label values =
+  match values with
+  | [] | [_] -> Ok ()
+  | first :: rest ->
+    if List.exists (fun value -> value <> first) rest then
+      Error (label ^ " contain conflicting token counts")
+    else Ok ()
+
+let validate_alias_group names json =
+  let values =
+    List.filter_map
+      (fun name ->
+        match alias_value name json with
+        | Some value -> Some (name, value)
+        | None -> None)
+      names
+  in
+  match values with
+  | [] | [_] -> Ok ()
+  | (_, first) :: rest ->
+    if List.exists (fun (_, value) -> value <> first) rest then
+      Error (String.concat ", " names ^ " contain conflicting token counts")
+    else Ok ()
+
+let cache_read_values json =
+  [alias_value "prompt_cache_hit_tokens" json;
+   alias_value "cache_read_input_tokens" json;
+   alias_value "cached_tokens" json;
+   nested_alias_value "prompt_tokens_details" "cached_tokens" json;
+   nested_alias_value "input_tokens_details" "cached_tokens" json]
+  |> List.filter_map (fun value -> value)
+
+let cache_write_values json =
+  [alias_value "cache_creation_input_tokens" json;
+   alias_value "cache_write_input_tokens" json;
+   nested_alias_value "prompt_tokens_details" "cache_write_tokens" json;
+   nested_alias_value "input_tokens_details" "cache_write_tokens" json]
+  |> List.filter_map (fun value -> value)
+
+let first_value values =
+  match values with [] -> None | value :: _ -> Some value
+
+let has_anthropic_cache json =
+  List.exists
+    (fun name ->
+      match Util.field name json with
+      | Some (`Int _) -> true
+      | _ -> false)
+    ["cache_read_input_tokens"; "cache_creation_input_tokens"]
+
+let validate_cache_aliases json =
+  let* () =
+    validate_values_agree "cache-read fields" (cache_read_values json)
+  in
+  validate_values_agree "cache-write fields" (cache_write_values json)
+
+let validate_cache_miss json =
+  let direct_prompt =
+    match alias_value "prompt_tokens" json with
+    | Some value -> Some value
+    | None when not (has_anthropic_cache json) -> alias_value "input_tokens" json
+    | None -> None
+  in
+  let miss = alias_value "prompt_cache_miss_tokens" json in
+  let cached = first_value (cache_read_values json) in
+  let write = first_value (cache_write_values json) in
+  match direct_prompt, miss with
+  | Some prompt, Some miss ->
+    let write = Option.value write ~default:0 in
+    let expected_cached =
+      Int64.sub
+        (Int64.sub (Int64.of_int prompt) (Int64.of_int miss))
+        (Int64.of_int write)
+    in
+    if Int64.compare expected_cached Int64.zero < 0 then
+      Error "cache miss exceeds prompt_tokens"
+    else (
+      match cached with
+      | Some cached when Int64.of_int cached <> expected_cached ->
+        Error "cache miss is inconsistent with prompt and cache counts"
+      | _ -> Ok ())
+  | _ -> Ok ()
+
+let validate_anthropic_prompt json =
+  if not (has_anthropic_cache json) then Ok ()
+  else
+    match alias_value "prompt_tokens" json, alias_value "input_tokens" json with
+    | Some prompt, Some input ->
+      let cached = Option.value (first_value (cache_read_values json)) ~default:0 in
+      let write = Option.value (first_value (cache_write_values json)) ~default:0 in
+      let expected =
+        Int64.add (Int64.of_int input)
+          (Int64.add (Int64.of_int cached) (Int64.of_int write))
+      in
+      if Int64.of_int prompt <> expected then
+        Error "prompt_tokens is inconsistent with input_tokens and cache counts"
+      else Ok ()
+    | _ -> Ok ()
+
+let validate_usage_json json =
+  match json with
+  | `Null -> Ok ()
+  | `Assoc _ ->
+    let fields =
+      ["prompt_tokens"; "input_tokens"; "completion_tokens"; "output_tokens";
+       "total_tokens"; "prompt_cache_hit_tokens"; "prompt_cache_miss_tokens";
+       "cache_read_input_tokens"; "cache_creation_input_tokens";
+       "cache_write_input_tokens"; "cached_tokens"]
+    in
+    let rec validate_fields = function
+      | [] -> Ok ()
+      | name :: rest ->
+        let* () = validate_nonnegative_field name json in
+        validate_fields rest
+    in
+    let* () = validate_fields fields in
+    let* () = validate_details_field "prompt_tokens_details" json in
+    let* () = validate_details_field "input_tokens_details" json in
+    let* () =
+      if has_anthropic_cache json then validate_anthropic_prompt json
+      else validate_alias_group ["prompt_tokens"; "input_tokens"] json
+    in
+    let* () = validate_alias_group ["completion_tokens"; "output_tokens"] json in
+    let* () = validate_cache_aliases json in
+    validate_cache_miss json
+  | _ -> Error "usage must be an object"
 
 let non_negative_int_field name json =
   match Util.field name json with
@@ -95,6 +498,11 @@ let cached_tokens_field container json =
   | Some details -> non_negative_int_field "cached_tokens" details
   | None -> None
 
+let cache_write_tokens_field container json =
+  match Util.field container json with
+  | Some details -> non_negative_int_field "cache_write_tokens" details
+  | None -> None
+
 let usage_of_json json =
   let prompt_cache_hit_tokens =
     non_negative_int_field "prompt_cache_hit_tokens" json
@@ -102,13 +510,46 @@ let usage_of_json json =
   let prompt_cache_miss_tokens =
     non_negative_int_field "prompt_cache_miss_tokens" json
   in
-  let direct_prompt_tokens = first_valid_int ["prompt_tokens"; "input_tokens"] json in
   let cached_prompt_tokens =
     first_some
       [cached_tokens_field "prompt_tokens_details" json;
        cached_tokens_field "input_tokens_details" json;
        prompt_cache_hit_tokens;
-       non_negative_int_field "cache_read_input_tokens" json]
+       non_negative_int_field "cache_read_input_tokens" json;
+       non_negative_int_field "cached_tokens" json]
+  in
+  let cache_creation_tokens =
+    first_some
+      [non_negative_int_field "cache_creation_input_tokens" json;
+       cache_write_tokens_field "prompt_tokens_details" json;
+       cache_write_tokens_field "input_tokens_details" json;
+       non_negative_int_field "cache_write_input_tokens" json]
+  in
+  let direct_prompt_tokens =
+    match non_negative_int_field "prompt_tokens" json with
+    | Some _ as value -> value
+    | None -> (
+      match non_negative_int_field "input_tokens" json with
+      | Some input when not (has_anthropic_cache json) -> Some input
+      | Some input ->
+        let cached = Option.value cached_prompt_tokens ~default:0 in
+        let write = Option.value cache_creation_tokens ~default:0 in
+        let total =
+          Int64.add (Int64.of_int input)
+            (Int64.add (Int64.of_int cached) (Int64.of_int write))
+        in
+        if Int64.compare total (Int64.of_int max_int) > 0 then None
+        else Some (Int64.to_int total)
+      | None -> None)
+  in
+  let derive_prompt miss =
+    let write = Option.value cache_creation_tokens ~default:0 in
+    match prompt_cache_hit_tokens with
+    | Some hit -> Some (hit + miss + write)
+    | None -> (
+      match cached_prompt_tokens with
+      | Some cached -> Some (cached + miss + write)
+      | None -> None)
   in
   let prompt_tokens =
     match direct_prompt_tokens with
@@ -116,24 +557,71 @@ let usage_of_json json =
     | None -> (
       match prompt_cache_miss_tokens with
       | None -> None
-      | Some miss -> (
-        match prompt_cache_hit_tokens with
-        | Some hit -> Some (hit + miss)
-        | None -> (
-          match cached_prompt_tokens with
-          | Some cached -> Some (cached + miss)
-          | None -> None)))
+      | Some miss -> derive_prompt miss)
+  in
+  let derive_cached prompt miss write =
+    let remaining =
+      Int64.sub
+        (Int64.sub (Int64.of_int prompt) (Int64.of_int miss))
+        (Int64.of_int write)
+    in
+    if Int64.compare remaining Int64.zero >= 0 then
+      Some (Int64.to_int remaining)
+    else None
   in
   let cached_prompt_tokens =
-    match cached_prompt_tokens, direct_prompt_tokens, prompt_cache_miss_tokens with
-    | None, Some prompt, Some miss when prompt >= miss -> Some (prompt - miss)
-    | cached, _, _ -> cached
+    match cached_prompt_tokens, direct_prompt_tokens, prompt_cache_miss_tokens,
+          cache_creation_tokens with
+    | None, Some prompt, Some miss, write ->
+      let write = Option.value write ~default:0 in
+      derive_cached prompt miss write
+    | cached, _, _, _ -> cached
+  in
+  let cost =
+    match Util.field "cost" json with
+    | Some cost -> cost_summary_of_json cost
+    | None -> None
   in
   { prompt_tokens;
     completion_tokens = first_valid_int ["completion_tokens"; "output_tokens"] json;
     total_tokens = non_negative_int_field "total_tokens" json;
-    cached_prompt_tokens;
-    cache_creation_tokens = non_negative_int_field "cache_creation_input_tokens" json }
+    cached_prompt_tokens; cache_creation_tokens; cost }
+
+let validate_usage_consistency (usage : usage) =
+  let* () = validate_usage_counts usage in
+  let check_cache () =
+    match usage.prompt_tokens with
+    | None -> Ok ()
+    | Some prompt ->
+      let check_bound = function
+        | Some value when value > prompt ->
+          Error "cached token counts exceed prompt_tokens"
+        | _ -> Ok ()
+      in
+      let* () = check_bound usage.cached_prompt_tokens in
+      let* () = check_bound usage.cache_creation_tokens in
+      (match usage.cached_prompt_tokens, usage.cache_creation_tokens with
+       | Some cached, Some write ->
+         let cache_total =
+           Int64.add (Int64.of_int cached) (Int64.of_int write)
+         in
+         if Int64.compare cache_total (Int64.of_int prompt) > 0 then
+           Error "cached token counts exceed prompt_tokens"
+         else Ok ()
+       | _ -> Ok ())
+  in
+  match usage.total_tokens, usage.prompt_tokens, usage.completion_tokens with
+  | Some total, Some prompt, _ when total < prompt ->
+    Error "total_tokens is inconsistent with prompt and completion tokens"
+  | Some total, _, Some completion when total < completion ->
+    Error "total_tokens is inconsistent with prompt and completion tokens"
+  | Some total, Some prompt, Some completion ->
+    let* () = check_cache () in
+    let expected = Int64.add (Int64.of_int prompt) (Int64.of_int completion) in
+    if Int64.of_int total <> expected then
+      Error "total_tokens is inconsistent with prompt and completion tokens"
+    else Ok ()
+  | _ -> check_cache ()
 
 let usage_to_json usage =
   let fields =
@@ -148,7 +636,10 @@ let usage_to_json usage =
     | (_, None) :: rest -> encode rest
     | (name, Some value) :: rest -> (name, `Int value) :: encode rest
   in
-  `Assoc (encode fields)
+  match `Assoc (encode fields), usage.cost with
+  | `Assoc fields, Some summary when summary.calls <> [] ->
+    `Assoc (fields @ ["cost", cost_summary_to_json summary])
+  | json, _ -> json
 
 type response = {
   text : string;
@@ -184,10 +675,6 @@ type registry_info = {
   sampling_params_by_thinking_level : (string * (string * Yojson.Basic.t) list) list;
   max_tokens : int option;
 }
-
-let ( let* ) = Result.bind
-
-
 
 let parse_document text =
   try Ok (Yojson.Basic.from_string text)
@@ -266,6 +753,37 @@ let parse_supports_images model =
     in
     loop false entries
   | Some _ -> Error "model input must be an array of strings"
+
+let parse_cost_rates model =
+  match Util.field "cost" model with
+  | None | Some `Null -> Ok None
+  | Some (`Assoc fields) ->
+    let allowed = ["input"; "output"; "cacheRead"; "cacheWrite"] in
+    let rec check_keys seen = function
+      | [] -> Ok ()
+      | (name, _) :: rest ->
+        if List.mem name seen then
+          Error ("model cost has duplicate field " ^ name)
+        else if not (List.mem name allowed) then
+          Error ("model cost has unsupported field " ^ name)
+        else check_keys (name :: seen) rest
+    in
+    let* () = check_keys [] fields in
+    let rate name =
+      match List.assoc_opt name fields with
+      | None -> Error ("model cost is missing field " ^ name)
+      | Some value -> (
+        match finite_nonnegative_json value with
+        | Some value -> Ok value
+        | None ->
+          Error ("model cost." ^ name ^ " must be a finite non-negative number"))
+    in
+    let* input = rate "input" in
+    let* output = rate "output" in
+    let* cache_read = rate "cacheRead" in
+    let* cache_write = rate "cacheWrite" in
+    Ok (Some { input; output; cache_read; cache_write })
+  | Some _ -> Error "model cost must be an object"
 
 let merge_compat provider_compat model_compat =
   let rec merge base override =
@@ -384,6 +902,7 @@ let load_registry ~path ~provider_model =
     | Some _ -> Error "model reasoning must be a boolean"
   in
   let* supports_images = parse_supports_images model in
+  let* cost = parse_cost_rates model in
   let* context_window =
     match Util.field "contextWindow" model with
     | None | Some `Null -> Ok None
@@ -413,7 +932,7 @@ let load_registry ~path ~provider_model =
   in
   Ok
     ( { provider; model_id; base_url; host; port; addresses; api_key;
-        context_window; supports_images },
+        context_window; supports_images; cost },
       info )
 
 let load ~path ~provider_model =
@@ -841,13 +1360,16 @@ let parse_tool_call value =
     | None -> Error "tool call has no function object"
   in
   let* name = required_string "name" function_ in
-  let* arguments =
+  let* (arguments, argument_error) =
     match Util.field "arguments" function_ with
-    | Some (`String text) -> parse_document text
-    | Some arguments -> Ok arguments
+    | Some (`String text) -> (
+      match parse_document text with
+      | Ok arguments -> Ok (arguments, None)
+      | Error error -> Ok (`Assoc [], Some error))
+    | Some arguments -> Ok (arguments, None)
     | None -> Error "tool call has no arguments"
   in
-  Ok { id; name; arguments }
+  Ok { id; name; arguments; argument_error }
 
 let validate_tool_calls calls =
   let rec loop seen = function
@@ -867,12 +1389,20 @@ let parse_finish_reason choice =
   | Some (`String value) -> Ok (if value = "" then None else Some value)
   | Some _ -> Error "model response finish_reason must be a string or null"
 
-let parse_response response =
+let parse_response ~validate_usage response =
   let* document = parse_document response in
+  let* () =
+    match Util.field "usage" document with
+    | Some usage when validate_usage -> validate_usage_json usage
+    | _ -> Ok ()
+  in
   let usage =
     match Util.field "usage" document with
     | Some usage -> usage_of_json usage
     | None -> empty_usage
+  in
+  let* () =
+    if validate_usage then validate_usage_consistency usage else Ok ()
   in
   match Util.field "choices" document with
   | Some (`List (choice :: _)) -> (
@@ -902,6 +1432,7 @@ type tool_call_fragment = {
   id : string;
   name : string;
   arguments : string;
+  arguments_present : bool;
 }
 
 let merge_tool_call_fragment fragments fragment =
@@ -915,7 +1446,9 @@ let merge_tool_call_fragment fragments fragment =
               if existing.id <> "" then existing.id else fragment.id;
             name =
               if existing.name <> "" then existing.name else fragment.name;
-            arguments = existing.arguments ^ fragment.arguments })
+            arguments = existing.arguments ^ fragment.arguments;
+            arguments_present =
+              existing.arguments_present || fragment.arguments_present })
       fragments
   else fragments @ [fragment]
 
@@ -934,7 +1467,7 @@ type stream_parser = {
   finish : unit -> (response, string) result;
 }
 
-let make_stream_parser ~on_thinking_delta ~on_text_delta =
+let make_stream_parser ~validate_usage ~on_thinking_delta ~on_text_delta =
   let text = Buffer.create 256 in
   let thinking = Buffer.create 256 in
   let emit_thinking chunks =
@@ -961,10 +1494,21 @@ let make_stream_parser ~on_thinking_delta ~on_text_delta =
       else
         let* document = parse_document payload in
         let event_usage_json = Util.field "usage" document in
+        let* () =
+          if validate_usage then
+            match event_usage_json with
+            | Some usage -> validate_usage_json usage
+            | None -> Ok ()
+          else Ok ()
+        in
         let event_usage =
           match event_usage_json with
           | Some usage -> usage_of_json usage
           | None -> empty_usage
+        in
+        let* () =
+          if validate_usage then validate_usage_consistency event_usage
+          else Ok ()
         in
         let event_usage_present =
           match event_usage_json with Some _ -> true | None -> false
@@ -1036,17 +1580,19 @@ let make_stream_parser ~on_thinking_delta ~on_text_delta =
                            | None -> "")
                         | None -> ""
                       in
-                      let arguments =
+                      let arguments, arguments_present =
                         match function_ with
                         | Some function_ ->
                           (match Util.field "arguments" function_ with
-                           | Some (`String arguments) -> arguments
-                           | _ -> "")
-                        | None -> ""
+                           | Some (`String arguments) -> arguments, true
+                           | _ -> "", false)
+                        | None -> "", false
                       in
                       (match acc with
                        | Ok fragments ->
-                         Ok (merge_tool_call_fragment fragments { index; id; name; arguments })
+                         Ok
+                           (merge_tool_call_fragment fragments
+                              { index; id; name; arguments; arguments_present })
                        | Error _ as acc -> acc)
                     | _ -> Error "streaming tool call fragment has no index")
                   (Ok !fragments_ref) calls
@@ -1126,9 +1672,18 @@ let make_stream_parser ~on_thinking_delta ~on_text_delta =
             if fragment.id = "" || fragment.name = "" then
               Error "streamed tool call id and name must be non-empty"
             else
-              let* arguments = parse_document fragment.arguments in
+              let* (arguments, argument_error) =
+                if fragment.arguments_present then
+                  match parse_document fragment.arguments with
+                  | Ok arguments -> Ok (arguments, None)
+                  | Error error -> Ok (`Assoc [], Some error)
+                else
+                  let* arguments = parse_document fragment.arguments in
+                  Ok (arguments, None)
+              in
               Ok
-                ({ id = fragment.id; name = fragment.name; arguments }
+                ({ id = fragment.id; name = fragment.name; arguments;
+                   argument_error }
                  :: calls))
         (Ok []) fragments
       |> Result.map List.rev
@@ -1138,17 +1693,22 @@ let make_stream_parser ~on_thinking_delta ~on_text_delta =
       let value = Buffer.contents thinking in
       if value = "" then None else Some value
     in
+    let* () =
+      if validate_usage then validate_usage_consistency !usage_ref else Ok ()
+    in
     Ok
       { text = Buffer.contents text; thinking; tool_calls = calls;
         usage = !usage_ref; finish_reason = !finish_reason_ref }
   in
   { feed_chunk; finish }
 
-let parse_stream_response ?on_thinking_delta ~on_text_delta body =
+let parse_stream_response ~validate_usage ?on_thinking_delta ~on_text_delta body =
   let on_thinking_delta =
     Option.value ~default:(fun _ -> ()) on_thinking_delta
   in
-  let parser = make_stream_parser ~on_thinking_delta ~on_text_delta in
+  let parser =
+    make_stream_parser ~validate_usage ~on_thinking_delta ~on_text_delta
+  in
   let* () = parser.feed_chunk body in
   parser.finish ()
 
@@ -1226,20 +1786,35 @@ let sleep_cancellable seconds =
   in
   wait ()
 
+let attempt_error_listener = ref (fun _ -> ())
+
+let set_attempt_error_listener listener = attempt_error_listener := listener
+
+let attach_cost (config : config) (response : response) =
+  let usage = response.usage in
+  match config.cost with
+  | None ->
+    Ok
+      { response with
+        usage = { usage with cost = Some unknown_cost_summary } }
+  | Some rates -> (
+    match calculate_cost ~missing_cache_is_zero:true ~rates usage with
+    | Error error -> Error error
+    | Ok None ->
+      Ok
+        { response with
+          usage = { usage with cost = Some unknown_cost_summary } }
+    | Ok (Some cost) ->
+      Ok
+        { response with
+          usage = { usage with cost = Some { calls = [Some cost] } } })
+
 let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
     ?(replay_thinking = true) ?(empty_reasoning_content = false)
     ?(developer_role = false) ?(stream_usage = true)
-    ~on_text_delta config ~messages ~tools =
+    ~on_text_delta (config : config) ~messages ~tools =
   let on_thinking_delta = Option.value ~default:(fun _ -> ()) on_thinking_delta in
-  let emitted_delta = ref false in
-  let on_text_delta chunk =
-    if chunk <> "" then emitted_delta := true;
-    on_text_delta chunk
-  in
-  let on_thinking_delta chunk =
-    if chunk <> "" then emitted_delta := true;
-    on_thinking_delta chunk
-  in
+  let validate_usage = true in
   let request_path = Filename.temp_file "boilerplate-request" ".json" in
   let headers_path = Filename.temp_file "boilerplate-headers" ".txt" in
   let error_path = Filename.temp_file "boilerplate-error" ".txt" in
@@ -1265,7 +1840,9 @@ let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
         | None ->
           let body = Buffer.contents response in
           if is_stream_body body then (
-            let parser = make_stream_parser ~on_thinking_delta ~on_text_delta in
+            let parser =
+              make_stream_parser ~validate_usage ~on_thinking_delta ~on_text_delta
+            in
             stream_parser := Some parser;
             feed_parser parser body)
       in
@@ -1341,9 +1918,10 @@ let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
           | None ->
             let body = Buffer.contents response in
             if is_stream_body body then
-              parse_stream_response ~on_thinking_delta ~on_text_delta body
+              parse_stream_response ~validate_usage ~on_thinking_delta
+                ~on_text_delta body
             else
-              let* response = parse_response body in
+              let* response = parse_response ~validate_usage body in
               (match response.thinking with
                | Some thinking when thinking <> "" -> on_thinking_delta thinking
                | _ -> ());
@@ -1355,7 +1933,6 @@ let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
           Buffer.clear response;
           stream_parser := None;
           parse_error := None;
-          emitted_delta := false;
           match Process.run ~stderr:error_path ~on_stdout arguments with
           | Error error -> Error error
           | Ok 0 -> parse_attempt ()
@@ -1365,17 +1942,18 @@ let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
               Printf.sprintf "model request failed with status %d: %s" status error
             in
             if not (is_transient_model_failure status error) then Error message
-            else if !emitted_delta then
-              Error (message ^ " (after partial output; not retried)")
             else
               match backoff with
               | [] -> Error message
               | delay :: rest -> (
                 match sleep_cancellable delay with
                 | Error error -> Error error
-                | Ok () -> run_attempt rest))
+                | Ok () ->
+                  !attempt_error_listener message;
+                  run_attempt rest))
       in
-      run_attempt [0.25; 0.5; 1.0])
+      let* response = run_attempt [0.25; 0.5; 1.0] in
+      attach_cost config response)
 
 let complete_with_config ?(request_fields = []) ?(replay_thinking = true)
     ?(empty_reasoning_content = false) ?(developer_role = false)

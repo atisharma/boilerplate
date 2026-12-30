@@ -9,6 +9,61 @@ files, and `BASH_ENV` disabled:
 Fixed internal helpers for `write_file` and paged reads remain POSIX `/bin/sh`,
 and pre-write/pre-edit validation commands execute directly without a shell.
 
+## Persistent shell processes
+
+The model-facing `shell` tool accepts optional `persistent` and `id` fields in
+addition to `command` and `timeout_seconds`. The default remains a synchronous
+one-shot call with the configured or default timeout. A persistent call requires
+a non-empty string `id`; `persistent` must be a Boolean, and `id` is rejected for
+one-shot calls. Model-supplied `pid` fields are rejected.
+
+A persistent call starts a separate `sandbox.sh` worker and returns immediately:
+
+```json
+{"command":"sleep 30","persistent":true,"id":"job-1"}
+```
+
+The response is a JSON handle with `id`, `status`, `exit_code`, and
+`timeout_seconds`. The worker retains the call's workspace, mounts, environment,
+network policy, and Bubblewrap isolation. It has EOF on stdin and no TTY. Workers
+are per-command sandbox processes in the owning agent process and session; there
+is no daemon, shared supervisor, or cross-restart registry. The in-process
+registry retains at most eight entries per canonical session directory and
+owning session ID. Starting a ninth entry evicts the oldest terminal entry. The
+registry returns a capacity error only when all eight entries are running; a
+failed start does not evict an existing entry.
+
+Use the separate `process` tool to inspect or control a handle:
+
+```jsonl
+{"action":"status","id":"job-1"}
+{"action":"output","id":"job-1"}
+{"action":"stop","id":"job-1"}
+```
+
+The statuses are `running`, `exited`, `timed_out`, and `stopped`. Unknown IDs,
+duplicate IDs, invalid actions, and fields other than `action` and `id` are
+errors. IDs cannot be used across sessions, and callers cannot supply worker
+PIDs.
+
+For persistent calls, omitting `timeout_seconds` means no total-runtime
+deadline. A supplied positive timeout bounds total runtime and produces terminal
+`timed_out` state. This deliberately differs from one-shot calls, which retain
+their configured or default timeout.
+
+`process output` returns a JSON snapshot containing `stdout`, `stderr`,
+`truncated`, `stdout_bytes`, and `stderr_bytes`, alongside the handle status and
+exit metadata. Capture retains the first 1,048,576 bytes per stream, continues
+draining later output, and reports the retained byte counts before the
+truncation marker. There is no output paging; existing large-result offloading
+rules apply to the JSON tool envelope. `process stop` terminates the command's
+sandbox process tree and returns the final snapshot with `alreadyFinished`.
+Stopping an already terminal command returns `alreadyFinished=true`.
+
+Prompt cancellation does not stop persistent commands. The `process` tool and
+persistent shell calls are excluded from subagent tools; subagents can use only
+one-shot shell calls.
+
 ## Paged reads and large results
 
 `read_file` accepts optional `offset` (a zero-based, non-negative line index,
@@ -80,6 +135,47 @@ the edit confirmation; timeout, launch/exec, and configuration errors fail close
 even for non-blocking rules. The existing sandboxed write and explicit `lint`
 option continue to run. The same dispatcher supplies these rules to subagent
 file tools. Validation commands run on the host directly without a shell.
+
+## Token cost accounting
+
+A model registry entry MAY declare static USD-per-million rates with a
+complete `cost` object:
+
+```json
+"cost": {"input": 0.02, "output": 0.20, "cacheRead": 0.002, "cacheWrite": 0.02}
+```
+
+All four fields are required when `cost` is present. Rates must be finite and
+non-negative; partial, unknown, duplicate, or malformed fields are registry
+errors. Missing or null `cost` leaves the model unpriced. Prices are read from
+the registry and are never fetched at request time.
+
+For priced models, Boilerplate separates uncached input, output, cache reads,
+and cache writes before applying the rates. On the supported pi-compatible
+OpenAI-completions path, absent cache-write fields are treated as zero, and an
+absent cache-read field is also zero unless the derivation below applies,
+matching pi's pinned `parseChunkUsage` normalization:
+https://github.com/earendil-works/pi/blob/d5c6ac060b2949b62a0ff274da7e27fb10ed0cbb/packages/ai/src/api/openai-completions.ts
+Other provider contracts must define their own omission policy. When prompt and
+cache-miss counts are present but cache-read is absent, cache-read is derived by
+subtracting cache-miss and cache-write from `prompt_tokens`, using zero for an
+omitted cache-write under this policy; this derivation overrides the zero
+default for cache-read. The same zero-default applies when reconstructing prompt
+totals. Missing prompt or output counts produce an unknown
+cost. Malformed or negative provider counts, negative derived uncached input,
+and a reported `total_tokens` inconsistent with prompt plus completion tokens
+are rejected for every model.
+Reasoning tokens remain part of output and are not priced separately.
+
+New usage records include `usage.cost`, with per-call entries and a known
+subtotal when available; unpriced or incomplete calls use JSON `null` entries. `get_state` reports `cost` as the cumulative USD total or `null` when
+any contributing call is unknown, and `costSubtotal` as the known subtotal or
+`null`. Legacy records without cost remain readable. A stored summary whose call
+count disagrees with `modelCalls` contributes an unknown call and no trusted
+subtotal. Terminal `/state` renders
+these as USD amounts or `unknown`; the wide TUI footer shows `cost:<amount>` or
+`cost:unknown` (medium and narrow footers omit it). See `project/SPEC.md` for
+the complete JSON schema.
 
 ## Multimodal images
 
@@ -235,22 +331,27 @@ The model-facing `memory_read`, `memory_write`, `memory_edit`, `memory_forget`,
 `memory_delete`, `memory_search`, and `scratchpad` tools use `[inputs] memory` /
 `BOILERPLATE_MEMORY`, defaulting to `./memory`. `MEMORY.md` holds curated
 long-term memory, `SCRATCHPAD.md` holds stable-ID checkbox items,
-`daily/YYYY-MM-DD.md` holds daily logs, and `notes/` holds notes. Daily logs use
-UTC dates unless an explicit valid date is supplied. Writes are bounded and
-atomic, and paths are confined to the memory root. Memory search recursively
+`daily/YYYY-MM-DD.md` holds daily logs, `notes/` holds notes, and `subjects/`
+holds subject Markdown files. Daily logs use UTC dates unless an explicit valid
+date is supplied. Writes are bounded and atomic, and paths are confined to the
+memory root. Memory search recursively
 reads non-hidden Markdown files with bounded input and results, including
 symlink candidates that resolve to regular files inside the configured root,
 using case-insensitive ASCII whole-word matching with simple `s`/`es` stemming.
 Escaping, dangling, and unreadable candidates are diagnosed in `stderr` and
-skipped.
+skipped. `memory_read` also accepts `target="subject"` with a path relative to
+`subjects/`.
 
 `memory_edit` replaces exact text and requires a unique match unless
 `replaceAll` is true. `memory_forget` removes exact text by replacing it with an
 empty string. `memory_delete` removes an entire memory file only when `confirm`
 is true. These operations require an existing target and preserve confinement,
-permissions, and atomic replacement. Explicit `path` is accepted only for note
-targets and is rejected for fixed long-term and daily targets; reads likewise
-reject it for fixed long-term, scratchpad, daily, and list targets. Memory edit,
+permissions, and atomic replacement. Explicit `path` is accepted for note and
+subject targets and is rejected for fixed long-term and daily targets; reads
+likewise reject it for fixed long-term, scratchpad, daily, and list targets.
+Subject paths must be relative Markdown files confined to `subjects/`;
+absolute paths, traversal, non-Markdown paths, and symlink escapes are rejected.
+House-style filename and `# Title` checks emit warnings only. Memory edit,
 forget, and delete summaries contain bounded target/path/date and option
 metadata, never old or new text.
 
@@ -312,26 +413,42 @@ each valid session it counts raw entries via `Store.read`, regardless of file
 size. Corrupt or unreadable sessions still show `?` and add a diagnostic to
 `stderr`.
 
-`session_search` searches rendered raw session entries from every valid
-session JSONL file (valid sessions over 1 MiB are not skipped) plus bounded
-workspace artifacts. The required non-empty `query` is case-insensitive and
-whitespace-tokenised into OR terms ranked by summed occurrences; one hit is
-returned per entry, with a snippet centred on a match. `limit` is the page size
-(1..20, default 5) and `page` is 1-based (default 1). Every successful search
-output includes `Total matches: <n>` and the requested `Page <page>`. Normal
-result pages print those lines as a header before the results. A zero-match
-page 1 prints `No matches found.` when complete, or `No matches in searched
-sources; search was incomplete; see diagnostics.` when incomplete, followed by
-`Total matches: 0` and `Page 1`. Beyond-range and cap-unavailable pages keep
-explicit messages. Results are linked as `session:<id> entry=<id> offset=<n>`
-or `workspace:<id>/<relative>:<line>`. Search results retain at most 500
-highest-scoring candidates (ties by label), while the total count includes all
-genuine matches; snippets are about 240 bytes and centred. Artifact sources
-are bounded (at most 100 sources, 1 MiB per file, 16 MiB in total). Incomplete
-searches from corrupt, unreadable, or skipped sources, or from bounds or
-candidate caps, report diagnostics in `stderr`, set `truncated`, and do not
-print a bare `No matches found.` when no matches were found in the searched
-sources.
+`session_search` uses a persistent SQLite FTS5 index under
+`<search.cache_dir>/session-index/`. The index contains rendered entries from
+all valid session JSONL files, regardless of file size, plus bounded workspace
+artifacts. It refreshes incrementally when sources change. Artifact sources
+remain bounded at 100 sources, 1 MiB per file, and 16 MiB in total.
+
+The required non-empty `query` is whitespace-tokenised into quoted OR terms.
+Optional `since` and `until` filters use UTC timestamps, with `since` inclusive
+and `until` exclusive. Invalid timestamps or `since >= until` are errors.
+FTS5 BM25 selects at most K candidates, where K defaults to 50, and
+`Total matches: <n>` counts all matches before that cap. `limit` remains the
+page size (1..20, default 5), and `page` is 1-based (default 1).
+
+When a reranker is configured, all retained candidates are passed in one
+`rank_documents` call. The single final order combines the reranker score with
+a bounded recency boost, defaulting to `w = 0.10` and a 30-day half-life. Ties
+are broken by document id. If reranking fails, the whole candidate list uses
+normalised BM25 plus the same recency boost and records the diagnostic
+`reranker unavailable; results ordered by BM25 + recency`. If reranking is
+disabled, the same BM25 ordering is used without that failure diagnostic.
+
+Session labels use `session:<id> entry=<id> offset=<n>` and workspace labels
+use `workspace:<id>/<relative>:<line>`, followed by `ts=<UTC timestamp>`.
+Normal result pages print `Total matches: <n>` and
+`Page <page>` before the results. A zero-match page 1 prints `No matches found.`
+when complete, or `No matches in searched sources; search was incomplete; see
+diagnostics.` when incomplete. Beyond-range and cap-unavailable pages retain
+their explicit messages. Incomplete sources, artifact bounds, candidate caps,
+and refresh problems report diagnostics in `stderr` and set `truncated`.
+
+The index uses SQLite WAL so readers can use the current database during a
+refresh. If the refresh cannot acquire the write lock within the configured
+busy timeout, search serves the current index with the warning
+`index refresh busy; showing current index`. SQLite or libsqlite3 with FTS5 is
+required; unavailability is an error, with no fallback to the previous search
+implementation.
 
 `session_read` reads raw session JSONL entries via `Store.read`, not the
 compacted active context, and has no whole-file 16 MiB rejection. It takes a
@@ -358,7 +475,8 @@ A role supplies defaults for `tools`, `profile`, `thinking`, and an optional
 raw Markdown prompt file. Explicit call fields override those defaults field
 by field. An explicit `tools=[]` grants no tools. An omitted `tools` field
 inherits the role allowlist when the role sets one; otherwise the child gets
-all standard model-facing tools except `subagent`. Without `agent`, omitted
+all standard model-facing tools except `subagent` and `process`; persistent
+shell calls are rejected. Without `agent`, omitted
 `tools` also defaults to that standard tool set, while explicit empty `tools`
 remains tool-less. The Tools dispatcher resolves the role and loads its prompt
 once, then passes the effective fields and optional loaded text to Subagent;

@@ -82,10 +82,22 @@ let command_response id command success data =
 
 let event record = write_record record
 
-let tool_call_start_event call_id tool_name summary =
-  `Assoc
+let timeout_capable_display_tool = function
+  | "shell" | "read_file" | "write_file" | "search_files" | "subagent" -> true
+  | _ -> false
+
+let tool_call_start_event ?started_at call_id tool_name summary =
+  let fields =
     ["type", `String "tool_call_start"; "toolCallId", `String call_id;
      "toolName", `String tool_name; "summary", `String summary]
+  in
+  let fields =
+    match started_at with
+    | Some started_at when timeout_capable_display_tool tool_name ->
+        fields @ ["startedAt", `Float started_at]
+    | _ -> fields
+  in
+  `Assoc fields
 
 let subagent_count_event count =
   `Assoc ["type", `String "subagent_count"; "active", `Int count]
@@ -106,6 +118,9 @@ let tool_result_event ?summary call_id tool_name details =
 
 let thinking_update_event text =
   `Assoc ["type", `String "thinking_update"; "text", `String text]
+
+let request_error_event message =
+  `Assoc ["type", `String "request_error"; "error", `String message]
 
 let context_compacted_event ~entry_id ~keep_user_turns ~before_messages ~after_messages =
   `Assoc
@@ -138,6 +153,71 @@ let message_json (message : Context.message) =
   | Some details -> `Assoc (fields @ ["details", details])
   | None -> `Assoc fields
 
+let replay_tool_call json =
+  match
+    Util.string_field "id" json, Util.string_field "name" json,
+    Util.field "arguments" json
+  with
+  | Some id, Some name, Some arguments ->
+      Some { Model.argument_error = None; Model.id = id; name; arguments }
+  | _ -> None
+
+let replay_details_summary details =
+  let valid = function
+    | Some (`String summary) when String.trim summary <> "" -> Some summary
+    | _ -> None
+  in
+  match details with
+  | Some (`Assoc fields) -> (
+      match valid (List.assoc_opt "replaySummary" fields) with
+      | Some _ as summary -> summary
+      | None -> valid (List.assoc_opt "summary" fields))
+  | _ -> None
+
+let with_replay_summary message summary =
+  let details =
+    match message.Context.details with
+    | Some (`Assoc fields) ->
+        let fields =
+          List.filter (fun (name, _) -> name <> "replaySummary") fields
+        in
+        Some (`Assoc (fields @ ["replaySummary", `String summary]))
+    | None | Some `Null ->
+        Some (`Assoc ["replaySummary", `String summary])
+    | Some _ -> message.Context.details
+  in
+  { message with Context.details = details }
+
+let replay_messages messages =
+  let calls =
+    List.fold_left
+      (fun calls message ->
+        List.fold_left
+          (fun calls json ->
+            match replay_tool_call json with
+            | Some call -> (call.Model.id, call) :: calls
+            | None -> calls)
+          calls message.Context.tool_calls)
+      [] messages
+  in
+  List.map
+    (fun message ->
+      if message.Context.role <> "toolResult" then message
+      else
+        match replay_details_summary message.Context.details with
+        | Some _ -> message
+        | None -> (
+            match message.Context.tool_call_id with
+            | Some id -> (
+                match List.assoc_opt id calls with
+                | Some call -> (
+                    match Agent_loop.tool_call_summary call with
+                    | Some summary -> with_replay_summary message summary
+                    | None -> message)
+                | None -> message)
+            | None -> message))
+    messages
+
 let usage_parser_json json =
   match json with
   | `Assoc fields ->
@@ -161,12 +241,21 @@ let usage_parser_json json =
 let optional_int_json value =
   `Int (match value with Some number -> number | None -> 0)
 
+let optional_float_json = function
+  | Some value when value >= 0. && value <= max_float -> `Float value
+  | _ -> `Null
+
+let reconcile_cost_summary calls (summary : Model.cost_summary) =
+  if calls <= 0 || List.length summary.Model.calls <> calls then
+    Model.unknown_cost_summary
+  else summary
+
 let usage_metrics entries =
-  let model_calls, usage, usage_records =
+  let model_calls, usage, cost, usage_records =
     List.fold_left
-      (fun (model_calls, usage, usage_records) entry ->
+      (fun (model_calls, usage, cost, usage_records) entry ->
         if entry.Session.kind <> "usage" then
-          model_calls, usage, usage_records
+          model_calls, usage, cost, usage_records
         else
           let json = Session.json entry in
           let calls =
@@ -179,10 +268,18 @@ let usage_metrics entries =
             | Some usage -> Model.usage_of_json (usage_parser_json usage)
             | None -> Model.empty_usage
           in
-          model_calls + calls, Model.add_usage usage entry_usage,
+          let token_usage = { entry_usage with Model.cost = None } in
+          let entry_cost =
+            match entry_usage.Model.cost with
+            | Some summary -> reconcile_cost_summary calls summary
+            | None -> Model.unknown_cost_summary
+          in
+          let cost = Model.add_cost_summary cost (Some entry_cost) in
+          model_calls + calls, Model.add_usage usage token_usage, cost,
           usage_records + 1)
-      (0, Model.empty_usage, 0) entries
+      (0, Model.empty_usage, Some Model.empty_cost_summary, 0) entries
   in
+  let usage = { usage with Model.cost = cost } in
   let prompt_tokens = usage.Model.prompt_tokens in
   let completion_tokens = usage.Model.completion_tokens in
   let total_tokens =
@@ -197,7 +294,9 @@ let usage_metrics entries =
       `Float (float cached /. float prompt)
     | _ -> `Null
   in
-  model_calls, usage, usage_records, total_tokens, cache_hit_rate
+  let cost_total, cost_subtotal = Model.cost_totals cost in
+  model_calls, usage, usage_records, total_tokens, cache_hit_rate,
+  cost_total, cost_subtotal
 
 let legacy_metadata provider_model profile thinking =
   match String.index_opt provider_model '/' with
@@ -276,7 +375,8 @@ let handle_get_state ~server command =
     | Some metadata -> metadata.Model_profile.thinking
     | None -> (match thinking with Some level -> level | None -> "off")
   in
-  let model_calls, usage, usage_records, total_tokens, cache_hit_rate =
+  let model_calls, usage, usage_records, total_tokens, cache_hit_rate,
+      cost_total, cost_subtotal =
     usage_metrics session.Session.entries
   in
   let last_model = last_usage_metadata session.Session.entries in
@@ -308,6 +408,13 @@ let handle_get_state ~server command =
        (match session_name with Some name -> `String name | None -> `Null);
        "projectDir",
        (match project_dir with Some path -> `String path | None -> `Null);
+       "gitBranch",
+       (match project_dir with
+        | Some path -> (
+          match Git_branch.of_directory path with
+          | Some branch -> `String branch
+          | None -> `Null)
+        | None -> `Null);
        "sessionFile", `String session_file;
        "systemPromptSource",
        `String (Prompt_runtime.source_summary system_prompt_sources);
@@ -336,6 +443,8 @@ let handle_get_state ~server command =
        "cachedPromptTokens", optional_int_json usage.Model.cached_prompt_tokens;
        "cacheCreationTokens", optional_int_json usage.Model.cache_creation_tokens;
        "cacheHitRate", cache_hit_rate;
+       "cost", optional_float_json cost_total;
+       "costSubtotal", optional_float_json cost_subtotal;
        "contextMessages", `Int context_messages;
        "contextTokens", `Int context_tokens;
        "contextWindow",
@@ -351,6 +460,7 @@ let handle_get_state ~server command =
 let handle_get_messages ~server command =
   let* session = Store.read ~session_dir:server.session_dir ~id:server.id in
   let* messages = Context.messages session in
+  let messages = replay_messages messages in
   let data = `Assoc ["messages", `List (List.map message_json messages)] in
   command_response (Util.string_field "id" command) "get_messages" true (`Data data)
 
@@ -544,8 +654,9 @@ let run_prompt_worker ~server ~command ~prompt_content =
                       ~after_messages:compaction.Agent_loop.after_messages)))
             ~on_thinking_delta:(fun delta ->
               if delta <> "" then ignore (event (thinking_update_event delta)))
-            ~on_tool_call:(fun (call_id, tool_name, summary) ->
-              ignore (event (tool_call_start_event call_id tool_name summary)))
+            ~on_tool_call:(fun (call_id, tool_name, summary, started_at) ->
+              ignore
+                (event (tool_call_start_event ?started_at call_id tool_name summary)))
             ~on_text_delta:(fun delta ->
               ignore
                 (event
@@ -1102,6 +1213,8 @@ let serve_with_options_and_system_prompt_and_sources ~system_prompt
   in
   Subagent.set_active_count_listener (fun count ->
     ignore (event (subagent_count_event count)));
+  Model.set_attempt_error_listener (fun message ->
+    ignore (event (request_error_event message)));
   let previous_sigint =
     Sys.signal Sys.sigint
       (Sys.Signal_handle (fun _ ->

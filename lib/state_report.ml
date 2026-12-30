@@ -29,6 +29,8 @@ let label key =
   | "cachedPromptTokens" -> "cached prompt tokens"
   | "cacheCreationTokens" -> "cache creation tokens"
   | "cacheHitRate" -> "cache hit rate"
+  | "cost" -> "cost (USD)"
+  | "costSubtotal" -> "cost subtotal (USD)"
   | "modelCalls" -> "model calls"
   | "contextMessages" -> "context messages"
   | "contextTokens" -> "context tokens"
@@ -59,6 +61,11 @@ let model_text json =
     | _ -> Yojson.Basic.to_string json)
   | _ -> value_text json
 
+let usd_number = function
+  | `Float value when value >= 0. && value <= max_float -> Some value
+  | `Int value when value >= 0 -> Some (float_of_int value)
+  | _ -> None
+
 let value key json =
   match key, json with
   | ("model" | "lastModel"), _ -> model_text json
@@ -75,6 +82,10 @@ let value key json =
   | "tokenStreaming", `Bool enabled -> if enabled then "enabled" else "disabled"
   | "cacheHitRate", `Float rate -> Printf.sprintf "%.1f%%" (rate *. 100.0)
   | "cacheHitRate", `Null -> "n/a"
+  | ("cost" | "costSubtotal"), json -> (
+    match usd_number json with
+    | Some amount -> Printf.sprintf "$%.6f" amount
+    | None -> "unknown")
   | _ -> value_text json
 
 let entries data =

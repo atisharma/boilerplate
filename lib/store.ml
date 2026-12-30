@@ -144,7 +144,7 @@ let rec write_all fd bytes offset =
 let rec fsync fd =
   try Unix.fsync fd with Unix.Unix_error (Unix.EINTR, _, _) -> fsync fd
 
-let write_new_file path text =
+let write_new_file ~times path text =
   let created = ref false in
   try
     let fd = Unix.openfile path [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL] 0o600 in
@@ -153,6 +153,9 @@ let write_new_file path text =
       ~finally:(fun () -> Unix.close fd)
       (fun () ->
         write_all fd (Bytes.of_string text) 0;
+        Option.iter
+          (fun (atime, mtime) -> Unix.utimes path atime mtime)
+          times;
         fsync fd);
     Ok ()
   with
@@ -163,8 +166,8 @@ let write_new_file path text =
     if !created then (try Sys.remove path with Sys_error _ -> ());
     Error message
 
-let write_new_file_with_workspace ~session_dir ~id ~path ~contents =
-  match write_new_file path contents with
+let write_new_file_with_workspace ~times ~session_dir ~id ~path ~contents =
+  match write_new_file ~times path contents with
   | Error error -> Error error
   | Ok () -> (
     match ensure_dir (workspace_path session_dir id) with
@@ -276,7 +279,7 @@ let create_jsonl ~session_dir ~id ~cwd ?subagent () =
     let* header = session_header ~id ~cwd ~timestamp:(timestamp ()) ?subagent () in
     let* () = ensure_dir session_dir in
     let path = session_path session_dir id in
-    write_new_file_with_workspace ~session_dir ~id ~path
+    write_new_file_with_workspace ~times:None ~session_dir ~id ~path
       ~contents:(Jsonl.encode header)
 
 let create_subagent ~session_dir ~id ~cwd ~parent_id ~depth =
@@ -787,29 +790,40 @@ let fork_jsonl ~session_dir ~source_id ~entry_id ~new_id =
               Jsonl.encode header ^ copy_lines (List.map Session.raw_line path)
               ^ marker_line
             in
-            write_new_file_with_workspace ~session_dir ~id:new_id ~path:new_path
-              ~contents)
+            write_new_file_with_workspace ~times:None ~session_dir ~id:new_id
+              ~path:new_path ~contents)
 
 let file_signature path =
   try
     let stat = Unix.stat path in
-    Ok (stat.Unix.st_dev, stat.st_ino, stat.st_size, stat.st_mtime, stat.st_ctime)
+    Ok
+      ((stat.Unix.st_dev, stat.st_ino, stat.st_size, stat.st_mtime, stat.st_ctime),
+       stat)
   with Unix.Unix_error (error, operation, argument) ->
     errorf "%s: %s %s: %s" path operation argument (Unix.error_message error)
+
+let import_header_timestamp values =
+  match values with
+  | [] -> timestamp ()
+  | header :: _ -> (
+    match Util.field "timestamp" header.Jsonl.json with
+    | Some (`String value) when value <> "" -> value
+    | _ -> timestamp ())
 
 let import_pi_jsonl ~session_dir ~source_path ~new_id =
   if not (valid_id new_id) then errorf "invalid new session id %s" new_id
   else
-    let* before = file_signature source_path in
+    let* (before, source_stat) = file_signature source_path in
     let new_path = session_path session_dir new_id in
     if new_path = source_path then Error "refusing to overwrite the pi input"
     else
       let* values = Jsonl.parse_file source_path in
+      let header_timestamp = import_header_timestamp values in
       let* contents =
         Pi_migration.convert ~new_id ~parent_session:source_path
-          ~timestamp:(timestamp ()) ~fallback_cwd:(Sys.getcwd ()) values
+          ~timestamp:header_timestamp ~fallback_cwd:(Sys.getcwd ()) values
       in
-      let* after_conversion = file_signature source_path in
+      let* (after_conversion, _) = file_signature source_path in
       if before <> after_conversion then
         Error "pi input changed while it was being imported"
       else
@@ -819,11 +833,13 @@ let import_pi_jsonl ~session_dir ~source_path ~new_id =
             ~overlap_message:"refusing to overwrite the pi input"
         in
         let* () = reject_existing_destination new_path in
-        let* current = file_signature source_path in
+        let* (current, _) = file_signature source_path in
         if before <> current then Error "pi input changed before the import write"
         else
-          write_new_file_with_workspace ~session_dir ~id:new_id ~path:new_path
-            ~contents
+          write_new_file_with_workspace
+            ~times:
+              (Some (source_stat.Unix.st_atime, source_stat.Unix.st_mtime))
+            ~session_dir ~id:new_id ~path:new_path ~contents
 
 (* Record fields cannot be polymorphic; this wrapper preserves arbitrary callback
    results. *)

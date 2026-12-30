@@ -97,6 +97,19 @@ let bounded_add a b =
 
 let json_length json = String.length (Yojson.Basic.to_string json)
 
+let details_estimate_chars details =
+  match details with
+  | `Assoc fields ->
+      let has_replay_summary =
+        List.exists (fun (name, _) -> name = "replaySummary") fields
+      in
+      let fields =
+        List.filter (fun (name, _) -> name <> "replaySummary") fields
+      in
+      if has_replay_summary && fields = [] then 0
+      else json_length (`Assoc fields)
+  | _ -> json_length details
+
 let tool_call_identity_chars calls =
   List.fold_left
     (fun total call ->
@@ -117,7 +130,7 @@ let message_estimate_chars (message : Context.message) =
   let details =
     match message.Context.details with
     | None -> 0
-    | Some details -> json_length details
+    | Some details -> details_estimate_chars details
   in
   let tool_call_id =
     match message.Context.tool_call_id with
@@ -216,9 +229,24 @@ let compact_summary_field field =
       String.sub field (index + 1) (String.length field - index - 1)
     | _ -> field
 
-let summary_status output =
-  if output.Tool.exit_code = 0 then "(ok)"
-  else Printf.sprintf "(exit %d)" output.Tool.exit_code
+let timeout_capable_tool = function
+  | "shell" | "read_file" | "write_file" | "search_files" | "subagent" -> true
+  | _ -> false
+
+let format_elapsed seconds =
+  let seconds = max 0.0 seconds in
+  if seconds < 60.0 then
+    Printf.sprintf "%ds" (int_of_float (floor (seconds +. 0.5)))
+  else
+    Printf.sprintf "%dm" (int_of_float (floor ((seconds /. 60.0) +. 0.5)))
+
+let summary_status ?elapsed_seconds output =
+  match output.Tool.exit_code, elapsed_seconds with
+  | 0, None -> "(ok)"
+  | 0, Some elapsed_seconds -> "(ok " ^ format_elapsed elapsed_seconds ^ ")"
+  | exit_code, None -> Printf.sprintf "(exit %d)" exit_code
+  | exit_code, Some elapsed_seconds ->
+      Printf.sprintf "(exit %d %s)" exit_code (format_elapsed elapsed_seconds)
 
 let string_list values =
   let rec loop acc = function
@@ -363,6 +391,21 @@ let subagent_timeout_summary arguments =
   | Some (`Int value) when value > 0 -> [Printf.sprintf "timeout=%ds" value]
   | Some _ -> ["timeout=invalid"]
 
+let subagent_task_summary arguments =
+  match Util.field "tasks" arguments with
+  | Some (`List tasks)
+    when List.for_all (function `String _ -> true | _ -> false) tasks -> (
+      match string_list tasks with
+      | Some (first :: _) -> ["task=" ^ summary_argument first]
+      | _ -> [])
+  | _ -> []
+
+let subagent_message_summary arguments =
+  match Util.string_field "message" arguments with
+  | Some message when String.trim message <> "" ->
+      ["message=" ^ summary_argument message]
+  | _ -> []
+
 let catalogue_entry_count text =
   let rec count lines total =
     match lines with
@@ -374,6 +417,19 @@ let catalogue_entry_count text =
       count rest (if is_entry then total + 1 else total)
   in
   count (String.split_on_char '\n' text) 0
+
+let catalogue_summary_count details output =
+  let from_details =
+    match details with
+    | Some details -> (
+      match Util.field "skillCount" details with
+      | Some (`Int count) when count >= 0 -> Some count
+      | _ -> None)
+    | None -> None
+  in
+  match from_details with
+  | Some count -> count
+  | None -> catalogue_entry_count output.Tool.stdout
 
 let output_line_count output =
   let lines =
@@ -433,8 +489,11 @@ let subagent_output_status output =
   in
   find words
 
-let tool_summary ?output (call : Model.tool_call) =
+let tool_summary ?output ?details ?elapsed_seconds (call : Model.tool_call) =
   let arguments = call.Model.arguments in
+  let elapsed_seconds =
+    if timeout_capable_tool call.Model.name then elapsed_seconds else None
+  in
   let with_summary fields =
     let fields =
       match fields with
@@ -443,7 +502,7 @@ let tool_summary ?output (call : Model.tool_call) =
     in
     let status =
       match output with
-      | Some output -> [summary_status output]
+      | Some output -> [summary_status ?elapsed_seconds output]
       | None -> []
     in
     Some (String.concat " " (call.Model.name :: (fields @ status)))
@@ -749,7 +808,7 @@ let tool_summary ?output (call : Model.tool_call) =
   | "skill_list" ->
     with_summary
       (with_output [] (fun output ->
-         [Printf.sprintf "count=%d" (catalogue_entry_count output.Tool.stdout)]))
+         [Printf.sprintf "count=%d" (catalogue_summary_count details output)]))
   | "skill_read" -> (
     match string_field "name" with
     | Some name -> (
@@ -765,11 +824,12 @@ let tool_summary ?output (call : Model.tool_call) =
       | Some (`List tasks) ->
         if List.for_all (function `String _ -> true | _ -> false) tasks then
           with_summary
-            (Printf.sprintf "tasks=%d" (List.length tasks)
-             :: (extra @ subagent_tools_summary arguments
-                 @ subagent_timeout_summary arguments
-                 @ Subagent_depth.summary_fields ()
-                 @ subagent_selection_summary arguments))
+            ((Printf.sprintf "tasks=%d" (List.length tasks)
+              :: subagent_task_summary arguments)
+             @ extra @ subagent_tools_summary arguments
+             @ subagent_timeout_summary arguments
+             @ Subagent_depth.summary_fields ()
+             @ subagent_selection_summary arguments)
         else None
       | _ -> None
     in
@@ -785,6 +845,10 @@ let tool_summary ?output (call : Model.tool_call) =
         | None -> fields
       in
       let fields =
+        if action = "steer" then fields @ subagent_message_summary arguments
+        else fields
+      in
+      let fields =
         match output with
         | Some output -> (
           match subagent_output_status output with
@@ -797,14 +861,37 @@ let tool_summary ?output (call : Model.tool_call) =
         | Some (`List tasks)
           when List.for_all (function `String _ -> true | _ -> false) tasks ->
           fields @ [Printf.sprintf "tasks=%d" (List.length tasks)]
+          @ subagent_task_summary arguments
         | _ -> fields
+      in
+      let fields =
+        if action = "start" then
+          fields @ subagent_tools_summary arguments
+          @ subagent_timeout_summary arguments
+          @ Subagent_depth.summary_fields ()
+          @ subagent_selection_summary arguments
+        else fields
       in
       with_summary fields
     | Some _ -> None)
   | _ -> None
 
-let tool_result_summary (call : Model.tool_call) (output : Tool.output) =
-  tool_summary ~output call
+let details_with_replay_summary details summary =
+  match summary with
+  | None -> details
+  | Some summary -> (
+      match details with
+      | Some (`Assoc fields) ->
+          let fields =
+            List.filter (fun (name, _) -> name <> "replaySummary") fields
+          in
+          Some (`Assoc (fields @ ["replaySummary", `String summary]))
+      | None -> Some (`Assoc ["replaySummary", `String summary])
+      | Some _ -> details)
+
+let tool_result_summary ?details ?elapsed_seconds
+    (call : Model.tool_call) (output : Tool.output) =
+  tool_summary ~output ?details ?elapsed_seconds call
 
 let tool_call_summary (call : Model.tool_call) = tool_summary call
 
@@ -1402,59 +1489,87 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
         drain_queues ~include_follow_up ~final_turn ~append:append_queued ()
       in
       let with_ephemeral_feedback messages = messages @ !ephemeral_feedback in
+      let storage_call (call : Model.tool_call) =
+        match call.Model.argument_error with
+        | Some _ -> { call with Model.arguments = `Assoc [] }
+        | None -> call
+      in
       let rec run_calls = function
         | [] -> Ok ()
         | call :: rest -> (
           let* () = cancellation_check () in
-          (match tool_call_summary call with
-           | Some summary -> on_tool_call (call.Model.id, call.Model.name, summary)
+          let argument_error = call.Model.argument_error in
+          let call = storage_call call in
+          let call_summary = tool_call_summary call in
+          let started_at =
+            match call_summary with
+            | Some _ when timeout_capable_tool call.Model.name ->
+                Some (Unix.gettimeofday ())
+            | _ -> None
+          in
+          (match call_summary with
+           | Some summary ->
+               on_tool_call (call.Model.id, call.Model.name, summary, started_at)
            | None -> ());
           let viewed_image_content = ref None in
           let output_details =
-            if call.Model.name = "state" && tool_allowed tools call.Model.name then
+            match argument_error with
+            | Some error ->
+              let message = Printf.sprintf "invalid tool call arguments: %s" error in
               Ok
-                (match
-                   State_snapshot.project ?metadata ~usage:!usage
-                     ~model_calls:!model_calls
-                     ~session_dir:store.Store.session_dir ~id ()
-                 with
-                 | Ok json ->
-                   ({ Tool.stdout = Yojson.Basic.pretty_to_string json;
-                      stderr = ""; exit_code = 0; truncated = false }, None, None)
-                 | Error error ->
-                   ({ Tool.stdout = ""; stderr = error; exit_code = 125;
-                      truncated = false }, None, None))
-            else if call.Model.name = "compact_context" && tool_allowed tools call.Model.name then
-              let on_summary_call response =
-                usage := Model.add_usage !usage response.Model.usage;
-                model_calls := !model_calls + 1
-              in
-              compact_context_result ~store ~model ~id ~on_summary_call ~call
-            else if call.Model.name = "view_image" && tool_allowed tools call.Model.name then (
-              let output, content = view_image_intercept ~store ~model ~id call in
-              viewed_image_content := content;
-              Ok (output, None, None))
-            else
-              Ok
-                (match
-                   tools.execute_detailed ~provider_model ~models_path
-                     ~session_dir:store.Store.session_dir ~id ~call
-                 with
-                 | Ok (output, details) -> output, details, None
-                 | Error error ->
-                   { Tool.stdout = ""; stderr = error; exit_code = 125;
-                     truncated = false }, None, None)
+                ({ Tool.stdout = ""; stderr = message; exit_code = 125;
+                   truncated = false }, None, None)
+            | None ->
+              if call.Model.name = "state" && tool_allowed tools call.Model.name then
+                Ok
+                  (match
+                     State_snapshot.project ?metadata ~usage:!usage
+                       ~model_calls:!model_calls
+                       ~session_dir:store.Store.session_dir ~id ()
+                   with
+                   | Ok json ->
+                     ({ Tool.stdout = Yojson.Basic.pretty_to_string json;
+                        stderr = ""; exit_code = 0; truncated = false }, None, None)
+                   | Error error ->
+                     ({ Tool.stdout = ""; stderr = error; exit_code = 125;
+                        truncated = false }, None, None))
+              else if call.Model.name = "compact_context" && tool_allowed tools call.Model.name then
+                let on_summary_call response =
+                  usage := Model.add_usage !usage response.Model.usage;
+                  model_calls := !model_calls + 1
+                in
+                compact_context_result ~store ~model ~id ~on_summary_call ~call
+              else if call.Model.name = "view_image" && tool_allowed tools call.Model.name then (
+                let output, content = view_image_intercept ~store ~model ~id call in
+                viewed_image_content := content;
+                Ok (output, None, None))
+              else
+                Ok
+                  (match
+                     tools.execute_detailed ~provider_model ~models_path
+                       ~session_dir:store.Store.session_dir ~id ~call
+                   with
+                   | Ok (output, details) -> output, details, None
+                   | Error error ->
+                     { Tool.stdout = ""; stderr = error; exit_code = 125;
+                       truncated = false }, None, None)
           in
           let* (output, details, compaction) = output_details in
           let* () = cancellation_check () in
           tool_results := (call.Model.id, call.Model.name, details) :: !tool_results;
-          let summary = tool_result_summary call output in
+          let elapsed_seconds =
+            Option.map (fun started_at -> Unix.gettimeofday () -. started_at) started_at
+          in
+          let summary =
+            tool_result_summary ?details ?elapsed_seconds call output
+          in
+          let result_details = details_with_replay_summary details summary in
           let result_text = tools.output_text output in
           match
             store.append_tool_result_with_details_unlocked ~id
               ~tool_call_id:call.Model.id ~tool_name:call.Model.name
               ~text:result_text
-              ~is_error:(output.Tool.exit_code <> 0) ~details
+              ~is_error:(output.Tool.exit_code <> 0) ~details:result_details
           with
           | Ok _ ->
             let* () =
@@ -1636,6 +1751,7 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
               let calls =
                 List.map
                   (fun call ->
+                    let call = storage_call call in
                     call.Model.id, call.Model.name, call.Model.arguments)
                   response.Model.tool_calls
               in

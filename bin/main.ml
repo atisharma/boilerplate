@@ -1,18 +1,23 @@
 let ( let* ) = Result.bind
 
 module Store = Boilerplate.Store
+module Session = Boilerplate.Session
+module Tui_sessions = Boilerplate.Tui_sessions
 module View = Boilerplate.View
 module Runner = Boilerplate.Runner
 module Tool = Boilerplate.Tool
 module Inputs = Boilerplate.Inputs
+module Memory_runtime = Boilerplate.Memory_runtime
 module Web = Boilerplate.Web
 module Fetch = Boilerplate.Fetch
 module Search_store = Boilerplate.Search_store
+module Session_index = Boilerplate.Session_index
 module State_report = Boilerplate.State_report
 module Rpc = Boilerplate.Rpc
 module Config = Boilerplate.Config
 module Network_policy = Boilerplate.Network_policy
 module Project = Boilerplate.Project
+module Model = Boilerplate.Model
 module Model_profile = Boilerplate.Model_profile
 module Terminal_style = Boilerplate.Terminal_style
 module Terminal_title = Boilerplate.Terminal_title
@@ -56,7 +61,7 @@ let usage_text =
       "terminal, tui, shell, web-search, fetch-content, get-search-results,";
       "get-search-content, skills-list, skill, memory, show, page, search, fork,";
       "rollback, context-edit, branch-summary, custom-message, compact,";
-      "compact-auto, import-pi, and list.";
+      "compact-auto, import-pi, list, and session-index rebuild.";
       "";
       "Per-command help is not provided; see docs/cli.md for command documentation.";
       "See docs/cli.md for the complete command and option reference." ]
@@ -550,6 +555,21 @@ let terminal_read_title connection ~id =
     | Error _ -> ()
     | Ok response -> terminal_apply_state_title ~id response)
 
+let terminal_get_state_data connection =
+  match Rpc.send_request connection (`Assoc ["type", `String "get_state"]) with
+  | Error error -> Error error
+  | Ok () -> (
+    match terminal_read_response connection with
+    | Error error -> Error error
+    | Ok response -> (
+      match terminal_field "success" response with
+      | Some (`Bool false) -> Error (terminal_error_text response)
+      | Some (`Bool true) -> (
+        match terminal_field "data" response with
+        | Some data -> Ok data
+        | None -> Error "RPC response has no data")
+      | _ -> Error "RPC response has no success status"))
+
 let terminal_request connection ~entry_id request =
   match Rpc.send_request connection request with
   | Error error -> Error error
@@ -728,6 +748,13 @@ and terminal_handle_prompt_record connection state record =
   | Some (`String "message_end") ->
     terminal_print_final_text record state;
     terminal_read_prompt connection state
+  | Some (`String "request_error") ->
+    terminal_close_line state;
+    state.final_delta <- false;
+    state.agent_prefix_pending <-
+      !terminal_styling && terminal_agent_prefix () <> "";
+    terminal_print_error (terminal_error_text record);
+    terminal_read_prompt connection state
   | Some (`String "agent_settled") ->
     if terminal_field "aborted" record = Some (`Bool true) then (
       let error = terminal_error_text record in
@@ -776,12 +803,14 @@ let terminal_help () =
   print_endline "/state - show session state";
   print_endline "/messages - show session messages";
   print_endline "/rollback ENTRY_ID - roll back to an entry";
+  print_endline "/fork [ENTRY_ID [NEW_ID]] - fork the current session";
   print_endline "/context-edit TARGET FILE - replace message content";
   print_endline "/context-edit --delete TARGET - delete message content";
   print_endline "/thinking on|off - show or hide model reasoning";
   print_endline "/theme [light|dark] - show or set the colour theme";
   print_endline "/compact [N] - compact older context, keeping N user turns (default 1)";
   print_endline "/image [PATH... | clear] - stage, list, or clear prompt images";
+  print_endline "/scratchpad - show the current scratchpad";
   print_endline "/help - show this help";
   print_endline "Ctrl-C - cancel the current generation and return to the prompt";
   print_endline "/quit - exit the terminal";
@@ -851,7 +880,54 @@ let terminal_image_command ~pending paths =
           flush stdout;
           Terminal_continue)
 
-let terminal_handle_slash connection ~pending line =
+let terminal_fork_command connection ~session_dir ~id args =
+  let fork () =
+    let* data = terminal_get_state_data connection in
+    let* active =
+      match terminal_field "isStreaming" data with
+      | Some (`Bool active) -> Ok active
+      | _ -> Error "RPC get_state response has no isStreaming status"
+    in
+    if active then Error "cannot fork while a prompt is active"
+    else
+      let* session = Store.read ~session_dir ~id in
+      let* active_path = Session.active_path session in
+      let default_entry_id =
+        List.fold_left
+          (fun latest (entry : Session.entry) ->
+            match entry.Session.id with
+            | Some entry_id -> Some entry_id
+            | None -> latest)
+          None active_path
+      in
+      let entry_id =
+        match args with
+        | entry_id :: _ -> Ok entry_id
+        | [] -> (
+          match default_entry_id with
+          | Some entry_id -> Ok entry_id
+          | None -> Error "cannot fork an empty session")
+      in
+      let* entry_id = entry_id in
+      let new_id =
+        match args with
+        | [_; new_id] -> Ok new_id
+        | _ -> Tui_sessions.fresh_id session_dir
+      in
+      let* new_id = new_id in
+      let* _ = Store.fork ~session_dir ~source_id:id ~entry_id ~new_id in
+      Ok new_id
+  in
+  match fork () with
+  | Ok new_id ->
+    print_endline new_id;
+    flush stdout;
+    Terminal_continue
+  | Error error ->
+    terminal_print_error error;
+    Terminal_continue
+
+let terminal_handle_slash connection ~session_dir ~id ~pending line =
   match terminal_words line with
   | ["/image"] -> terminal_image_command ~pending []
   | ["/image"; "clear"] -> terminal_image_command ~pending ["clear"]
@@ -859,6 +935,17 @@ let terminal_handle_slash connection ~pending line =
     terminal_print_error "invalid arguments for /image";
     Terminal_continue
   | "/image" :: paths -> terminal_image_command ~pending paths
+  | ["/scratchpad"] -> (
+    match Memory_runtime.scratchpad_display ~root:(Memory_runtime.root ()) with
+    | Ok text ->
+      String.split_on_char '\n' text
+      |> List.map terminal_sanitize_notice
+      |> String.concat "\n" |> print_endline;
+      flush stdout;
+      Terminal_continue
+    | Error error ->
+      terminal_print_error error;
+      Terminal_continue)
   | ["/quit"] -> Terminal_quit
   | ["/help"] ->
     terminal_help ();
@@ -908,6 +995,11 @@ let terminal_handle_slash connection ~pending line =
   | ["/rollback"; target_id] when target_id <> "" ->
     terminal_continue_request connection ~entry_id:true
       (`Assoc ["type", `String "rollback"; "targetId", `String target_id])
+  | "/fork" :: args ->
+    if List.length args > 2 || List.exists (fun arg -> arg = "") args then (
+      terminal_print_error "invalid arguments for /fork";
+      Terminal_continue)
+    else terminal_fork_command connection ~session_dir ~id args
   | ["/context-edit"; "--delete"; target_id] when target_id <> "" ->
     terminal_continue_request connection ~entry_id:true
       (`Assoc ["type", `String "context_edit"; "targetId", `String target_id;
@@ -924,7 +1016,8 @@ let terminal_handle_slash connection ~pending line =
   | command :: _
     when List.mem command
            ["/quit"; "/help"; "/state"; "/messages"; "/thinking"; "/theme";
-            "/rollback"; "/context-edit"; "/compact"; "/image"] ->
+            "/rollback"; "/fork"; "/context-edit"; "/compact"; "/image";
+            "/scratchpad"] ->
     terminal_print_error ("invalid arguments for " ^ command);
     Terminal_continue
   | command :: _ ->
@@ -983,7 +1076,7 @@ let run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinkin
       | Ok (Some line)
         when not (String.contains line '\n') && String.length line > 0
              && line.[0] = '/' -> (
-        match terminal_handle_slash connection ~pending line with
+        match terminal_handle_slash connection ~session_dir ~id ~pending line with
         | Terminal_quit -> Rpc.close_connection connection
         | Terminal_continue -> loop ()
         | Terminal_error error -> Error error)
@@ -1654,10 +1747,15 @@ let execute session_dir = function
     let* path = Store.import_pi ~session_dir ~source_path ~new_id in
     print_endline path;
     Ok ()
+  | ["session-index"; "rebuild"] ->
+    let* summary = Session_index.rebuild ~session_dir in
+    print_endline summary;
+    Ok ()
   | ["list"] -> list_sessions session_dir
   | _ -> raise (Usage "invalid command or arguments")
 
 let () =
+  Model.set_attempt_error_listener terminal_print_error;
   try
     let arguments = List.tl (Array.to_list Sys.argv) in
     let selection, command = parse_global empty_global_selection arguments in

@@ -96,6 +96,78 @@ let ensure_root ~create path =
     canonical_directory path)
   else canonical_directory path
 
+let target_root root target =
+  if target = "subject" then Filename.concat root "subjects" else root
+
+let ensure_target_root ~create root target =
+  if target <> "subject" then ensure_root ~create root
+  else
+    let* memory_root = ensure_root ~create root in
+    let subjects = target_root memory_root "subject" in
+    (* Return the canonical subjects directory so downstream resolution cannot
+       escape into notes/ or MEMORY.md through an in-root symlink. *)
+    let validate () =
+      let stats = Unix.lstat subjects in
+      if stats.Unix.st_kind = Unix.S_LNK then
+        Error "subjects: symbolic links are not allowed in memory directories"
+      else if stats.Unix.st_kind <> Unix.S_DIR then
+        Error "subjects: not a directory"
+      else canonical_directory subjects
+    in
+    try validate ()
+    with
+    | Unix.Unix_error(Unix.ENOENT, _, _) when create ->
+      let* () = ensure_dir subjects in
+      validate ()
+    | Unix.Unix_error(Unix.ENOENT, _, _) -> Error "subjects: not found"
+    | Unix.Unix_error(error, operation, argument) ->
+      Error (subjects ^ ": " ^ unix_error operation argument error)
+    | Sys_error message -> Error message
+
+let display_relative target relative =
+  if target = "subject" then Filename.concat "subjects" relative else relative
+
+let valid_subject_filename path =
+  let base = Filename.chop_suffix (Filename.basename path) ".md" in
+  let length = String.length base in
+  let valid_character = function
+    | 'a' .. 'z' | '0' .. '9' | '-' -> true
+    | _ -> false
+  in
+  let rec characters index previous_hyphen =
+    if index = length then not previous_hyphen
+    else
+      let character = base.[index] in
+      valid_character character
+      && not (character = '-' && (index = 0 || previous_hyphen))
+      && characters (index + 1) (character = '-')
+  in
+  length >= 1 && length <= 64 && characters 0 false
+
+let subject_style_warning target root relative =
+  if target <> "subject" then ""
+  else
+    match Util.read_text ~max_bytes:max_file_bytes (Filename.concat root relative) with
+    | Error _ -> ""
+    | Ok text ->
+      let warnings =
+        (if valid_subject_filename relative then []
+         else ["filename should be kebab-case"])
+        @
+        (match String.split_on_char '\n' text with
+         | line :: _
+           when String.starts_with ~prefix:"# " line
+                && String.trim
+                     (String.sub line 2 (String.length line - 2)) <> "" ->
+           []
+         | _ -> ["first line should be '# Title'"])
+      in
+      match warnings with
+      | [] -> ""
+      | _ ->
+        Printf.sprintf "warning: %s: %s\n" (display_relative target relative)
+          (String.concat "; " warnings)
+
 let ensure_relative_dirs root relative =
   if relative = "" || relative = "." then Ok ()
   else
@@ -404,6 +476,11 @@ let memory_target arguments target =
     match supplied_path with
     | Some path -> Ok (Filename.concat "notes" path)
     | None -> Error "path is required for note target")
+  | "subject" -> (
+    match supplied_path with
+    | Some path when Filename.check_suffix path ".md" -> Ok path
+    | Some _ -> Error "subject path must use the .md extension"
+    | None -> Error "path is required for subject target")
   | _ -> Error ("unsupported memory target: " ^ target)
 
 let take count values =
@@ -495,6 +572,10 @@ let list_output root =
     optional_collect_files ~root ~relative:"notes" ~recursive:true
       ~max_files:max_list_files ~predicate:(fun _ -> true)
   in
+  let* subjects, subjects_bounded =
+    optional_collect_files ~root ~relative:"subjects" ~recursive:true
+      ~max_files:max_list_files ~predicate:(fun _ -> true)
+  in
   let* daily, daily_bounded =
     optional_collect_files ~root ~relative:"daily" ~recursive:false
       ~max_files:max_list_files
@@ -503,10 +584,11 @@ let list_output root =
         && valid_date (Filename.chop_suffix name ".md"))
   in
   let recent = take 5 (List.rev daily) in
-  let bounded = root_bounded || notes_bounded || daily_bounded in
+  let bounded = root_bounded || notes_bounded || subjects_bounded || daily_bounded in
   let text =
     section "Root files" root_files
     ^ section "Notes" notes
+    ^ (if subjects = [] then "" else section "Subjects" subjects)
     ^ Printf.sprintf "Daily logs (%d total; recent up to 5):\n" (List.length daily)
     ^ (match recent with
        | [] -> "  (none)\n"
@@ -521,7 +603,7 @@ let list_output root =
 
 let execute_read ~root arguments =
   let* target =
-    target_enum ["long_term"; "scratchpad"; "daily"; "note"; "file"; "list"]
+    target_enum ["long_term"; "scratchpad"; "daily"; "note"; "subject"; "file"; "list"]
       arguments
   in
   let* date = optional_date arguments in
@@ -536,6 +618,7 @@ let execute_read ~root arguments =
       | None -> Ok ())
   in
   let* root = ensure_root ~create:true root in
+  let* root = ensure_target_root ~create:false root target in
   match target with
   | "list" -> list_output root
   | "long_term" -> (
@@ -553,6 +636,10 @@ let execute_read ~root arguments =
     let* () = valid_relative_path path in
     let* text = read_required root (Filename.concat "notes" path) in
     success text)
+  | "subject" -> (
+    let* relative = memory_target arguments "subject" in
+    let* text = read_required root relative in
+    success text)
   | "file" -> (
     let* path = required_string "path" arguments in
     let* text = read_required root path in
@@ -563,7 +650,7 @@ let write_confirmation relative mode bytes =
   Printf.sprintf "wrote %s mode=%s bytes=%d\n" relative mode bytes
 
 let execute_write ~root arguments =
-  let* target = target_enum ["long_term"; "daily"; "note"] arguments in
+  let* target = target_enum ["long_term"; "daily"; "note"; "subject"] arguments in
   let* content = required_string "content" arguments in
   let* mode =
     match Util.field "mode" arguments with
@@ -573,10 +660,12 @@ let execute_write ~root arguments =
     | Some _ -> Error "mode must be append or overwrite"
   in
   let* relative = memory_target arguments target in
+  let* root = ensure_target_root ~create:true root target in
   let* bytes, _ =
     write_destination root relative ~append:(mode = "append") content
   in
-  success (write_confirmation relative mode bytes)
+  let stderr = subject_style_warning target root relative in
+  success ~stderr (write_confirmation (display_relative target relative) mode bytes)
 
 let scratchpad_metadata_prefix = "<!-- scratchpad:"
 let scratchpad_metadata_separator = " --> "
@@ -1062,6 +1151,30 @@ let execute_scratchpad ~root arguments =
           success (Printf.sprintf "removed %d item(s)\n" count)))
   | _ -> Error ("unsupported scratchpad action: " ^ action)
 
+let strip_scratchpad_metadata line =
+  match parse_scratchpad_item line 1 with
+  | Ok (Some item) when item.id <> "" ->
+    (if item.completed then "- [x] " else "- [ ] ") ^ item.text
+  | _ -> line
+
+let scratchpad_display ~root =
+  let* output =
+    execute_read ~root (`Assoc ["target", `String "scratchpad"])
+  in
+  let text =
+    String.split_on_char '\n' output.Tool.stdout
+    |> List.map strip_scratchpad_metadata
+    |> String.concat "\n"
+  in
+  let rec drop_trailing_newlines text =
+    let length = String.length text in
+    if length > 0 && text.[length - 1] = '\n' then
+      drop_trailing_newlines (String.sub text 0 (length - 1))
+    else text
+  in
+  let text = drop_trailing_newlines text in
+  Ok (if text = "" then "Scratchpad is empty." else text)
+
 let is_word_character character =
   match character with
   | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true
@@ -1229,7 +1342,7 @@ let change_confirmation action replacement relative count first original old_tex
     (change_snippet new_text)
 
 let execute_exact_change ~root ~arguments ~forget =
-  let* target = target_enum ["long_term"; "daily"; "note"] arguments in
+  let* target = target_enum ["long_term"; "daily"; "note"; "subject"] arguments in
   let* old_text = required_string "oldText" arguments in
   let* () =
     if old_text = "" then Error "oldText must be a non-empty string" else Ok ()
@@ -1239,7 +1352,7 @@ let execute_exact_change ~root ~arguments ~forget =
   in
   let* replace_all = optional_replace_all arguments in
   let* relative = memory_target arguments target in
-  let* root = ensure_root ~create:false root in
+  let* root = ensure_target_root ~create:false root target in
   let* path, _, _ = resolve_existing root relative in
   with_memory_target_lock path (fun () ->
     let* path, mode, size = resolve_existing root relative in
@@ -1274,16 +1387,18 @@ let execute_exact_change ~root ~arguments ~forget =
         let action, replacement =
           if forget then "forgot", "removed" else "edited", "replaced"
         in
-        success
-          (change_confirmation action replacement relative count first original
-             old_text new_text))
+        let stderr = subject_style_warning target root relative in
+        success ~stderr
+          (change_confirmation action replacement
+             (display_relative target relative) count first original old_text
+             new_text))
 
 let execute_edit ~root arguments = execute_exact_change ~root ~arguments ~forget:false
 
 let execute_forget ~root arguments = execute_exact_change ~root ~arguments ~forget:true
 
 let execute_delete ~root arguments =
-  let* target = target_enum ["long_term"; "daily"; "note"] arguments in
+  let* target = target_enum ["long_term"; "daily"; "note"; "subject"] arguments in
   let* () =
     match Util.field "confirm" arguments with
     | Some (`Bool true) -> Ok ()
@@ -1291,7 +1406,7 @@ let execute_delete ~root arguments =
     | Some _ -> Error "confirm must be a boolean"
   in
   let* relative = memory_target arguments target in
-  let* root = ensure_root ~create:false root in
+  let* root = ensure_target_root ~create:false root target in
   let* path, _, _ = resolve_existing root relative in
   with_memory_target_lock path (fun () ->
     let* path, _, _ = resolve_existing root relative in
@@ -1304,7 +1419,8 @@ let execute_delete ~root arguments =
         Error (relative ^ ": " ^ unix_error operation argument error)
       | Sys_error message -> Error message
     in
-    success (Printf.sprintf "deleted %s\n" relative))
+    success
+      (Printf.sprintf "deleted %s\n" (display_relative target relative)))
 
 let matching_lines text query =
   let rec loop number acc = function

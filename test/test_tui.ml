@@ -417,6 +417,167 @@ let test_state_streaming_thinking_and_errors () =
   assert (List.exists (fun entry -> entry.State.kind = State.Error)
            (State.entries state))
 
+let test_transcript_streaming_assistant_is_plain_text () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.handle_record state
+    (`Assoc ["type", `String "message_update";
+             "message", `Assoc ["role", `String "assistant";
+                                "content", `String "**raw** \027[31mred"]]);
+  let lines = View.transcript_lines state ~width:80 in
+  let text = plain lines in
+  assert (contains text "**raw**");
+  assert (contains text "\\x1B[31mred");
+  assert (not (contains text "\027"));
+  assert
+    (List.for_all
+       (fun item ->
+         not item.Markdown.style.bold && not item.Markdown.style.italic
+         && not item.Markdown.style.code)
+       (List.concat lines))
+
+let test_transcript_finished_assistant_uses_markdown () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.handle_record state
+    (`Assoc ["type", `String "message_update";
+             "message", `Assoc ["role", `String "assistant";
+                                "content", `String "**bold**"]]);
+  State.handle_record state
+    (`Assoc ["type", `String "message_end";
+             "message", `Assoc ["role", `String "assistant";
+                                "content", `String "**bold**"]]);
+  let lines = View.transcript_lines state ~width:80 in
+  let text = plain lines in
+  assert (not (contains text "**bold**"));
+  assert (contains text "bold");
+  assert
+    (List.exists
+       (fun item -> item.Markdown.style.bold && contains item.Markdown.text "bold")
+       (List.concat lines))
+
+let test_transcript_thinking_is_plain_until_assistant_text () =
+  let state = State.create ~session_id:"s" ~show_thinking:true in
+  State.handle_record state
+    (`Assoc ["type", `String "thinking_update"; "text", `String "**reason**"]);
+  let streaming = plain (View.transcript_lines state ~width:80) in
+  assert (contains streaming "**reason**");
+  assert (find_entry State.Thinking state).streaming;
+  State.handle_record state
+    (`Assoc ["type", `String "message_update";
+             "message", `Assoc ["role", `String "assistant";
+                                "content", `String "answer"]]);
+  assert (not (find_entry State.Thinking state).streaming);
+  let lines = View.transcript_lines state ~width:80 in
+  let finished = plain lines in
+  assert (not (contains finished "**reason**"));
+  assert (contains finished "reason");
+  assert
+    (List.exists
+       (fun item ->
+         item.Markdown.style.bold && contains item.Markdown.text "reason")
+       (List.concat lines))
+
+let test_transcript_thinking_finishes_on_settlement () =
+  let state = State.create ~session_id:"s" ~show_thinking:true in
+  State.handle_record state
+    (`Assoc ["type", `String "thinking_update"; "text", `String "*reason*"]);
+  State.handle_record state
+    (`Assoc ["type", `String "agent_settled"; "aborted", `Bool true]);
+  assert (not (find_entry State.Thinking state).streaming);
+  let lines = View.transcript_lines state ~width:80 in
+  let finished = plain lines in
+  assert (not (contains finished "*reason*"));
+  assert
+    (List.exists
+       (fun item ->
+         item.Markdown.style.italic && contains item.Markdown.text "reason")
+       (List.concat lines))
+
+let assert_thinking_finished_markdown event =
+  let state = State.create ~session_id:"s" ~show_thinking:true in
+  State.handle_record state
+    (`Assoc ["type", `String "message_update";
+             "message", `Assoc ["role", `String "assistant";
+                                "content", `String "answer"]]);
+  State.handle_record state
+    (`Assoc ["type", `String "thinking_update"; "text", `String "**reason**"]);
+  assert (find_entry State.Assistant state).streaming;
+  assert (find_entry State.Thinking state).streaming;
+  State.handle_record state event;
+  assert (not (find_entry State.Assistant state).streaming);
+  assert (not (find_entry State.Thinking state).streaming);
+  let lines = View.transcript_lines state ~width:80 in
+  let finished = plain lines in
+  assert (not (contains finished "**reason**"));
+  assert
+    (List.exists
+       (fun item ->
+         item.Markdown.style.bold && contains item.Markdown.text "reason")
+       (List.concat lines))
+
+let test_transcript_thinking_finishes_on_message_end () =
+  assert_thinking_finished_markdown
+    (`Assoc
+       ["type", `String "message_end";
+        "message",
+        `Assoc
+          ["role", `String "assistant"; "content", `String ""]])
+
+let test_transcript_thinking_finishes_on_request_error () =
+  assert_thinking_finished_markdown
+    (`Assoc ["type", `String "request_error"; "error", `String "failed"])
+
+let test_transcript_thinking_finishes_on_tool_call_start () =
+  assert_thinking_finished_markdown
+    (`Assoc
+       ["type", `String "tool_call_start"; "toolCallId", `String "c1";
+        "toolName", `String "shell"; "summary", `String "shell"])
+
+let test_transcript_thinking_finishes_on_tool_call_start_without_call_id () =
+  assert_thinking_finished_markdown
+    (`Assoc
+       ["type", `String "tool_call_start"; "toolName", `String "shell";
+        "summary", `String "shell"])
+
+let test_transcript_thinking_finishes_on_tool_result_without_call_id () =
+  assert_thinking_finished_markdown
+    (`Assoc
+       ["type", `String "tool_result"; "toolName", `String "shell";
+        "summary", `String "done"])
+
+let test_state_user_message_start_finishes_only_thinking () =
+  let state = State.create ~session_id:"s" ~show_thinking:true in
+  State.handle_record state
+    (`Assoc
+       ["type", `String "message_update";
+        "message",
+        `Assoc
+          ["role", `String "assistant"; "content", `String "answer"]]);
+  State.handle_record state
+    (`Assoc ["type", `String "thinking_update"; "text", `String "reason"]);
+  State.handle_record state
+    (`Assoc
+       ["type", `String "message_start";
+        "message", `Assoc ["role", `String "user"; "content", `String "next"]]);
+  assert (not (find_entry State.Thinking state).streaming);
+  assert ((find_entry State.Assistant state).streaming)
+
+let test_transcript_streaming_multiline_plain_text_wraps () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.handle_record state
+    (`Assoc ["type", `String "message_update";
+             "message", `Assoc ["role", `String "assistant";
+                                "content", `String "first line\nsecond **raw** line"]]);
+  let lines = View.transcript_lines state ~width:16 in
+  let text = plain lines in
+  assert (not (contains text "\\n"));
+  assert (contains text "first");
+  assert (contains text "second");
+  assert (contains text "**raw**");
+  assert (List.length (Markdown.lines_text lines) > 2);
+  List.iter
+    (fun line -> assert (Markdown.display_width line <= 16))
+    (Markdown.lines_text lines)
+
 let test_state_tool_turn_separation () =
   let state = State.create ~session_id:"s" ~show_thinking:false in
   State.handle_record state
@@ -434,6 +595,33 @@ let test_state_tool_turn_separation () =
   assert ((List.hd assistants).text = "first");
   assert ((List.nth assistants 1).text = "second")
 
+let test_state_request_error_starts_a_new_message () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.handle_record state
+    (`Assoc ["type", `String "message_update";
+             "message", `Assoc ["role", `String "assistant";
+                                "content", `String "partial"]]);
+  State.handle_record state
+    (`Assoc ["type", `String "request_error";
+             "error", `String "model request failed with status 56"]);
+  let assistants =
+    List.filter (fun entry -> entry.State.kind = State.Assistant) (State.entries state)
+  in
+  assert (List.length assistants = 1);
+  assert (not (List.hd assistants).streaming);
+  assert (List.exists (fun entry -> entry.State.kind = State.Error)
+           (State.entries state));
+  State.handle_record state
+    (`Assoc ["type", `String "message_update";
+             "message", `Assoc ["role", `String "assistant";
+                                "content", `String "reply"]]);
+  let assistants =
+    List.filter (fun entry -> entry.State.kind = State.Assistant) (State.entries state)
+  in
+  assert (List.length assistants = 2);
+  assert ((List.hd assistants).text = "partial");
+  assert ((List.nth assistants 1).text = "reply")
+
 let test_state_live_tool_calls_and_subagent_count () =
   let state = State.create ~session_id:"s" ~show_thinking:false in
   state.active <- true;
@@ -448,8 +636,11 @@ let test_state_live_tool_calls_and_subagent_count () =
   State.handle_record state
     (`Assoc ["type", `String "subagent_count"; "active", `Int 2]);
   assert (state.active_subagents = 2);
-  assert (contains (plain (View.transcript_lines ~spinner:"|" state ~width:80))
-           "subagents:2");
+  let spinner = plain (View.transcript_lines ~spinner:"|" state ~width:80) in
+  assert (not (contains spinner "subagents:2"));
+  assert
+    (contains (plain (View.footer_lines state ~image_count:0 ~width:80))
+       "subagents:2");
   State.handle_record state
     (`Assoc ["type", `String "tool_result"; "toolCallId", `String "c1";
              "toolName", `String "subagent"; "summary", `String "subagent tasks=2 (ok)"]);
@@ -487,6 +678,46 @@ let test_state_live_tool_calls_and_subagent_count () =
        (List.filter (fun (item : State.entry) -> item.streaming)
           (State.entries state)) = 1)
 
+let test_transcript_streaming_tool_elapsed_updates_on_redraw () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.handle_record state
+    (`Assoc ["type", `String "tool_call_start"; "toolCallId", `String "c1";
+             "toolName", `String "shell"; "summary", `String "shell \"sleep 2\"";
+             "startedAt", `Float 90.0]);
+  let cache = View.transcript_cache_empty () in
+  let first, cache =
+    View.transcript_lines_cached ~cache ~now:90.4 state ~width:80
+  in
+  let second, _ =
+    View.transcript_lines_cached ~cache ~now:91.6 state ~width:80
+  in
+  assert (plain first = "> shell \"sleep 2\" (0s)");
+  assert (plain second = "> shell \"sleep 2\" (2s)")
+
+let test_transcript_elapsed_format_boundaries () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.handle_record state
+    (`Assoc ["type", `String "tool_call_start"; "toolCallId", `String "c1";
+             "toolName", `String "shell"; "summary", `String "shell \"sleep\"";
+             "startedAt", `Float 0.0]);
+  let render now = plain (View.transcript_lines ~now state ~width:80) in
+  assert (contains (render 0.5) "(1s)");
+  assert (contains (render 59.5) "(60s)");
+  assert (contains (render 60.0) "(1m)");
+  assert (contains (render 90.0) "(2m)")
+
+let test_transcript_streaming_tool_result_is_not_italic () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.handle_record state
+    (`Assoc ["type", `String "tool_call_start"; "toolCallId", `String "c1";
+             "toolName", `String "shell"; "summary", `String "shell \"sleep\"";
+             "startedAt", `Float 0.0]);
+  let lines = View.transcript_lines ~now:0.0 state ~width:80 in
+  assert
+    (List.for_all
+       (fun item -> not item.Markdown.style.italic)
+       (List.concat lines))
+
 let test_messages_replay_tool_results_concisely () =
   let state = State.create ~session_id:"s" ~show_thinking:false in
   let long_line = String.make 200 'x' in
@@ -504,7 +735,7 @@ let test_messages_replay_tool_results_concisely () =
          | None -> [])
   in
   let summary =
-    `Assoc ["summary", `String ("details summary\n" ^ long_line)]
+    `Assoc ["replaySummary", `String ("details summary\n" ^ long_line)]
   in
   State.handle_record state
     (`Assoc
@@ -521,16 +752,17 @@ let test_messages_replay_tool_results_concisely () =
       (State.entries state)
   in
   assert (List.length tools = 2);
-  List.iter
-    (fun entry ->
-      let text = entry.State.text in
-      assert (String.starts_with ~prefix:"shell: " text);
-      assert (not (String.contains text '\n'));
-      assert (String.length text <= 140);
-      assert (not (contains text "\"role\"")))
-    tools;
-  assert
-    (String.starts_with ~prefix:"shell: details summary" (List.nth tools 1).State.text)
+  let raw = (List.nth tools 0).State.text in
+  assert (String.starts_with ~prefix:"shell: " raw);
+  assert (not (String.contains raw '\n'));
+  assert (String.length raw <= 140);
+  assert (not (contains raw "\"role\""));
+  let summarized = (List.nth tools 1).State.text in
+  assert (not (String.starts_with ~prefix:"shell: " summarized));
+  assert (not (String.contains summarized '\n'));
+  assert (String.length summarized <= 140);
+  assert (not (contains summarized "\"role\""));
+  assert (String.starts_with ~prefix:"details summary" summarized)
 
 let test_replayed_tool_call_entries_have_no_blank_separator () =
   let state = State.create ~session_id:"s" ~show_thinking:false in
@@ -739,7 +971,14 @@ let test_request_shapes () =
   assert (contains follow "\"images\"");
   let clear = State.clear_queue_request ~id:"tui-4" |> Yojson.Basic.to_string in
   assert (contains clear "\"type\":\"clear_queue\"");
-  assert (not (contains clear "images"))
+  assert (not (contains clear "images"));
+  let rollback =
+    State.rollback_request ~id:"tui-5" ~target_id:"entry-1"
+    |> Yojson.Basic.to_string
+  in
+  assert (contains rollback "\"id\":\"tui-5\"");
+  assert (contains rollback "\"type\":\"rollback\"");
+  assert (contains rollback "\"targetId\":\"entry-1\"")
 
 let test_slash_dispatch () =
   assert (State.parse_slash "/new" = State.New);
@@ -748,15 +987,39 @@ let test_slash_dispatch () =
   assert (State.parse_slash "/name rename me" = State.Name (Some "rename me"));
   assert (State.parse_slash "/compact 2" = State.Compact (Some 2));
   assert (State.parse_slash "/thinking off" = State.Thinking false);
+  assert (State.parse_slash "/wrap" = State.Wrap None);
+  assert (State.parse_slash "/wrap on" = State.Wrap (Some true));
+  assert (State.parse_slash "/wrap off" = State.Wrap (Some false));
   assert (State.parse_slash "/theme" = State.Theme None);
   assert (State.parse_slash "/theme light" = State.Theme (Some Style.Light));
   assert (State.parse_slash "/theme dark" = State.Theme (Some Style.Dark));
   assert (State.parse_slash "/image a.png b.jpg" = State.Image_add ["a.png"; "b.jpg"]);
   assert (State.parse_slash "/image" = State.Image_list);
   assert (State.parse_slash "/image clear" = State.Image_clear);
+  assert (State.parse_slash "/scratchpad" = State.Scratchpad);
+  assert (State.parse_slash "/fork" = State.Fork (None, None));
+  assert (State.parse_slash "/fork entry" = State.Fork (Some "entry", None));
+  assert
+    (State.parse_slash "/fork entry new"
+     = State.Fork (Some "entry", Some "new"));
+  assert (State.parse_slash "/rollback" = State.Rollback None);
+  assert (State.parse_slash "/rollback entry" = State.Rollback (Some "entry"));
+  assert
+    (match State.parse_slash "/fork entry new extra" with
+     | State.Invalid "invalid arguments for /fork" -> true
+     | _ -> false);
+  assert
+    (match State.parse_slash "/rollback entry extra" with
+     | State.Invalid "invalid arguments for /rollback" -> true
+     | _ -> false);
+  assert
+    (State.parse_slash "/scratchpad extra"
+     = State.Invalid "invalid arguments for /scratchpad");
   assert (match State.parse_slash "/image clear extra" with State.Invalid _ -> true | _ -> false);
   assert (match State.parse_slash "/compact -1" with State.Invalid _ -> true | _ -> false);
   assert (State.parse_slash "/theme sepia" = State.Invalid "invalid arguments for /theme");
+  assert (State.parse_slash "/wrap perhaps" = State.Invalid "invalid arguments for /wrap");
+  assert (State.parse_slash "/wrap on extra" = State.Invalid "invalid arguments for /wrap");
   assert (State.parse_slash "/theme light extra" = State.Invalid "invalid arguments for /theme");
   assert (match State.parse_slash "/unknown" with State.Invalid _ -> true | _ -> false)
 
@@ -802,6 +1065,8 @@ let test_editor_and_keys () =
   assert (Editor.text undo = "");
   assert (Keys.of_event (`Key (`Enter, [])) = Keys.Submit);
   assert (Keys.of_event (`Key (`ASCII 'F', [ `Ctrl ])) = Keys.Follow_up);
+  assert (Keys.of_event (`Key (`ASCII 'P', [ `Ctrl ])) = Keys.History_previous);
+  assert (Keys.of_event (`Key (`ASCII 'N', [ `Ctrl ])) = Keys.History_next);
   assert (Keys.of_event (`Key (`Enter, [ `Meta ])) = Keys.Newline);
   assert (Keys.of_event (`Key (`Arrow `Up, [ `Ctrl ])) = Keys.Scroll_up);
   assert (Keys.of_event (`Key (`ASCII 'B', [ `Ctrl ])) = Keys.Left);
@@ -823,7 +1088,82 @@ let test_editor_and_keys () =
   assert (not (contains Tui.help_text "Ctrl-Q"));
   assert (contains Tui.help_text "Alt-Enter: insert a newline");
   assert (contains Tui.help_text "Ctrl-Y: paste killed text");
-  assert (contains Tui.help_text "/theme [light|dark]")
+  assert (contains Tui.help_text "Ctrl-P/Ctrl-N: previous/next user message");
+  assert (contains Tui.help_text "/wrap [on|off]");
+  assert (contains Tui.help_text "/theme [light|dark]");
+  assert (contains Tui.help_text "/scratchpad");
+  assert (contains Tui.help_text "/fork [ENTRY_ID [NEW_ID]]");
+  assert (contains Tui.help_text "/rollback [ENTRY_ID]")
+
+let test_editor_wrapping_and_clipping () =
+  let editor = Editor.create () in
+  Editor.set_text editor "abcdefgh";
+  Editor.home editor;
+  let wrapped, cursor =
+    View.editor_lines ~wrap:true editor ~width:3 ~height:4
+  in
+  assert (List.length wrapped = 4);
+  assert (plain [ List.nth wrapped 0 ] = "abc");
+  assert (plain [ List.nth wrapped 1 ] = "def");
+  assert (plain [ List.nth wrapped 2 ] = "gh");
+  assert (plain [ List.nth wrapped 3 ] = "");
+  assert (cursor = Some (0, 0));
+  let clipped, _ = View.editor_lines ~wrap:false editor ~width:3 ~height:2 in
+  assert (List.length clipped = 2);
+  assert (plain [ List.hd clipped ] = "abc");
+  assert (plain [ List.nth clipped 1 ] = "");
+  assert (View.editor_line_count ~wrap:true editor ~width:3 = 3);
+  assert (View.editor_line_count ~wrap:false editor ~width:3 = 1);
+  Editor.set_text editor "abcdefghijkl";
+  let scrolled, cursor =
+    View.editor_lines ~wrap:true editor ~width:5 ~height:2
+  in
+  assert (List.length scrolled = 2);
+  assert (plain [ List.hd scrolled ] = "fghij");
+  assert (plain [ List.nth scrolled 1 ] = "kl");
+  assert (cursor = Some (2, 1));
+  assert (Editor.text editor = "abcdefghijkl");
+  Editor.set_text editor "\xE7\x95\x8C\xE7\x95\x8C\xE7\x95\x8C";
+  let wide, wide_cursor =
+    View.editor_lines ~wrap:true editor ~width:1 ~height:2
+  in
+  assert (List.length wide = 2);
+  assert (wide_cursor = Some (0, 1));
+  assert (Editor.text editor = "\xE7\x95\x8C\xE7\x95\x8C\xE7\x95\x8C");
+  Editor.set_text editor (String.make 40 'x');
+  Editor.bot editor;
+  let wrapped_height =
+    View.editor_input_height ~wrap:true editor ~width:4 ~height:40
+  in
+  assert (wrapped_height = 9);
+  let capped, _ =
+    View.editor_lines ~framed:true ~wrap:true editor ~width:4
+      ~height:wrapped_height
+  in
+  assert (List.length capped = 9);
+  assert (plain [ List.nth capped 8 ] = "xxxx");
+  Editor.set_text editor "one\ntwo\nthree";
+  Editor.bot editor;
+  let clipped_height =
+    View.editor_input_height ~wrap:false editor ~width:4 ~height:40
+  in
+  assert (clipped_height = 3);
+  let clipped, _ =
+    View.editor_lines ~framed:true ~wrap:false editor ~width:4
+      ~height:clipped_height
+  in
+  assert (List.length clipped = 3);
+  assert (plain [ List.nth clipped 1 ] = "one");
+  assert (plain [ List.nth clipped 2 ] = "two");
+  Editor.set_text editor ("ab" ^ "\xE7\x95\x8C" ^ "cd");
+  Editor.home editor;
+  Editor.right editor;
+  Editor.right editor;
+  Editor.right editor;
+  let _, mid_line_cursor =
+    View.editor_lines ~wrap:true editor ~width:4 ~height:3
+  in
+  assert (mid_line_cursor = Some (0, 1))
 
 let test_theme_helpers () =
   assert (Style.default_theme = Style.Dark);
@@ -1351,6 +1691,8 @@ let test_resume_subagent_listing () =
 
 let test_view_layout () =
   let state = State.create ~session_id:"session" ~show_thinking:false in
+  state.context_tokens <- Some 42;
+  state.context_window <- Some 1000;
   State.add_entry state State.User "hello";
   let footer = View.footer_lines state ~image_count:2 ~width:120 in
   let text = plain footer in
@@ -1382,7 +1724,24 @@ let test_view_layout () =
   assert (not (contains ordered "project:"));
   assert (contains text "pending:0");
   assert (not (contains text "pending queue total"));
-  assert (contains text "image count:2");
+  assert (contains text "images:2");
+  assert (contains text "4%/1K");
+  assert (contains text "CH:n/a");
+  assert (index_of text "4%/1K" < index_of text "CH:n/a");
+  state.cache_hit_rate <- Some 0.176;
+  List.iter
+    (fun width ->
+      let footer =
+        plain (View.footer_lines state ~image_count:2 ~width)
+      in
+      assert (contains footer "4%/1K");
+      assert (contains footer "CH:18%");
+      assert (index_of footer "4%/1K" < index_of footer "CH:18%"))
+    [ 80; 120 ];
+  let narrow = plain (View.footer_lines state ~image_count:2 ~width:30) in
+  assert (contains narrow "4%/1K");
+  assert (not (contains narrow "CH:"));
+  state.cache_hit_rate <- None;
   state.prompt_tokens <- Some 950;
   state.completion_tokens <- Some 11395;
   let token_footer = plain (View.footer_lines state ~image_count:0 ~width:120) in
@@ -1400,10 +1759,15 @@ let test_view_layout () =
   state.context_tokens <- Some 150_000;
   state.context_window <- Some 1_048_576;
   let context_footer = plain (View.footer_lines state ~image_count:0 ~width:160) in
-  assert (contains context_footer "context:150K/1M");
+  assert (contains context_footer "14%/1M");
+  assert (not (contains context_footer "context:"));
   state.project_dir <- Some "/tmp/example/project";
   let project_footer = plain (View.footer_lines state ~image_count:0 ~width:160) in
   assert (contains project_footer "/tmp/example/project");
+  state.git_branch <- Some "main";
+  let branch_footer = plain (View.footer_lines state ~image_count:0 ~width:160) in
+  assert (contains branch_footer "/tmp/example/project@main");
+  state.git_branch <- None;
   state.project_dir <- Some "/very/long/path/to/the/attached/project/directory";
   let truncated_project =
     plain (View.footer_lines state ~image_count:0 ~width:160)
@@ -1419,6 +1783,32 @@ let test_view_layout () =
   let padded = View.viewport ~top:0 ~height:3 [ span "one" ] in
   assert (List.length padded = 3);
   assert (View.scroll_offset ~total_lines:10 ~height:4 ~offset:99 = 6)
+
+let test_footer_context_percent () =
+  let state = State.create ~session_id:"context" ~show_thinking:false in
+  state.prompt_tokens <- Some 0;
+  state.completion_tokens <- Some 0;
+  let check tokens window messages expected =
+    state.context_tokens <- tokens;
+    state.context_window <- window;
+    state.context_messages <- messages;
+    List.iter
+      (fun width ->
+        let lines = View.footer_lines state ~image_count:0 ~width in
+        let line = plain [ List.nth lines 1 ] in
+        assert (contains line expected);
+        assert (not (contains line "context:")))
+      [ 30; 80; 120 ]
+  in
+  check (Some 1) (Some 200) None "1%/200";
+  check (Some 3) (Some 200) None "2%/200";
+  check (Some 149) (Some 1000) None "15%/1K";
+  check (Some 0) (Some 1000) None "0%/1K";
+  check (Some 1500) (Some 1000) None "150%/1K";
+  check (Some 1500) None None "1.5K";
+  check None (Some 1000) None "?%/1K";
+  check None None (Some 7) "7";
+  check None None None "?"
 
 let test_active_subagents_display () =
   let state = State.create ~session_id:"s" ~show_thinking:false in
@@ -1442,7 +1832,8 @@ let test_active_subagents_display () =
     View.transcript_lines ~spinner:"|" state ~width:120
     |> List.find (fun line -> contains (plain [ line ]) "| streaming")
   in
-  assert (contains (plain [ streaming_line ]) "subagents:2");
+  assert (not (contains (plain [ streaming_line ]) "subagents:2"));
+  assert (contains (footer 120) "subagents:2");
   state.active_subagents <- 0;
   let zero_streaming =
     plain (View.transcript_lines ~spinner:"|" state ~width:120)
@@ -1753,6 +2144,240 @@ let test_theme_runtime_commands () =
               assert ((last_entry ()).State.kind = State.Error);
               assert ((last_entry ()).State.text = "invalid arguments for /theme"))))
 
+let test_wrap_runtime_command () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              let state = Tui.state runtime in
+              let submit text =
+                Editor.set_text (Tui.editor runtime) text;
+                Tui.submit runtime ~follow_up:false
+              in
+              assert state.wrap;
+              submit "/wrap";
+              assert (not state.wrap);
+              submit "/wrap";
+              assert state.wrap;
+              submit "/wrap off";
+              assert (not state.wrap);
+              submit "/wrap on";
+              assert state.wrap;
+              submit "/wrap perhaps";
+              assert state.wrap;
+              let entries = State.entries state in
+              assert ((List.hd (List.rev entries)).State.kind = State.Error))))
+
+let test_scratchpad_runtime_command () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let memory = Filename.concat directory "memory" in
+          Unix.putenv "BOILERPLATE_MEMORY" memory;
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              let last_entry () =
+                List.hd (List.rev (State.entries (Tui.state runtime)))
+              in
+              Tui.mark_drawn runtime;
+              Editor.set_text (Tui.editor runtime) "/scratchpad";
+              Tui.submit runtime ~follow_up:false;
+              assert ((last_entry ()).State.kind = State.Notice);
+              assert ((last_entry ()).State.text = "Scratchpad is empty.");
+              let scratchpad = Filename.concat memory "SCRATCHPAD.md" in
+              write scratchpad
+                ("- [ ] <!-- scratchpad:one --> implement /scratchpad\n\
+                 - [x] <!-- scratchpad:two --> write tests\n");
+              Editor.set_text (Tui.editor runtime) "/scratchpad";
+              Tui.submit runtime ~follow_up:false;
+              assert ((last_entry ()).State.kind = State.Notice);
+              assert
+                ((last_entry ()).State.text =
+                 "- [ ] implement /scratchpad\n- [x] write tests");
+              assert (read_file scratchpad =
+                      "- [ ] <!-- scratchpad:one --> implement /scratchpad\n\
+                       - [x] <!-- scratchpad:two --> write tests\n");
+              Editor.set_text (Tui.editor runtime) "/scratchpad extra";
+              Tui.submit runtime ~follow_up:false;
+              assert ((last_entry ()).State.kind = State.Error);
+              assert
+                ((last_entry ()).State.text =
+                 "invalid arguments for /scratchpad"))))
+
+let create_session_with_entry directory id =
+  ignore (ok (Store.create ~session_dir:directory ~id ~cwd:directory));
+  ok (Store.append_message ~session_dir:directory ~id ~role:"user" ~text:"hello")
+
+let session_log_server =
+  "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$RPC_SESSION_LOG\"\nwhile IFS= read -r line; do :; done\n"
+
+let rollback_test_server =
+  "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\n  case \"$line\" in\n    *rollback*) rid=$(printf '%s\\n' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p'); printf '{\"type\":\"response\",\"id\":\"%s\",\"command\":\"rollback\",\"success\":true,\"data\":{\"entryId\":\"marker-id\"}}\\n' \"$rid\" ;;\n  esac\ndone\n"
+
+let wait_for_notice runtime text =
+  let deadline = Unix.gettimeofday () +. 5. in
+  let rec loop () =
+    Tui.read_rpc runtime;
+    let found =
+      List.exists
+        (fun entry ->
+          entry.State.kind = State.Notice && entry.State.text = text)
+        (State.entries (Tui.state runtime))
+    in
+    if found then ()
+    else if Unix.gettimeofday () >= deadline then
+      failwith ("timed out waiting for notice " ^ text)
+    else (
+      ignore
+        (Unix.select [ Rpc.output_fd (Tui.connection runtime) ] [] [] 0.02);
+      loop ())
+  in
+  loop ()
+
+let test_fork_explicit_entry_switches_session () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let entry_id = create_session_with_entry directory "old" in
+          let log = Filename.concat directory "fork-connections" in
+          Unix.putenv "RPC_SESSION_LOG" log;
+          with_runtime directory session_log_server (fun runtime ->
+              Editor.set_text (Tui.editor runtime)
+                ("/fork " ^ entry_id ^ " new");
+              Tui.submit runtime ~follow_up:false;
+              assert ((Tui.state runtime).session_id = "new");
+              assert (Sys.file_exists (Store.session_path directory "new"));
+              wait_for_lines log 2;
+              assert (contains (read_file log) "--id new"))))
+
+let test_fork_picker_enter_selects_entry () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let entry_id = create_session_with_entry directory "old" in
+          let log = Filename.concat directory "fork-picker-connections" in
+          Unix.putenv "RPC_SESSION_LOG" log;
+          with_runtime directory session_log_server (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "/fork";
+              Tui.submit runtime ~follow_up:false;
+              assert ((Tui.state runtime).session_id = "old");
+              Tui.handle_action runtime (fun () -> ()) Keys.Submit;
+              let new_id = (Tui.state runtime).session_id in
+              assert (new_id <> "old");
+              assert (Sys.file_exists (Store.session_path directory new_id));
+              assert
+                (contains (read_file (Store.session_path directory new_id)) entry_id);
+              wait_for_lines log 2;
+              assert (contains (read_file log) ("--id " ^ new_id)))))
+
+let test_fork_picker_right_expands_and_selects_assistant () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          ignore (ok (Store.create ~session_dir:directory ~id:"old" ~cwd:directory));
+          ignore
+            (ok
+               (Store.append_message ~session_dir:directory ~id:"old" ~role:"user"
+                  ~text:"hello"));
+          let assistant_id =
+            ok
+              (Store.append_message ~session_dir:directory ~id:"old"
+                 ~role:"assistant" ~text:"world")
+          in
+          let log = Filename.concat directory "fork-picker-fold-connections" in
+          Unix.putenv "RPC_SESSION_LOG" log;
+          with_runtime directory session_log_server (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "/fork";
+              Tui.submit runtime ~follow_up:false;
+              assert ((Tui.state runtime).session_id = "old");
+              Tui.handle_action runtime (fun () -> ()) Keys.Right;
+              Tui.handle_action runtime (fun () -> ()) Keys.Down;
+              Tui.handle_action runtime (fun () -> ()) Keys.Submit;
+              let new_id = (Tui.state runtime).session_id in
+              assert (new_id <> "old");
+              assert (Sys.file_exists (Store.session_path directory new_id));
+              assert
+                (contains (read_file (Store.session_path directory new_id)) assistant_id);
+              wait_for_lines log 2;
+              assert (contains (read_file log) ("--id " ^ new_id)))))
+
+let test_rollback_explicit_target_sends_request_and_reports_target () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let requests = Filename.concat directory "rollback-requests" in
+          Unix.putenv "RPC_REQUEST_LOG" requests;
+          with_runtime directory rollback_test_server (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "/rollback target";
+              Tui.submit runtime ~follow_up:false;
+              wait_for_lines requests 1;
+              let log = read_file requests in
+              assert (contains log "\"id\":\"tui-1\"");
+              assert (contains log "\"type\":\"rollback\"");
+              assert (contains log "\"targetId\":\"target\"");
+              wait_for_notice runtime "rolled back to target")))
+
+let test_rollback_picker_enter_sends_selected_target () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let entry_id = create_session_with_entry directory "old" in
+          let requests = Filename.concat directory "rollback-picker-requests" in
+          Unix.putenv "RPC_REQUEST_LOG" requests;
+          with_runtime directory rollback_test_server (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "/rollback";
+              Tui.submit runtime ~follow_up:false;
+              assert (not (Sys.file_exists requests) || read_file requests = "");
+              Tui.handle_action runtime (fun () -> ()) Keys.Submit;
+              wait_for_lines requests 1;
+              let log = read_file requests in
+              assert (contains log "\"type\":\"rollback\"");
+              assert (contains log ("\"targetId\":\"" ^ entry_id ^ "\""));
+              wait_for_notice runtime ("rolled back to " ^ entry_id))))
+
+let test_rollback_while_active_is_rejected () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let requests = Filename.concat directory "active-rollback-requests" in
+          Unix.putenv "RPC_REQUEST_LOG" requests;
+          with_runtime directory rollback_test_server (fun runtime ->
+              (Tui.state runtime).active <- true;
+              Editor.set_text (Tui.editor runtime) "/rollback target";
+              Tui.submit runtime ~follow_up:false;
+              let entries = State.entries (Tui.state runtime) in
+              let last = List.hd (List.rev entries) in
+              assert (last.State.kind = State.Error);
+              assert
+                (last.State.text = "cannot roll back while a prompt is active");
+              assert (not (Sys.file_exists requests) || read_file requests = ""))))
+
+let test_rollback_refreshes_messages_and_state () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let requests = Filename.concat directory "rollback-refresh-requests" in
+          Unix.putenv "RPC_REQUEST_LOG" requests;
+          with_runtime directory rollback_test_server (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "/rollback target";
+              Tui.submit runtime ~follow_up:false;
+              wait_for_notice runtime "rolled back to target";
+              wait_for_lines requests 3;
+              let log = read_file requests in
+              assert (contains log "\"type\":\"get_state\"");
+              assert (contains log "\"type\":\"get_messages\""))))
+
+let test_concurrent_rollbacks_report_each_target () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let requests = Filename.concat directory "rollback-concurrent-requests" in
+          Unix.putenv "RPC_REQUEST_LOG" requests;
+          with_runtime directory rollback_test_server (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "/rollback first";
+              Tui.submit runtime ~follow_up:false;
+              Editor.set_text (Tui.editor runtime) "/rollback second";
+              Tui.submit runtime ~follow_up:false;
+              wait_for_notice runtime "rolled back to first";
+              wait_for_notice runtime "rolled back to second";
+              wait_for_lines requests 6;
+              let log = read_file requests in
+              assert (contains log "\"id\":\"tui-1\"");
+              assert (contains log "\"targetId\":\"first\"");
+              assert (contains log "\"id\":\"tui-2\"");
+              assert (contains log "\"targetId\":\"second\""))))
+
 let test_slash_command_requests_redraw () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
@@ -1809,6 +2434,170 @@ let test_slash_command_requests_redraw () =
                   "usage records: 4";
                   "system prompt source: embedded" ])))
 
+let test_user_history_recall_preserves_draft () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              let state = Tui.state runtime in
+              let editor = Tui.editor runtime in
+              State.add_entry state State.User "first";
+              State.add_entry state State.Assistant "answer";
+              State.add_entry state State.User "second";
+              Editor.set_text editor "draft";
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              assert (Editor.text editor = "second");
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              assert (Editor.text editor = "first");
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              assert (Editor.text editor = "first");
+              Tui.handle_action runtime (fun () -> ()) Keys.History_next;
+              assert (Editor.text editor = "second");
+              Tui.handle_action runtime (fun () -> ()) Keys.History_next;
+              assert (Editor.text editor = "draft");
+              Tui.handle_action runtime (fun () -> ()) Keys.History_next;
+              assert (Editor.text editor = "draft"))))
+
+let test_history_next_clamps_after_messages_shrink () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              let state = Tui.state runtime in
+              let editor = Tui.editor runtime in
+              State.add_entry state State.User "first";
+              State.add_entry state State.User "second";
+              State.add_entry state State.User "third";
+              Editor.set_text editor "draft";
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              assert (Editor.text editor = "first");
+              State.reset_for_session state ~session_id:"old";
+              State.add_entry state State.User "remaining";
+              Tui.handle_action runtime (fun () -> ()) Keys.History_next;
+              assert (Editor.text editor = "remaining");
+              Tui.handle_action runtime (fun () -> ()) Keys.History_next;
+              assert (Editor.text editor = "draft"))))
+
+let test_history_next_handles_empty_message_list () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              let state = Tui.state runtime in
+              let editor = Tui.editor runtime in
+              State.add_entry state State.User "first";
+              State.add_entry state State.User "second";
+              Editor.set_text editor "draft";
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              assert (Editor.text editor = "first");
+              State.reset_for_session state ~session_id:"old";
+              Tui.handle_action runtime (fun () -> ()) Keys.History_next;
+              assert (Editor.text editor = "draft");
+              State.add_entry state State.User "new";
+              Tui.handle_action runtime (fun () -> ()) Keys.History_next;
+              assert (Editor.text editor = "draft"))))
+
+let test_history_previous_handles_empty_message_list () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              let state = Tui.state runtime in
+              let editor = Tui.editor runtime in
+              State.add_entry state State.User "first";
+              State.add_entry state State.User "second";
+              Editor.set_text editor "draft";
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              assert (Editor.text editor = "first");
+              State.reset_for_session state ~session_id:"old";
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              assert (Editor.text editor = "draft");
+              (* Keep the editor equal to the old recalled text so a stale
+                 browsing record would still be observable. *)
+              Editor.set_text editor "first";
+              Tui.handle_action runtime (fun () -> ()) Keys.History_next;
+              assert (Editor.text editor = "first"))))
+
+let test_editing_recalled_message_drops_history_draft () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              let state = Tui.state runtime in
+              let editor = Tui.editor runtime in
+              State.add_entry state State.User "first";
+              State.add_entry state State.User "second";
+              Editor.set_text editor "draft";
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              assert (Editor.text editor = "first");
+              Tui.handle_action runtime (fun () -> ())
+                (Keys.Insert (Uchar.of_char 'x'));
+              assert (Editor.text editor = "firstx");
+              Tui.handle_action runtime (fun () -> ()) Keys.History_next;
+              assert (Editor.text editor = "firstx");
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              assert (Editor.text editor = "second");
+              Tui.handle_action runtime (fun () -> ()) Keys.History_next;
+              assert (Editor.text editor = "firstx"))))
+
+let test_backspace_ends_history_browsing () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              let state = Tui.state runtime in
+              let editor = Tui.editor runtime in
+              State.add_entry state State.User "first";
+              State.add_entry state State.User "second";
+              Editor.set_text editor "draft";
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              assert (Editor.text editor = "first");
+              Tui.handle_action runtime (fun () -> ()) Keys.Backspace;
+              assert (Editor.text editor = "firs");
+              Tui.handle_action runtime (fun () -> ()) Keys.History_next;
+              assert (Editor.text editor = "firs");
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              assert (Editor.text editor = "second");
+              Tui.handle_action runtime (fun () -> ()) Keys.History_next;
+              assert (Editor.text editor = "firs"))))
+
+let test_paste_submit_ends_history_browsing () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              let state = Tui.state runtime in
+              let editor = Tui.editor runtime in
+              State.add_entry state State.User "first";
+              Editor.set_text editor "draft";
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              Tui.handle_action runtime (fun () -> ()) Keys.Paste_start;
+              Tui.handle_action runtime (fun () -> ()) Keys.Submit;
+              assert (Editor.text editor = "first\n");
+              (* Keep the editor equal to the recalled text so a stale
+                 browsing record would still be observable. *)
+              Editor.set_text editor "first";
+              Tui.handle_action runtime (fun () -> ()) Keys.History_next;
+              assert (Editor.text editor = "first"))))
+
+let test_up_down_remain_editor_movement () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              let editor = Tui.editor runtime in
+              Editor.set_text editor "one\ntwo";
+              Tui.handle_action runtime (fun () -> ()) Keys.Up;
+              assert (fst (Editor.cursor_coordinates editor) = 0);
+              Tui.handle_action runtime (fun () -> ()) Keys.Down;
+              assert (fst (Editor.cursor_coordinates editor) = 1))))
+
 let test_multiline_submit () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
@@ -1821,6 +2610,31 @@ let test_multiline_submit () =
               assert (Editor.text (Tui.editor runtime) = "line one\nline two");
               Tui.handle_action runtime (fun () -> ()) Keys.Submit;
               assert (Editor.text (Tui.editor runtime) = ""))))
+
+let test_wrapping_does_not_change_submitted_text () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let log = Filename.concat directory "requests.jsonl" in
+          Unix.putenv "REQUEST_LOG" log;
+          with_runtime directory
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$REQUEST_LOG\"\ndone\n"
+            (fun runtime ->
+              let text = String.make 37 'x' in
+              Editor.set_text (Tui.editor runtime) text;
+              ignore
+                (View.editor_lines ~wrap:true (Tui.editor runtime) ~width:5 ~height:3);
+              Tui.submit runtime ~follow_up:false;
+              wait_for_lines log 1;
+              let line =
+                read_file log |> String.split_on_char '\n'
+                |> List.find (fun line -> line <> "")
+              in
+              match Yojson.Basic.from_string line with
+              | `Assoc fields -> (
+                match List.assoc_opt "message" fields with
+                | Some (`String submitted) -> assert (submitted = text)
+                | _ -> assert false)
+              | _ -> assert false)))
 
 let test_bracketed_paste_batches_inserts () =
   Test_support.run_isolated (fun () ->
@@ -2339,6 +3153,41 @@ let test_rpc_burst_is_drained () =
               Tui.read_rpc runtime;
               assert ((Tui.state runtime).context_messages = Some 9))))
 
+let test_footer_refreshes_from_get_state () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let first_response = Filename.concat directory "cache-first-response" in
+          let second_response = Filename.concat directory "cache-second-response" in
+          Unix.putenv "RPC_CACHE_FIRST_RESPONSE" first_response;
+          Unix.putenv "RPC_CACHE_SECOND_RESPONSE" second_response;
+          let script =
+            "#!/usr/bin/env python3\nimport os, sys\ncount = 0\nfor line in sys.stdin:\n  if '\"get_state\"' not in line:\n    continue\n  count += 1\n  if count == 1:\n    rate, branch = '0.176', '\"develop\"'\n    marker = os.environ['RPC_CACHE_FIRST_RESPONSE']\n  elif count == 2:\n    rate, branch = 'null', 'null'\n    marker = os.environ['RPC_CACHE_SECOND_RESPONSE']\n  else:\n    continue\n  print('{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"projectDir\":\"/tmp/example/project\",\"gitBranch\":' + branch + ',\"contextTokens\":42,\"contextWindow\":1000,\"cacheHitRate\":' + rate + '}}', flush=True)\n  open(marker, 'w').close()\n"
+          in
+          with_runtime directory script (fun runtime ->
+              let footer () =
+                plain
+                  (View.footer_lines (Tui.state runtime) ~image_count:0 ~width:120)
+              in
+              let request_and_read marker id =
+                ok
+                  (Rpc.send_request (Tui.connection runtime)
+                     (State.get_state_request ~id));
+                wait_for_path marker;
+                Tui.read_rpc runtime
+              in
+              request_and_read first_response "cache-first";
+              let populated = footer () in
+              assert (contains populated "/tmp/example/project@develop");
+              assert (contains populated "4%/1K");
+              assert (contains populated "CH:18%");
+              assert (index_of populated "4%/1K" < index_of populated "CH:18%");
+              request_and_read second_response "cache-second";
+              let cleared = footer () in
+              assert (contains cleared "/tmp/example/project");
+              assert (not (contains cleared "@develop"));
+              assert (contains cleared "CH:n/a");
+              assert (not (contains cleared "CH:18%")))))
+
 let test_stderr_drains_and_eof_is_quiescent () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
@@ -2369,6 +3218,26 @@ let test_resume_selector_switches_session () =
               wait_for_lines log 2;
               assert (contains (read_file log) "--id new");
               assert (Sys.file_exists (Store.session_path directory "old")))))
+
+let test_session_switch_clears_history_browsing () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          ignore (ok (Store.create ~session_dir:directory ~id:"old" ~cwd:"/tmp/old"));
+          ignore (ok (Store.create ~session_dir:directory ~id:"new" ~cwd:"/tmp/new"));
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              let editor = Tui.editor runtime in
+              State.add_entry (Tui.state runtime) State.User "old message";
+              Editor.set_text editor "draft";
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              assert (Editor.text editor = "old message");
+              Tui.request_switch runtime "new";
+              assert ((Tui.state runtime).session_id = "new");
+              State.add_entry (Tui.state runtime) State.User "new message";
+              Tui.handle_action runtime (fun () -> ()) Keys.History_next;
+              assert (Editor.text editor = "old message");
+              Tui.handle_action runtime (fun () -> ()) Keys.History_previous;
+              assert (Editor.text editor = "new message"))))
 
 let test_resume_switch_reports_sandbox_mismatch () =
   Test_support.run_isolated (fun () ->
@@ -2448,6 +3317,92 @@ let test_resume_selector_subagent_keys () =
               Tui.handle_action runtime (fun () -> ()) Keys.Submit;
               assert
                 ((Tui.state runtime).session_id = "orphan-sub-0-bbbbbb"))))
+
+let test_resume_selector_jk_moves_up () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          ignore (ok (Store.create ~session_dir:directory ~id:"old" ~cwd:"/tmp/old"));
+          ignore (ok (Store.create ~session_dir:directory ~id:"new" ~cwd:"/tmp/new"));
+          (* newest first: "new" then "old", so the current "old" sits at index 1 *)
+          Unix.utimes (Store.session_path directory "new") 300.0 300.0;
+          Unix.utimes (Store.session_path directory "old") 200.0 200.0;
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              Tui.open_resume runtime;
+              Tui.handle_action runtime (fun () -> ())
+                (Keys.Insert (Uchar.of_char 'k'));
+              Tui.handle_action runtime (fun () -> ()) Keys.Submit;
+              assert ((Tui.state runtime).session_id = "new"))))
+
+let test_resume_selector_jk_moves_down () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          ignore (ok (Store.create ~session_dir:directory ~id:"old" ~cwd:"/tmp/old"));
+          ignore (ok (Store.create ~session_dir:directory ~id:"new" ~cwd:"/tmp/new"));
+          (* newest first: "old" then "new", so the current "old" sits at index 0 *)
+          Unix.utimes (Store.session_path directory "old") 300.0 300.0;
+          Unix.utimes (Store.session_path directory "new") 200.0 200.0;
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              Tui.open_resume runtime;
+              Tui.handle_action runtime (fun () -> ())
+                (Keys.Insert (Uchar.of_char 'j'));
+              Tui.handle_action runtime (fun () -> ()) Keys.Submit;
+              assert ((Tui.state runtime).session_id = "new"))))
+
+let test_resume_selector_n_creates_new_session () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          ignore (ok (Store.create ~session_dir:directory ~id:"old" ~cwd:"/tmp/old"));
+          ignore (ok (Store.create ~session_dir:directory ~id:"new" ~cwd:"/tmp/new"));
+          with_runtime directory "#!/bin/sh\nwhile IFS= read -r line; do :; done\n"
+            (fun runtime ->
+              Tui.open_resume runtime;
+              Tui.handle_action runtime (fun () -> ())
+                (Keys.Insert (Uchar.of_char 'n'));
+              let id = (Tui.state runtime).session_id in
+              assert (id <> "old");
+              assert (String.length id >= 4 && String.sub id 0 4 = "tui-");
+              assert (Sys.file_exists (Store.session_path directory id)))))
+
+let test_entry_picker_jk_moves_selection () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          ignore (ok (Store.create ~session_dir:directory ~id:"old" ~cwd:"/tmp/old"));
+          ignore
+            (ok (Store.append_message ~session_dir:directory ~id:"old" ~role:"user"
+                   ~text:"one"));
+          let second =
+            ok
+              (Store.append_message ~session_dir:directory ~id:"old" ~role:"user"
+                 ~text:"two")
+          in
+          ignore
+            (ok (Store.append_message ~session_dir:directory ~id:"old" ~role:"user"
+                   ~text:"three"));
+          let log = Filename.concat directory "rpc-log" in
+          Unix.putenv "RPC_LOG" log;
+          with_runtime directory
+            "#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$RPC_LOG\"; done\n"
+            (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "/rollback";
+              Tui.submit runtime ~follow_up:false;
+              (* The picker starts on the last entry; k moves up to the second. *)
+              Tui.handle_action runtime (fun () -> ())
+                (Keys.Insert (Uchar.of_char 'k'));
+              Tui.handle_action runtime (fun () -> ()) Keys.Submit;
+              let deadline = Unix.gettimeofday () +. 5. in
+              let rec wait () =
+                let text = if Sys.file_exists log then read_file log else "" in
+                if contains text second then ()
+                else if Unix.gettimeofday () >= deadline then
+                  failwith
+                    ("timed out waiting for rollback to " ^ second ^ "; log: " ^ text)
+                else (
+                  ignore (Unix.select [] [] [] 0.01);
+                  wait ())
+              in
+              wait ())))
 
 let test_accepted_active_requests_do_not_restore () =
   Test_support.run_isolated (fun () ->
@@ -2575,6 +3530,65 @@ let test_cancel_clear_queue_preserves_typed_text () =
                 (Editor.text (Tui.editor runtime)
                  = "queued steer\ntyped during generation");
               (Tui.state runtime).active <- false)))
+
+let test_footer_context_refreshes_on_turn_and_compaction () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let requests = Filename.concat directory "state-requests" in
+          let responses = Filename.concat directory "state-responses" in
+          Unix.putenv "RPC_REQUEST_LOG" requests;
+          Unix.putenv "RPC_STATE_RESPONSE" responses;
+          let script =
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$RPC_REQUEST_LOG\"\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"contextTokens\":42,\"contextWindow\":1000}}' ; printf 'x\\n' >> \"$RPC_STATE_RESPONSE\" ;;\n  esac\ndone\n"
+          in
+          with_runtime directory script (fun runtime ->
+              let request_count () =
+                if Sys.file_exists requests then
+                  read_file requests |> String.split_on_char '\n'
+                  |> List.filter (fun line -> line <> "") |> List.length
+                else 0
+              in
+              Tui.handle_rpc_record runtime
+                (`Assoc
+                   ["type", `String "message_update";
+                    "message",
+                    `Assoc ["role", `String "assistant"; "content", `String "hi"]]);
+              assert (request_count () = 0);
+              (Tui.state runtime).context_tokens <- Some 1;
+              Tui.handle_rpc_record runtime
+                (`Assoc ["type", `String "agent_settled"; "aborted", `Bool false]);
+              wait_for_lines responses 1;
+              Tui.read_rpc runtime;
+              assert (request_count () = 1);
+              assert ((Tui.state runtime).context_tokens = Some 42);
+              assert ((Tui.state runtime).context_window = Some 1000);
+              (Tui.state runtime).context_tokens <- Some 1;
+              Tui.handle_rpc_record runtime
+                (`Assoc
+                   ["type", `String "context_compacted"; "entryId", `String "e1";
+                    "keepUserTurns", `Int 0; "beforeMessages", `Int 5;
+                    "afterMessages", `Int 2]);
+              wait_for_lines responses 2;
+              Tui.read_rpc runtime;
+              assert (request_count () = 2);
+              assert ((Tui.state runtime).context_tokens = Some 42);
+              (Tui.state runtime).context_tokens <- Some 1;
+              Tui.handle_rpc_record runtime
+                (`Assoc
+                   ["type", `String "response"; "command", `String "compact";
+                    "success", `Bool true;
+                    "data", `Assoc ["entryId", `String "e2"]]);
+              wait_for_lines responses 3;
+              Tui.read_rpc runtime;
+              assert (request_count () = 3);
+              assert ((Tui.state runtime).context_tokens = Some 42);
+              (Tui.state runtime).context_tokens <- Some 1;
+              Tui.handle_rpc_record runtime
+                (`Assoc
+                   ["type", `String "response"; "command", `String "compact";
+                    "success", `Bool false; "error", `String "busy"]);
+              assert (request_count () = 3);
+              assert ((Tui.state runtime).context_tokens = Some 1))))
 
 let test_switch_clears_staged_images () =
   Test_support.run_isolated (fun () ->
@@ -2752,6 +3766,91 @@ let test_spinner_step_inactive_reset () =
   assert (not redraw);
   assert (deadline = 0.0)
 
+let test_transcript_cache_reuses_unchanged_lines () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.add_entry state State.Assistant "hello **world**";
+  let cache = View.transcript_cache_empty () in
+  let first, cache =
+    View.transcript_lines_cached ~cache state ~width:80
+  in
+  let second, _ = View.transcript_lines_cached ~cache state ~width:80 in
+  assert (first == second);
+  assert (plain first = plain (View.transcript_lines state ~width:80))
+
+let test_transcript_cache_invalidates_on_revision () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.add_entry state State.Assistant "hello";
+  let cache = View.transcript_cache_empty () in
+  let first, cache = View.transcript_lines_cached ~cache state ~width:80 in
+  State.add_entry state State.User "next";
+  let second, _ = View.transcript_lines_cached ~cache state ~width:80 in
+  assert (contains (plain second) "next");
+  assert (first != second)
+
+let test_transcript_cache_invalidates_on_session_reset () =
+  let state = State.create ~session_id:"old" ~show_thinking:false in
+  State.add_entry state State.Assistant "old session text";
+  let cache = View.transcript_cache_empty () in
+  let first, cache = View.transcript_lines_cached ~cache state ~width:80 in
+  State.reset_for_session state ~session_id:"new";
+  let second, _ = View.transcript_lines_cached ~cache state ~width:80 in
+  assert (not (contains (plain second) "old session text"));
+  assert (contains (plain second) "No messages yet");
+  assert (first != second)
+
+let test_transcript_cache_invalidates_on_thinking_visibility () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.add_entry state State.Thinking "hidden reasoning";
+  let cache = View.transcript_cache_empty () in
+  let hidden, cache = View.transcript_lines_cached ~cache state ~width:80 in
+  State.toggle_thinking state;
+  let shown, _ = View.transcript_lines_cached ~cache state ~width:80 in
+  assert (not (contains (plain hidden) "hidden reasoning"));
+  assert (contains (plain shown) "hidden reasoning");
+  assert (hidden != shown)
+
+let test_transcript_cache_invalidates_on_streaming_update () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.handle_record state
+    (`Assoc ["type", `String "message_start";
+             "message", `Assoc ["role", `String "assistant";
+                                "content", `String "hello"]]);
+  let cache = View.transcript_cache_empty () in
+  let first, cache = View.transcript_lines_cached ~cache state ~width:80 in
+  State.handle_record state
+    (`Assoc ["type", `String "message_update";
+             "message", `Assoc ["role", `String "assistant";
+                                "content", `String " world"]]);
+  let second, _ = View.transcript_lines_cached ~cache state ~width:80 in
+  assert (contains (plain second) "hello world");
+  assert (first != second)
+
+let test_transcript_cache_invalidates_on_width () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.add_entry state State.Assistant "a long transcript line with several words";
+  let cache = View.transcript_cache_empty () in
+  let _, cache = View.transcript_lines_cached ~cache state ~width:120 in
+  let narrow, _ = View.transcript_lines_cached ~cache state ~width:20 in
+  List.iter
+    (fun line -> assert (Markdown.display_width line <= 20))
+    (Markdown.lines_text narrow)
+
+let test_transcript_cache_updates_spinner () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  State.add_entry state State.Assistant "hello";
+  state.active <- true;
+  let cache = View.transcript_cache_empty () in
+  let first, cache =
+    View.transcript_lines_cached ~cache ~spinner:"|" state ~width:80
+  in
+  let second, _ =
+    View.transcript_lines_cached ~cache ~spinner:"/" state ~width:80
+  in
+  assert (contains (plain first) "| streaming");
+  assert (contains (plain second) "/ streaming");
+  assert (not (contains (plain second) "| streaming"));
+  assert (contains (plain second) "hello")
+
 let test_viewport_plan_reserves_indicator_row () =
   let plan =
     View.plan_viewport ~total_lines:10 ~height:4 ~offset:2
@@ -2912,11 +4011,75 @@ let test_terminal_title_sanitization () =
   assert (Terminal_title.sanitize "\xF4\x07\x80\x80" = "");
   assert (Terminal_title.sanitize "\xC3\xA9" = "\xC3\xA9");
   assert (Terminal_title.sanitize "\xE2\x82\xAC" = "\xE2\x82\xAC");
-  assert (Terminal_title.sanitize "\xF0\x9F\x98\x80" = "\xF0\x9F\x98\x80")
+  assert (Terminal_title.sanitize "\xF0\x9F\x98\x80" = "\xF0\x9F\x98\x80");
+  assert (Terminal_title.compose ~prefix:"" "" = "");
+  assert (Terminal_title.compose ~prefix:"nereus " "" = "");
+  assert (Terminal_title.compose ~prefix:"nereus " "\027" = "");
+  assert
+    (Terminal_title.compose ~prefix:"nereus " "my session" = "nereus my session");
+  assert
+    (Terminal_title.compose ~prefix:"bad\027]2;evil " "session"
+    = "bad]2;evil session")
+
+let test_terminal_title_prefix_from_env () =
+  let previous = Sys.getenv_opt "BOILERPLATE_TITLE_PREFIX" in
+  Fun.protect
+    ~finally:(fun () ->
+      match previous with
+      | Some value -> Unix.putenv "BOILERPLATE_TITLE_PREFIX" value
+      | None -> Unix.putenv "BOILERPLATE_TITLE_PREFIX" "")
+    (fun () ->
+      Unix.putenv "BOILERPLATE_TITLE_PREFIX" "";
+      assert (Terminal_title.title_prefix () = "");
+      Unix.putenv "BOILERPLATE_TITLE_PREFIX" "  nereus  ";
+      assert (Terminal_title.title_prefix () = "nereus ");
+      assert
+        (Terminal_title.compose ~prefix:(Terminal_title.title_prefix ())
+           "my session"
+        = "nereus my session"))
+
+let test_state_cost_and_footer () =
+  let state = State.create ~session_id:"cost" ~show_thinking:false in
+  State.handle_record state
+    (`Assoc
+       ["type", `String "response"; "command", `String "get_state";
+        "success", `Bool true;
+        "data", `Assoc ["cost", `Float 0.125]]);
+  assert (state.cost = Some 0.125);
+  let footer = plain (View.footer_lines state ~image_count:0 ~width:120) in
+  assert (contains footer "cost:$0.125000");
+  List.iter
+    (fun width ->
+      let footer = plain (View.footer_lines state ~image_count:0 ~width) in
+      assert (not (contains footer "cost:")))
+    [30; 40; 80];
+  State.handle_record state
+    (`Assoc
+       ["type", `String "response"; "command", `String "get_state";
+        "success", `Bool true; "data", `Assoc ["cost", `Null]]);
+  assert (state.cost = None);
+  let footer = plain (View.footer_lines state ~image_count:0 ~width:120) in
+  assert (contains footer "cost:unknown");
+  State.handle_record state
+    (`Assoc
+       ["type", `String "response"; "command", `String "get_state";
+        "success", `Bool true; "data", `Assoc ["cost", `Int 0]]);
+  assert (state.cost = Some 0.);
+  List.iter
+    (fun value ->
+      State.handle_record state
+        (`Assoc
+           ["type", `String "response"; "command", `String "get_state";
+            "success", `Bool true; "data", `Assoc ["cost", value]]);
+      assert (state.cost = None))
+    [`Float nan; `Float infinity; `Float (-1.)];
+  State.reset_for_session state ~session_id:"next";
+  assert (state.cost = None)
 
 let () =
   Test_support.run_tests
     [ test_terminal_title_sanitization;
+      test_terminal_title_prefix_from_env;
       test_cancel_observes_clear_queue_before_settlement;
       test_markdown_blocks_and_inlines;
       test_markdown_tables;
@@ -2929,8 +4092,23 @@ let () =
       test_markdown_sanitises_controls_and_bad_utf8;
       test_markdown_wrap_and_clip;
       test_state_streaming_thinking_and_errors;
+      test_transcript_streaming_assistant_is_plain_text;
+      test_transcript_finished_assistant_uses_markdown;
+      test_transcript_thinking_is_plain_until_assistant_text;
+      test_transcript_thinking_finishes_on_settlement;
+      test_transcript_thinking_finishes_on_message_end;
+      test_transcript_thinking_finishes_on_request_error;
+      test_transcript_thinking_finishes_on_tool_call_start;
+      test_transcript_thinking_finishes_on_tool_call_start_without_call_id;
+      test_transcript_thinking_finishes_on_tool_result_without_call_id;
+      test_state_user_message_start_finishes_only_thinking;
+      test_transcript_streaming_multiline_plain_text_wraps;
       test_state_tool_turn_separation;
+      test_state_request_error_starts_a_new_message;
       test_state_live_tool_calls_and_subagent_count;
+      test_transcript_streaming_tool_elapsed_updates_on_redraw;
+      test_transcript_elapsed_format_boundaries;
+      test_transcript_streaming_tool_result_is_not_italic;
       test_messages_replay_tool_results_concisely;
       test_replayed_tool_call_entries_have_no_blank_separator;
       test_messages_preserve_active_transcript;
@@ -2945,14 +4123,34 @@ let () =
       test_image_staging;
       test_tui_image_project_root;
       test_editor_and_keys;
+      test_editor_wrapping_and_clipping;
       test_ctrl_y_pastes_text_killed_by_ctrl_k;
       test_ctrl_y_pastes_text_killed_by_ctrl_u;
       test_ctrl_y_with_empty_clipboard_leaves_editor_unchanged;
       test_typing_requests_redraw;
       test_thinking_toggle_shows_in_footer_without_notice;
       test_theme_runtime_commands;
+      test_wrap_runtime_command;
+      test_scratchpad_runtime_command;
+      test_fork_explicit_entry_switches_session;
+      test_fork_picker_enter_selects_entry;
+      test_fork_picker_right_expands_and_selects_assistant;
+      test_rollback_explicit_target_sends_request_and_reports_target;
+      test_rollback_picker_enter_sends_selected_target;
+      test_rollback_while_active_is_rejected;
+      test_rollback_refreshes_messages_and_state;
+      test_concurrent_rollbacks_report_each_target;
       test_slash_command_requests_redraw;
+      test_user_history_recall_preserves_draft;
+      test_history_next_clamps_after_messages_shrink;
+      test_history_next_handles_empty_message_list;
+      test_history_previous_handles_empty_message_list;
+      test_editing_recalled_message_drops_history_draft;
+      test_backspace_ends_history_browsing;
+      test_paste_submit_ends_history_browsing;
+      test_up_down_remain_editor_movement;
       test_multiline_submit;
+      test_wrapping_does_not_change_submitted_text;
       test_bracketed_paste_batches_inserts;
       test_handle_actions_quit_mid_burst_preserves_earlier_inserts;
       test_handle_actions_follow_up_suppressed_during_paste;
@@ -2969,7 +4167,13 @@ let () =
       test_resume_subagent_grouping;
       test_resume_subagent_listing;
       test_resume_selector_subagent_keys;
+      test_resume_selector_jk_moves_up;
+      test_resume_selector_jk_moves_down;
+      test_resume_selector_n_creates_new_session;
+      test_entry_picker_jk_moves_selection;
       test_view_layout;
+      test_footer_context_percent;
+      test_state_cost_and_footer;
       test_active_subagents_display;
       test_tui_theme_ansi;
       test_nonblocking_rpc_and_cli_non_tty;
@@ -2982,8 +4186,10 @@ let () =
       test_out_of_order_responses_restore_only_rejected_request;
       test_idle_ctrl_f_is_noop;
       test_rpc_burst_is_drained;
+      test_footer_refreshes_from_get_state;
       test_stderr_drains_and_eof_is_quiescent;
       test_resume_selector_switches_session;
+      test_session_switch_clears_history_browsing;
       test_resume_switch_reports_sandbox_mismatch;
       test_accepted_active_requests_do_not_restore;
       test_switch_waits_for_cancellation;
@@ -2993,6 +4199,7 @@ let () =
       test_late_rejection_after_cancel_does_not_duplicate_input;
       test_clear_queue_prepends_to_editor_text;
       test_cancel_clear_queue_preserves_typed_text;
+      test_footer_context_refreshes_on_turn_and_compaction;
       test_switch_clears_staged_images;
       test_switch_clears_cancel_restore_state;
       test_latex_symbols_fractions_and_scripts;
@@ -3005,6 +4212,13 @@ let () =
       test_transcript_streaming_survives_narrow_widths;
       test_spinner_step_active_frames;
       test_spinner_step_inactive_reset;
+      test_transcript_cache_reuses_unchanged_lines;
+      test_transcript_cache_invalidates_on_revision;
+      test_transcript_cache_invalidates_on_session_reset;
+      test_transcript_cache_invalidates_on_thinking_visibility;
+      test_transcript_cache_invalidates_on_streaming_update;
+      test_transcript_cache_invalidates_on_width;
+      test_transcript_cache_updates_spinner;
       test_viewport_plan_reserves_indicator_row;
       test_viewport_plan_hides_indicator_at_bottom;
       test_tui_aesthetic_layout_helpers ];

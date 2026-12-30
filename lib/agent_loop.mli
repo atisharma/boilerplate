@@ -44,7 +44,13 @@ type queue_drain =
   unit -> (bool, string) result
 
 val tool_call_summary : Model.tool_call -> string option
-val tool_result_summary : Model.tool_call -> Tool.output -> string option
+
+(** [details] supplies original tool metadata, including the full skill count
+    when a large catalogue exceeds the inline output threshold. *)
+val tool_result_summary :
+  ?details:Yojson.Basic.t -> ?elapsed_seconds:float -> Model.tool_call ->
+  Tool.output -> string option
+
 val estimate_tokens : Context.message list -> int
 
 val run_chat :
@@ -103,7 +109,7 @@ val run_tools_with_thinking_and_compaction_callbacks_content_and_queue_drain :
   model:Model.capability -> store:Store.capability -> tools:tool_capability ->
   provider_model:string -> models_path:string -> on_text_delta:(string -> unit) ->
   on_tool_result:(string * string * Yojson.Basic.t option * string option -> unit) ->
-  on_tool_call:(string * string * string -> unit) ->
+  on_tool_call:(string * string * string * float option -> unit) ->
   id:string -> prompt_content:Yojson.Basic.t -> max_turns:int ->
   (detailed_run, string) result
 

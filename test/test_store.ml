@@ -464,6 +464,76 @@ let test_import_pi_accepts_all_versions () =
             assert (destination_body = raw_body)))
         [1; 2; 3])
 
+let test_import_pi_preserves_header_timestamp () =
+  with_temp_dir (fun directory ->
+      List.iter
+        (fun version ->
+          let source_path =
+            Filename.concat directory (Printf.sprintf "source-v%d.jsonl" version)
+          in
+          let source_text, _ = versioned_pi_source version in
+          write_bytes source_path source_text;
+          let destination_dir =
+            Filename.concat directory (Printf.sprintf "timestamp-v%d" version)
+          in
+          let new_id = Printf.sprintf "timestamp-v%d" version in
+          let destination =
+            ok (Store.import_pi ~session_dir:destination_dir ~source_path ~new_id)
+          in
+          let fields = header_fields destination in
+          if List.assoc_opt "timestamp" fields
+             <> Some (`String "2026-01-01T00:00:00Z")
+          then
+            failwith
+              (Printf.sprintf "version %d header timestamp was not preserved" version))
+        [1; 2; 3])
+
+let test_import_pi_preserves_file_mtime () =
+  with_temp_dir (fun directory ->
+      let source_path = Filename.concat directory "source.jsonl" in
+      let source_text, _ = versioned_pi_source 3 in
+      write_bytes source_path source_text;
+      let source_atime = 1600000000.0 in
+      let source_mtime = 1600000001.0 in
+      Unix.utimes source_path source_atime source_mtime;
+      let destination_dir = Filename.concat directory "imported" in
+      let destination =
+        ok
+          (Store.import_pi ~session_dir:destination_dir ~source_path
+             ~new_id:"imported")
+      in
+      let destination_stat = Unix.stat destination in
+      if
+        abs_float (destination_stat.Unix.st_atime -. source_atime) > 0.001
+        || abs_float (destination_stat.Unix.st_mtime -. source_mtime) > 0.001
+      then failwith "import did not preserve the source file times")
+
+let test_import_pi_without_usable_header_timestamp_writes_a_fallback () =
+  with_temp_dir (fun directory ->
+      let cases =
+        [ "absent", "{\"type\":\"session\",\"version\":3,\"id\":\"source-absent\"}\n";
+          "empty",
+          "{\"type\":\"session\",\"version\":3,\"id\":\"source-empty\",\"timestamp\":\"\"}\n";
+          "non-string",
+          "{\"type\":\"session\",\"version\":3,\"id\":\"source-non-string\",\"timestamp\":123}\n" ]
+      in
+      List.iter
+        (fun (name, header) ->
+          let source_path = Filename.concat directory (name ^ ".jsonl") in
+          write_bytes source_path header;
+          let destination =
+            ok
+              (Store.import_pi ~session_dir:directory ~source_path
+                 ~new_id:("imported-" ^ name))
+          in
+          match List.assoc_opt "timestamp" (header_fields destination) with
+          | Some (`String value) when value <> "" -> ()
+          | _ ->
+            failwith
+              ("import without a usable source timestamp did not write a fallback for "
+             ^ name))
+        cases)
+
 let test_fork_error_paths () =
   with_temp_dir (fun directory ->
       let _ = ok (Store.create ~session_dir:directory ~id:"source" ~cwd:"/tmp/work") in
@@ -999,7 +1069,7 @@ let test_usage_append_and_capability_parity () =
       let usage =
         { Model.prompt_tokens = Some 10; completion_tokens = Some 2;
           total_tokens = Some 12; cached_prompt_tokens = Some 3;
-          cache_creation_tokens = Some 1 }
+          cache_creation_tokens = Some 1; cost = None }
       in
       let _ =
         ok
@@ -2039,6 +2109,9 @@ let () =
   test_fork_preserves_source ();
   test_import_pi_preserves_input ();
   test_import_pi_accepts_all_versions ();
+  test_import_pi_preserves_header_timestamp ();
+  test_import_pi_preserves_file_mtime ();
+  test_import_pi_without_usable_header_timestamp_writes_a_fallback ();
   test_import_pi_failures_leave_no_destination ();
   test_import_pi_workspace_failure_cleans_destination ();
   test_invalid_role_is_rejected ();

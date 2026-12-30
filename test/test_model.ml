@@ -81,7 +81,7 @@ let test_usage_cache_aliases_and_malformed_fields () =
          "cache_creation_input_tokens", `Int 8;
          "total_tokens", `Float 25.0; "prompt_tokens", `Int (-1)])
   in
-  assert (usage.Model.prompt_tokens = Some 20);
+  assert (usage.Model.prompt_tokens = Some 34);
   assert (usage.Model.completion_tokens = Some 5);
   assert (usage.Model.total_tokens = None);
   assert (usage.Model.cached_prompt_tokens = Some 6);
@@ -89,23 +89,224 @@ let test_usage_cache_aliases_and_malformed_fields () =
   let derived =
     Model.usage_of_json
       (`Assoc ["prompt_cache_hit_tokens", `Int 9;
-               "prompt_cache_miss_tokens", `Int 4])
+               "prompt_cache_miss_tokens", `Int 4;
+               "cache_creation_input_tokens", `Int 0])
   in
   assert (derived.Model.prompt_tokens = Some 13);
   assert (derived.Model.cached_prompt_tokens = Some 9);
   let derived_cached =
     Model.usage_of_json
-      (`Assoc ["prompt_tokens", `Int 10; "prompt_cache_miss_tokens", `Int 4])
+      (`Assoc ["prompt_tokens", `Int 10; "prompt_cache_miss_tokens", `Int 4;
+               "cache_creation_input_tokens", `Int 0])
   in
   assert (derived_cached.Model.cached_prompt_tokens = Some 6);
   let derived_prompt =
     Model.usage_of_json
       (`Assoc ["prompt_tokens_details", `Assoc ["cached_tokens", `Int 4];
-               "prompt_cache_miss_tokens", `Int 6])
+               "prompt_cache_miss_tokens", `Int 6;
+               "cache_creation_input_tokens", `Int 0])
   in
   assert (derived_prompt.Model.prompt_tokens = Some 10);
+  let missing_write =
+    Model.usage_of_json
+      (`Assoc ["prompt_tokens", `Int 100; "prompt_cache_miss_tokens", `Int 10])
+  in
+  assert (missing_write.Model.cached_prompt_tokens = Some 90);
+  let missing_prompt_write =
+    Model.usage_of_json
+      (`Assoc ["prompt_cache_miss_tokens", `Int 10;
+               "prompt_tokens_details", `Assoc ["cached_tokens", `Int 30]])
+  in
+  assert (missing_prompt_write.Model.prompt_tokens = Some 40);
+  let anthropic =
+    Model.usage_of_json
+      (`Assoc ["input_tokens", `Int 20; "cache_read_input_tokens", `Int 6;
+               "cache_creation_input_tokens", `Int 8])
+  in
+  assert (anthropic.Model.prompt_tokens = Some 34);
+  assert (anthropic.Model.cached_prompt_tokens = Some 6);
+  assert (anthropic.Model.cache_creation_tokens = Some 8);
   let malformed = Model.usage_of_json (`Assoc ["prompt_tokens", `String "bad"]) in
-  assert (malformed = Model.empty_usage)
+  assert (malformed = { Model.empty_usage with Model.cost = None })
+
+let test_cost_calculation_and_json () =
+  let close expected actual = assert (abs_float (expected -. actual) < 0.0000001) in
+  let rates : Model.cost_rates =
+    { input = 1.; output = 2.; cache_read = 0.1; cache_write = 0.5 }
+  in
+  let usage =
+    { Model.prompt_tokens = Some 1_000_000; completion_tokens = Some 500_000;
+      total_tokens = Some 1_500_000; cached_prompt_tokens = Some 200_000;
+      cache_creation_tokens = Some 100_000; cost = None }
+  in
+  let cost =
+    match Model.calculate_cost ~rates usage with
+    | Ok (Some cost) -> cost
+    | _ -> failwith "valid usage did not produce a cost"
+  in
+  close 0.7 cost.Model.input;
+  close 1.0 cost.Model.output;
+  close 0.02 cost.Model.cache_read;
+  close 0.05 cost.Model.cache_write;
+  close 1.77 cost.Model.total;
+  let total, subtotal =
+    Model.cost_totals (Some { calls = [Some cost] })
+  in
+  assert (total = Some cost.Model.total);
+  assert (subtotal = Some cost.Model.total);
+  let priced = { usage with Model.cost = Some { calls = [Some cost] } } in
+  let decoded = Model.usage_of_json (Model.usage_to_json priced) in
+  let total, subtotal = Model.cost_totals decoded.Model.cost in
+  close 1.77 (Option.get total);
+  close 1.77 (Option.get subtotal);
+  let mixed =
+    Model.add_cost_summary (Some { calls = [Some cost] })
+      (Some Model.unknown_cost_summary)
+  in
+  let total, subtotal = Model.cost_totals mixed in
+  assert (total = None);
+  close 1.77 (Option.get subtotal);
+  let legacy = Model.usage_of_json (`Assoc ["prompt_tokens", `Int 10]) in
+  let combined = Model.add_usage legacy priced in
+  let total, subtotal = Model.cost_totals combined.Model.cost in
+  assert (total = None);
+  close 1.77 (Option.get subtotal);
+  let invalid_cost = { cost with Model.total = 999. } in
+  let invalid_summary : Model.cost_summary option =
+    Some { calls = [Some invalid_cost] }
+  in
+  let total, subtotal = Model.cost_totals invalid_summary in
+  assert (total = None);
+  assert (subtotal = None);
+  let decoded =
+    Model.usage_of_json
+      (Model.usage_to_json { usage with Model.cost = invalid_summary })
+  in
+  let total, subtotal = Model.cost_totals decoded.Model.cost in
+  assert (total = None);
+  assert (subtotal = None);
+  let tiny_invalid : Model.cost =
+    { input = 0.0000005; output = 0.; cache_read = 0.; cache_write = 0.; total = 0. }
+  in
+  let tiny_summary : Model.cost_summary option =
+    Some { calls = [Some tiny_invalid] }
+  in
+  let total, subtotal = Model.cost_totals tiny_summary in
+  assert (total = None);
+  assert (subtotal = None);
+  let mixed_valid_invalid =
+    Model.add_cost_summary (Some { calls = [Some cost] }) invalid_summary
+  in
+  let total, subtotal = Model.cost_totals mixed_valid_invalid in
+  assert (total = None);
+  close 1.77 (Option.get subtotal);
+  let stored_unknown =
+    Model.usage_of_json
+      (`Assoc
+         ["cost",
+          `Assoc
+            ["complete", `Bool true; "total", `Float 99.;
+             "calls", `List [`Null]]])
+  in
+  let total, subtotal = Model.cost_totals stored_unknown.Model.cost in
+  assert (total = None);
+  assert (subtotal = None);
+  let stored_bad_call =
+    Model.usage_of_json
+      (`Assoc
+         ["cost",
+          `Assoc
+            ["calls",
+             `List
+               [`Assoc
+                  ["input", `Float 1.; "output", `Float 1.;
+                   "cacheRead", `Float 0.; "cacheWrite", `Float 0.;
+                   "total", `Float 99.]]]])
+  in
+  let total, subtotal = Model.cost_totals stored_bad_call.Model.cost in
+  assert (total = None);
+  assert (subtotal = None);
+  let no_cache =
+    { usage with Model.cached_prompt_tokens = None;
+      cache_creation_tokens = None; total_tokens = None }
+  in
+  (match Model.calculate_cost ~rates no_cache with
+   | Ok None -> ()
+   | _ -> failwith "absent cache counts were treated as zero");
+  (match Model.calculate_cost ~missing_cache_is_zero:true ~rates no_cache with
+   | Ok (Some cost) ->
+     close 1.0 cost.Model.input;
+     close 0.0 cost.Model.cache_read;
+     close 0.0 cost.Model.cache_write
+   | _ -> failwith "explicit zero-cache policy was not applied");
+  (match Model.calculate_cost ~rates { usage with Model.prompt_tokens = None } with
+   | Ok None -> ()
+   | _ -> failwith "missing prompt count produced a precise cost");
+  (match Model.calculate_cost ~rates
+           { usage with Model.cached_prompt_tokens = Some 900_000;
+             cache_creation_tokens = Some 200_000 }
+   with
+   | Error error -> assert (contains error "exceed")
+   | _ -> failwith "inconsistent cache counts were accepted");
+  (match Model.calculate_cost ~rates { usage with Model.total_tokens = Some 1 } with
+   | Error error -> assert (contains error "inconsistent")
+   | _ -> failwith "inconsistent total was accepted");
+  (match Model.calculate_cost ~rates { usage with Model.prompt_tokens = Some (-1) } with
+   | Error error -> assert (contains error "non-negative")
+   | _ -> failwith "negative token count was accepted");
+  let huge_rates : Model.cost_rates =
+    { input = max_float; output = 0.; cache_read = 0.; cache_write = 0. }
+  in
+  let huge_usage =
+    { usage with Model.prompt_tokens = Some max_int;
+      completion_tokens = Some 0; total_tokens = Some max_int;
+      cached_prompt_tokens = Some 0; cache_creation_tokens = Some 0 }
+  in
+  match Model.calculate_cost ~rates:huge_rates huge_usage with
+  | Error error -> assert (contains error "not finite")
+  | _ -> failwith "non-finite calculated cost was accepted"
+
+let test_cost_registry_parsing () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "cost-models.json" in
+      let write_config cost =
+        write path
+          ("{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\","
+           ^ "\"models\":[{\"id\":\"model\"" ^ cost ^ "}]}}}")
+      in
+      write_config
+        ",\"cost\":{\"input\":1,\"output\":2.5,\"cacheRead\":0.1,\"cacheWrite\":0.5}";
+      let config = ok (Model.load ~path ~provider_model:"local/model") in
+      (match config.Model.cost with
+       | Some rates ->
+         assert (rates.Model.input = 1.);
+         assert (rates.Model.output = 2.5);
+         assert (rates.Model.cache_read = 0.1);
+         assert (rates.Model.cache_write = 0.5)
+       | None -> failwith "valid cost rates were ignored");
+      write_config "";
+      let config = ok (Model.load ~path ~provider_model:"local/model") in
+      assert (config.Model.cost = None);
+      write_config ",\"cost\":null";
+      let config = ok (Model.load ~path ~provider_model:"local/model") in
+      assert (config.Model.cost = None);
+      let expect_error cost fragment =
+        write_config cost;
+        match Model.load ~path ~provider_model:"local/model" with
+        | Error error -> assert (contains error fragment)
+        | Ok _ -> failwith ("accepted invalid cost declaration: " ^ cost)
+      in
+      expect_error ",\"cost\":{\"input\":1}" "missing field";
+      expect_error
+        ",\"cost\":{\"input\":-1,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0}"
+        "finite non-negative";
+      expect_error
+        ",\"cost\":{\"input\":1,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0,\"tiers\":[]}"
+        "unsupported field";
+      expect_error
+        ",\"cost\":{\"input\":1,\"input\":2,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0}"
+        "duplicate field";
+      expect_error ",\"cost\":true" "must be an object")
 
 let test_load_requires_configured_model () =
   with_temp_dir (fun directory ->
@@ -298,6 +499,37 @@ let test_model_and_runner_use_local_curl_without_exposing_key () =
         (List.exists
            (fun entry -> entry.Session.kind = "usage")
            session.Session.entries);
+      (* Drive a split, malformed streaming call through the real parser and
+         the runner's tool loop. *)
+      let streaming_tools_dir = Filename.concat directory "streaming-tools" in
+      let _ =
+        ok (Store.create ~session_dir:streaming_tools_dir ~id:"demo" ~cwd:"/tmp/work")
+      in
+      let streaming_sequence = Filename.concat directory "streaming-sequence" in
+      Unix.mkdir streaming_sequence 0o755;
+      write (Filename.concat streaming_sequence "response-1.json")
+        ("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"stream-bad\",\"function\":{\"name\":\"shell\"}}]}}]}\n\n"
+         ^ "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\"}}]}}]}\n\n"
+         ^ "data: [DONE]\n");
+      write (Filename.concat streaming_sequence "response-2.json")
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"done\"}}]}";
+      Unix.putenv "CURL_SEQUENCE_DIR" streaming_sequence;
+      let streaming_reply =
+        ok
+          (Runner.run_tools ~session_dir:streaming_tools_dir ~id:"demo"
+             ~provider_model:"local/model-name" ~models_path:config_path
+             ~prompt:"use streamed tool")
+      in
+      assert (streaming_reply = "done");
+      let streaming_session =
+        ok (Store.read ~session_dir:streaming_tools_dir ~id:"demo")
+      in
+      assert
+        (List.exists
+           (fun entry ->
+             contains (Yojson.Basic.to_string (Session.json entry))
+               "invalid tool call arguments")
+           streaming_session.Session.entries);
       Unix.putenv "CURL_SEQUENCE_DIR" "")
 
 let test_base_url_validation () =
@@ -753,19 +985,39 @@ let test_complete_detailed_parses_responses () =
       expect_error
         "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"t\"}}]}}]}"
         "tool call has no arguments";
-      expect_error
-        "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"t\",\"arguments\":\"not json\"}}]}}]}"
-        "Invalid token";
+      expect_ok
+        "{\"choices\":[{\"message\":{\"content\":\"kept\",\"tool_calls\":[{\"id\":\"bad\",\"function\":{\"name\":\"t\",\"arguments\":\"not json\"}},{\"id\":\"good\",\"function\":{\"name\":\"u\",\"arguments\":{\"x\":1}}}]}}]}"
+        (fun response ->
+          assert (response.Model.text = "kept");
+          assert (List.length response.Model.tool_calls = 2);
+          let bad = List.nth response.Model.tool_calls 0 in
+          let good = List.nth response.Model.tool_calls 1 in
+          assert (bad.Model.id = "bad");
+          assert (bad.Model.arguments = `Assoc []);
+          (match bad.Model.argument_error with
+           | Some error -> assert (contains error "Invalid token")
+           | None -> failwith "malformed arguments did not produce an error");
+          assert (good.Model.id = "good");
+          assert (good.Model.argument_error = None);
+          assert (good.Model.arguments = `Assoc ["x", `Int 1]));
       expect_error
         "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"\",\"function\":{\"name\":\"t\",\"arguments\":{}}}]}}]}"
         "tool call id and name must be non-empty";
       expect_error
         "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"t\",\"arguments\":{}}},{\"id\":\"c1\",\"function\":{\"name\":\"u\",\"arguments\":{}}}]}}]}"
         "duplicate tool call id c1";
+      expect_ok
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":null}"
+        (fun response ->
+          assert (response.Model.usage.Model.prompt_tokens = None);
+          assert (response.Model.usage.Model.cost = Some Model.unknown_cost_summary));
       expect_ok "{\"choices\":[{\"message\":{\"content\":null}}]}" (fun response ->
           assert (response.Model.text = "");
           assert (response.Model.tool_calls = []);
-          assert (response.Model.usage = Model.empty_usage));
+          assert
+            ({ response.Model.usage with Model.cost = Some Model.empty_cost_summary }
+             = Model.empty_usage);
+          assert (response.Model.usage.Model.cost = Some Model.unknown_cost_summary));
       expect_ok
         "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2,\"total_tokens\":13,\"prompt_tokens_details\":{\"cached_tokens\":4},\"cache_creation_input_tokens\":1}}"
         (fun response ->
@@ -989,11 +1241,14 @@ let test_complete_detailed_parses_streaming_responses () =
         Model.complete_detailed ~on_text_delta:(fun delta -> deltas := delta :: !deltas)
           config ~messages ~tools:[]
       in
+      (* The empty fragment after the valid split must not clear the
+         arguments_present flag. *)
       let stream_body =
         "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n\n"
         ^ "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n"
         ^ "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n"
         ^ "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"true\\\"}\"}}]}}]}\n\n"
+        ^ "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{}}]}}]}\n\n"
         ^ "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
         ^ "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5,\"total_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":7},\"cache_creation_input_tokens\":3}}\n\n"
         ^ "data: [DONE]\n"
@@ -1004,7 +1259,7 @@ let test_complete_detailed_parses_streaming_responses () =
       assert (response.Model.finish_reason = Some "tool_calls");
       assert (!deltas = ["lo"; "Hel"]);
       assert (response.Model.tool_calls = [
-        { Model.id = "call-1"; name = "shell";
+        { Model.argument_error = None; Model.id = "call-1"; name = "shell";
           arguments = `Assoc ["command", `String "true"] } ]);
       assert (response.Model.usage.Model.prompt_tokens = Some 20);
       assert (response.Model.usage.Model.completion_tokens = Some 5);
@@ -1018,12 +1273,81 @@ let test_complete_detailed_parses_streaming_responses () =
       in
       expect_error "data: not json\n" "Invalid token";
       expect_error "data: {\"choices\":[]}\n" "streaming chunk has no choices";
+      let malformed_stream =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"kept\",\"tool_calls\":[{\"index\":0,\"id\":\"bad\",\"function\":{\"name\":\"t\",\"arguments\":\"not json\"}},{\"index\":1,\"id\":\"good\",\"function\":{\"name\":\"u\",\"arguments\":\"{}\"}}]}}]}\n\n"
+        ^ "data: [DONE]\n"
+      in
+      let response = ok (complete malformed_stream (ref [])) in
+      assert (response.Model.text = "kept");
+      assert (List.length response.Model.tool_calls = 2);
+      let bad = List.nth response.Model.tool_calls 0 in
+      let good = List.nth response.Model.tool_calls 1 in
+      assert (bad.Model.arguments = `Assoc []);
+      (match bad.Model.argument_error with
+       | Some error -> assert (contains error "Invalid token")
+       | None -> failwith "malformed streamed arguments did not produce an error");
+      assert (good.Model.argument_error = None);
+      assert (good.Model.arguments = `Assoc []);
+      (* The first fragment omits arguments, the second supplies a malformed
+         partial string, and the last omits it again. The OR-merge must retain
+         the earlier presence flag so this becomes a per-call error. *)
+      let malformed_split_stream =
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"bad-split\",\"function\":{\"name\":\"t\"}}]}}]}\n\n"
+        ^ "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\"}}]}}]}\n\n"
+        ^ "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{}}]}}]}\n\n"
+        ^ "data: [DONE]\n"
+      in
+      let response = ok (complete malformed_split_stream (ref [])) in
+      assert (List.length response.Model.tool_calls = 1);
+      let bad_split = List.hd response.Model.tool_calls in
+      assert (bad_split.Model.id = "bad-split");
+      assert (bad_split.Model.arguments = `Assoc []);
+      (match bad_split.Model.argument_error with
+       | Some _ -> ()
+       | None -> failwith "split malformed arguments did not produce an error");
+      expect_error
+        ("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"missing\",\"function\":{\"name\":\"t\"}}]}}]}\n\n"
+         ^ "data: [DONE]\n")
+        "Blank input data";
       let malformed_usage =
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":\"bad\"}}\n\n"
         ^ "data: [DONE]\n"
       in
-      let response = ok (complete malformed_usage (ref [])) in
-      assert (response.Model.usage = Model.empty_usage);
+      (match complete malformed_usage (ref []) with
+       | Error error -> assert (contains error "non-negative integer")
+       | Ok _ -> failwith "malformed provider usage was accepted");
+      let inconsistent_total =
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":99}}\n\n"
+        ^ "data: [DONE]\n"
+      in
+      expect_error inconsistent_total "inconsistent";
+      let total_below_prompt =
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"total_tokens\":5}}\n\n"
+        ^ "data: [DONE]\n"
+      in
+      expect_error total_below_prompt "inconsistent";
+      let total_below_completion =
+        "data: {\"choices\":[],\"usage\":{\"completion_tokens\":20,\"total_tokens\":10}}\n\n"
+        ^ "data: [DONE]\n"
+      in
+      expect_error total_below_completion "inconsistent";
+      let excessive_cache =
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":11}}}\n\n"
+        ^ "data: [DONE]\n"
+      in
+      expect_error excessive_cache "exceed";
+      let inconsistent_merge =
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10,\"total_tokens\":60}}\n\n"
+        ^ "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100}}\n\n"
+        ^ "data: [DONE]\n"
+      in
+      expect_error inconsistent_merge "inconsistent";
+      let null_usage =
+        "data: {\"choices\":[],\"usage\":null}\n\n" ^ "data: [DONE]\n"
+      in
+      let response = ok (complete null_usage (ref [])) in
+      assert (response.Model.usage.Model.prompt_tokens = None);
+      assert (response.Model.usage.Model.cost = Some Model.unknown_cost_summary);
       let usage_without_choices =
         "data: {\"usage\":{\"input_tokens\":2}}\n\n" ^ "data: [DONE]\n"
       in
@@ -1230,11 +1554,18 @@ let test_non_transient_model_failure_is_not_retried () =
       let config = retry_config directory in
       let count_file, _ = install_retry_curl directory in
       Unix.putenv "CURL_FAIL" "1";
-      match Model.complete config ~messages:[] with
-      | Error error ->
-        assert (error = "model request failed with status 22: simulated failure\n");
-        assert (read count_file = "1")
-      | Ok _ -> failwith "non-transient model failure was accepted")
+      let attempt_errors = ref [] in
+      Model.set_attempt_error_listener (fun message ->
+        attempt_errors := message :: !attempt_errors);
+      Fun.protect
+        ~finally:(fun () -> Model.set_attempt_error_listener (fun _ -> ()))
+        (fun () ->
+          match Model.complete config ~messages:[] with
+          | Error error ->
+            assert (error = "model request failed with status 22: simulated failure\n");
+            assert (read count_file = "1");
+            assert (!attempt_errors = [])
+          | Ok _ -> failwith "non-transient model failure was accepted"))
 
 let test_http_429_is_retried () =
   with_temp_dir (fun directory ->
@@ -1251,30 +1582,63 @@ let test_exhausted_transient_model_failures_return_last_error () =
       let config = retry_config directory in
       let count_file, _ = install_retry_curl directory in
       Unix.putenv "CURL_TRANSIENT_FAILURES" "4";
-      match Model.complete config ~messages:[] with
-      | Error error ->
-        assert
-          (error = "model request failed with status 56: simulated connection reset 4\n");
-        assert (read count_file = "4")
-      | Ok _ -> failwith "exhausted transient failures were accepted")
+      let attempt_errors = ref [] in
+      Model.set_attempt_error_listener (fun message ->
+        attempt_errors := message :: !attempt_errors);
+      Fun.protect
+        ~finally:(fun () -> Model.set_attempt_error_listener (fun _ -> ()))
+        (fun () ->
+          match Model.complete config ~messages:[] with
+          | Error error ->
+            assert
+              (error = "model request failed with status 56: simulated connection reset 4\n");
+            assert (read count_file = "4");
+            assert (List.length !attempt_errors = 3)
+          | Ok _ -> failwith "exhausted transient failures were accepted"))
 
-let test_transient_failure_after_partial_delta_is_not_retried () =
+let test_transient_failure_after_partial_delta_is_retried () =
   with_temp_dir (fun directory ->
       let config = retry_config directory in
       let count_file, _ = install_retry_curl directory in
+      write_retry_response directory;
       Unix.putenv "CURL_PARTIAL_THEN_RESET" "1";
       let deltas = ref [] in
-      match
-        Model.complete_detailed
-          ~on_text_delta:(fun delta -> deltas := delta :: !deltas)
-          config ~messages:[] ~tools:[]
-      with
-      | Error error ->
-        assert (contains error "model request failed with status 56");
-        assert (contains error "(after partial output; not retried)");
-        assert (List.rev !deltas = ["partial"]);
-        assert (read count_file = "1")
-      | Ok _ -> failwith "partial-output transport failure was accepted")
+      let attempt_errors = ref [] in
+      Model.set_attempt_error_listener (fun message ->
+        attempt_errors := message :: !attempt_errors);
+      Fun.protect
+        ~finally:(fun () -> Model.set_attempt_error_listener (fun _ -> ()))
+        (fun () ->
+          let response =
+            ok
+              (Model.complete_detailed
+                 ~on_text_delta:(fun delta -> deltas := delta :: !deltas)
+                 config ~messages:[] ~tools:[])
+          in
+          assert (response.Model.text = "reply");
+          assert (List.rev !deltas = ["partial"; "reply"]);
+          assert (read count_file = "2");
+          match List.rev !attempt_errors with
+          | [ message ] ->
+            assert (contains message "model request failed with status 56")
+          | _ -> failwith "expected one attempt error for the retried partial failure"))
+
+let test_attempt_error_listener_reports_each_retry () =
+  with_temp_dir (fun directory ->
+      let config = retry_config directory in
+      let count_file, _ = install_retry_curl directory in
+      write_retry_response directory;
+      Unix.putenv "CURL_TRANSIENT_FAILURES" "2";
+      let attempt_errors = ref [] in
+      Model.set_attempt_error_listener (fun message ->
+        attempt_errors := message :: !attempt_errors);
+      Fun.protect
+        ~finally:(fun () -> Model.set_attempt_error_listener (fun _ -> ()))
+        (fun () ->
+          let reply = ok (Model.complete config ~messages:[]) in
+          assert (reply = "reply");
+          assert (read count_file = "3");
+          assert (List.length !attempt_errors = 2)))
 
 let test_cancellation_during_model_retry_backoff () =
   with_temp_dir (fun directory ->
@@ -1288,18 +1652,23 @@ let test_cancellation_during_model_retry_backoff () =
       in
       let timer = { Unix.it_interval = 0.; it_value = 0.1 } in
       ignore (Unix.setitimer Unix.ITIMER_REAL timer);
+      let attempt_errors = ref [] in
+      Model.set_attempt_error_listener (fun message ->
+        attempt_errors := message :: !attempt_errors);
       Fun.protect
         ~finally:(fun () ->
           ignore
             (Unix.setitimer Unix.ITIMER_REAL
                { Unix.it_interval = 0.; it_value = 0. });
           ignore (Sys.signal Sys.sigalrm previous_handler);
-          Boilerplate.Cancel.reset_cancel ())
+          Boilerplate.Cancel.reset_cancel ();
+          Model.set_attempt_error_listener (fun _ -> ()))
         (fun () ->
           match Model.complete config ~messages:[] with
           | Error error ->
             assert (error = Boilerplate.Cancel.cancellation_message);
-            assert (read count_file = "1")
+            assert (read count_file = "1");
+            assert (!attempt_errors = [])
           | Ok _ -> failwith "cancelled model request was accepted"))
 
 let test_load_capability_preserves_config () =
@@ -1373,7 +1742,7 @@ let test_openai_compatible_constructor_is_pure () =
         { Model.provider = "local"; model_id = "model";
           base_url = "http://invalid.example/v1"; host = "invalid.example";
           port = 80; addresses = []; api_key = Some ("!touch " ^ marker);
-          context_window = None; supports_images = false }
+          context_window = None; supports_images = false; cost = None }
       in
       let pid = Unix.fork () in
       if pid = 0 then (
@@ -2063,10 +2432,123 @@ let test_pi_compat_and_sampling_fields () =
              | Error error -> contains error "maxTokensField"
              | Ok _ -> false)))
 
+let test_priced_response_usage () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "priced-models.json" in
+      write path
+        "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"model\",\"cost\":{\"input\":1,\"output\":2,\"cacheRead\":0.1,\"cacheWrite\":0.5}}]}}}";
+      let config = ok (Model.load ~path ~provider_model:"local/model") in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"$CURL_RESPONSE_FILE\" \"$out\"\n";
+      Unix.chmod curl 0o755;
+      let response_path = Filename.concat directory "response.json" in
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_RESPONSE_FILE" response_path;
+      let complete body =
+        write response_path body;
+        Model.complete_detailed ~on_text_delta:(fun _ -> ()) config
+          ~messages:[] ~tools:[]
+      in
+      let valid =
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120,\"prompt_tokens_details\":{\"cached_tokens\":10,\"cache_write_tokens\":5}}}"
+      in
+      let response = ok (complete valid) in
+      let total, subtotal = Model.cost_totals response.Model.usage.Model.cost in
+      assert (abs_float (Option.get total -. 0.0001285) < 0.000000001);
+      assert (subtotal = total);
+      (match response.Model.usage.Model.cost with
+       | Some { calls = [_] } -> ()
+       | _ -> failwith "priced response did not retain one cost call");
+      let conflicting_cache =
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120,\"prompt_tokens_details\":{\"cached_tokens\":10,\"cache_write_tokens\":5},\"input_tokens_details\":{\"cached_tokens\":11}}}"
+      in
+      (match complete conflicting_cache with
+       | Error error -> assert (contains error "conflicting")
+       | Ok _ -> failwith "conflicting cache aliases were accepted");
+      let conflicting_miss =
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120,\"prompt_cache_miss_tokens\":60,\"cache_creation_input_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":30}}}"
+      in
+      (match complete conflicting_miss with
+       | Error error -> assert (contains error "cache miss")
+       | Ok _ -> failwith "inconsistent cache miss was accepted");
+      let excessive_miss =
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12,\"prompt_cache_miss_tokens\":11}}"
+      in
+      (match complete excessive_miss with
+       | Error error -> assert (contains error "cache miss")
+       | Ok _ -> failwith "excessive cache miss was accepted");
+      let expect_unknown body =
+        let response = ok (complete body) in
+        let total, _ = Model.cost_totals response.Model.usage.Model.cost in
+        assert (total = None)
+      in
+      (match
+         complete
+           "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120,\"prompt_cache_miss_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":30}}}"
+       with
+       | Error error -> assert (contains error "cache miss")
+       | Ok _ -> failwith "inconsistent partial cache miss was accepted");
+      let response =
+        ok
+          (complete
+             "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120,\"prompt_cache_miss_tokens\":10,\"cache_creation_input_tokens\":20}}")
+      in
+      assert (response.Model.usage.Model.cached_prompt_tokens = Some 70);
+      let total, _ = Model.cost_totals response.Model.usage.Model.cost in
+      assert (abs_float (Option.get total -. 0.000067) < 0.000000001);
+      expect_unknown
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"completion_tokens\":2,\"prompt_cache_miss_tokens\":10,\"cache_creation_input_tokens\":20}}";
+      let invalid =
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120,\"prompt_tokens_details\":{\"cached_tokens\":-1}}}"
+      in
+      (match complete invalid with
+       | Error error -> assert (contains error "non-negative integer")
+       | Ok _ -> failwith "negative provider cache count was accepted");
+      let inconsistent =
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":121}}"
+      in
+      (match complete inconsistent with
+       | Error error -> assert (contains error "inconsistent")
+       | Ok _ -> failwith "inconsistent provider total was accepted");
+      let missing =
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":100}}"
+      in
+      let response = ok (complete missing) in
+      let total, _ = Model.cost_totals response.Model.usage.Model.cost in
+      assert (total = None);
+      let no_cache =
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120}}"
+      in
+      let response = ok (complete no_cache) in
+      let total, _ = Model.cost_totals response.Model.usage.Model.cost in
+      assert (abs_float (Option.get total -. 0.00014) < 0.000000001);
+      let anthropic =
+        "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":6,\"cache_creation_input_tokens\":8,\"completion_tokens\":5,\"total_tokens\":39}}"
+      in
+      let response = ok (complete anthropic) in
+      assert (response.Model.usage.Model.prompt_tokens = Some 34);
+      assert (response.Model.usage.Model.cached_prompt_tokens = Some 6);
+      let total, _ = Model.cost_totals response.Model.usage.Model.cost in
+      assert (abs_float (Option.get total -. 0.0000346) < 0.000000001);
+      let stream =
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10,\"total_tokens\":60}}\n\n"
+        ^ "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120,\"prompt_tokens_details\":{\"cached_tokens\":10,\"cache_write_tokens\":5}}}\n\n"
+        ^ "data: [DONE]\n"
+      in
+      let response = ok (complete stream) in
+      let total, _ = Model.cost_totals response.Model.usage.Model.cost in
+      assert (abs_float (Option.get total -. 0.0001285) < 0.000000001);
+      (match response.Model.usage.Model.cost with
+       | Some { calls = [_] } -> ()
+       | _ -> failwith "streaming usage was added rather than replaced"))
+
 let () =
   Test_support.run_tests
     [ test_usage_parsing_and_aggregation;
       test_usage_cache_aliases_and_malformed_fields;
+      test_cost_calculation_and_json;
+      test_cost_registry_parsing;
       test_load_requires_configured_model;
       test_context_window_parsing;
       test_model_base_url_override;
@@ -2083,11 +2565,13 @@ let () =
       test_stream_handles_split_chunks;
       test_stream_ignores_metadata_before_data;
       test_complete_detailed_parses_streaming_responses;
+      test_priced_response_usage;
       test_transient_retries_return_one_reply_and_turn;
       test_non_transient_model_failure_is_not_retried;
       test_http_429_is_retried;
       test_exhausted_transient_model_failures_return_last_error;
-      test_transient_failure_after_partial_delta_is_not_retried;
+      test_transient_failure_after_partial_delta_is_retried;
+      test_attempt_error_listener_reports_each_retry;
       test_cancellation_during_model_retry_backoff;
       test_stream_finish_reason_uses_last_nonempty_value;
       test_stream_delivers_first_delta_before_process_exits;

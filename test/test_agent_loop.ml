@@ -36,6 +36,11 @@ let read_file path =
   Fun.protect ~finally:(fun () -> close_in channel) (fun () ->
       really_input_string channel (in_channel_length channel))
 
+let write_text path text =
+  let channel = open_out_bin path in
+  Fun.protect ~finally:(fun () -> close_out channel) (fun () ->
+      output_string channel text)
+
 let with_env name value f =
   let previous = Sys.getenv_opt name in
   Unix.putenv name (match value with Some value -> value | None -> "");
@@ -60,7 +65,7 @@ let injected_model_config : Model.config =
     addresses = ["127.0.0.1"];
     api_key = None;
     context_window = None;
-    supports_images = true }
+    supports_images = true; cost = None }
 
 let is_compaction_summary_request messages =
   List.exists
@@ -228,6 +233,29 @@ let test_message_text message =
   match Content.text (`Assoc ["content", message.Context.content]) with
   | Ok text -> text
   | Error error -> failwith error
+
+let test_replay_summary_does_not_change_token_estimate () =
+  let base = test_message "toolResult" (test_text_content "raw") in
+  let with_details =
+    { base with Context.details = Some (`Assoc ["entryId", `String "e"]) }
+  in
+  let with_replay =
+    { with_details with
+      Context.details =
+        Some
+          (`Assoc
+             ["entryId", `String "e";
+              "replaySummary", `String "compact summary"]) }
+  in
+  assert
+    (Agent_loop.estimate_tokens [with_details]
+     = Agent_loop.estimate_tokens [with_replay]);
+  let replay_only =
+    { base with
+      Context.details =
+        Some (`Assoc ["replaySummary", `String "compact summary"]) }
+  in
+  assert (Agent_loop.estimate_tokens [base] = Agent_loop.estimate_tokens [replay_only])
 
 let test_compact_old_tool_results_preserves_metadata_and_recent_turns () =
   let details =
@@ -467,7 +495,7 @@ let test_run_tools_system_prompt_is_first_on_every_turn () =
       let store = Store.jsonl ~session_dir:directory in
       let _ = ok (store.create ~id ~cwd:"/tmp/work") in
       let call =
-        { Model.id = "call-system"; name = "injected"; arguments = `Assoc [] }
+        { Model.argument_error = None; Model.id = "call-system"; name = "injected"; arguments = `Assoc [] }
       in
       let responses =
         ref
@@ -525,17 +553,129 @@ let test_run_tools_system_prompt_is_first_on_every_turn () =
            (contains (read_file (Store.session_path directory id))
               "ephemeral tools system")))
 
+let test_tool_result_summary_is_persisted_for_replay () =
+  with_temp_dir (fun directory ->
+      let id = "summary-replay" in
+      let store = Store.jsonl ~session_dir:directory in
+      let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+      let call =
+        { Model.argument_error = None; Model.id = "call-summary"; name = "shell";
+          arguments = `Assoc ["command", `String "printf hello"] }
+      in
+      let responses =
+        ref
+          [ { Model.text = ""; thinking = None; tool_calls = [call];
+              usage = Model.empty_usage; finish_reason = None };
+            { Model.text = "done"; thinking = None; tool_calls = [];
+              usage = Model.empty_usage; finish_reason = None } ]
+      in
+      let model =
+        injected_model_capability ~responses ~completions:(ref 0)
+          ~received_schemas:(ref []) ~received_messages:(ref [])
+      in
+      let tools =
+        compact_tools_capability
+          ~execute_detailed:
+            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+              Ok
+                ({ Tool.stdout = "hello\n"; stderr = ""; exit_code = 0;
+                   truncated = false },
+                 Some (`Assoc ["entryId", `String "e"])))
+      in
+      let _ =
+        ok
+          (Agent_loop.run_tools_with_system_prompt ~system_prompt:""
+             ~model ~store ~tools ~provider_model:"injected/provider"
+             ~models_path:"models.json" ~on_text_delta:(fun _ -> ())
+             ~on_tool_result:(fun _ -> ()) ~id ~prompt:"go" ~max_turns:5)
+      in
+      let session = ok (store.read ~id) in
+      let messages = ok (Context.messages session) in
+      let result =
+        List.find (fun message -> message.Context.role = "toolResult") messages
+      in
+      match result.Context.details with
+      | Some details ->
+          assert (Boilerplate.Util.string_field "entryId" details = Some "e");
+          assert (Boilerplate.Util.field "summary" details = None);
+          (match Boilerplate.Util.string_field "replaySummary" details with
+           | Some summary ->
+               assert
+                 (String.starts_with ~prefix:"shell \"printf hello\" (ok "
+                    summary);
+               assert (contains summary "s)" || contains summary "m)")
+           | None -> failwith "timed replay summary was not persisted")
+      | None -> failwith "tool result summary was not persisted")
+
+let test_offloaded_skill_list_summary_uses_full_catalogue () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "skills" in
+      Unix.mkdir root 0o755;
+      for index = 0 to 79 do
+        let name = Printf.sprintf "skill-%03d" index in
+        let skill_directory = Filename.concat root name in
+        Unix.mkdir skill_directory 0o755;
+        write_text (Filename.concat skill_directory "SKILL.md")
+          (Printf.sprintf
+             "---\nname: %s\ndescription: %s\n---\nInstructions.\n" name
+             (String.make 300 'x'))
+      done;
+      with_env "BOILERPLATE_SKILLS" (Some root) (fun () ->
+          let id = "offloaded-skill-list" in
+          let store = Store.jsonl ~session_dir:directory in
+          let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+          let call =
+            { Model.argument_error = None; Model.id = "call-skills"; name = "skill_list";
+              arguments = `Assoc [] }
+          in
+          let responses =
+            ref
+              [ { Model.text = ""; thinking = None; tool_calls = [call];
+                  usage = Model.empty_usage; finish_reason = None };
+                { Model.text = "done"; thinking = None; tool_calls = [];
+                  usage = Model.empty_usage; finish_reason = None } ]
+          in
+          let model =
+            injected_model_capability ~responses ~completions:(ref 0)
+              ~received_schemas:(ref []) ~received_messages:(ref [])
+          in
+          let tools =
+            compact_tools_capability
+              ~execute_detailed:Tools.execute_with_models_detailed
+          in
+          let _ =
+            ok
+              (Agent_loop.run_tools_with_system_prompt ~system_prompt:""
+                 ~model ~store ~tools ~provider_model:"" ~models_path:""
+                 ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+                 ~id ~prompt:"go" ~max_turns:5)
+          in
+          let results = Filename.concat directory (id ^ ".results") in
+          assert ((Unix.lstat results).Unix.st_kind = Unix.S_DIR);
+          assert (Array.length (Sys.readdir results) = 1);
+          let session = ok (store.read ~id) in
+          let messages = ok (Context.messages session) in
+          let result =
+            List.find (fun message -> message.Context.role = "toolResult") messages
+          in
+          match result.Context.details with
+          | Some details ->
+              assert
+                (Boilerplate.Util.string_field "replaySummary" details
+                = Some "skill_list count=80 (ok)")
+          | None -> failwith "skill list result details were not persisted"))
+
 let test_run_tools_injected_capabilities_success () =
   with_temp_dir (fun directory ->
       let id = "tools-success" in
       let store = Store.jsonl ~session_dir:directory in
       let _ = ok (store.create ~id ~cwd:"/tmp/work") in
       let call_1 =
-        { Model.id = "call-1"; name = "injected";
+        { Model.argument_error = None; Model.id = "call-1"; name = "injected";
           arguments = `Assoc ["query", `String "one"] }
       in
       let call_2 =
-        { Model.id = "call-2"; name = "injected";
+        { Model.argument_error = None; Model.id = "call-2"; name = "injected";
           arguments = `Assoc ["query", `String "two"] }
       in
       let responses =
@@ -544,12 +684,12 @@ let test_run_tools_injected_capabilities_success () =
               usage =
                 { Model.prompt_tokens = Some 10; completion_tokens = Some 2;
                   total_tokens = Some 12; cached_prompt_tokens = Some 1;
-                  cache_creation_tokens = Some 0 }; finish_reason = None };
+                  cache_creation_tokens = Some 0; cost = None }; finish_reason = None };
             { Model.text = "final reply"; thinking = None; tool_calls = [];
               usage =
                 { Model.prompt_tokens = Some 5; completion_tokens = Some 3;
                   total_tokens = Some 8; cached_prompt_tokens = Some 2;
-                  cache_creation_tokens = Some 1 }; finish_reason = None } ]
+                  cache_creation_tokens = Some 1; cost = None }; finish_reason = None } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -649,7 +789,7 @@ let test_run_tools_tool_error_allows_retry () =
       let store = Store.jsonl ~session_dir:directory in
       let _ = ok (store.create ~id ~cwd:"/tmp/work") in
       let tool_call =
-        { Model.id = "call-1"; name = "shell";
+        { Model.argument_error = None; Model.id = "call-1"; name = "shell";
           arguments = `Assoc ["command", `String "false"] }
       in
       let responses =
@@ -658,12 +798,12 @@ let test_run_tools_tool_error_allows_retry () =
               usage =
                 { Model.prompt_tokens = Some 4; completion_tokens = Some 1;
                   total_tokens = Some 5; cached_prompt_tokens = None;
-                  cache_creation_tokens = None }; finish_reason = None };
+                  cache_creation_tokens = None; cost = None }; finish_reason = None };
             { Model.text = "recovered"; thinking = None; tool_calls = [];
               usage =
                 { Model.prompt_tokens = Some 6; completion_tokens = Some 2;
                   total_tokens = Some 8; cached_prompt_tokens = None;
-                  cache_creation_tokens = None }; finish_reason = None } ]
+                  cache_creation_tokens = None; cost = None }; finish_reason = None } ]
       in
       let completions = ref 0 in
       let received_schemas = ref [] in
@@ -700,10 +840,13 @@ let test_run_tools_tool_error_allows_retry () =
       assert (run.Agent_loop.usage.Model.completion_tokens = Some 3);
       assert (run.Agent_loop.usage.Model.total_tokens = Some 13);
       assert (run.Agent_loop.tool_results = [("call-1", "shell", None)]);
-      assert
-        (List.rev !callbacks
-         = [("call-1", "shell", None,
-             Some "shell \"false\" (exit 125)")]);
+      (match List.rev !callbacks with
+       | [("call-1", "shell", None, Some summary)] ->
+           assert
+             (String.starts_with ~prefix:"shell \"false\" (exit 125 "
+                summary);
+           assert (contains summary "s)" || contains summary "m)")
+       | _ -> failwith "timed tool failure summary was not reported");
       let session = ok (store.read ~id) in
       let messages = ok (Context.messages session) in
       assert (roles messages = ["user"; "assistant"; "toolResult"; "assistant"]);
@@ -712,6 +855,88 @@ let test_run_tools_tool_error_allows_retry () =
       let text = Yojson.Basic.to_string (List.hd results).Context.content in
       assert (contains text "injected tool failure");
       assert (contains text "[exit 125]"))
+
+let test_run_tools_malformed_arguments_allow_sibling_and_retry () =
+  with_temp_dir (fun directory ->
+      let id = "tools-malformed-arguments" in
+      let store = Store.jsonl ~session_dir:directory in
+      let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+      let bad_call =
+        { Model.argument_error = Some "Invalid token"; Model.id = "bad";
+          name = "injected"; arguments = `Assoc ["mustNotExecute", `Bool true] }
+      in
+      let good_call =
+        { Model.argument_error = None; Model.id = "good"; name = "injected";
+          arguments = `Assoc ["value", `Int 1] }
+      in
+      let responses =
+        ref
+          [ { Model.text = "working"; thinking = None;
+              tool_calls = [bad_call; good_call];
+              usage = Model.empty_usage; finish_reason = None };
+            { Model.text = "recovered"; thinking = None; tool_calls = [];
+              usage = Model.empty_usage; finish_reason = None } ]
+      in
+      let completions = ref 0 in
+      let received_schemas = ref [] in
+      let received_messages = ref [] in
+      let model =
+        injected_model_capability ~responses ~completions ~received_schemas
+          ~received_messages
+      in
+      let executed = ref [] in
+      let tools =
+        injected_tools_capability
+          ~execute_detailed:
+            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call ->
+              if call.Model.id = "bad" then
+                failwith "malformed arguments reached tool execution";
+              executed := call.Model.id :: !executed;
+              Ok
+                ({ Tool.stdout = "good output"; stderr = ""; exit_code = 0;
+                   truncated = false },
+                 None))
+      in
+      let run =
+        ok
+          (Agent_loop.run_tools ~model ~store ~tools
+             ~provider_model:"injected/provider" ~models_path:"injected-models.json"
+             ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
+             ~id ~prompt:"go" ~max_turns:5)
+      in
+      assert (!completions = 2);
+      assert (List.rev !executed = ["good"]);
+      assert (run.Agent_loop.reply = Some "recovered");
+      assert (run.Agent_loop.error = None);
+      assert (run.Agent_loop.model_calls = 2);
+      assert
+        (run.Agent_loop.tool_results
+         = [("bad", "injected", None); ("good", "injected", None)]);
+      assert
+        (List.rev !received_messages
+         |> List.map roles
+         = [["user"]; ["user"; "assistant"; "toolResult"; "toolResult"]]);
+      let session = ok (store.read ~id) in
+      let messages = ok (Context.messages session) in
+      assert
+        (roles messages
+         = ["user"; "assistant"; "toolResult"; "toolResult"; "assistant"]);
+      let assistant = List.nth messages 1 in
+      assert (contains (Yojson.Basic.to_string assistant.Context.content) "working");
+      (match assistant.Context.tool_calls with
+       | [bad; _] -> assert (Boilerplate.Util.field "arguments" bad = Some (`Assoc []))
+       | _ -> failwith "assistant tool calls were not preserved");
+      let results = tool_messages messages in
+      assert (List.length results = 2);
+      let bad_text =
+        Yojson.Basic.to_string (List.hd results).Context.content
+      in
+      let good_text =
+        Yojson.Basic.to_string (List.nth results 1).Context.content
+      in
+      assert (contains bad_text "invalid tool call arguments: Invalid token");
+      assert (contains bad_text "[exit 125]");
+      assert (contains good_text "good output"))
 
 let test_run_tools_reports_usage_append_failure () =
   with_temp_dir (fun directory ->
@@ -807,9 +1032,9 @@ let test_run_tools_max_turns_guard () =
           usage =
             { Model.prompt_tokens = Some 1; completion_tokens = None;
               total_tokens = None; cached_prompt_tokens = None;
-              cache_creation_tokens = None };
+              cache_creation_tokens = None; cost = None };
           tool_calls =
-            [{ Model.id = id; name = "injected"; arguments = `Assoc [] }]; finish_reason = None }
+            [{ Model.argument_error = None; Model.id = id; name = "injected"; arguments = `Assoc [] }]; finish_reason = None }
       in
       let responses = ref [response "call-1"; response "call-2"; response "call-3"] in
       let completions = ref 0 in
@@ -867,7 +1092,7 @@ let test_tool_result_summary_arguments () =
     { Tool.stdout = stdout; stderr = ""; exit_code; truncated }
   in
   let call name fields =
-    { Model.id = "call"; name; arguments = `Assoc fields }
+    { Model.argument_error = None; Model.id = "call"; name; arguments = `Assoc fields }
   in
   let check name fields output expected =
     assert (Agent_loop.tool_result_summary (call name fields) output = Some expected)
@@ -903,26 +1128,38 @@ let test_tool_result_summary_arguments () =
     "fetch_content \"response-1\" (ok)";
   check "subagent"
     ["tasks", `List [`String "one"; `String "two"]] (output ())
-    "subagent tasks=2 depth=0 max_depth=1 (ok)";
+    "subagent tasks=2 task=\"one\" depth=0 max_depth=1 (ok)";
   check "subagent" ["tasks", `List []] (output ())
     "subagent tasks=0 depth=0 max_depth=1 (ok)";
   check "subagent"
     ["tasks", `List [`String "one"]; "timeout_seconds", `Int 5] (output ())
-    "subagent tasks=1 timeout=5s depth=0 max_depth=1 (ok)";
+    "subagent tasks=1 task=\"one\" timeout=5s depth=0 max_depth=1 (ok)";
   check "subagent"
     ["tasks", `List [`String "one"]; "timeout_seconds", `Int 0] (output ())
-    "subagent tasks=1 timeout=invalid depth=0 max_depth=1 (ok)";
+    "subagent tasks=1 task=\"one\" timeout=invalid depth=0 max_depth=1 (ok)";
   check "subagent"
     ["tasks", `List [`String "one"];
      "tools", `List [`String "skill_list"; `String "read_file"];
      "profile", `String "routine"; "thinking", `String "high"]
     (output ())
-    "subagent tasks=1 tools=skill_list,read_file depth=0 max_depth=1 profile=routine thinking=high (ok)";
+    "subagent tasks=1 task=\"one\" tools=skill_list,read_file depth=0 max_depth=1 profile=routine thinking=high (ok)";
   check "subagent"
     ["tasks", `List [`String "one"]; "profile", `String "BAD!!";
      "thinking", `String "HIGH"]
     (output ())
-    "subagent tasks=1 depth=0 max_depth=1 profile=invalid thinking=invalid (ok)";
+    "subagent tasks=1 task=\"one\" depth=0 max_depth=1 profile=invalid thinking=invalid (ok)";
+  check "subagent"
+    ["action", `String "run"; "tasks", `List [`String "one"]] (output ())
+    "subagent tasks=1 task=\"one\" action=\"run\" depth=0 max_depth=1 (ok)";
+  check "subagent"
+    ["action", `String "steer"; "id", `String "child";
+     "message", `String "continue the investigation"] (output ())
+    "subagent action=\"steer\" id=\"child\" message=\"continue the investigation\" (ok)";
+  check "subagent"
+    ["action", `String "start"; "tasks", `List [`String "one"];
+     "tools", `List [`String "read_file"]; "timeout_seconds", `Int 5;
+     "profile", `String "routine"; "thinking", `String "high"] (output ())
+    "subagent action=\"start\" tasks=1 task=\"one\" tools=read_file timeout=5s depth=0 max_depth=1 profile=routine thinking=high (ok)";
   check "skill_list" []
     (output ~stdout:"## Skills\n- one: First\n- two: Second\nDiagnostics:\nbad: invalid\n" ())
     "skill_list count=2 (ok)";
@@ -1065,7 +1302,7 @@ let test_tool_result_summary_status_and_safety () =
     { Tool.stdout = stdout; stderr = ""; exit_code; truncated = false }
   in
   let call name fields =
-    { Model.id = "call"; name; arguments = `Assoc fields }
+    { Model.argument_error = None; Model.id = "call"; name; arguments = `Assoc fields }
   in
   assert
     (Agent_loop.tool_result_summary
@@ -1143,9 +1380,39 @@ let test_tool_result_summary_status_and_safety () =
     assert (not (contains summary "secret-new"))
   | None -> failwith "memory_edit summary is missing"
 
+let test_tool_result_summary_elapsed_format () =
+  let output = { Tool.stdout = ""; stderr = ""; exit_code = 0; truncated = false } in
+  let call =
+    { Model.argument_error = None; Model.id = "call"; name = "shell";
+      arguments = `Assoc ["command", `String "printf hello"] }
+  in
+  let summary seconds =
+    Agent_loop.tool_result_summary ~elapsed_seconds:seconds call output
+  in
+  assert (summary 0.5 = Some "shell \"printf hello\" (ok 1s)");
+  assert (summary 59.5 = Some "shell \"printf hello\" (ok 60s)");
+  assert (summary 60.0 = Some "shell \"printf hello\" (ok 1m)");
+  assert (summary 90.0 = Some "shell \"printf hello\" (ok 2m)");
+  let failed =
+    { output with Tool.exit_code = 1 }
+  in
+  assert
+    (Agent_loop.tool_result_summary ~elapsed_seconds:90.0 call failed
+     = Some "shell \"printf hello\" (exit 1 2m)")
+
+let test_tool_result_summary_excludes_elapsed_for_non_timeout_tools () =
+  let output = { Tool.stdout = ""; stderr = ""; exit_code = 0; truncated = false } in
+  let call =
+    { Model.argument_error = None; Model.id = "call"; name = "edit_file";
+      arguments = `Assoc ["path", `String "note.txt"] }
+  in
+  assert
+    (Agent_loop.tool_result_summary ~elapsed_seconds:90.0 call output
+     = Some "edit_file \"note.txt\" (ok)")
+
 let test_tool_call_summary () =
   let call name fields =
-    { Model.id = "call"; name; arguments = `Assoc fields }
+    { Model.argument_error = None; Model.id = "call"; name; arguments = `Assoc fields }
   in
   (match
      Agent_loop.tool_call_summary
@@ -1164,7 +1431,11 @@ let test_tool_call_summary () =
   assert
     (Agent_loop.tool_call_summary
        (call "shell" ["command", `String "printf hello"])
-     = Some "shell \"printf hello\"")
+     = Some "shell \"printf hello\"");
+  assert
+    (Agent_loop.tool_call_summary
+       (call "read_file" ["path", `String "note.txt"])
+     = Some "read_file \"note.txt\"")
 
 let test_tool_call_start_callback () =
   with_temp_dir (fun directory ->
@@ -1172,7 +1443,7 @@ let test_tool_call_start_callback () =
       let store = Store.jsonl ~session_dir:directory in
       let _ = ok (store.create ~id ~cwd:"/tmp/work") in
       let call =
-        { Model.id = "call-start"; name = "shell";
+        { Model.argument_error = None; Model.id = "call-start"; name = "shell";
           arguments = `Assoc ["command", `String "printf hello"] }
       in
       let responses =
@@ -1210,14 +1481,15 @@ let test_tool_call_start_callback () =
              ~system_prompt:"" ~metadata:None ~model ~store ~tools
              ~provider_model:"injected/model" ~models_path:"models.json"
              ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ())
-             ~on_tool_call:(fun (call_id, tool_name, summary) ->
+             ~on_tool_call:(fun (call_id, tool_name, summary, started_at) ->
                events := "callback" :: !events;
-               callbacks := (call_id, tool_name, summary) :: !callbacks)
+               callbacks := (call_id, tool_name, summary, started_at) :: !callbacks)
              ~id ~prompt_content:(`String "go") ~max_turns:3)
       in
-      assert
-        (List.rev !callbacks
-         = [("call-start", "shell", "shell \"printf hello\"")]);
+      (match List.rev !callbacks with
+      | [("call-start", "shell", "shell \"printf hello\"", Some started_at)] ->
+          assert (started_at > 0.0)
+      | callbacks -> failwith ("unexpected tool-call callbacks: " ^ string_of_int (List.length callbacks)));
       assert (List.rev !events = ["callback"; "execute"]))
 
 let test_run_chat_system_prompt_replaces_persisted_system () =
@@ -1267,7 +1539,7 @@ let test_run_tools_system_prompt_metadata_replaces_persisted_system () =
       let _ = ok (store.create ~id ~cwd:"/tmp/work") in
       let _ = ok (store.append_message ~id ~role:"system" ~text:"persisted system") in
       let call =
-        { Model.id = "call-system"; name = "injected"; arguments = `Assoc [] }
+        { Model.argument_error = None; Model.id = "call-system"; name = "injected"; arguments = `Assoc [] }
       in
       let responses =
         ref
@@ -1369,7 +1641,7 @@ let test_run_tools_empty_prompt_filters_persisted_system () =
         let _ = ok (store.create ~id ~cwd:"/tmp/work") in
         let _ = ok (store.append_message ~id ~role:"system" ~text:"persisted system") in
         let call =
-          { Model.id = "call-empty"; name = "injected"; arguments = `Assoc [] }
+          { Model.argument_error = None; Model.id = "call-empty"; name = "injected"; arguments = `Assoc [] }
         in
         let responses =
           ref
@@ -1590,7 +1862,7 @@ let test_auto_compact_uses_provider_prompt_tokens () =
             ["user", "one"; "assistant", "two"; "user", "three";
              "assistant", "four"];
           let call =
-            { Model.id = "provider-call"; name = "injected"; arguments = `Assoc [] }
+            { Model.argument_error = None; Model.id = "provider-call"; name = "injected"; arguments = `Assoc [] }
           in
           let responses =
             ref
@@ -1717,10 +1989,10 @@ let test_auto_compact_tool_run_has_one_attempt () =
           let _ = ok (store.create ~id ~cwd:"/tmp/work") in
           seed_long_conversation store id;
           let call_1 =
-            { Model.id = "call-auto-1"; name = "injected"; arguments = `Assoc [] }
+            { Model.argument_error = None; Model.id = "call-auto-1"; name = "injected"; arguments = `Assoc [] }
           in
           let call_2 =
-            { Model.id = "call-auto-2"; name = "injected"; arguments = `Assoc [] }
+            { Model.argument_error = None; Model.id = "call-auto-2"; name = "injected"; arguments = `Assoc [] }
           in
           let responses =
             ref
@@ -1787,11 +2059,11 @@ let test_manual_compaction_consumes_auto_attempt () =
           let _ = ok (store.append_message ~id ~role:"user" ~text:"prior") in
           let _ = ok (store.append_message ~id ~role:"assistant" ~text:"answer") in
           let call =
-            { Model.id = "manual-compact"; name = "compact_context";
+            { Model.argument_error = None; Model.id = "manual-compact"; name = "compact_context";
               arguments = `Assoc ["keep_user_turns", `Int 1] }
           in
           let ordinary_call =
-            { Model.id = "ordinary"; name = "ordinary"; arguments = `Assoc [] }
+            { Model.argument_error = None; Model.id = "ordinary"; name = "ordinary"; arguments = `Assoc [] }
           in
           let responses =
             ref
@@ -1852,7 +2124,7 @@ let test_compact_context_runs_after_current_appends () =
           let _ = ok (store.append_message ~id ~role:"user" ~text:"prior") in
           let _ = ok (store.append_message ~id ~role:"assistant" ~text:"prior answer") in
           let call =
-            { Model.id = "compact-current"; name = "compact_context";
+            { Model.argument_error = None; Model.id = "compact-current"; name = "compact_context";
               arguments = `Assoc ["keep_user_turns", `Int 1] }
           in
           let responses =
@@ -1922,7 +2194,7 @@ let test_compact_context_duplicate_ids_rejected_before_execution () =
           let store = Store.jsonl ~session_dir:directory in
           let _ = ok (store.create ~id ~cwd:"/tmp/work") in
           let call id =
-            { Model.id = id; name = "compact_context"; arguments = `Assoc [] }
+            { Model.argument_error = None; Model.id = id; name = "compact_context"; arguments = `Assoc [] }
           in
           let responses =
             ref
@@ -1972,10 +2244,10 @@ let test_compact_context_batch_order_is_preserved () =
           let _ = ok (store.append_message ~id ~role:"user" ~text:"prior") in
           let _ = ok (store.append_message ~id ~role:"assistant" ~text:"answer") in
           let first =
-            { Model.id = "first"; name = "injected"; arguments = `Assoc [] }
+            { Model.argument_error = None; Model.id = "first"; name = "injected"; arguments = `Assoc [] }
           in
           let second =
-            { Model.id = "second"; name = "compact_context";
+            { Model.argument_error = None; Model.id = "second"; name = "compact_context";
               arguments = `Assoc ["keep_user_turns", `Int 1] }
           in
           let responses =
@@ -2024,7 +2296,7 @@ let test_model_compact_context_tool () =
           let _ = ok (store.create ~id ~cwd:"/tmp/work") in
           seed_long_conversation store id;
           let call =
-            { Model.id = "compact-call"; name = "compact_context";
+            { Model.argument_error = None; Model.id = "compact-call"; name = "compact_context";
               arguments = `Assoc ["keep_user_turns", `Int 1] }
           in
           let responses =
@@ -2105,7 +2377,7 @@ let test_model_compact_context_rejects_invalid_keep_counts () =
             let store = Store.jsonl ~session_dir:directory in
             let _ = ok (store.create ~id ~cwd:"/tmp/work") in
             let call =
-              { Model.id = "invalid-keep"; name = "compact_context";
+              { Model.argument_error = None; Model.id = "invalid-keep"; name = "compact_context";
                 arguments }
             in
             let responses =
@@ -2166,7 +2438,7 @@ let test_model_compact_context_failure_allows_retry () =
           let _ = ok (store.create ~id ~cwd:"/tmp/work") in
           let _ = ok (store.append_message ~id ~role:"user" ~text:"only") in
           let call =
-            { Model.id = "compact-empty"; name = "compact_context";
+            { Model.argument_error = None; Model.id = "compact-empty"; name = "compact_context";
               arguments = `Assoc ["keep_user_turns", `Int 2] }
           in
           let responses =
@@ -2232,7 +2504,7 @@ let test_model_compact_context_store_failure_is_fatal () =
                   Error "injected compaction failure") }
           in
           let call =
-            { Model.id = "compact-store-failure"; name = "compact_context";
+            { Model.argument_error = None; Model.id = "compact-store-failure"; name = "compact_context";
               arguments = `Assoc [] }
           in
           let responses =
@@ -2621,7 +2893,7 @@ let run_steering_case ~responses ~steering_texts ~follow_up_texts ~max_turns =
 
 let test_steering_after_tool_results () =
   let call =
-    { Model.id = "call-steer"; name = "injected"; arguments = `Assoc [] }
+    { Model.argument_error = None; Model.id = "call-steer"; name = "injected"; arguments = `Assoc [] }
   in
   let responses =
     [ { Model.text = ""; thinking = None; tool_calls = [call];
@@ -2660,7 +2932,7 @@ let test_steering_after_no_tool_response () =
 
 let test_follow_up_waits_for_tool_work () =
   let call =
-    { Model.id = "call-follow"; name = "injected"; arguments = `Assoc [] }
+    { Model.argument_error = None; Model.id = "call-follow"; name = "injected"; arguments = `Assoc [] }
   in
   let responses =
     [ { Model.text = ""; thinking = None; tool_calls = [call];
@@ -2719,12 +2991,12 @@ let test_state_tool_uses_effective_metadata () =
       let store = Store.jsonl ~session_dir:directory in
       let _ = ok (store.create ~id ~cwd:"/tmp/work") in
       let call =
-        { Model.id = "call-state"; name = "state"; arguments = `Assoc [] }
+        { Model.argument_error = None; Model.id = "call-state"; name = "state"; arguments = `Assoc [] }
       in
       let usage =
         { Model.prompt_tokens = Some 10; completion_tokens = Some 2;
           total_tokens = Some 12; cached_prompt_tokens = Some 1;
-          cache_creation_tokens = Some 0 }
+          cache_creation_tokens = Some 0; cost = None }
       in
       let responses =
         ref
@@ -2783,10 +3055,10 @@ let recovery_response ?(text = "") ?(calls = []) ?(finish_reason = None)
 let recovery_usage prompt completion total =
   { Model.prompt_tokens = Some prompt; completion_tokens = Some completion;
     total_tokens = Some total; cached_prompt_tokens = None;
-    cache_creation_tokens = None }
+    cache_creation_tokens = None; cost = None }
 
 let recovery_call id arguments =
-  { Model.id = id; name = "injected"; arguments }
+  { Model.argument_error = None; Model.id = id; name = "injected"; arguments }
 
 let run_recovery_case ?(max_turns = 8) ?(output_limit_retries = "6")
     ?(max_identical_tool_failures = "0") directory ~responses ~execute_detailed =
@@ -3065,6 +3337,70 @@ let test_tool_recovery_env_validation () =
   check "BOILERPLATE_OUTPUT_LIMIT_RETRIES";
   check "BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES"
 
+let test_usage_persists_per_call_cost_summary () =
+  with_temp_dir (fun directory ->
+      let id = "cost-summary" in
+      let store = Store.jsonl ~session_dir:directory in
+      let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+      let call = { Model.argument_error = None; Model.id = "call-cost"; name = "injected"; arguments = `Assoc [] } in
+      let cost : Model.cost =
+        { input = 0.1; output = 0.2; cache_read = 0.03;
+          cache_write = 0.04; total = 0.37 }
+      in
+      let usage cost =
+        { Model.prompt_tokens = Some 10; completion_tokens = Some 2;
+          total_tokens = Some 12; cached_prompt_tokens = None;
+          cache_creation_tokens = None; cost }
+      in
+      let responses =
+        ref
+          [ { Model.text = ""; thinking = None; tool_calls = [call];
+              usage = usage (Some { calls = [Some cost] }); finish_reason = None };
+            { Model.text = "done"; thinking = None; tool_calls = [];
+              usage = usage None;
+              finish_reason = None } ]
+      in
+      let model =
+        injected_model_capability ~responses ~completions:(ref 0)
+          ~received_schemas:(ref []) ~received_messages:(ref [])
+      in
+      let tools =
+        injected_tools_capability
+          ~execute_detailed:
+            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+              Ok
+                ({ Tool.stdout = "tool done"; stderr = ""; exit_code = 0;
+                   truncated = false },
+                 None))
+      in
+      let run =
+        ok
+          (Agent_loop.run_tools ~model ~store ~tools
+             ~provider_model:"injected/model" ~models_path:"models.json"
+             ~on_text_delta:(fun _ -> ()) ~on_tool_result:(fun _ -> ()) ~id
+             ~prompt:"go" ~max_turns:5)
+      in
+      assert (run.Agent_loop.error = None);
+      let session = ok (store.read ~id) in
+      let entries =
+        List.filter (fun entry -> entry.Session.kind = "usage") session.Session.entries
+      in
+      assert (List.length entries = 1);
+      let usage_json =
+        match Session.json (List.hd entries) with
+        | `Assoc fields -> List.assoc "usage" fields
+        | _ -> failwith "usage entry is not an object"
+      in
+      let decoded = Model.usage_of_json usage_json in
+      let total, subtotal = Model.cost_totals decoded.Model.cost in
+      assert (total = None);
+      (match subtotal with
+       | Some value -> assert (abs_float (value -. 0.37) < 0.0000001)
+       | None -> failwith "known cost subtotal was lost");
+      match decoded.Model.cost with
+      | Some { calls = [Some _; None] } -> ()
+      | _ -> failwith "per-call cost entries were not preserved")
+
 let () =
   test_compact_old_tool_results_preserves_metadata_and_recent_turns ();
   test_compact_old_tool_results_with_short_history ();
@@ -3080,20 +3416,27 @@ let () =
   test_repeated_identical_tool_failures_stop ();
   test_different_tool_failures_and_success_reset_guard ();
   test_state_tool_uses_effective_metadata ();
+  test_usage_persists_per_call_cost_summary ();
   test_run_chat_success ();
   test_run_chat_system_prompt_is_first_and_not_durable ();
   test_run_chat_system_prompt_replaces_persisted_system ();
   test_run_chat_empty_prompt_filters_persisted_system ();
   test_run_tools_system_prompt_is_first_on_every_turn ();
+  test_tool_result_summary_is_persisted_for_replay ();
+  test_offloaded_skill_list_summary_uses_full_catalogue ();
   test_run_tools_empty_prompt_filters_persisted_system ();
   test_run_tools_system_prompt_metadata_replaces_persisted_system ();
   test_run_tools_injected_capabilities_success ();
   test_run_tools_tool_error_allows_retry ();
+  test_run_tools_malformed_arguments_allow_sibling_and_retry ();
   test_run_tools_reports_usage_append_failure ();
   test_run_chat_metadata_usage_append_failure ();
   test_run_tools_max_turns_guard ();
+  test_replay_summary_does_not_change_token_estimate ();
   test_tool_result_summary_arguments ();
   test_tool_result_summary_status_and_safety ();
+  test_tool_result_summary_elapsed_format ();
+  test_tool_result_summary_excludes_elapsed_for_non_timeout_tools ();
   test_tool_call_summary ();
   test_tool_call_start_callback ();
   test_auto_compact_chat_at_threshold ();

@@ -177,6 +177,16 @@ tool_timeout_seconds = 30
 [search]
 # url = "http://127.0.0.1:8080/search"
 cache_dir = "./search-cache"
+# SQLite FTS5 session-index settings. Environment equivalents are
+# BOILERPLATE_SESSION_INDEX_CANDIDATES,
+# BOILERPLATE_SESSION_INDEX_RECENCY_WEIGHT_PERCENT,
+# BOILERPLATE_SESSION_INDEX_HALF_LIFE_DAYS, and
+# BOILERPLATE_SESSION_INDEX_BUSY_TIMEOUT. A recency percentage of 10 means
+# w = 0.10.
+# session_index.candidate_limit = 50
+# session_index.recency_weight_percent = 10
+# session_index.half_life_days = 30
+# session_index.busy_timeout_seconds = 5
 # stats_path = "./search-stats.jsonl"
 # Optional argv template; BOILERPLATE_SEARCH_COMMAND accepts the same JSON array.
 # The first element is the operator-selected executable and is never interpolated.

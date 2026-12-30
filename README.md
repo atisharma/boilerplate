@@ -21,8 +21,8 @@ tools. Memory is writable only through the confined memory and scratchpad tools.
   `nft` behaviour.
 - **Build:** OCaml with Dune 3.19 or newer, opam, and the packages declared in
   `lib/dune`: `base64`, `yojson`, `uri`, `zed`, `uucp`, `notty-community` (which
-  provides `notty-community.unix`), `cmarkit`, `yaml`, and `otoml`. YAML uses
-  `ctypes`, `bos`, `fmt`, `logs`, `fpath`, and `rresult`. `unix` and `threads`
+  provides `notty-community.unix`), `cmarkit`, `yaml`, `otoml`, and `sqlite3`.
+  YAML uses `ctypes`, `bos`, `fmt`, `logs`, `fpath`, and `rresult`. `unix` and `threads`
   are standard OCaml libraries supplied with the compiler (see the install
   commands under Build and test).
 - **Sandboxed execution:** Bubblewrap (`bwrap`) and standard Unix utilities.
@@ -70,7 +70,7 @@ packages, then build and test inside it:
 
 ```sh
 opam switch create boilerplate 5.3.0
-opam install --switch=boilerplate base64 yojson uri zed uucp notty-community cmarkit yaml otoml ctypes bos fmt logs fpath rresult dune
+opam install --switch=boilerplate base64 yojson uri zed uucp notty-community cmarkit yaml otoml ctypes bos fmt logs fpath rresult dune sqlite3
 opam exec --switch=boilerplate -- dune build @all
 cp _build/default/bin/main.exe ./boilerplate
 opam exec --switch=boilerplate -- dune runtest --force
@@ -80,6 +80,11 @@ python3 -m py_compile scripts/*.py
 shellcheck sandbox.sh sandbox-network.sh test/sandbox_test.sh
 git diff --check
 ```
+
+The `sqlite3` opam package requires the system `libsqlite3` and `pkg-config`
+at build time; install the SQLite development files (commonly
+`libsqlite3-dev`) and `pkg-config`. At runtime, the system `libsqlite3` must
+be built with FTS5 enabled for session search.
 
 If you already have a prepared switch, substitute its name for `boilerplate`
 in the `opam exec` commands; the project does not assume a prepared default
@@ -92,7 +97,7 @@ install the OCaml dependencies from opam rather than nixpkgs:
 
 ```sh
 opam switch create boilerplate ocaml-system
-opam install --switch=boilerplate base64 yojson uri zed uucp notty-community cmarkit yaml otoml ctypes bos fmt logs fpath rresult dune
+opam install --switch=boilerplate base64 yojson uri zed uucp notty-community cmarkit yaml otoml ctypes bos fmt logs fpath rresult dune sqlite3
 opam exec --switch=boilerplate -- dune build @all
 cp _build/default/bin/main.exe ./boilerplate
 ```
@@ -128,6 +133,8 @@ User documentation starts at [docs/index.md](docs/index.md).
 
 - [Configuration](docs/configuration.md): configuration, models, prompts,
   networking, mounts, skills, memory, and terminal settings.
+- [Deployment](docs/deployment.md): install the binary, wrapper, and
+  documentation into a stable prefix.
 - [Security](docs/security.md): sandbox boundaries, network policy, secrets,
   credentials, and safe operating guidance.
 - [TUI and interactive use](docs/tui.md): full-screen TUI, REPL, keybindings,

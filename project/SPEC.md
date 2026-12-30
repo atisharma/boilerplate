@@ -77,7 +77,7 @@ They do not provide per-command help.
 - `--config` and `--session-dir` may each be specified at most once; duplicates are usage errors. `--network MODE` and repeatable `--secrets-mount DIR` are global options. Global options are accepted before the command. Fixed-argument commands also accept trailing global options; for prompt-bearing commands, use the global-option-before-command form because words after the payload begins are not consumed as global options.
 - `PAGER` supports quoted and escaped words and is executed directly without a shell; malformed quoting and an empty value are errors. The `list` command prints only valid session ids.
 - Settings are loaded from an optional TOML file selected by `--config FILE`, `BOILERPLATE_CONFIG`, or the standard user path `$XDG_CONFIG_HOME/boilerplate/config.toml` (falling back to `$HOME/.config/boilerplate/config.toml`). An explicitly selected missing file is an error; an absent default file is allowed.
-- Supported tables are `[agent]` (`session_dir`, `project_dir`, `project_read_only`, `max_turns`, `output_limit_retries`, `max_identical_tool_failures`, `auto_compact`, `auto_compact_percent`, `auto_compact_keep_user_turns`, `auto_compact_max_tokens`, `system_prompt_file`, `append_system_prompt_file`, `context_dir`, `docs_dir`), `[models]` (`registry`, `default`, `profile`, `connect_timeout_seconds`, `timeout_seconds`), named `[profiles.<name>]` (`provider`, `model`, `thinking`), `[sandbox]` (`wrapper`, `env_file`, `tool_timeout_seconds`, `network`, `read_only_mounts`, `read_write_mounts`, `secrets_mounts`, `path_prepend`), `[search]` (`url`, `cache_dir`, `stats_path`, `command`, `command_timeout_seconds`, `kagi_api_key`, `mojeek_api_key`), `[rerank]` (`endpoint`, `endpoint_model`, `endpoint_api_key`, `format`, `timeout_seconds`), `[runtime]` (`curl`, `pager`), `[inputs]` (`skills`, `memory`), `[subagent]` (`timeout_seconds`, `max_depth`), `[rpc]` (`binary`), `[terminal]` (`color`, `input_prompt`, `agent_prefix`, `show_thinking`), named `[subagents.<name>]` (`profile`, `thinking`, `tools`, `system_prompt_file`), and named `[validation.<name>]` (`stdin`, `block`, `timeout_seconds`, `extensions`, `command`). Unknown keys, duplicate keys, malformed TOML, and wrong types or invalid integers fail closed without echoing values.
+- Supported tables are `[agent]` (`session_dir`, `project_dir`, `project_read_only`, `max_turns`, `output_limit_retries`, `max_identical_tool_failures`, `auto_compact`, `auto_compact_percent`, `auto_compact_keep_user_turns`, `auto_compact_max_tokens`, `system_prompt_file`, `append_system_prompt_file`, `context_dir`, `docs_dir`), `[models]` (`registry`, `default`, `profile`, `connect_timeout_seconds`, `timeout_seconds`), named `[profiles.<name>]` (`provider`, `model`, `thinking`), `[sandbox]` (`wrapper`, `env_file`, `tool_timeout_seconds`, `network`, `read_only_mounts`, `read_write_mounts`, `secrets_mounts`, `path_prepend`), `[search]` (`url`, `cache_dir`, `stats_path`, `command`, `command_timeout_seconds`, `kagi_api_key`, `mojeek_api_key`, `session_index.candidate_limit`, `session_index.recency_weight_percent`, `session_index.half_life_days`, `session_index.busy_timeout_seconds`), `[rerank]` (`endpoint`, `endpoint_model`, `endpoint_api_key`, `format`, `timeout_seconds`), `[runtime]` (`curl`, `pager`), `[inputs]` (`skills`, `memory`), `[subagent]` (`timeout_seconds`, `max_depth`), `[rpc]` (`binary`), `[terminal]` (`color`, `input_prompt`, `agent_prefix`, `show_thinking`), named `[subagents.<name>]` (`profile`, `thinking`, `tools`, `system_prompt_file`), and named `[validation.<name>]` (`stdin`, `block`, `timeout_seconds`, `extensions`, `command`). Unknown keys, duplicate keys, malformed TOML, and wrong types or invalid integers fail closed without echoing values.
 - Named `[validation.<name>]` tables configure host-side pre-write and pre-edit validators. Rule names use `Model_profile.valid_name`; each rule requires a non-empty `extensions` string array and `command` string array. Extensions start with `.` and contain no slash or NUL. The executable is non-empty, and `stdin=false` requires a `{file}` placeholder in an argument after argv[0]. Optional `stdin` defaults to `false`, `block` defaults to `true`, and `timeout_seconds` is a positive integer defaulting to `30`. Unknown fields, duplicate assignments or rule names, empty named tables, invalid names, wrong types, and missing placeholders fail closed without echoing command values. A leading `~/` in the first executable expands using `HOME` for both TOML and `BOILERPLATE_VALIDATION` environment JSON; missing `HOME` is an error.
 - Named `[subagents.<name>]` tables define reusable subagent roles. Role names use `Model_profile.valid_name`; every role requires at least one of the optional `profile`, `thinking`, `tools`, and `system_prompt_file` fields. Profiles resolve at runtime against `BOILERPLATE_PROFILES`, thinking uses `Model_profile.valid_thinking`, tools are non-empty strings without NUL and are checked by existing capability validation, and prompt paths expand a leading `~/` using `HOME` or remain relative to the process working directory. Unknown fields, duplicate assignments/tables/roles, wrong types, empty tables, and invalid values fail closed without echoing invalid values. Roles normalize into `BOILERPLATE_SUBAGENTS`; an absent or empty environment value is not an override, so a TOML mapping applies when present and no roles are configured when no mapping exists. A non-empty environment value overrides TOML.
 - The current non-empty environment override and prospective TOML validation assignment are validated before `Config.apply` mutates any environment mapping. Validation rules are normalized into the JSON object in `BOILERPLATE_VALIDATION`; the effective value is parsed strictly on every content-validation call. The current non-empty `BOILERPLATE_SUBAGENTS` override and prospective TOML role assignment are validated before the same mutation boundary, and both effective values are parsed again after apply. An absent or empty validation environment value is not an override: a TOML mapping applies when present, and no rules are configured when no mapping exists. Matching uses `Filename.check_suffix` and rules execute in deterministic name order. The proposed content is written to a cleaned temporary file using the matched rule extension, including compound suffixes and dotfiles. Every `{file}` occurrence after argv[0] is replaced with that path. With `stdin=true`, the file is connected to validator stdin; otherwise stdin is `/dev/null`. Execution uses direct argv under `/usr/bin/timeout --kill-after=5 TIMEOUT`, with approximately 8 KiB bounded stdout and stderr diagnostics and UTF-8-safe truncation markers.
@@ -327,9 +327,53 @@ concise responses with paths. A replacement file replaces this base while the do
 - Existing pi JSONL inputs remain read-only; `import-pi` takes an explicit read-only source path with change detection, while skill and memory paths are confined to their configured roots. Skill resources are confined to each skill's resolved directory, which permits per-skill symlinks into a shared tree.
 - Model selection is config-driven. `provider_model` must use `provider/model` format, splitting at the first slash and permitting further slashes in the model id, and name a configured provider and model. HTTP model base URLs, including model-specific overrides, must resolve only to loopback or private-network addresses; HTTPS model base URLs from the trusted registry may resolve to public IPv4 addresses. Link-local and special-purpose addresses are rejected, and validated addresses are pinned at request time. The registry (with its credential commands) is trusted operator configuration. No LLM provider, model id, registry, or `baseUrl` has a built-in default.
 - A model registry entry MAY declare `input` as an array containing the strings `text` and `image`. A missing `input` field means text-only. The loader exposes whether `image` is present as `Model.config.supports_images`; a non-array value, a non-string element, or an unknown capability is a fail-closed registry error.
-- Pi-compatible OpenAI-completions registry fields are respected fail-closed: effective `api` is model `api` overriding provider `api`, defaulting to `openai-completions`, and any other effective API errors while malformed provider/model `api` declarations also error; `maxTokens` is a positive integer sent through `compat.maxTokensField` (`max_tokens` or `max_completion_tokens`, defaulting to `max_tokens` only for Pi-detected legacy providers/URLs: chutes.ai, DeepSeek, Moonshot, Cloudflare AI Gateway, Together, NVIDIA, Ant-ling, and Z.ai, otherwise `max_completion_tokens`); `samplingParams` is an object merged into the request body and `samplingParamsByThinkingLevel` maps valid thinking levels to objects whose fields override it for the selected thinking level; sampling parameters are applied after named thinking fields so they win on conflicts. `compat.supportsDeveloperRole` (boolean, default true only for provider `openai` or a base URL containing `api.openai.com`) sends system messages with the `developer` role for reasoning models when true; `compat.supportsUsageInStreaming` (boolean, default true) omits `stream_options` when false. Existing `supportsReasoningEffort`, `thinkingFormat`, and `chatTemplateKwargs` rules remain; `requiresReasoningContentOnAssistantMessages` defaults to auto-detected true for provider `deepseek` or base URLs containing `deepseek.com`, and otherwise defaults to false. Metadata fields `name`, `cost`, `inputLimits`, `promptCache`, `supportsStore`, `supportsLongCacheRetention`, `sendSessionAffinityHeaders`, `sessionAffinityFormat`, `headers`, and `modelOverrides` are ignored; `$NAME` API-key interpolation is unsupported (`!command` and literal keys remain).
+- Pi-compatible OpenAI-completions registry fields are respected fail-closed: effective `api` is model `api` overriding provider `api`, defaulting to `openai-completions`, and any other effective API errors while malformed provider/model `api` declarations also error; `maxTokens` is a positive integer sent through `compat.maxTokensField` (`max_tokens` or `max_completion_tokens`, defaulting to `max_tokens` only for Pi-detected legacy providers/URLs: chutes.ai, DeepSeek, Moonshot, Cloudflare AI Gateway, Together, NVIDIA, Ant-ling, and Z.ai, otherwise `max_completion_tokens`); `samplingParams` is an object merged into the request body and `samplingParamsByThinkingLevel` maps valid thinking levels to objects whose fields override it for the selected thinking level; sampling parameters are applied after named thinking fields so they win on conflicts. `compat.supportsDeveloperRole` (boolean, default true only for provider `openai` or a base URL containing `api.openai.com`) sends system messages with the `developer` role for reasoning models when true; `compat.supportsUsageInStreaming` (boolean, default true) omits `stream_options` when false. Existing `supportsReasoningEffort`, `thinkingFormat`, and `chatTemplateKwargs` rules remain; `requiresReasoningContentOnAssistantMessages` defaults to auto-detected true for provider `deepseek` or base URLs containing `deepseek.com`, and otherwise defaults to false. Metadata fields `name`, `inputLimits`, `promptCache`, `supportsStore`, `supportsLongCacheRetention`, `sendSessionAffinityHeaders`, `sessionAffinityFormat`, `headers`, and `modelOverrides` are ignored; `$NAME` API-key interpolation is unsupported (`!command` and literal keys remain).
 - `[agent] max_turns` (or `BOILERPLATE_MAX_TURNS`) configures the tool-loop turn limit. It defaults to 1000 and must be a positive integer.
 - `[agent] output_limit_retries` (or `BOILERPLATE_OUTPUT_LIMIT_RETRIES`) defaults to `6`, and `[agent] max_identical_tool_failures` (or `BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES`) defaults to `0` (disabled). Both must be non-negative integers; invalid environment values fail tool-run validation.
+- A model registry entry MAY declare `cost` as an object with exactly four
+  finite, non-negative USD-per-million rates: `input`, `output`, `cacheRead`,
+  and `cacheWrite`. A present object MUST contain all four fields; unknown,
+  duplicate, partial, or malformed fields are registry errors. Missing or null
+  `cost` means the model is unpriced. The basic implementation supports only
+  the existing OpenAI-compatible path and does not fetch prices.
+- For a priced model, response usage MUST be normalized into disjoint
+  uncached-input, output, cache-read, and cache-write buckets before applying
+  rates. For the existing pi-compatible OpenAI-completions path, absent
+  cache-write fields are defined as zero, and an absent cache-read field is also
+  zero unless the cache-miss derivation below applies, following pi commit
+  `d5c6ac0` (`parseChunkUsage` in `packages/ai/src/api/openai-completions.ts`):
+  https://github.com/earendil-works/pi/blob/d5c6ac060b2949b62a0ff274da7e27fb10ed0cbb/packages/ai/src/api/openai-completions.ts
+  Other provider contracts must define their own omission policy. Malformed or
+  negative provider counts are errors for every model, while legacy stored JSON
+  remains readable. If cache counts
+  are included in `prompt_tokens`, uncached input is `prompt_tokens` minus
+  both cache counts. Negative or inconsistent results, including a reported
+  `total_tokens` inconsistent with prompt plus completion tokens, are errors.
+  Missing prompt or output counts produce an unknown per-call cost. When
+  prompt and cache-miss counts are present but cache-read is absent, cache-read
+  is derived by subtracting cache-miss and cache-write from `prompt_tokens`,
+  using zero for an omitted cache-write under the policy above; this derivation
+  overrides the zero default for cache-read. The same
+  zero-default applies when reconstructing prompt totals. Reasoning
+  tokens remain included in output and are not priced separately.
+- Every new model call persists a `usage.cost` summary in the existing usage
+  JSON record; unpriced or incomplete calls contain JSON `null` entries.
+  It contains `input`, `output`, `cacheRead`, `cacheWrite`,
+  `subtotal`, `total`, `complete`, and `calls`. Category fields and `subtotal`
+  contain the known USD subtotal or null; `total` is numeric only when every
+  call is priced and complete, otherwise null. `calls` contains one cost object
+  or null per model call. Each non-null entry has numeric `input`, `output`,
+  `cacheRead`, `cacheWrite`, and `total` fields in USD, with `total` equal to
+  their sum within floating-point tolerance. `complete` is a Boolean, true only
+  when `calls` is
+  non-empty and every entry is a valid cost object; otherwise it is false. An
+  unpriced or incomplete per-call entry is represented by JSON `null`, and
+  summary fields without a known subtotal are also null. Legacy entries without
+  `usage.cost` remain readable
+  and contribute an unknown call when aggregated. A stored summary whose call
+  count disagrees with `modelCalls` contributes an unknown call and no trusted
+  subtotal. Cost is calculated
+  from final cumulative streaming usage, not by adding stream chunks.
 - A model registry entry MAY declare `contextWindow` as an optional positive integer. Missing or null values disable automatic compaction; wrong types, zero, and negative values are fail-closed registry errors. `maxTokens` does not participate in compaction decisions.
 - `[agent] auto_compact` maps to `BOILERPLATE_AUTO_COMPACT` and defaults to `true`. `[agent] auto_compact_percent` maps to `BOILERPLATE_AUTO_COMPACT_PERCENT`, defaults to `85`, and must be an integer from 1 through 99. `[agent] auto_compact_keep_user_turns` maps to `BOILERPLATE_AUTO_COMPACT_KEEP_USER_TURNS`, defaults to `1`, and must be a non-negative integer; zero permits compacting all retained user turns. `[agent] auto_compact_max_tokens` maps to `BOILERPLATE_AUTO_COMPACT_MAX_TOKENS`, defaults to `0`, and must be a non-negative integer; when positive, the auto-compaction threshold is `min(percent/100 * contextWindow, auto_compact_max_tokens)`, and `0` disables the cap. Invalid values are errors.
 - When automatic compaction is enabled and `contextWindow` is known, the agent shall estimate usage before every chat or tool model call, including tool continuation turns. For each message, the estimate uses UTF-8 byte lengths of answer content JSON with image payloads replaced by bounded placeholders (including tool-call blocks), optional details JSON, and tool-call/tool-result ids and names. Assistant reasoning and base64 image data are excluded from the estimate and from compaction summaries. Each message and the aggregate are capped at 16 MiB of characters; the capped sum is divided by four and rounded up. The ephemeral system prompt is included. Within a run, the newest response's provider `prompt_tokens` is used when present. Across runs, only the newest usage record representing one model call (or no `modelCalls` field) can supply that fallback; aggregate multi-call records are ignored. The largest of the estimate and available provider count is compared with the configured percentage, capped by `auto_compact_max_tokens` when that value is positive. A threshold crossing shall ask the active model to rewrite the draft summary into a concise structured handoff brief under 14,000 characters (preserving exact paths, commands, identifiers, errors, numbers, unfinished goals, and the next step), falling back to the bounded deterministic extractive summary on failure, empty output, or cancellation. Finalized summaries, including the appended recovery note, are capped at 16,000 UTF-8-safe characters. The deterministic fallback keeps only the last 8 user lines and 40 transcript lines, clips message text to 200 characters per line, caps other previous-summary text to a 4,000-character UTF-8-safe head/tail excerpt with an omitted-middle marker, replaces prior extractive sections instead of accumulating them, and keeps repeated compaction bounded. It shall append the checkpoint through `Store.compact_auto_with_summary_unlocked` (the fallback may use `compact_auto_unlocked`), count the summary model call in run usage, re-read the session, and use the compacted projection for the next model turn. Raw history remains unchanged.
@@ -337,17 +381,17 @@ concise responses with paths. A replacement file replaces this base while the do
 - The model-facing `compact_context` tool accepts optional non-negative integer `keep_user_turns`, defaulting to `1`. The agent loop shall intercept it in tool-call order after appending the current prompt and assistant tool-call entries, ask the active model for the same structured handoff summary with deterministic fallback, and append the checkpoint through `Store.compact_auto_with_summary_unlocked`; `keep_user_turns` includes the in-flight prompt. The compaction event is emitted after the compact tool result is durable. Success returns the entry id and before/after message counts, while invalid arguments or `nothing to compact` produce a failed tool result and the loop continues; other store or projection failures remain fatal. The tool is included in default and subagent schema/allowlist catalogues.
 - The deterministic draft summary used for model handoff and as fallback keeps the existing `[User Messages]` and `[Transcript]` sections and format, appending ` (entry <id>)` to user-message and transcript lines when the source entry has an id. A non-empty final summary shall end with exactly one recovery note stating that `session_search` and `session_read` retrieve raw entries omitted by compaction and that entry ids identify raw session entries; repeated compactions shall strip the trailing note from the previous summary before merging and append it once. The model handoff brief uses concise headings for Goals, Done and Working (Do Not Redo), Tried and Rejected (Do Not Retry), Findings, Files and State, and Next Step, preserving exact values and unfinished goals.
 - Successful automatic or model-requested compaction shall emit the additive RPC event `context_compacted` with exactly `type`, `entryId`, `keepUserTurns`, `beforeMessages`, and `afterMessages`. Message counts describe durable projected context messages. RPC accepts `compact` with optional non-negative integer `keepUserTurns`, defaulting to `1`; terminal `/compact [N]` uses the same operation. The terminal displays a one-line compaction notice.
-- Model requests use OpenAI-compatible SSE streaming (`stream: true`) and request usage with `stream_options: {include_usage: true}` unless the selected model sets `compat.supportsUsageInStreaming = false` (default true). Configured endpoints MUST terminate streams with a `[DONE]` data event, and each streamed choice MUST include a `delta` object. Text deltas emit live `message_update` events as they arrive; reasoning deltas emit the additive `thinking_update` event with exactly `type` and `text` fields; `message_end` carries only the final assistant reply and is not emitted for intermediate tool-call turns; exactly one `agent_settled` ends a prompt.
+- Model requests use OpenAI-compatible SSE streaming (`stream: true`) and request usage with `stream_options: {include_usage: true}` unless the selected model sets `compat.supportsUsageInStreaming = false` (default true). Configured endpoints MUST terminate streams with a `[DONE]` data event, and each streamed choice MUST include a `delta` object. Text deltas emit live `message_update` events as they arrive; reasoning deltas emit the additive `thinking_update` event with exactly `type` and `text` fields; a transient retry emits a `request_error` event with the error message before the retried deltas; `message_end` carries only the final assistant reply and is not emitted for intermediate tool-call turns; exactly one `agent_settled` ends a prompt.
 - Model-request transport retries are confined to `Model.complete_detailed_with_config`: curl exit statuses `7`, `18`, `28`, `35`, `52`, `55`, and `56` are transient, as is exit `22` when stderr contains `returned error: 429`, `500`, `502`, `503`, or `504`.
   At most three retries are allowed (four attempts total), with backoff delays of `0.25s`, `0.5s`, and `1.0s`.
   Before each attempt, the response buffer, stream parser, and parse error are reset; request, header, and error temp files are reused.
-  A transient failure before any non-empty text or thinking delta is retried after cancellable backoff; cancellation returns `generation cancelled` without another attempt.
-  A transient failure after any such delta is not retried and appends ` (after partial output; not retried)` to the existing error, preventing duplicate displayed or durable text.
+  A transient failure is retried after cancellable backoff whether or not any non-empty text or thinking delta was already emitted; cancellation returns `generation cancelled` without another attempt.
+  Before each retry the process-wide attempt-error listener is called with the error message. The RPC server surfaces it as a `request_error` event and command-line frontends print it. A client treats the current assistant message as ended when it receives `request_error`, so the retried stream starts a new assistant message; text already displayed or printed remains visible, and only the completed response is persisted.
   Other curl statuses fail immediately with the existing `model request failed with status N: ...` message, and parse errors after a successful curl exit remain fatal without retry.
 - Model responses expose `finish_reason : string option`. Non-streaming choices accept a non-empty string, null/absent/empty values produce `None`, and other types are errors. Streaming choices retain the last non-empty string; null, absent, and empty values leave the previous value unchanged, including usage-only events, and other types are errors.
 - In tool runs, a `length` or `max_tokens` finish reason (case-insensitive) discards the response without persisting its text/tool calls or executing them when the per-run output-limit retry budget remains and more than one loop turn remains. Usage and model-call counts still include the discarded response. The next request gets tailored ephemeral user feedback (never persisted), and accepted responses clear it. Exhausted budgets and the last turn retain the existing acceptance behavior.
 - A response with no structured tool calls whose visible prose outside fenced/inline code contains textual tool-call syntax, or an offered tool name followed by a JSON object/array, is discarded and retried with ephemeral feedback requiring one valid JSON object matching the tool input schema, or a code block for displayed syntax. At most three consecutive text recoveries are allowed; accepted responses reset the count. Code examples and ordinary prose do not trigger it.
-- Each tool run with at least one model call appends one durable `type:"usage"` entry after its model turns, containing the aggregate `modelCalls` and a `usage` object with `promptTokens`, `completionTokens`, `totalTokens`, `cachedPromptTokens`, and `cacheCreationTokens` when reported. Usage entries are excluded from the model-visible active path but remain in raw session history. A failed tool execution, including an unknown tool, execution error, or nonzero exit, is returned to the model as a failed tool result and the loop continues; only fatal store, model, usage-append, or tool-loop errors abort the run. With `max_identical_tool_failures > 0`, consecutive failures with identical tool name, canonical JSON arguments, and result text stop at the limit with exactly `Stopped this turn because the same tool call failed repeatedly. Send a new message to try a different approach.` Success or any different failure resets the count.
+- Each tool run with at least one model call appends one durable `type:"usage"` entry after its model turns, containing the aggregate `modelCalls` and a `usage` object with `promptTokens`, `completionTokens`, `totalTokens`, `cachedPromptTokens`, and `cacheCreationTokens` when reported, plus a `cost` summary for every new call; legacy records may omit it. Usage entries are excluded from the model-visible active path but remain in raw session history. A failed tool execution, including an unknown tool, execution error, or nonzero exit, is returned to the model as a failed tool result and the loop continues; only fatal store, model, usage-append, or tool-loop errors abort the run. With `max_identical_tool_failures > 0`, consecutive failures with identical tool name, canonical JSON arguments, and result text stop at the limit with exactly `Stopped this turn because the same tool call failed repeatedly. Send a new message to try a different approach.` Success or any different failure resets the count.
 - The model-facing `shell` tool, CLI `shell` command, and `edit_file` post-edit `lint` command execute commands through non-interactive bash with profiles, rc files, and `BASH_ENV` disabled (`/usr/bin/env -u BASH_ENV /bin/bash --noprofile --norc -c COMMAND`). Fixed internal helpers for `write_file` and paged reads remain POSIX `/bin/sh`; validation commands execute directly without a shell.
 - The `edit_file` tool accepts required string `path`, `oldText`, and `newText`, optional boolean `replaceAll` (default `false`), and optional string `lint`. The aliases `old_string`, `new_string`, and `replace_all` are accepted. It replaces exact, non-overlapping occurrences in a regular file in the attached project or isolated workspace, requires a unique match unless `replaceAll` is true, rejects empty search text and unsafe paths, and writes through a temporary file plus atomic rename while preserving permissions. Files are limited to 16 MiB. A non-empty `lint` command runs after the edit in the same project or session sandbox; lint failure is reported with the edit retained and does not roll back the write. A read-only project rejects the edit with `project is read-only`.
 - The `read_file`, `write_file`, `edit_file`, and `search_files` tools MAY accept `.` components such as `./note.txt` and `a/./b` in relative paths, canonicalised within the attached project or workspace; relative `..`, empty components, backslashes, NUL, and symlink escapes are rejected. They also accept absolute paths canonicalised inside a granted sandbox mount: `read-write` mounts for `write_file` and `edit_file`, and any configured `read-only`, `secrets`, or `read-write` mount for `read_file` and `search_files`. Absolute paths reject `..`, empty components, backslashes, NUL, symlink escapes, dangling final symlinks, and locations outside the granted mounts; the deepest matching canonical mount determines the effective access, with read-write winning at identical paths. A read-only project attachment still rejects relative project edits; absolute
@@ -386,15 +430,66 @@ paths inside granted read-write mounts are unaffected.
   `read_file` and `search_files`. Byte paging retrieves middle sections of longer
   results in bounded slices, while each output stream remains subject to the
   per-stream capture bound.
-- `memory_read` supports long-term, scratchpad, daily, note, arbitrary root-file, and listing targets. Explicit `path` is accepted for note/file targets and rejected for fixed long-term, scratchpad, daily, and list targets. `memory_write` supports long-term, daily, and note targets with append or atomic overwrite; note paths are relative to `notes/`. Explicit `path` is accepted only for note targets and is rejected for long-term and daily targets. Daily logs use UTC dates by default and accept explicit valid `YYYY-MM-DD` dates. Appends preserve blank-line separation, writes are bounded, and atomic replacement preserves permissions.
-- `memory_edit` and `memory_forget` accept long-term, daily, or note targets with optional `date` and, for note targets only, `path`, required non-empty `oldText`, and optional `replaceAll` (default `false`). Edit requires string `newText`; forget replaces the match with an empty string. A unique match is required unless `replaceAll` is true. `memory_delete` accepts the same target selection, with `path` allowed only for note targets, and requires boolean `confirm = true`; it deletes the whole confined file. All three require an existing target and preserve permissions through atomic replacement.
-- Relative and symlinked memory roots are canonicalised before confinement checks. A final memory symlink is followed only when its target is a regular file inside the configured root; writes replace that target and leave the symlink in place, while escaping and dangling final symlinks are rejected rather than replaced. Atomic replacement uses a temporary file and rename but does not fsync the file or containing directory, so crash durability is not guaranteed. Read, list, search, and scratchpad operations create a missing memory root and treat it as an empty store. Long-term and scratchpad reads return empty output when `MEMORY.md` or `SCRATCHPAD.md` is absent; other missing files return `not found`. Writes and mutating scratchpad actions create missing roots and directories. Scratchpad `list` creates an empty `SCRATCHPAD.md` when the root is new; memory edit, forget, and delete require an existing target. Directory enumeration and collection-time metadata failures during memory traversal are fatal and returned as errors; candidate resolution and individual file read failures during search are diagnosed and skipped. Search re-resolves each candidate immediately before reading; an untrusted writer can still replace a path after that check, so this narrows but does not eliminate the TOCTOU window. `memory_write` confirmations and tool-result summaries report input content bytes, excluding append separators, rather than resulting file size.
+- `memory_read` supports long-term, scratchpad, daily, note, subject, arbitrary root-file, and listing targets. Explicit `path` is accepted for note/file/subject targets and rejected for fixed long-term, scratchpad, daily, and list targets. `memory_write` supports long-term, daily, note, and subject targets with append or atomic overwrite; note paths are relative to `notes/`; subject paths are relative to `subjects/` and must use the `.md` extension. Explicit `path` is accepted for note and subject targets and is rejected for long-term and daily targets. Daily logs use UTC dates by default and accept explicit valid `YYYY-MM-DD` dates. Appends preserve blank-line separation, writes are bounded, and atomic replacement preserves permissions.
+- `memory_edit` and `memory_forget` accept long-term, daily, note, or subject targets with optional `date` and, for note and subject targets, `path`, required non-empty `oldText`, and optional `replaceAll` (default `false`). Edit requires string `newText`; forget replaces the match with an empty string. A unique match is required unless `replaceAll` is true. `memory_delete` accepts the same target selection, with `path` allowed for note and subject targets, and requires boolean `confirm = true`; it deletes the whole confined file. All three require an existing target and preserve permissions through atomic replacement.
+- Relative and symlinked memory roots and the `subjects/` target root are canonicalised before confinement checks; a symlinked `subjects/` root itself is rejected. A final memory symlink is followed only when its target is a regular file inside the configured root or, for subject targets, inside `subjects/`; writes replace that target and leave the symlink in place, while escaping and dangling final symlinks are rejected rather than replaced. Atomic replacement uses a temporary file and rename but does not fsync the file or containing directory, so crash durability is not guaranteed. Read, list, search, and scratchpad operations create a missing memory root and treat it as an empty store. Long-term and scratchpad reads return empty output when `MEMORY.md` or `SCRATCHPAD.md` is absent; other missing files return `not found`. Writes and mutating scratchpad actions create missing roots and directories. Scratchpad `list` creates an empty `SCRATCHPAD.md` when the root is new; memory edit, forget, and delete require an existing target. Directory enumeration and collection-time metadata failures during memory traversal are fatal and returned as errors; candidate resolution and individual file read failures during search are diagnosed and skipped. Search re-resolves each candidate immediately before reading; an untrusted writer can still replace a path after that check, so this narrows but does not eliminate the TOCTOU window. `memory_write` confirmations and tool-result summaries report input content bytes, excluding append separators, rather than resulting file size. Subject house-style filename and title checks are warnings in `stderr`, not errors.
 - `memory_search` recursively searches non-hidden Markdown files with bounded
   reads and results, including symlink candidates that resolve to regular files
   inside the configured root. It uses case-insensitive ASCII whole-word matching
   with simple `s`/`es` stemming. Escaping, dangling, and unreadable candidates
   are diagnosed in `stderr` and skipped. The scratchpad contract is defined below.
-- `session_list`, `session_search`, and `session_read` are read-only recall tools over session JSONL and per-session workspace artifacts, including subagent sessions. `session_list` shall list at most 50 sessions, newest first, counting raw entries for valid sessions regardless of file size; corrupt or unreadable sessions show `?` and report diagnostics on `stderr`. `session_search` shall search rendered raw entries from every valid session JSONL file (valid sessions over 1 MiB are not skipped) plus bounded workspace artifacts (at most 100 artifact sources, 1 MiB per artifact, 16 MiB aggregate artifact reads, at most 500 highest-scoring retained candidates with ties broken by label, about 240-byte centred snippets; total matches counts all genuine matches). Its required non-empty `query` is case-insensitive and whitespace-tokenised into OR terms ranked by summed occurrences, with one hit per entry; `limit` is the page size (1..20, default 5) and `page` is 1-based (default 1). Every successful search output shall include `Total matches: <n>` and the requested `Page <page>`; normal result pages shall print both as a header before result lines. A zero-match page 1 shall print `No matches found.` when complete, or `No matches in searched sources; search was incomplete; see diagnostics.` when incomplete, followed by `Total matches: 0` and `Page 1`. Beyond-range and cap-unavailable pages shall retain explicit messages. Session hits are linked as `session:<id> entry=<id> offset=<n>` and workspace hits as `workspace:<id>/<relative>:<line>`. Incomplete searches (corrupt, unreadable, or skipped sources, or bounds/candidate caps) shall report diagnostics on `stderr`, set `truncated`, and shall not print a bare `No matches found.` when no matches were found in the searched sources. `session_read` shall read raw entries via `Store.read`, not the compacted active context, with no whole-file 16 MiB rejection: required valid `id`; optional `entry_id` selecting exactly one entry and not combinable with `offset` or `limit`; optional `offset` (zero-based raw entry index, default 0) and `limit` (1..50, default 20). Output shall include raw offset, entry id, kind, and rendered message/tool-call/tool-result content (thinking excluded), bounded per entry (16 KiB) and in total (1 MiB).
+- `session_list`, `session_search`, and `session_read` are read-only recall
+  tools over session JSONL and per-session workspace artifacts, including
+  subagent sessions. `session_list` shall list at most 50 sessions, newest
+  first, counting raw entries for valid sessions regardless of file size;
+  corrupt or unreadable sessions show `?` and report diagnostics on `stderr`.
+- `session_search` shall use a persistent SQLite FTS5 index under
+  `<search.cache_dir>/session-index/`. The index shall contain rendered
+  entries from every valid session JSONL file, regardless of file size, plus
+  bounded workspace artifacts (at most 100 artifact sources, 1 MiB per artifact,
+  and 16 MiB aggregate artifact reads), and shall refresh incrementally when
+  sources change. Its required non-empty `query` shall be whitespace-tokenised
+  into quoted OR terms. Optional `since` and `until` shall be UTC bounds, with
+  `since` inclusive and `until` exclusive. Invalid timestamps or `since >= until`
+  shall return an error. FTS5 BM25 shall select at most K candidates, with K
+  defaulting to 50, and total matches shall be counted before the candidate
+  cap. `limit` shall remain the page size (1..20, default 5), and `page` shall
+  be 1-based (default 1). All retained candidates shall be passed in one
+  `rank_documents` call when a reranker is configured. The single final order
+  shall combine the reranker score with a bounded recency boost, with
+  `w = 0.10` and a 30-day half-life by default, and ties shall be broken by
+  `doc_id`. If reranking fails, the whole candidate list shall use normalised
+  BM25 plus the same recency boost and report
+  `reranker unavailable; results ordered by BM25 + recency`; if reranking is
+  disabled, the same BM25 ordering shall be used without that failure diagnostic.
+  Every successful search output shall include `Total matches: <n>` and the
+  requested `Page <page>`, with both as a header before normal result lines.
+  Session labels shall use `session:<id> entry=<id> offset=<n>` and workspace
+  labels shall use `workspace:<id>/<relative>:<line>`, followed by
+  `ts=<UTC timestamp>`. Snippets shall be centred around the best query-term
+  match. Zero-match, beyond-range, and cap-unavailable pages shall retain
+  explicit messages. Incomplete sources, artifact bounds, candidate caps, and
+  refresh problems shall report diagnostics on `stderr` and set `truncated`.
+  The index shall use SQLite WAL so readers can use the current database during
+  a refresh. If the refresh cannot acquire the write lock within the configured
+  busy timeout, search shall serve the current index with the warning
+  `index refresh busy; showing current index`. SQLite or libsqlite3 with FTS5
+  shall be required; unavailability shall be an error, with no fallback to the
+  previous search implementation.
+- On the final corpus measured 2026-12-30 (382,684 documents from 2,674 session
+  sources), a no-change refresh took 129-215 ms, a query with reranking disabled
+  took 151-268 ms, a query with the configured local reranker took 1.12-1.15 s,
+  and a full rebuild took 105 s. The operational targets are: p95 at most
+  500 ms for a query without reranking and for a small incremental refresh,
+  p95 at most 3 s for a query with the configured reranker, and at most
+  3 minutes for a full rebuild.
+- `session_read` shall read raw entries via `Store.read`, not the compacted
+  active context, with no whole-file 16 MiB rejection: required valid `id`;
+  optional `entry_id` selecting exactly one entry and not combinable with
+  `offset` or `limit`; optional `offset` (zero-based raw entry index, default
+  0) and `limit` (1..50, default 20). Output shall include raw offset, entry
+  id, kind, and rendered message/tool-call/tool-result content (thinking
+  excluded), bounded per entry (16 KiB) and in total (1 MiB).
 - The model-facing read-only `state` tool takes no arguments and returns bounded JSON with `sessionId`, `sessionName`, effective `model` (`provider`, `modelId`, `profile`, `thinking`), top-level `profile` and `thinking`, `systemPromptSource` (source kinds only), `contextMessages`, `sessionEntries`, `contextCompacted`, `modelCalls`, and `usage`. It also exposes `network`, `sessionNetwork`, `mounts`, `rerank`, `valid`, `error`, and `credentialsGranted:false`. Mount entries identify sandbox-visible paths, access, kind/source, and read-only status; secrets entries use kind/source `secrets` and access `read-only`. Agent-loop calls use the running model's effective metadata and current-run usage; direct capability calls fall back to latest durable usage metadata or null. It exposes no prompt contents, prompt source file paths, arbitrary RPC response fields, or reranker API key values.
 - Credentials are never logged. Leading `!command` credentials run at request time with shell metacharacters rejected.
 - The JSONL, read-only-input, workspace, network, credential, and endpoint constraints in this section remain invariant under the target architecture, except for a separately specified workspace exception or a deliberate endpoint-contract change.
@@ -438,6 +533,61 @@ paths inside granted read-write mounts are unaffected.
 - Rerank requests require only curl; no Python environment or weights directory is used. Timeouts and output limits apply to rerank HTTP requests.
 - Malformed search entries are skipped with engine notes while raw JSONL is preserved.
 - Expected input, I/O, model, and tool failures return explicit errors. Invalid invariants raise.
+
+### Persistent shell processes
+
+- The `shell` tool accepts optional Boolean `persistent` and string `id`
+  fields. The default is one-shot execution with its existing configured or
+  default timeout. A persistent call requires a non-empty `id`; supplying `id`
+  for a one-shot call, a non-Boolean `persistent` value, or a model-supplied
+  `pid` is an explicit error.
+- A persistent call starts one command in its own `sandbox.sh` worker and
+  returns immediately with a JSON handle containing `id`, `status`,
+  `exit_code`, and `timeout_seconds`. The worker uses the same workspace,
+  mounts, environment, network policy, and Bubblewrap isolation as a one-shot
+  call. It does not expose host PIDs or provide interactive stdin or a TTY;
+  stdin is EOF.
+- The separate `process` tool accepts only `action` and `id`. Its actions are
+  `status`, `output`, and `stop`. Statuses are `running`, `exited`,
+  `timed_out`, and `stopped`. Unknown IDs, duplicate IDs, invalid actions, and
+  invalid fields are errors. IDs are scoped to the canonical session directory
+  and owning session ID; model callers cannot supply or address worker PIDs.
+- The in-process registry retains at most eight entries per session. Starting
+  a ninth entry evicts the oldest terminal entry; a capacity error is returned
+  only when all eight entries are running. A failed start does not evict an
+  existing entry. Workers last only in the owning agent process and session.
+  There is no daemon, shared supervisor, cross-restart registry, or persistent
+  registry after the owning process exits.
+- For a persistent call, omitted `timeout_seconds` means no total-runtime
+  deadline. A supplied positive value bounds total runtime and produces
+  terminal `timed_out` state. One-shot timeout behaviour is unchanged.
+- `process output` returns a JSON snapshot with bounded `stdout` and `stderr`,
+  `truncated`, and retained `stdout_bytes` and `stderr_bytes` counts. Capture
+  retains the first 1,048,576 bytes per stream and continues draining output;
+  the counts are the retained bytes before the truncation marker. Output
+  paging is not part of this interface, and existing large-result offloading
+  rules still apply to the tool envelope.
+- `process stop` terminates the command's sandbox process tree and returns its
+  final snapshot with `alreadyFinished`. Stopping an already terminal command
+  returns its snapshot with `alreadyFinished=true`.
+- Prompt cancellation does not stop persistent commands. The `process` tool
+  and persistent shell calls are excluded from subagent tool schemas and
+  execution; subagents retain one-shot shell calls only.
+
+Requirement R149 [state]:
+  While a persistent command is owned by an agent process and session, the
+  dispatcher shall preserve its stable ID, bounded output, terminal state, and
+  explicit stop control without transferring ownership to another session.
+  Because workers are process-local sandbox children rather than durable
+  services.
+
+  Verify persistent-lifecycle:
+    Given a persistent command started by one dispatcher call.
+    When status, output, stop, timeout, duplicate-ID, and later-session calls
+    are made.
+    Expect stable session-scoped handles, bounded snapshots, terminal
+    `timed_out` or `stopped` states, explicit errors for invalid ownership or
+    IDs, and no effect from prompt cancellation.
 
 ### Multimodal images
 
@@ -774,7 +924,9 @@ Requirement R33 [state]:
   scripts. `skill_read` uses the detailed result and appends any incomplete
   companion warning to its text output. Tool-result summaries report
   `skill_list count=N (ok)` and `skill_read "name:path" (ok)`, using `SKILL.md`
-  as the default path, with the corresponding exit status.
+  as the default path, with the corresponding exit status. When a catalogue
+  exceeds the inline output threshold, its detailed result includes `skillCount`
+  with the full valid-entry count so replay summaries do not count the excerpt.
 - `Skills.catalogue_section` returns a stable `## Skills` section containing only
   valid names and descriptions. `Prompt_runtime` appends that section to CLI,
   RPC, and subagent system prompts; invalid-skill diagnostics are not included.
@@ -793,10 +945,10 @@ Requirement R33 [state]:
   fields override role defaults field by field; an omitted field inherits the
   role value when present, and an explicit `tools=[]` overrides the role
   allowlist to empty. When no effective allowlist exists, the `subagent` tool
-  defaults to every standard model-facing tool except `subagent`; with no
-  role, omitted `tools` gets that default. The public `Subagent.execute`
-  compatibility path retains its tool-less default and existing
-  model-selection behaviour. `timeout_seconds` is an optional positive
+  defaults to every standard model-facing tool except `subagent` and `process`;
+  persistent shell calls are rejected as well. With no role, omitted `tools`
+  gets that default. The public `Subagent.execute` compatibility path retains
+  its tool-less default and existing model-selection behaviour. `timeout_seconds` is an optional positive
   integer set by the parent for this invocation. It overrides
   `[subagent] timeout_seconds` and `BOILERPLATE_SUBAGENT_TIMEOUT` for that call;
   when omitted, the configured or environment value is validated and defaults
@@ -1207,7 +1359,7 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
 ### Pi migration and branch/context-edit contract
 
 - Versioned session headers 1, 2, and 3 are accepted. A valid session id is non-empty and uses only ASCII letters, digits, `-`, `_`, and `.`, excluding `.` and `..`. Version 1 entries may omit ids and its active path is all entries in file order. Version 1 parse validation is structural only (header, entry type, id/parentId JSON types, duplicate ids including header id); v1 parent links and reference fields are not graph-validated because parentId is ignored and replaced by import file-order chaining. Versions 2 and 3 require unique string ids on every entry; an entry id equal to the header id is a duplicate. For v2/v3, every non-null `parentId` must name an existing entry and parent links must be acyclic; graph and reference validation runs on parse for every read, append, and import before mutation or projection. Dangling references fail v2/v3 parse: `firstKeptEntryId` on compaction must be empty or name an existing entry; rollback custom entries must have object `data` with string `targetId` naming an existing entry; context-edit entries must have string `targetId` naming an existing entry and a `replacement` field that is null or an object with `content`. Duplicate ids, including entry id equal to header id, fail for every version. Raw preservation is the per-type shape policy: version-specific message/tool/unknown entry fields are preserved as parsed JSON without field transformation beyond id, parent, and reference changes described below.
-- `import-pi` migrates an explicit read-only source path (versions 1, 2, or 3) into a new version-3 file without writing the source. The destination must be a valid new id, must not already exist (exclusive creation), must not equal any copied, preserved, or generated entry id, and its canonical intended path must not equal the canonical source path; if workspace creation fails after the new file was written, only the file created by this call is removed. The new header carries the requested id, version 3, a fresh timestamp, cwd from the source cwd or process cwd, and `parentSession` equal to the source path; other source header fields are dropped. The source signature is the OS dev/inode/size/mtime/ctime tuple and is checked before reading, after parsing/conversion, and immediately before writing; any change fails. Conversion and graph/reference validation run in memory before creating the destination file or workspace; failure leaves no destination file. The source bytes remain unchanged.
+- `import-pi` migrates an explicit read-only source path (versions 1, 2, or 3) into a new version-3 file without writing the source. The destination must be a valid new id, must not already exist (exclusive creation), must not equal any copied, preserved, or generated entry id, and its canonical intended path must not equal the canonical source path; if workspace creation fails after the new file was written, only the file created by this call is removed. The new header carries the requested id, version 3, the source header timestamp when it is a non-empty string (otherwise a fresh timestamp), cwd from the source cwd or process cwd, and `parentSession` equal to the source path; other source header fields are dropped. The destination file's access and modification times are copied from the source file. The source signature is the OS dev/inode/size/mtime/ctime tuple and is checked before reading, after parsing/conversion, and immediately before writing; any change fails. Conversion and graph/reference validation run in memory before creating the destination file or workspace; failure leaves no destination file. The source bytes remain unchanged.
 - Blank source lines are dropped. Entries needing no id, parent, or reference changes are copied byte-for-byte from original raw lines. Entries that need rebuilding preserve all parsed fields, though JSON key order, whitespace, and escaping may change. For version 1, all existing entry ids are pre-scanned together with the header id (duplicates fail); each id-less entry at 1-based source entry position `n` receives `imported-<n>` (header and blank lines excluded), trying `imported-<n>-2`, `-3`, ... until the id is absent from source entry ids, the header id, the destination id, and previously assigned ids. Existing ids are preserved. Version 1 parents are replaced by file-order chaining: first parent null, each later parent equals the previous entry's effective id. A v1 `firstKeptEntryId` equal to the empty string stays empty; otherwise reference fields (`firstKeptEntryId`, rollback `data.targetId`, and context-edit `targetId`) map through the original-to-effective entry id map; a reference naming a missing id, the header id, or an unmapped id-less entry fails the import. Malformed reference fields fail import before write: non-string/missing `firstKeptEntryId` on compaction; rollback custom entries without an object `data` containing string `targetId`; context-edit entries without string `targetId` or with missing/invalid `replacement`. Version 2 and 3 entries keep ids and parents unchanged and are copied raw only after full graph and reference validation (ids, header-id collision, parents, cycles, reference field shapes) passes in memory.
 - Version 1 reads (`show`, active-path and context projections) remain available. Every mutation path MUST reject version 1 with a migrate-first error: locked and unlocked message, turn, tool-call, tool-result, and tool-result-with-details appends; compact, compact-unlocked, compact-auto, and compact-auto-unlocked; rollback; fork; context-edit, branch-summary, and custom-message appends; RPC `compact`; and RPC `prompt`. RPC `prompt` checks session mutability in the pre-start validation before emitting `started`, `message_start`, or invoking the model; it returns `success:false` with no settlement or model call. `import-pi` is the migration path and is allowed. The migrate-first error text is `version 1 sessions must be migrated with import-pi before mutation`. A shared guard helper is called from both `Store.append_with` and the `append_turn` implementation body, and from `fork`; every listed mutation path must route through one of those guarded paths, and the guard must run before argument-specific validation such as empty compact/rollback targets or unsupported roles so version 1 always returns the migrate-first error.
 - Active path for versions 2 and 3 scans entries in file order with state `(leaf, rollback_active)` starting `(none, false)`. A rollback custom entry (`type:custom`, `customType:boilerplate.rollback`, `data.targetId`) resets `leaf` to that target entry and sets `rollback_active=true` regardless of the rollback entry's own parent. For a non-rollback entry: if a leaf exists and `rollback_active` is true, an entry whose `parentId` equals the current leaf advances the leaf while keeping the flag true, and any other entry is ignored; otherwise an entry with an id becomes the leaf and sets the flag false. A child of a rollback entry itself is ignored after the rollback because its parent is not the target leaf. At the end, the active path is the ancestor chain from the final leaf through parent links; missing parents or cycles error. Superseded entries stay in raw history.
@@ -1224,7 +1376,7 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
 
 ### RPC surface and terminal client
 
-- The existing frozen RPC requests are `get_state`, `get_messages`, `prompt` (`message` must be a string; empty string is accepted), `rollback` (`targetId` non-empty string), `context_edit` (`targetId` non-empty string; `replacement` null or object with `content`), and `compact` (optional non-negative integer `keepUserTurns`, default `1` when omitted; explicit null, string, float, or negative values are rejected), using the existing request/response envelope. The additive `steer`, `follow_up`, and `clear_queue` requests and the optional prompt `streamingBehavior` field are defined in Agent steering and follow-up. Every `response` has `type:"response"`, `command` (request type string, `"parse"` for malformed JSON, or `"unknown"` for missing/unknown type), `success`, and either `data` or `error`; a string request `id` is echoed only on `response`, non-string/missing ids are omitted, and live event records have no request id. `prompt` requires string `message` and in the pre-start check rejects a version 1 session or a held cross-process run lock with `success:false` before `started`, `message_start`, settlement, or model execution; the lock check is a non-blocking probe, and a race after the probe is handled by the runner's non-blocking run lock with one `agent_settled` `aborted:true` carrying the busy error. On success it carries `data:{disposition:"started"}` and streams events until `agent_settled`. The `rollback`, `context_edit`, and `compact` success responses carry `data:{entryId}`; `set_name` requires a string `name` while idle and returns `data:{entryId,sessionName}`; all four route through the same Store validation and locking as CLI mutations. `get_messages` retains its existing `data:{messages:[...]}` envelope and additively includes assistant `reasoning_content` when present and tool-message `toolCallId` and `toolName` when present. `get_state` retains `sessionId`, `sessionFile`, `model`, and `isStreaming` (whether a prompt is currently active), and additively includes `version` (the application version from `VERSION`, distinct from the session header integer version), `sessionName`, `projectDir`, `profile`, `thinking`, `lastModel`, `tokenStreaming:true`, `modelCalls`, `promptTokens`, `completionTokens`, `totalTokens`, `cachedPromptTokens`, `cacheCreationTokens`, `cacheHitRate`, `contextMessages`, `contextTokens`, `contextWindow`, `sessionEntries`, `usageRecords`, `activeSubagents`, `systemPromptSource`, `systemPromptDetails`, and `pendingQueue`. `contextTokens` is the bounded `Agent_loop.estimate_tokens` estimate for the projected context plus the server system prompt; `contextWindow` is the selected registry model's `contextWindow` or null when unknown. The prompt-source fields identify the immutable startup snapshot as `embedded` or by replacement/append/context-file/skill-root kind and path; they do not contain prompt contents. Profile and thinking fields describe the selected invocation, while `lastModel` contains effective provider/model/profile/thinking metadata from the latest durable usage entry. Token and call metrics aggregate every raw `type:"usage"` entry, including entries outside the active path; absent counts are zero. `totalTokens` is derived from prompt plus completion tokens when no total was recorded and both are known. `cacheHitRate` is the float `cachedPromptTokens / promptTokens` when prompt tokens are positive and cached data was reported, otherwise it is null. `contextMessages` counts the projected context messages; projection errors fail the get_state request instead of being masked as zero. `sessionEntries` counts all raw entries, `usageRecords` counts all usage entries, and `activeSubagents` is the process-scoped number of currently active child subagents. The server remains bound to one session id and provider/model; `fork` and `import-pi` remain CLI-only, while `compact` is available through RPC and the terminal. Unknown commands, invalid payloads, and mutation errors use `success:false` with an error string.
+- The existing frozen RPC requests are `get_state`, `get_messages`, `prompt` (`message` must be a string; empty string is accepted), `rollback` (`targetId` non-empty string), `context_edit` (`targetId` non-empty string; `replacement` null or object with `content`), and `compact` (optional non-negative integer `keepUserTurns`, default `1` when omitted; explicit null, string, float, or negative values are rejected), using the existing request/response envelope. The additive `steer`, `follow_up`, and `clear_queue` requests and the optional prompt `streamingBehavior` field are defined in Agent steering and follow-up. Every `response` has `type:"response"`, `command` (request type string, `"parse"` for malformed JSON, or `"unknown"` for missing/unknown type), `success`, and either `data` or `error`; a string request `id` is echoed only on `response`, non-string/missing ids are omitted, and live event records have no request id. `prompt` requires string `message` and in the pre-start check rejects a version 1 session or a held cross-process run lock with `success:false` before `started`, `message_start`, settlement, or model execution; the lock check is a non-blocking probe, and a race after the probe is handled by the runner's non-blocking run lock with one `agent_settled` `aborted:true` carrying the busy error. On success it carries `data:{disposition:"started"}` and streams events until `agent_settled`. The `rollback`, `context_edit`, and `compact` success responses carry `data:{entryId}`; `set_name` requires a string `name` while idle and returns `data:{entryId,sessionName}`; all four route through the same Store validation and locking as CLI mutations. `get_messages` retains its existing `data:{messages:[...]}` envelope and additively includes assistant `reasoning_content` when present and tool-message `toolCallId` and `toolName` when present. `get_state` retains `sessionId`, `sessionFile`, `model`, and `isStreaming` (whether a prompt is currently active), and additively includes `version` (the application version from `VERSION`, distinct from the session header integer version), `sessionName`, `projectDir`, `profile`, `thinking`, `lastModel`, `tokenStreaming:true`, `modelCalls`, `promptTokens`, `completionTokens`, `totalTokens`, `cachedPromptTokens`, `cacheCreationTokens`, `cacheHitRate`, `cost`, `costSubtotal`, `contextMessages`, `contextTokens`, `contextWindow`, `sessionEntries`, `usageRecords`, `activeSubagents`, `systemPromptSource`, `systemPromptDetails`, and `pendingQueue`. `contextTokens` is the bounded `Agent_loop.estimate_tokens` estimate for the projected context plus the server system prompt; `contextWindow` is the selected registry model's `contextWindow` or null when unknown. The prompt-source fields identify the immutable startup snapshot as `embedded` or by replacement/append/context-file/skill-root kind and path; they do not contain prompt contents. Profile and thinking fields describe the selected invocation, while `lastModel` contains effective provider/model/profile/thinking metadata from the latest durable usage entry. Token and call metrics aggregate every raw `type:"usage"` entry, including entries outside the active path; absent counts are zero. `totalTokens` is derived from prompt plus completion tokens when no total was recorded and both are known. `cacheHitRate` is the float `cachedPromptTokens / promptTokens` when prompt tokens are positive and cached data was reported, otherwise it is null. `cost` is the cumulative USD total or null when any contributing call is unknown or legacy; `costSubtotal` is the known USD subtotal or null when no priced call is known. These values aggregate per-call cost summaries rather than treating missing costs as zero. `contextMessages` counts the projected context messages; projection errors fail the get_state request instead of being masked as zero. `sessionEntries` counts all raw entries, `usageRecords` counts all usage entries, and `activeSubagents` is the process-scoped number of currently active child subagents. The server remains bound to one session id and provider/model; `fork` and `import-pi` remain CLI-only, while `compact` is available through RPC and the terminal. Unknown commands, invalid payloads, and mutation errors use `success:false` with an error string.
 - Session-using CLI commands create the resolved session directory when it is
   missing, including missing parent directories. Commands that do not use
   sessions do not create it. Before the RPC input loop, `Rpc.serve` creates an
@@ -1233,7 +1385,7 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   report parse errors and require explicit recovery. `terminal` still performs
   no direct session-file operations; the RPC server creates the absent session
   file and workspace.
-- Frozen event records remain `response`, `message_start`, `message_update`, `message_end`, `tool_result`, `context_compacted`, and `agent_settled` with their current field shapes. `context_compacted` has the additive shape `{type:"context_compacted", entryId, keepUserTurns, beforeMessages, afterMessages}`. The additive `thinking_update` record has exactly `type:"thinking_update"` and string `text`; it is emitted for each non-empty thinking delta and is never included in `message_update` or `message_end` text. A `tool_result` event MAY additionally include an optional string `summary` as described below. Prompt settlement occurs exactly once and durable/live separation is unchanged. A prompt is complete for a client when its `agent_settled` record arrives. Once prompt activation begins, a failed start response or `message_start` write still causes one settlement attempt; a broken transport can prevent its delivery, and the settlement guard prevents a duplicate fallback.
+- Frozen event records remain `response`, `message_start`, `message_update`, `message_end`, `tool_result`, `context_compacted`, and `agent_settled` with their current field shapes. `context_compacted` has the additive shape `{type:"context_compacted", entryId, keepUserTurns, beforeMessages, afterMessages}`. The additive `thinking_update` record has exactly `type:"thinking_update"` and string `text`; it is emitted for each non-empty thinking delta and is never included in `message_update` or `message_end` text. The additive `request_error` record has exactly `type:"request_error"` and string `error`; it is emitted when a transient model request failure is about to be retried, and clients show the error and end the current assistant message so the retried stream starts a new assistant message. A `tool_result` event MAY additionally include an optional string `summary` as described below. Prompt settlement occurs exactly once and durable/live separation is unchanged. A prompt is complete for a client when its `agent_settled` record arrives. Once prompt activation begins, a failed start response or `message_start` write still causes one settlement attempt; a broken transport can prevent its delivery, and the settlement guard prevents a duplicate fallback.
 - SIGINT while an RPC prompt is active cancels that generation. The server terminates the active model, sandbox tool, or subagent process tree, unwinds the model or tool call as an error, and emits exactly one `agent_settled` record with `aborted:true` and error text exactly `generation cancelled`. It then releases the Store run lock, clears pending steering and follow-up queues, resets prompt and cancellation state, and continues serving subsequent requests. SIGINT while no prompt is active is ignored and the input loop continues. The previous SIGINT disposition is restored when the server exits. Linux procfs descendant discovery is re-collected immediately before SIGKILL and during the bounded wait; known isolated subagent process groups retain the `-pid` fallback when procfs is unavailable, while ordinary `Process.run` children sharing the server group rely on procfs traversal for descendants.
 - Cancellation preserves the append-only JSONL history. Entries already appended remain readable, including any partial user/tool-call entries and the aggregate usage entry required by the existing error path; no final assistant reply is presented as complete after cancellation. A cancelled tool turn does not append a tool result for the killed execution. The next prompt starts with a fresh cancellation flag and can acquire the released run lock.
 - The persistent terminal ignores SIGINT while interacting or generating, allowing the RPC server in the same foreground process group to perform cancellation. Its `/help` output includes `Ctrl-C - cancel the current generation and return to the prompt`, and an aborted settlement returns to the prompt. One-shot `rpc-client` and direct CLI model commands retain their existing default signal behaviour; the persistent terminal/RPC cancellation contract does not add a new one-shot cancellation API.
@@ -1241,44 +1393,65 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   unchanged. When a summary can be derived, the event MAY include an optional
   string `summary`; legacy and fake events without it remain valid. The summary
   is one line, uses compact escaping and bounded argument values, reports
-  `(ok)` or `(exit N)`, and contains only argument-specific metadata such as
+  `(ok)` or `(exit N)`. Timeout-capable display tools include a final duration
+  inside that token, as in `(ok 2s)` or `(exit 1 2s)`; other tools retain the
+  form without a duration. The summary contains only argument-specific metadata such as
   paths, byte counts, query/URL counts, search/response IDs, task counts,
   bounded subagent tool allowlists with profile/thinking metadata, skill catalogue
   counts and confined read paths, plus output truncation state. A single quoted
-  argument omits its key, as in `shell "printf hello" (ok)`; multi-field
+  argument omits its key, as in `shell "printf hello" (ok 2s)`; multi-field
   summaries retain their keys. `skill_read` uses one quoted `name:path`
   argument and defaults `path` to `SKILL.md`. For `read_file`, `bytes` is the
   returned-output byte count (the captured `stdout`, including a truncation
   marker when present), and `truncated=true` is included when
   `output.truncated` is true. For `write_file`, `bytes` is the input content
   byte count, and when its confirmation line is present a line delta is
-  appended as `+A/-R` (`A` added lines, `R` removed lines); its status remains
-  `(ok)` or `(exit N)`. For `edit_file`, the summary includes the quoted path,
+  appended as `+A/-R` (`A` added lines, `R` removed lines); its status follows
+  the same optional-duration rule. For `edit_file`, the summary includes the quoted path,
   `replaceAll=true` when requested, a non-empty quoted lint command, and
   `+A/-R` only when the matching edit confirmation count and string old/new
   texts are present. It MUST NOT include old text, new text, file contents,
   lint output, or web response bodies.
+- Timeout-capable display tools are `shell`, `read_file`, `write_file`,
+  `search_files`, and `subagent`; `edit_file` is excluded because its timeout
+  applies only to the post-edit lint command. The agent loop measures the final
+  duration from just before `on_tool_call` to just before `tool_result_summary`.
+  Below 60 seconds, elapsed values use the nearest whole second; at 60 seconds
+  or above, they use the nearest whole minute. Ties round up. Completed
+  timeout-capable summaries and their persisted `details.replaySummary` include
+  the final duration inside the status token. Other tools retain `(ok)` or
+  `(exit N)` without a duration.
 - Before executing a tool call, the RPC server emits an additive
   `tool_call_start` event with `type`, `toolCallId`, `toolName`, and `summary`.
-  The summary uses the same compact argument-only formatting as `tool_result`
-  without output-derived fields or status. On completion, the matching
-  `tool_result` event carries the full summary. The TUI renders the in-flight
-  call as one `> `-prefixed line and replaces that line with the
-  completed `tool_result` summary when the matching result arrives; abort or
+  For timeout-capable display tools, the event also carries numeric `startedAt`
+  so the TUI can compute live elapsed time at each redraw. The summary uses the
+  same compact argument-only formatting as `tool_result` without output-derived
+  fields or status. On completion, the matching `tool_result` event carries the
+  full summary. The TUI renders the in-flight call as one `> `-prefixed line
+  with a live ` (<elapsed>)` suffix and replaces that line with the completed
+  `tool_result` summary when the matching result arrives; streaming tool-result
+  lines retain the Tool tone without italics. Abort or
   settlement marks remaining in-flight entries non-streaming and forgets their
   call ids. These live-only entries are not written to session JSONL, so
   reloaded sessions show only tool results.
+- The compact tool-result summary is persisted in `details.replaySummary` for
+  replay, separately from the model-facing `details.summary` field.
+  Subagent run/start summaries include the first task's sanitized text and
+  applicable tool, timeout, depth, and selection metadata; `steer` summaries
+  include the steering message.
 - Whenever the number of active subagent children changes, the RPC server emits
   an additive `subagent_count` event with `type` and non-negative integer
-  `active`. The Tui updates `subagents:N` from this event and from `get_state`,
-  so the streaming and footer counters refresh during a prompt without polling.
+  `active`. The TUI updates `active_subagents` from this event and from
+  `get_state`; the footer renders `subagents:N` in medium and wide layouts and
+  `a:N` for a positive count in the narrow layout. The spinner does not render
+  the active-subagent count, and the RPC event and state field are unchanged.
 - `Rpc` exposes persistent connection operations with this contract: `type connection`; `open_connection : session_dir:string -> id:string -> provider_model:string -> models_path:string -> (connection, string) result` spawns one server process; `send_request : connection -> Yojson.Basic.t -> (unit, string) result` writes one JSON line and flushes; `read_line : connection -> (string option, string) result` returns `Ok (Some line)` for one complete line without its newline, `Ok None` at EOF, or `Error` for transport failure; `close_connection : connection -> (unit, string) result` closes stdin and reaps the process. One-shot client functions are wrappers that close stdin after the prompt, read to EOF, retain the 1 MiB capped transcript and marker with `check_response` validation, and preserve per-line callback delivery before process exit. Persistent connections do not cap across requests; each read returns one line before parsing.
 - The global `--version` option prints the application version from `VERSION` before loading configuration and is pre-command only, like `--help`.
 - The `terminal` command accepts the global `--session-dir` plus the same `--id`, `--provider-model`, and `--models-path` options as `rpc-client`, and accepts `--show-thinking`/`--hide-thinking` overrides. It opens one persistent RPC connection and uses no direct session file operations. It reads stdin lines: blank lines outside a continuation are ignored; `/quit` or stdin EOF closes the connection cleanly; an unknown slash command prints an error and continues; other input sends a prompt with a monotonically increasing unique string request id (`terminal-<n>`).
 - A line ending in a backslash continues on the next line with the `... ` prompt. The backslash is removed, lines are joined with a literal newline, and one RPC prompt is sent. A blank line inside a continuation is retained. EOF with an open continuation returns `unterminated multi-line input` and sends nothing. `/help` and the interactive startup hint describe the shortcut. Native Readline is not built in; optional external `rlwrap` provides Readline editing and its multi-line/prompt substitution facilities.
 - The interactive entry prompt defaults to `> ` including the trailing space, configured by `[terminal] input_prompt` / `BOILERPLATE_INPUT_PROMPT`. The assistant prefix defaults to empty, configured by `[terminal] agent_prefix` / `BOILERPLATE_AGENT_PREFIX`; setting them to `you> ` and `agent> ` restores the previous presentation. Piped stdin prints no entry prompt.
-- Terminal prompt display prints `message_update` text deltas to stdout as they arrive and flushes. When `show_thinking` is enabled, `thinking_update` text is printed separately with a `thinking> ` prefix and distinct styling; when disabled, those events produce no terminal output. It tracks whether deltas arrived in the final model turn, resetting that flag on prompt start and on each `tool_result`; `message_end` text is printed only when that final-turn delta flag is false, avoiding duplication while preserving replies from turns that streamed no deltas. `tool_result` prints `tool_result: <summary>` when a non-empty summary is present, otherwise it retains the `tool_result: <toolName>` fallback; `context_compacted` prints `context_compacted: <entryId> keepUserTurns=N messages=B->A`; controls are escaped so each notice stays on one line. An aborted `agent_settled` prints its error and returns to the prompt. When terminal styling is enabled, the interactive stdin TTY entry prompt is the configured `input_prompt` in green/bold in the dark theme and blue/bold in the light theme (default `> `), and a non-empty configured `agent_prefix` is emitted once per assistant turn in cyan in dark and blue in light (default empty). Light continuation prompts use blue instead of dim. The prefix resets on each tool result and new prompt, tool-result labels and statuses are coloured, and errors are red. Piped or non-TTY stdin never prints an entry prompt; plain mode retains the existing text and newline behaviour without ANSI escapes. The terminal waits for `agent_settled` before reading the next stdin line, except that a `success:false` response for a prompt ends that prompt read with its error and returns to stdin without waiting for settlement. Server EOF or transport errors end the client with an error.
-- Terminal slash commands are `/state` (sends `get_state`, prints readable key/value fields, pretty JSON for malformed data, or error), `/messages` (sends `get_messages`, prints numbered readable messages, `No messages.` for an empty list, or pretty JSON for malformed data). `/state` labels `isStreaming` as `prompt active`, `tokenStreaming` as `token streaming` with `enabled`/`disabled` wording, and the usage fields as `session name`, `project`, `profile`, `thinking`, `last model`, `prompt tokens`, `completion tokens`, `total tokens`, `cached prompt tokens`, `cache creation tokens`, `cache hit rate`, `model calls`, `context messages`, `context tokens`, `context window`, `session entries`, `usage records`, `system prompt source`, and `system prompt details`. A float cache hit rate is a numeric ratio; terminal output multiplies it by 100 and formats it with `%.1f%`, so `0.176` renders as `17.6%`. A null value renders as `n/a`; unknown keys retain the generic key/value fallback. Styled dark mode may dim state keys and use bold/cyan role headers, while plain output remains unstyled. Light mode avoids bright/light ANSI slots, yellow, and dim: it uses base blue for tool labels, notices, headers, agent prefixes, and prompt accents, red for errors, green for ok, magenta for thinking, and bold instead of dim for state labels. `/rollback <entry-id>` (sends `rollback`), `/context-edit <target> <file>` (reads only the external replacement file as exactly one JSON value with no trailing non-whitespace data, requiring null or an object with `content`, then sends `context_edit`), `/context-edit --delete <target>` (sends null replacement), `/compact [N]` (sends `compact` with optional non-negative `keepUserTurns`, default `1`, and prints the returned entry id), `/thinking on|off` (toggles reasoning display), `/image PATH...` (stages prompt images), `/image` (lists pending images), `/image clear` (clears pending images), `/theme` (reports the current theme), `/theme light|dark` (selects a theme), `/help` (prints commands, including Ctrl-C cancellation, multiline input, thinking display, and theme selection), and `/quit`. Wrong slash-command arity, replacement-file read/JSON/validation errors print an error and continue without sending a request. Pretty-printed JSON is a defensive fallback for malformed or unexpected data responses; `/state` and `/messages` are the only data-response slash commands. Mutation responses print the returned entry id or error.
+- Terminal prompt display prints `message_update` text deltas to stdout as they arrive and flushes. When `show_thinking` is enabled, `thinking_update` text is printed separately with a `thinking> ` prefix and distinct styling; when disabled, those events produce no terminal output. It tracks whether deltas arrived in the final model turn, resetting that flag on prompt start, on each `tool_result`, and on each `request_error`; `message_end` text is printed only when that final-turn delta flag is false, avoiding duplication while preserving replies from turns that streamed no deltas. `tool_result` prints `tool_result: <summary>` when a non-empty summary is present, otherwise it retains the `tool_result: <toolName>` fallback; `context_compacted` prints `context_compacted: <entryId> keepUserTurns=N messages=B->A`; controls are escaped so each notice stays on one line. A `request_error` event closes the current output line, resets the final-delta flag and agent prefix, and prints its `error` as an error. An aborted `agent_settled` prints its error and returns to the prompt. When terminal styling is enabled, the interactive stdin TTY entry prompt is the configured `input_prompt` in green/bold in the dark theme and blue/bold in the light theme (default `> `), and a non-empty configured `agent_prefix` is emitted once per assistant turn in cyan in dark and blue in light (default empty). Light continuation prompts use blue instead of dim. The prefix resets on each tool result and new prompt, tool-result labels and statuses are coloured, and errors are red. Piped or non-TTY stdin never prints an entry prompt; plain mode retains the existing text and newline behaviour without ANSI escapes. The terminal waits for `agent_settled` before reading the next stdin line, except that a `success:false` response for a prompt ends that prompt read with its error and returns to stdin without waiting for settlement. Server EOF or transport errors end the client with an error.
+- Terminal slash commands are `/state` (sends `get_state`, prints readable key/value fields, pretty JSON for malformed data, or error), `/messages` (sends `get_messages`, prints numbered readable messages, `No messages.` for an empty list, or pretty JSON for malformed data). `/state` labels `isStreaming` as `prompt active`, `tokenStreaming` as `token streaming` with `enabled`/`disabled` wording, and the usage fields as `session name`, `project`, `profile`, `thinking`, `last model`, `prompt tokens`, `completion tokens`, `total tokens`, `cached prompt tokens`, `cache creation tokens`, `cache hit rate`, `cost (USD)`, `cost subtotal (USD)`, `model calls`, `context messages`, `context tokens`, `context window`, `session entries`, `usage records`, `system prompt source`, and `system prompt details`. A float cache hit rate is a numeric ratio; terminal output multiplies it by 100 and formats it with `%.1f%`, so `0.176` renders as `17.6%`. A null value renders as `n/a`; null cost and subtotal values render as `unknown`. Cost amounts are formatted in USD with six decimal places; unknown keys retain the generic key/value fallback. Styled dark mode may dim state keys and use bold/cyan role headers, while plain output remains unstyled. Light mode avoids bright/light ANSI slots, yellow, and dim: it uses base blue for tool labels, notices, headers, agent prefixes, and prompt accents, red for errors, green for ok, magenta for thinking, and bold instead of dim for state labels. `/rollback <entry-id>` (sends `rollback`), `/context-edit <target> <file>` (reads only the external replacement file as exactly one JSON value with no trailing non-whitespace data, requiring null or an object with `content`, then sends `context_edit`), `/context-edit --delete <target>` (sends null replacement), `/compact [N]` (sends `compact` with optional non-negative `keepUserTurns`, default `1`, and prints the returned entry id), `/thinking on|off` (toggles reasoning display), `/image PATH...` (stages prompt images), `/image` (lists pending images), `/image clear` (clears pending images), `/theme` (reports the current theme), `/theme light|dark` (selects a theme), `/fork [ENTRY_ID [NEW_ID]]` (forks the current session and prints the new session ID), `/scratchpad` (prints `SCRATCHPAD.md` from the configured memory root, stripping stable-ID metadata comments from valid checkbox item lines and printing `Scratchpad is empty.` when the file is empty or missing), `/help` (prints commands, including Ctrl-C cancellation, multiline input, thinking display, and theme selection), and `/quit`. Wrong slash-command arity, replacement-file read/JSON/validation errors print an error and continue without sending a request. Pretty-printed JSON is a defensive fallback for malformed or unexpected data responses; `/state` and `/messages` are the only data-response slash commands. Mutation responses print the returned entry id or error.
 
 ### Full-screen TUI client
 
@@ -1301,8 +1474,11 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   submits a prompt while idle and sends `steer` while generation is active.
   Ctrl-F sends
   `follow_up` while active and is ignored while idle. Alt-Enter inserts a
-  newline. Up/Down move within the editor;
-  Ctrl-Up/Ctrl-Down and PageUp/PageDown scroll the transcript. Home/End and
+  newline. Up/Down move within the editor; Ctrl-P and Ctrl-N recall previous
+  and next user entries from the current session, preserving the current draft
+  until navigation moves past the newest entry. Editing a recalled entry ends
+  history browsing and drops the stashed draft, and switching sessions clears
+  that browsing state. Ctrl-Up/Ctrl-Down and PageUp/PageDown scroll the transcript. Home/End and
   Ctrl-A/Ctrl-E move within a line, Ctrl-B moves left, and Ctrl-Home/Ctrl-End
   move to the buffer boundaries. Bracketed paste inserts a newline on Enter while
   active. Ctrl-C or Esc cancels an active generation and clears an idle editor.
@@ -1317,18 +1493,37 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   display state, and Ctrl-T or `/thinking on|off` updates that indicator
   without adding a transcript notice. The second line
   shows cumulative input/output tokens as `↑`/`↓`, current estimated context
-  usage as `context:<current>/<window>`, pending work, and image count. Wide and
+  usage as `<percent>%/<window>` when both values are known, cache hit rate,
+  pending work, and image count. The context percentage is rounded to the
+  nearest whole percent with ties rounded up; zero renders as `0%`, and
+  over-window usage is not capped at 100%. The `context:`
+  label is omitted. Known tokens with an unknown window keep the bare compact
+  token count; unknown tokens with a known window show `?%/<window>`; when
+  both are unknown, the existing message-count fallback is retained. Wide and
   medium second lines also show `subagents:N`, including zero; narrow second
-  lines keep `q:` and `i:` first and show `a:N` only when the count is positive.
+  lines keep `q:` and `i:` first, show `a:N` only when the count is positive,
+  and include the context readout after those fields. Wide footers show cost as
+  `cost:<USD>` with six decimal places, or `cost:unknown` when the cumulative
+  total is unknown.
+  Medium and narrow footers omit cost to preserve their compact status fields.
+  The footer does not display the separate known subtotal; `/state` exposes it.
   Total cumulative tokens are retained in `get_state` but not shown as a footer
-  token claim. The framed editor uses one content row when idle and grows to
-  two rows for multiline input without reserving an extra trailing blank row.
-  Footer token totals, prompt tokens, and completion tokens show exact values
+  token claim. The framed editor uses one content row when idle. Wrapping
+  defaults to on; logical lines wrap visually at the terminal width without
+  changing submitted text, and input grows to at most eight content rows before
+  scrolling to keep the cursor visible. `/wrap` toggles this at runtime.
+  `/wrap on` and `/wrap off` set it explicitly. With wrapping off, editor lines clip
+  and input retains a two-content-row cap. The setting is in-memory and no
+  additional keybinding is assigned to the wrap toggle. Footer token totals,
+  prompt tokens, and completion tokens show exact values
   below 1000, compact `K` values rounded to one decimal with a trailing `.0`
   omitted from 1000 upward, and `M` values from 1,000,000 upward (for example
   `1M` and `1.5M`); `/state` keeps exact integers. Input/output footer values
-  are cumulative across calls; the separate `context:<current>/<window>` value
-  shows the estimated current context against the model context limit. Typing and
+  are cumulative across calls; the separate context readout shows the estimated
+  current context against the model context limit. The
+  context readout refreshes from a fresh `get_state` after `agent_settled` or
+  `context_compacted` events and after a successful `compact` response;
+  intermediate message and tool events do not trigger state requests. Typing and
   slash commands request a redraw, and submitting a slash command clears the
   editor.
 - The transcript parses Markdown with cmarkit (`strict:false`) and renders
@@ -1343,24 +1538,29 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   and alignment; widths too narrow for padding and separators fall back to
   ordinary line wrapping without column alignment. Tool-result entries render
   as indented code blocks without
-  Markdown interpretation. Historical `get_messages` replay maps each
-  `toolResult` message to a single-line `<toolName>: <first line>` summary
-  (truncated to 120 bytes plus `...`) instead of displaying its full JSON. The
-  editor renders without a prompt prefix. Intraword
+  Markdown interpretation. Historical `get_messages` replay uses a stored
+  `details.replaySummary`, or `details.summary` for older sessions, when present.
+  For legacy results without one, it derives an arguments-only summary from the
+  matching tool call when available; otherwise
+  it retains the single-line `<toolName>: <first line>` fallback (truncated to
+  120 bytes plus `...`). Summaries are normalized to one line, and replay does
+  not alter stored or model-visible messages. The editor renders without a
+  prompt prefix. Intraword
   underscores remain literal, so identifiers such as `memory_delete` are not
   emphasized; underscore emphasis and strong delimiters apply only at word
   boundaries. User, assistant, tool-result, and notice entries omit header rows
   and rely on tone colours and blank entry separators between entries, with no
   separator between consecutive tool results; thinking and error
-  entries keep explicit labels. An in-flight tool call appears as one
-  `> `-prefixed line and becomes the completed tool-result line when its result
-  arrives. Heading
+  entries keep explicit labels. An in-flight timeout-capable tool call appears
+  as one `> `-prefixed line with a live ` (<elapsed>)` suffix, recomputed on
+  redraw, and becomes the completed tool-result line when its result arrives.
+  Streaming tool-result lines retain the Tool tone without italics. Heading
   markers, indented code, U+2500 box-drawing editor/footer dividers, an
   empty-state hint, a single ASCII streaming hint in the transcript, and a
   scrolled-transcript indicator provide non-colour cues; the footer has no
-  duplicate streaming indicator. When the streaming marker is shown with active
-  subagents, the streaming line appends `  subagents:N`. Narrow footers use
-  compact status fields, and resize redraws within the available rows.
+  duplicate streaming indicator. The spinner does not append an active-subagent
+  count; `footer_lines` is the only TUI surface that renders it. Narrow footers
+  use compact status fields, and resize redraws within the available rows.
   Control characters, malformed UTF-8, and oversized glyphs are sanitised,
   clipped, or replaced before display. This Markdown behavior is specific to
   `tui`; it is not added to the line `terminal` command.
@@ -1398,15 +1598,20 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
 - `/new` creates a fresh session id and reconnects a new single-session RPC
   server child. `/resume` opens a keyboard selector with two-column rows:
   session id then display name (explicit name or first user message). Each row
-  is clipped to the terminal width and never wraps; Up/Down chooses,
-  PageUp/PageDown scrolls, Enter reconnects, and Esc cancels. A switch during generation cancels the old
+  is clipped to the terminal width and never wraps; Up/Down or j/k chooses,
+  n starts a new session, PageUp/PageDown scrolls, Enter reconnects, and Esc
+  cancels. A switch during generation cancels the old
   generation before closing its connection. The target connection is opened
   before the old connection is closed so an open failure leaves the current
   session connected.
 - `/state`, `/messages`, `/compact [N]`, `/thinking on|off` (footer indicator only),
-  `/theme [light|dark]`, `/image`, `/image PATH...`, `/image clear`, `/new`, `/resume`, `/name [NAME]`, `/help`, and `/quit` are
+  `/wrap [on|off]`, `/theme [light|dark]`, `/image`, `/image PATH...`, `/image clear`, `/scratchpad`, `/fork [ENTRY_ID [NEW_ID]]`, `/rollback [ENTRY_ID]`, `/new`, `/resume`, `/name [NAME]`, `/help`, and `/quit` are
   available. `/theme` without an argument reports the current theme; setting
-  it reports `theme: light` or `theme: dark`. `/name` without arguments shows the current name; `/name NAME`
+  it reports `theme: light` or `theme: dark`. `/scratchpad` reads `SCRATCHPAD.md`
+  from the configured memory root as a notice without locking or rewriting the
+  file, strips stable-ID metadata comments from valid checkbox item lines, and
+  prints `Scratchpad is empty.` when the file is empty or missing. A missing
+  memory root is created. `/name` without arguments shows the current name; `/name NAME`
   sends `set_name` while idle and reports the normalized result or RPC error. `/state` prints all
   readable `get_state` fields as a notice using the shared terminal state labels
   and value formatting. `/image PATH...` stages
@@ -1418,6 +1623,31 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   project and root escapes are rejected. The RPC server validates those images
   and implements the steering operations; the line terminal remains a simple
   prompt interface.
+- `/fork` and `/rollback` share an idle-only entry picker built from the
+  active path of the current session file (`Store.read` and
+  `Session.active_path`), listing user and assistant entries in order with
+  single-line text previews and entry IDs. The picker folds by turn: user prompts
+  are collapsible roots with their assistant
+  replies as children, and turns start collapsed. Tool calls and other
+  non-message entries are not fork points. Up/Down (or j/k), PageUp, and
+  PageDown navigate; Right expands the selected turn; Left collapses it; Enter
+  selects an entry; Esc closes the picker. Selecting an entry forks or rolls back at
+  that entry. With an explicit `ENTRY_ID` the picker is skipped; `/fork` also
+  accepts an optional `NEW_ID` and otherwise generates one with
+  `Tui_sessions.fresh_id`. `/fork` cancels and settles any active generation
+  before calling `Store.fork` on the source session, then switches the TUI into
+  the new session through the existing `switch_plan` machinery; the source
+  session is unchanged. `/rollback` sends the RPC `rollback` command with
+  `targetId` set to the chosen entry and reports the target on success or the
+  RPC error on failure. A successful rollback reloads state and messages so the
+  transcript reflects the new active path; responses are correlated by request
+  id so concurrent rollbacks report their own targets. Both commands reject
+  invalid arguments and entry picker reads or RPC failures as notices without
+  altering the session.
+- The line terminal client additionally supports `/fork [ENTRY_ID [NEW_ID]]`,
+  mirroring the TUI: it forks the current session (defaulting to the active
+  leaf) and prints the new session ID. It rejects extra arguments and checks
+  `isStreaming` from `get_state`, refusing to fork while a prompt is active.
 - The TUI reads RPC output through nonblocking descriptor reads in its event
   loop and serializes request writes. It drains all available RPC lines and
   stderr chunks per iteration. Stderr EOF stops selecting stderr while stdout
@@ -1524,6 +1754,7 @@ Requirement R110 [state]:
     When the transcript is rendered with a spinner frame.
     Expect a streaming indicator.
     Expect a steering hint.
+    Expect no active-subagent count in the spinner; the footer retains it.
 
 Requirement R111 [event]:
   When the event loop polls while generation is active, the TUI client shall request a redraw
@@ -1816,9 +2047,35 @@ Requirement R147 [event]:
     Given malformed metadata, expect the effective sandbox notice plus an
     explicit metadata warning.
 
+Requirement R148 [event]:
+  When an `agent_settled` or `context_compacted` event arrives, or a `compact`
+  response succeeds, the TUI client shall request a fresh `get_state` so the
+  footer context readout reflects the updated estimate.
+  Because the footer must not remain stale after a turn or compaction.
+
+  Verify tui-footer-context-refresh:
+    Given a TUI session with a known context readout.
+    When an `agent_settled` or `context_compacted` event arrives.
+    Expect a fresh `get_state` request and updated footer state.
+    When a successful `compact` response arrives.
+    Expect a fresh `get_state` request.
+    When a failed `compact` response or an intermediate message event arrives.
+    Expect no state request.
+
 ### Errors
 
-Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, reranker failures, and sandbox failures are reported to the caller. A tool execution failure is instead persisted and returned to the model as a failed tool result so the agent can retry or recover; fatal store, model, usage-append, and tool-loop failures still abort with an explicit error. SIGINT cancellation uses the explicit error `generation cancelled`. No partial result is presented as complete.
+Invalid paths, malformed JSONL, structurally invalid model responses, lock failures,
+model failures, reranker failures, and sandbox failures are reported to the caller.
+A structurally valid tool call whose string `arguments` field is not valid JSON is
+instead retained as a per-call argument failure: its arguments fall back to `{}`,
+the call is not executed, and a failed tool result is persisted and returned to the
+model. Response text and valid sibling tool calls are preserved, and the loop
+continues so the model can retry. Other tool execution failures follow the same
+failed-result path. Missing `id`, `function`, `name`, or `arguments` fields,
+non-array `tool_calls`, empty ids or names, and duplicate ids remain fatal model
+errors. Fatal store, model, usage-append, and tool-loop failures still abort with
+an explicit error. SIGINT cancellation uses the explicit error `generation cancelled`.
+No partial result is presented as complete.
 
 ## Verification
 
@@ -1833,8 +2090,14 @@ Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, 
   produce diagnostics without hiding valid entries, and `skill_list`/`skill_read`
   expose the read-only catalogue and files. Missing qualified companion resources
   produce warnings and restored files clear them.
-- Confined memory read, write, append, overwrite, exact edit, forget, confirmed delete, daily, note, list, search, and stable-ID scratchpad CRUD operations pass focused tests, including bounds, atomic writes and locking, legacy migration, first-use missing roots, empty missing long-term/scratchpad files, other missing paths, traversal, confined and escaping symlink search behavior with diagnostics, the remaining TOCTOU window, and combined memory/scratchpad dispatch.
-- Session list, search, and read recall pass focused tests with JSONL sessions, workspace artifacts, subagent ids, corrupt-session diagnostics, and bounded output, covering raw entry counts regardless of file size, raw-entry search paging and total-match reporting, incomplete-search reporting, and raw reads by offset or `entry_id`.
+- Confined memory read, write, append, overwrite, exact edit, forget, confirmed delete, daily, note, subject, list, search, and stable-ID scratchpad CRUD operations pass focused tests, including bounds, atomic writes and locking, legacy migration, first-use missing roots, empty missing long-term/scratchpad files, other missing paths, traversal, confined and escaping symlink search behavior with diagnostics, the remaining TOCTOU window, and combined memory/scratchpad dispatch.
+- Session list, SQLite FTS5 session search, and read recall shall pass focused
+  tests with JSONL sessions, workspace artifacts, subagent ids, corrupt-session
+  diagnostics, and bounded output. Coverage shall include raw entry counts
+  regardless of file size, incremental refresh, UTC bounds, candidate caps with
+  total-match reporting before the cap, reranker and BM25 fallback ordering with
+  recency, timestamped labels, WAL busy warnings, and raw reads by offset or
+  `entry_id`.
 - Each configured local model completes a chat turn and a model-driven shell/file tool turn.
 - Web search applies endpoint validation, bounded result processing, and neural reranking without losing raw results. Credential escaping, NUL rejection, bounded and redacted provider errors, response limits, and best-effort attempt statistics pass focused hermetic tests. The HTTP rerank endpoint passes hermetic fake-curl tests for Cohere/vLLM and DeepInfra request shapes, score ordering/ties, deduplication, credentials and cleanup, malformed/missing/duplicate/out-of-range scores, HTTP/timeout failures, public HTTPS and private URL policy, response bounds, and unranked fallback when no endpoint is configured; web search uses the same dispatcher. `Web.search_details` and `Tools.execute_with_models_detailed` expose pi-shaped `responseId`, `fetchId`, query, provider, and result metadata for detailed searches; Single `includeContent` searches populate `fetchId` with the combined retained content ID. Multi-query or provider-array `includeContent` details keep first-seen query order, execution-order results, sorted unique providers, and joined per-query errors; each query with at least one fetch attempt carries a `fetches` object built with `Fetch.combined_details_for_results` containing its per-URL content or error and `responseId`, while top-level `responseId` and `fetchId` remain unchanged and the single-query/single-provider `Web.search_details_with_fetch` shape is unchanged.
 - Command-provider results use the same `Rerank.rank` HTTP endpoint pipeline as other providers; a combined hermetic test verifies the command arguments, endpoint request, score ordering, and retained `fetch_content` `responseId` retrieval.
@@ -1850,14 +2113,23 @@ Invalid paths, malformed JSONL or tool payloads, lock failures, model failures, 
 - RPC and terminal SIGINT tests cancel model, sandbox-tool, and subagent child trees, assert one exact aborted settlement, verify dead descendants and a released run lock, and complete a normal prompt afterwards. A streamed thinking delta is delivered before cancellation without a final `message_end`. Idle server SIGINT and terminal survival are covered without leaking signal handlers.
 - RPC client callbacks receive complete lines before server exit, `rpc-client` prints callback lines once, and `run-tools --stream` prints deltas without duplicating the final reply while preserving durable history and errors.
 - Bounded tool output retains at most 1_048_576 bytes per stream, appends the truncation marker and sets `truncated` on overflow, preserves real exit status, and continues draining the child.
+- Persistent shell lifecycle tests cover schema and field validation, stable
+  session-scoped IDs, duplicate and unknown IDs, cross-session isolation,
+  bounded output and retained counts, EOF stdin, stop and already-finished
+  snapshots, explicit deadlines, omitted deadlines, prompt-cancellation
+  independence, the eight-entry cap, terminal-entry eviction, failed-start
+  preservation, and subagent exclusion. One-shot sandbox
+  behaviour and Bubblewrap isolation remain covered by the existing sandbox
+  tests.
 - Tool-result events include summaries when arguments permit them, and the terminal renders those summaries as one-line notices while preserving the legacy tool-name fallback for events without a summary. Failed tool execution results are returned to the model and the loop continues unless a fatal store, model, usage-append, or loop error occurs.
-- `get_state` reports zeroed usage metrics and a null cache hit rate for a session without usage records, aggregates all raw usage entries with cache-rate and total-token derivation, and exposes `tokenStreaming:true` alongside the existing prompt-active flag. Embedded, file, multiple, and skill-catalogue prompt sources have consistent `systemPromptSource` and `systemPromptDetails` snapshots without prompt contents.
+- `get_state` reports zeroed usage metrics and a null cache hit rate for a session without usage records, aggregates all raw usage entries with cache-rate, total-token, and cost/subtotal derivation (including legacy and mixed unknown-cost records), and exposes `tokenStreaming:true` alongside the existing prompt-active flag. Embedded, file, multiple, and skill-catalogue prompt sources have consistent `systemPromptSource` and `systemPromptDetails` snapshots without prompt contents.
 - Terminal colour modes produce ANSI styling only when enabled, preserve plain non-TTY auto output, and render the documented state labels, cache-rate formatting, default and configured assistant prefixes, and one-line tool notices without duplicate streamed text. Dark output remains byte-identical; explicit light-theme tests cover slash reporting, base-colour accents, non-dim state labels, and light ANSI output.
+- TUI input tests cover Ctrl-P/Ctrl-N recall order, current-session user entries, draft restoration, edit termination, session-switch reset, unchanged Up/Down editor movement, visual wrapping and cursor scrolling, clipping with wrapping off, `/wrap` runtime forms, help text, and exact submitted text without visual newline insertion.
 - Multiline continuation submits one RPC message with literal newlines, preserves blank continuation lines, reports unfinished EOF without sending, and appears in `/help`. `/image PATH...`, `/image`, and `/image clear` stage, list, and clear bounded prompt images; rejected prompts retain pending images. The TUI uses the same RPC image and steering surface while the line terminal remains simple. Typing and slash commands request a redraw through the preserved `redraw_requested`/`mark_drawn` API.
 - `edit_file` summaries contain only validated path/option metadata and a parsed replacement count, including correct exit status for lint failures and no summary when the path is missing or invalid.
 - Prompt and skill configuration keys coexist with named profile keys. The assembled prompt and stable skill catalogue reach the model as one ephemeral system message without durable persistence.
 - CLI and RPC selected-profile runs carry the same prompt snapshot and catalogue as effective model/thinking metadata in durable usage records and state.
-- A subagent with an allowlist, selected profile/thinking, system prompt, skill catalogue, and per-call timeout uses only the granted schemas and records capability, usage, profile, thinking, and effective-timeout metadata; when `tools` is omitted without a role allowlist the tool dispatcher grants all standard tools except `subagent`, while explicit `tools=[]` and the public `Subagent.execute` compatibility path remain tool-less. Child result-write failure is propagated as an observable error.
+- A subagent with an allowlist, selected profile/thinking, system prompt, skill catalogue, and per-call timeout uses only the granted schemas and records capability, usage, profile, thinking, and effective-timeout metadata; when `tools` is omitted without a role allowlist the tool dispatcher grants all standard tools except `subagent` and `process`, and rejects persistent shell calls, while explicit `tools=[]` and the public `Subagent.execute` compatibility path remain tool-less. Child result-write failure is propagated as an observable error.
 - Named subagent roles pass strict parser/environment tests, TOML and environment tilde expansion, apply atomicity and precedence, fake-curl foreground/background prompt and tool-allowlist tests, explicit field and empty-tools overrides, pre-spawn failure checks, bounded prompt-file tests, details and summary checks, and effective profile/thinking usage metadata tests.
 - Bounded nested delegation passes scripted root, child, and grandchild tests
   with Tools-level depth exhaustion, strict lineage validation, cycle rejection,
@@ -1946,7 +2218,7 @@ session recall are not repeated here.
 
 ```sh
 opam switch create boilerplate 5.3.0
-opam install --switch=boilerplate yojson uri zed uucp notty-community cmarkit dune
+opam install --switch=boilerplate yojson uri zed uucp notty-community cmarkit dune sqlite3
 opam exec --switch=boilerplate -- dune build @all
 cp _build/default/bin/main.exe ./boilerplate
 opam exec --switch=boilerplate -- dune runtest --force

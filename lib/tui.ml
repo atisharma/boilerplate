@@ -15,11 +15,22 @@ type submission = {
   images : Tui_images.t;
 }
 
+type selector =
+  | Resume of Tui_sessions.selector
+  | Entry of Tui_entries.selector
+
+type history_browse = {
+  index : int;
+  draft : string;
+  recalled : string;
+}
+
 type runtime = {
   options : options;
   mutable connection : Rpc.connection;
   state : Tui_state.t;
   editor : Tui_editor.t;
+  mutable history : history_browse option;
   mutable images : Tui_images.t;
   mutable next_request : int;
   mutable quit : bool;
@@ -30,35 +41,50 @@ type runtime = {
   mutable scroll : int;
   mutable follow_bottom : bool;
   mutable pending_switch : string option;
-  mutable selector : Tui_sessions.selector option;
+  mutable selector : selector option;
+  mutable entry_selector_title : string option;
+  mutable pending_fork : (string option * string option) option;
+  mutable pending_entry_action : [ `Fork | `Rollback ] option;
   mutable paste : bool;
   mutable last_submission : string;
   submissions : (string, submission) Hashtbl.t;
+  pending_rollbacks : (string, string) Hashtbl.t;
   state_notices : (string, unit) Hashtbl.t;
   mutable cancel_requested : bool;
   mutable quit_after_settlement : bool;
   mutable transcript_height : int;
   mutable needs_draw : bool;
+  mutable transcript_cache : Tui_view.transcript_cache;
   color : bool;
   mutable theme : Terminal_style.theme;
   mutable spinner_frame : int;
   mutable spinner_deadline : float;
 }
 
+let clear_history runtime = runtime.history <- None
+
+let sync_history runtime =
+  match runtime.history with
+  | Some browse when Tui_editor.text runtime.editor <> browse.recalled ->
+    clear_history runtime
+  | _ -> ()
+
 let help_text =
   "Enter: prompt while idle, steer while generating; Ctrl-F: follow_up while generating\n\
    Ctrl-F while idle is ignored\n\
    Alt-Enter: insert a newline\n\
    Up/Down: move in the editor; Ctrl-Up/Down or PageUp/PageDown: scroll transcript\n\
+   Ctrl-P/Ctrl-N: previous/next user message; Up/Down remain editor movement\n\
    Home/End: line; Ctrl-A/Ctrl-E: line; Ctrl-B: left; Ctrl-Home/Ctrl-End: buffer\n\
    Ctrl-K/Ctrl-U: kill line; Ctrl-Y: paste killed text; Ctrl-W: delete word\n\
    Ctrl-C or Esc: cancel generation, or clear the editor while idle; Ctrl-D: quit\n\
    Ctrl-T: toggle thinking; F1: help; Ctrl-L: redraw; Ctrl-Z: undo\n\
    Bracketed paste: Enter inserts a newline until the paste ends\n\
-   /resume selector: Up/Down choose, Right/Left expand/collapse, Enter reconnect, Esc cancel\n\
-   /state /messages /compact [N] /thinking on|off /theme [light|dark]\n\
-   /image [PATH...|clear]\n\
-   /new /resume /name [NAME] /help /quit"
+   /resume selector: Up/Down or j/k choose, n new session, Right/Left expand/collapse, Enter reconnect, Esc cancel\n\
+   Entry selector: Up/Down or j/k choose, PageUp/PageDown scroll, Right expand, Left collapse, Enter select, Esc cancel\n\
+   /state /messages /compact [N] /thinking on|off /wrap [on|off] /theme [light|dark]\n\
+   /image [PATH...|clear] /scratchpad\n\
+   /new /resume /fork [ENTRY_ID [NEW_ID]] /rollback [ENTRY_ID] /name [NAME] /help /quit"
 
 let terminal_color () =
   let mode =
@@ -76,14 +102,20 @@ let terminal_color () =
 
 let create_runtime (options : options) (connection : Rpc.connection) =
   let state = Tui_state.create ~session_id:options.id ~show_thinking:options.show_thinking in
-  { options; connection; state; editor = Tui_editor.create (); images = Tui_images.empty;
+  { options; connection; state; editor = Tui_editor.create (); history = None;
+    images = Tui_images.empty;
     next_request = 0; quit = false; server_eof = false; error_eof = false;
     server_errors = ""; fatal_error = None; scroll = 0; follow_bottom = true;
-    pending_switch = None; selector = None; paste = false; last_submission = "";
-    submissions = Hashtbl.create 16; state_notices = Hashtbl.create 4;
+    pending_switch = None; selector = None; entry_selector_title = None;
+    pending_fork = None; pending_entry_action = None;
+    paste = false; last_submission = "";
+    submissions = Hashtbl.create 16; pending_rollbacks = Hashtbl.create 4;
+    state_notices = Hashtbl.create 4;
     cancel_requested = false;
     quit_after_settlement = false; transcript_height = 0;
-    needs_draw = true; color = terminal_color ();
+    needs_draw = true;
+    transcript_cache = Tui_view.transcript_cache_empty ();
+    color = terminal_color ();
     theme = Terminal_style.default_theme; spinner_frame = 0;
     spinner_deadline = 0.0 }
 
@@ -120,7 +152,9 @@ let restore_editor_text runtime text =
     else if current = text then current
     else text ^ "\n" ^ current
   in
-  if restored <> current then Tui_editor.set_text runtime.editor restored;
+  if restored <> current then (
+    clear_history runtime;
+    Tui_editor.set_text runtime.editor restored);
   runtime.needs_draw <- true
 
 let restore_submission runtime id =
@@ -189,6 +223,11 @@ let open_connection options ~id =
     ~provider_model:options.provider_model ~models_path:options.models_path
     ~profile:options.profile ~thinking:options.thinking
 
+let close_selector runtime =
+  runtime.selector <- None;
+  runtime.entry_selector_title <- None;
+  runtime.pending_entry_action <- None
+
 let switch_now runtime target_id =
   match
     Tui_sessions.reconnect
@@ -203,12 +242,15 @@ let switch_now runtime target_id =
   | Ok (connection, id) ->
     runtime.connection <- connection;
     Hashtbl.clear runtime.submissions;
+    Hashtbl.clear runtime.pending_rollbacks;
     Hashtbl.clear runtime.state_notices;
     runtime.images <- Tui_images.empty;
     runtime.last_submission <- "";
     Tui_state.reset_for_session runtime.state ~session_id:id;
+    clear_history runtime;
     runtime.pending_switch <- None;
-    runtime.selector <- None;
+    runtime.pending_fork <- None;
+    close_selector runtime;
     runtime.server_eof <- false;
     runtime.error_eof <- false;
     runtime.server_errors <- "";
@@ -241,13 +283,14 @@ let cancel_generation runtime =
     (match Rpc.interrupt_connection runtime.connection with
      | Ok () -> ()
      | Error error -> Tui_state.add_error runtime.state error);
-    if Tui_editor.text runtime.editor = "" && runtime.last_submission <> "" then
-      Tui_editor.set_text runtime.editor runtime.last_submission;
+    if Tui_editor.text runtime.editor = "" && runtime.last_submission <> "" then (
+      clear_history runtime;
+      Tui_editor.set_text runtime.editor runtime.last_submission);
     runtime.needs_draw <- true)
 
 let request_switch runtime target_id =
   if target_id = runtime.state.session_id then (
-    runtime.selector <- None;
+    close_selector runtime;
     Tui_state.add_notice runtime.state ("already in session " ^ target_id);
     runtime.needs_draw <- true)
   else
@@ -258,6 +301,7 @@ let request_switch runtime target_id =
       cancel_generation runtime
 
 let request_new runtime =
+  close_selector runtime;
   (match Tui_sessions.fresh_id runtime.options.session_dir with
    | Error error -> Tui_state.add_error runtime.state error
    | Ok id -> (
@@ -273,14 +317,97 @@ let open_resume runtime =
    | Ok infos ->
      runtime.selector <-
        Some
-         (Tui_sessions.selector ~current:runtime.state.session_id
-            ~height:(max 1 (runtime.transcript_height - 1)) infos);
+         (Resume
+            (Tui_sessions.selector ~current:runtime.state.session_id
+               ~height:(max 1 (runtime.transcript_height - 1)) infos));
+     runtime.pending_entry_action <- None;
+     runtime.entry_selector_title <- None;
      Tui_state.add_notice runtime.state
-       "resume selector: Up/Down choose, Right/Left expand/collapse, Enter reconnect, Esc cancel");
+       "resume selector: Up/Down or j/k choose, n new session, Right/Left expand/collapse, Enter reconnect, Esc cancel");
+  runtime.needs_draw <- true
+
+let default_entry_id runtime =
+  match Store.read ~session_dir:runtime.options.session_dir ~id:runtime.state.session_id with
+  | Error error -> Error error
+  | Ok session ->
+    (match Session.active_path session with
+     | Error error -> Error error
+     | Ok path ->
+       (match List.find_map (fun entry -> entry.Session.id) (List.rev path) with
+        | Some id -> Ok id
+        | None -> Error "no active entry with an id to fork"))
+
+let resolve_new_id runtime = function
+  | Some id -> Ok id
+  | None -> Tui_sessions.fresh_id runtime.options.session_dir
+
+let execute_fork runtime entry_id new_id =
+  let entry_result =
+    match entry_id with
+    | Some id -> Ok id
+    | None -> default_entry_id runtime
+  in
+  match entry_result with
+  | Error error -> Tui_state.add_error runtime.state error
+  | Ok entry_id -> (
+    match resolve_new_id runtime new_id with
+    | Error error -> Tui_state.add_error runtime.state error
+    | Ok new_id -> (
+      match
+        Store.fork ~session_dir:runtime.options.session_dir
+          ~source_id:runtime.state.session_id ~entry_id ~new_id
+      with
+      | Ok _ -> request_switch runtime new_id
+      | Error error -> Tui_state.add_error runtime.state error));
+  runtime.needs_draw <- true
+
+let open_entry_picker runtime ~action ~title =
+  match
+    Tui_entries.load ~session_dir:runtime.options.session_dir ~id:runtime.state.session_id
+  with
+  | Error error -> Tui_state.add_error runtime.state error
+  | Ok [] -> Tui_state.add_notice runtime.state "no entries found"
+  | Ok items ->
+    runtime.selector <-
+      Some
+        (Entry
+           (Tui_entries.selector
+              ~height:(max 1 (runtime.transcript_height - 1)) items));
+    runtime.pending_entry_action <- Some action;
+    runtime.entry_selector_title <- Some title;
+    runtime.needs_draw <- true
+
+let request_fork runtime entry_id new_id =
+  if runtime.state.active then (
+    runtime.pending_fork <- Some (entry_id, new_id);
+    cancel_generation runtime)
+  else
+    (match entry_id with
+     | None ->
+       open_entry_picker runtime ~action:`Fork
+         ~title:"fork from entry (Up/Down or j/k, PageUp/PageDown, Right expand, Left collapse, Enter, Esc):"
+     | Some _ -> execute_fork runtime entry_id new_id);
+  runtime.needs_draw <- true
+
+let send_rollback runtime target_id =
+  let id = request_id runtime in
+  if send runtime (Tui_state.rollback_request ~id ~target_id) then
+    Hashtbl.replace runtime.pending_rollbacks id target_id;
+  runtime.needs_draw <- true
+
+let request_rollback runtime target_id =
+  if runtime.state.active then
+    Tui_state.add_error runtime.state "cannot roll back while a prompt is active"
+  else
+    (match target_id with
+     | Some target_id -> send_rollback runtime target_id
+     | None ->
+       open_entry_picker runtime ~action:`Rollback
+         ~title:"roll back to entry (Up/Down or j/k, PageUp/PageDown, Right expand, Left collapse, Enter, Esc):");
   runtime.needs_draw <- true
 
 let request_quit runtime =
-  if runtime.selector <> None then runtime.selector <- None
+  if runtime.selector <> None then close_selector runtime
   else if runtime.state.active then (
     runtime.quit_after_settlement <- true;
     cancel_generation runtime)
@@ -319,6 +446,8 @@ let handle_command runtime line =
       (send runtime
          (Tui_state.compact_request ~id:(request_id runtime) ~keep_user_turns:keep))
   | Thinking enabled -> set_thinking runtime enabled
+  | Wrap enabled ->
+    runtime.state.wrap <- Option.value enabled ~default:(not runtime.state.wrap)
   | Theme None -> report_theme runtime
   | Theme (Some theme) -> set_theme runtime theme
   | Image_list -> Tui_state.add_notice runtime.state (Tui_images.list_text runtime.images)
@@ -329,8 +458,14 @@ let handle_command runtime line =
     match stage_images runtime paths with
     | Error _ -> ()
     | Ok () -> Tui_state.add_notice runtime.state (Tui_images.list_text runtime.images))
+  | Scratchpad -> (
+    match Memory_runtime.scratchpad_display ~root:(Memory_runtime.root ()) with
+    | Ok text -> Tui_state.add_notice runtime.state text
+    | Error error -> Tui_state.add_error runtime.state error)
   | New -> request_new runtime
   | Resume -> open_resume runtime
+  | Fork (entry_id, new_id) -> request_fork runtime entry_id new_id
+  | Rollback target_id -> request_rollback runtime target_id
   | Name None ->
     Tui_state.add_notice runtime.state
       (match runtime.state.session_name with
@@ -352,10 +487,12 @@ let submit runtime ~follow_up =
     let text = Tui_editor.text runtime.editor in
     if String.trim text = "" then ()
     else if not (String.contains text '\n') && String.length text > 0 && text.[0] = '/' then (
+      clear_history runtime;
       handle_command runtime text;
       Tui_editor.set_text runtime.editor "";
       runtime.needs_draw <- true)
     else
+      let () = clear_history runtime in
       let id = request_id runtime in
       let kind =
         if not active then Prompt else if follow_up then Follow_up else Steer
@@ -386,12 +523,51 @@ let submit runtime ~follow_up =
 
 let finish_transition runtime =
   if not runtime.state.active then (
-    match runtime.pending_switch with
-    | Some target -> switch_now runtime target
-    | None -> ());
+    match runtime.pending_fork with
+    | Some (entry_id, new_id) ->
+      runtime.pending_fork <- None;
+      execute_fork runtime entry_id new_id
+    | None -> (
+      match runtime.pending_switch with
+      | Some target -> switch_now runtime target
+      | None -> ()));
   if runtime.quit_after_settlement && not runtime.state.active then runtime.quit <- true
 
+let refresh_state_requested record =
+  match record with
+  | `Assoc fields -> (
+    match List.assoc_opt "type" fields with
+    | Some (`String ("agent_settled" | "context_compacted")) -> true
+    | Some (`String "response") -> (
+      match List.assoc_opt "command" fields, List.assoc_opt "success" fields with
+      | Some (`String ("compact" | "rollback")), Some (`Bool true) -> true
+      | _ -> false)
+    | _ -> false)
+  | _ -> false
+
+let handle_rollback_response runtime record =
+  match record with
+  | `Assoc fields -> (
+    match
+      List.assoc_opt "type" fields, List.assoc_opt "command" fields,
+      List.assoc_opt "success" fields, List.assoc_opt "id" fields
+    with
+    | Some (`String "response"), Some (`String "rollback"), Some (`Bool success),
+      Some (`String id) ->
+      let target_id = Hashtbl.find_opt runtime.pending_rollbacks id in
+      Hashtbl.remove runtime.pending_rollbacks id;
+      if success then (
+        Option.iter
+          (fun target_id ->
+            Tui_state.add_notice runtime.state ("rolled back to " ^ target_id))
+          target_id;
+        send_messages runtime)
+    | _ -> ())
+  | _ -> ()
+
 let handle_rpc_record runtime record =
+  let connection_before = runtime.connection in
+  let refresh_state = refresh_state_requested record in
   let state_notice =
     match record with
     | `Assoc fields -> (
@@ -416,6 +592,7 @@ let handle_rpc_record runtime record =
     | _ -> None
   in
   Tui_state.handle_record runtime.state record;
+  handle_rollback_response runtime record;
   Terminal_title.set
     (Option.value runtime.state.session_name ~default:runtime.state.session_id);
   (match state_notice with
@@ -452,7 +629,9 @@ let handle_rpc_record runtime record =
        | Some (`String "prompt"), Some (`Bool false) -> finish_transition runtime
        | _ -> ())
      | _ -> ())
-   | _ -> ())
+   | _ -> ());
+  if refresh_state && not runtime.quit && runtime.connection == connection_before then
+    send_state runtime
 
 let handle_rpc_line runtime line =
   match Yojson.Basic.from_string line with
@@ -509,45 +688,172 @@ let adjust_scroll runtime delta =
   runtime.follow_bottom <- runtime.scroll = 0;
   runtime.needs_draw <- true
 
+let select_entry runtime selector =
+  let action = runtime.pending_entry_action in
+  match Tui_entries.selected selector with
+  | None -> close_selector runtime
+  | Some item ->
+    close_selector runtime;
+    (match action with
+     | Some `Fork -> execute_fork runtime (Some item.Tui_entries.id) None
+     | Some `Rollback -> send_rollback runtime item.Tui_entries.id
+     | None -> ());
+    runtime.needs_draw <- true
+
 let select_resume runtime =
   match runtime.selector with
-  | None -> ()
-  | Some selector -> (
+  | Some (Resume selector) -> (
     match Tui_sessions.selected_row selector with
-    | None -> runtime.selector <- None
+    | None -> close_selector runtime
     | Some { Tui_sessions.kind = Tui_sessions.Entry info; _ } ->
-      runtime.selector <- None;
+      close_selector runtime;
       request_switch runtime info.Tui_sessions.id
     | Some { Tui_sessions.kind = Tui_sessions.Unparented_group _; _ } ->
-      runtime.selector <- Some (Tui_sessions.toggle selector))
+      runtime.selector <- Some (Resume (Tui_sessions.toggle selector)))
+  | Some (Entry _) | None -> ()
 
 let handle_selector_action runtime action =
+  (* Vim-style navigation on the pager screens: plain j/k move the
+     selection down/up. The remap is local to selector handling, so the
+     editor still receives j/k as ordinary text when no selector is open. *)
+  let action =
+    match action with
+    | Tui_keys.Insert uchar when Uchar.equal uchar (Uchar.of_char 'j') ->
+      Tui_keys.Down
+    | Tui_keys.Insert uchar when Uchar.equal uchar (Uchar.of_char 'k') ->
+      Tui_keys.Up
+    | _ -> action
+  in
   match runtime.selector with
   | None -> false
-  | Some selector -> (
+  | Some selected_selector -> (
+    match selected_selector with
+    | Resume selector -> (
     match action with
     | Tui_keys.Up ->
-      runtime.selector <- Some (Tui_sessions.move ~height:selector.height (-1) selector)
+      runtime.selector <-
+        Some
+          (Resume
+             (Tui_sessions.move ~height:selector.Tui_sessions.height (-1) selector))
     | Down ->
-      runtime.selector <- Some (Tui_sessions.move ~height:selector.height 1 selector)
+      runtime.selector <-
+        Some
+          (Resume
+             (Tui_sessions.move ~height:selector.Tui_sessions.height 1 selector))
+    | Tui_keys.Insert uchar when Uchar.equal uchar (Uchar.of_char 'n') ->
+      request_new runtime
     | Page_up ->
-      runtime.selector <- Some (Tui_sessions.move ~height:selector.height (-selector.height) selector)
+      runtime.selector <-
+        Some
+          (Resume
+             (Tui_sessions.move
+                ~height:selector.Tui_sessions.height
+                (-selector.Tui_sessions.height) selector))
     | Page_down ->
-      runtime.selector <- Some (Tui_sessions.move ~height:selector.height selector.height selector)
-    | Right -> runtime.selector <- Some (Tui_sessions.expand selector)
-    | Left -> runtime.selector <- Some (Tui_sessions.collapse selector)
+      runtime.selector <-
+        Some
+          (Resume
+             (Tui_sessions.move ~height:selector.Tui_sessions.height
+                selector.Tui_sessions.height selector))
+    | Right -> runtime.selector <- Some (Resume (Tui_sessions.expand selector))
+    | Left -> runtime.selector <- Some (Resume (Tui_sessions.collapse selector))
     | Submit -> select_resume runtime
-    | Cancel -> runtime.selector <- None
+    | Cancel -> close_selector runtime
     | Quit -> force_quit runtime
-    | _ -> ());
+    | _ -> ())
+    | Entry selector -> (
+      match action with
+      | Tui_keys.Up ->
+        runtime.selector <-
+          Some
+            (Entry
+               (Tui_entries.move ~height:selector.Tui_entries.height (-1) selector))
+      | Down ->
+        runtime.selector <-
+          Some
+            (Entry
+               (Tui_entries.move ~height:selector.Tui_entries.height 1 selector))
+      | Page_up ->
+        runtime.selector <-
+          Some
+            (Entry
+               (Tui_entries.move ~height:selector.Tui_entries.height
+                  (-selector.Tui_entries.height) selector))
+      | Page_down ->
+        runtime.selector <-
+          Some
+            (Entry
+               (Tui_entries.move ~height:selector.Tui_entries.height
+                  selector.Tui_entries.height selector))
+      | Right -> runtime.selector <- Some (Entry (Tui_entries.expand selector))
+      | Left -> runtime.selector <- Some (Entry (Tui_entries.collapse selector))
+      | Submit -> select_entry runtime selector
+      | Cancel -> close_selector runtime
+      | Quit -> force_quit runtime
+      | _ -> ()));
     runtime.needs_draw <- true;
     true
 
+let show_history_message runtime index messages draft =
+  let text = List.nth messages index in
+  Tui_editor.set_text runtime.editor text;
+  runtime.history <- Some { index; draft; recalled = text }
+
+let recall_previous runtime =
+  sync_history runtime;
+  let messages = List.rev (Tui_state.user_messages runtime.state) in
+  if messages = [] then
+    match runtime.history with
+    | Some browse ->
+      let draft = browse.draft in
+      clear_history runtime;
+      Tui_editor.set_text runtime.editor draft
+    | None -> ()
+  else
+    match runtime.history with
+    | None ->
+      let draft = Tui_editor.text runtime.editor in
+      show_history_message runtime 0 messages draft
+    | Some browse ->
+      let index = min (browse.index + 1) (List.length messages - 1) in
+      show_history_message runtime index messages browse.draft
+
+let recall_next runtime =
+  sync_history runtime;
+  match runtime.history with
+  | None -> ()
+  | Some browse when browse.index = 0 ->
+    let draft = browse.draft in
+    clear_history runtime;
+    Tui_editor.set_text runtime.editor draft
+  | Some browse ->
+    let messages = List.rev (Tui_state.user_messages runtime.state) in
+    if messages = [] then (
+      let draft = browse.draft in
+      clear_history runtime;
+      Tui_editor.set_text runtime.editor draft)
+    else
+      let index =
+        min (max 0 (browse.index - 1)) (List.length messages - 1)
+      in
+      show_history_message runtime index messages browse.draft
+
 let handle_action runtime redraw action =
   if handle_selector_action runtime action then ()
-  else
+  else (
+    sync_history runtime;
     let editor = runtime.editor in
-    (match action with
+    let edits_editor =
+      match action with
+      | Submit when runtime.paste -> true
+      | Insert _ | Insert_text _ | Newline | Backspace | Delete
+      | Delete_word_left | Delete_word_right | Kill_next_line | Kill_prev_line
+      | Yank | Undo ->
+        true
+      | _ -> false
+    in
+    if edits_editor then clear_history runtime;
+    match action with
     | Insert uchar -> Tui_editor.insert editor uchar
     | Insert_text text -> Tui_editor.insert_text editor text
     | Newline -> Tui_editor.newline editor
@@ -563,6 +869,8 @@ let handle_action runtime redraw action =
     | Word_right -> Tui_editor.word_right editor
     | Up -> Tui_editor.up editor
     | Down -> Tui_editor.down editor
+    | History_previous -> recall_previous runtime
+    | History_next -> recall_next runtime
     | Home -> Tui_editor.home editor
     | End -> Tui_editor.end_ editor
     | Bot -> Tui_editor.bot editor
@@ -578,7 +886,11 @@ let handle_action runtime redraw action =
     | Toggle_thinking -> set_thinking runtime (not runtime.state.show_thinking)
     | Help -> Tui_state.add_notice runtime.state help_text
     | Quit -> force_quit runtime
-    | Cancel -> if runtime.state.active then cancel_generation runtime else Tui_editor.set_text editor ""
+    | Cancel ->
+      if runtime.state.active then cancel_generation runtime
+      else (
+        clear_history runtime;
+        Tui_editor.set_text editor "")
     | Redraw -> redraw ()
     | Paste_start -> runtime.paste <- true
     | Paste_end -> runtime.paste <- false
@@ -586,8 +898,8 @@ let handle_action runtime redraw action =
     runtime.needs_draw <- true
 
 (** [handle_actions runtime redraw actions] handles a drained burst of
-    actions. While a bracketed paste is active and no resume selector is
-    open, consecutive inserts and Enters accumulate into one [insert_text]
+    actions. While a bracketed paste is active and no selector is open,
+    consecutive inserts and Enters accumulate into one [insert_text]
     call, so a paste does not touch the editor (or request a draw) per
     character. Every other action flushes the pending batch first, which
     preserves Enter-as-newline during a paste and normal submit outside
@@ -597,6 +909,7 @@ let handle_actions runtime redraw actions =
   let batch = Buffer.create 256 in
   let flush_batch () =
     if Buffer.length batch > 0 then (
+      clear_history runtime;
       Tui_editor.insert_text runtime.editor (Buffer.contents batch);
       Buffer.clear batch;
       runtime.needs_draw <- true)
@@ -672,8 +985,8 @@ let draw runtime term =
     match runtime.selector with
     | Some _ -> 1
     | None ->
-      let line_count = List.length (Tui_editor.lines runtime.editor) in
-      if height >= 3 then max 2 (min 3 (line_count + 1)) else height
+      Tui_view.editor_input_height ~wrap:runtime.state.wrap runtime.editor
+        ~width ~height
   in
   let input_height =
     if height >= 3 then
@@ -683,21 +996,34 @@ let draw runtime term =
   let transcript_height = max 0 (height - footer_height - input_height) in
   runtime.transcript_height <- transcript_height;
   (match runtime.selector with
-   | Some selector ->
+   | Some (Resume selector) ->
      runtime.selector <-
        Some
-         (Tui_sessions.move ~height:(max 1 (transcript_height - 1)) 0 selector)
+         (Resume
+            (Tui_sessions.move ~height:(max 1 (transcript_height - 1)) 0 selector))
+   | Some (Entry selector) ->
+     runtime.selector <-
+       Some
+         (Entry
+            (Tui_entries.move ~height:(max 1 (transcript_height - 1)) 0 selector))
    | None -> ());
   let source_lines =
     match runtime.selector with
-    | Some selector ->
+    | Some (Resume selector) ->
       Tui_view.selector_lines selector ~current_id:runtime.state.session_id ~width
+    | Some (Entry selector) ->
+      Tui_entries.selector_lines ?title:runtime.entry_selector_title selector ~width
     | None ->
       let spinner =
         if runtime.state.active then Some (spinner_marker runtime.spinner_frame)
         else None
       in
-      Tui_view.transcript_lines ?spinner runtime.state ~width
+      let lines, cache =
+        Tui_view.transcript_lines_cached ~cache:runtime.transcript_cache ?spinner
+          runtime.state ~width
+      in
+      runtime.transcript_cache <- cache;
+      lines
   in
   let total_lines = List.length source_lines in
   let requested_offset = if runtime.follow_bottom then 0 else runtime.scroll in
@@ -713,9 +1039,15 @@ let draw runtime term =
   in
   let input_lines, cursor =
     match runtime.selector with
-    | Some _ ->
-      ([[ { Tui_markdown.text = "Enter: reconnect  Esc: cancel"; style = Tui_markdown.default_style } ]], None)
-    | None -> Tui_view.editor_lines ~framed:true runtime.editor ~width ~height:input_height
+    | Some (Resume _) ->
+      ([[ { Tui_markdown.text = "Enter: reconnect  n: new  Esc: cancel";
+            style = Tui_markdown.default_style } ]], None)
+    | Some (Entry _) ->
+      ([[ { Tui_markdown.text = "Enter: select  Esc: cancel";
+            style = Tui_markdown.default_style } ]], None)
+    | None ->
+      Tui_view.editor_lines ~framed:true ~wrap:runtime.state.wrap runtime.editor
+        ~width ~height:input_height
   in
   let footer =
     if footer_height = 0 then []

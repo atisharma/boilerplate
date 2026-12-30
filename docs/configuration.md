@@ -35,11 +35,33 @@ duplicate keys, invalid TOML, and invalid value types fail closed. See the file 
 `tool_timeout_seconds`, `network`,
 `read_only_mounts`, `read_write_mounts`, `secrets_mounts`, `path_prepend`), `[search]` (`url`,
 `cache_dir`, `stats_path`, `command`, `command_timeout_seconds`, `kagi_api_key`,
-`mojeek_api_key`), `[rerank]` (`endpoint`, `endpoint_model`, `endpoint_api_key`,
+`mojeek_api_key`, `session_index.candidate_limit`,
+`session_index.recency_weight_percent`, `session_index.half_life_days`,
+`session_index.busy_timeout_seconds`), `[rerank]` (`endpoint`, `endpoint_model`, `endpoint_api_key`,
 `format`, `timeout_seconds`), `[runtime]` (`curl`, `pager`),
 `[inputs]` (`skills`, `memory`), `[subagent]`, named
 `[subagents.<name>]` (`profile`, `thinking`, `tools`, `system_prompt_file`),
-`[rpc]`, and `[terminal]` (`color`, `input_prompt`, `agent_prefix`, `show_thinking`) keys.
+`[rpc]`, and `[terminal]` (`color`, `input_prompt`, `agent_prefix`, `title_prefix`,
+`show_thinking`) keys.
+
+### Session index search
+
+Within `[search]`, these dotted keys configure the SQLite FTS5 session index.
+Each has an environment equivalent; a non-empty environment value takes
+precedence over the TOML value.
+
+- `session_index.candidate_limit` /
+  `BOILERPLATE_SESSION_INDEX_CANDIDATES` defaults to `50` and accepts 1..1000.
+  It sets the maximum number K of FTS5 candidates retained for reranking.
+- `session_index.recency_weight_percent` /
+  `BOILERPLATE_SESSION_INDEX_RECENCY_WEIGHT_PERCENT` defaults to `10` and
+  accepts 0..100, giving a recency weight `w = 0.10` at 10.
+- `session_index.half_life_days` /
+  `BOILERPLATE_SESSION_INDEX_HALF_LIFE_DAYS` defaults to `30` days and accepts
+  1..36500.
+- `session_index.busy_timeout_seconds` /
+  `BOILERPLATE_SESSION_INDEX_BUSY_TIMEOUT` defaults to `5` seconds and accepts
+  1..3600. It bounds the wait for the SQLite write lock during an index refresh.
 
 `[agent] max_turns` / `BOILERPLATE_MAX_TURNS` defaults to `1000` and must be a positive integer.
 `[agent] output_limit_retries` / `BOILERPLATE_OUTPUT_LIMIT_RETRIES` defaults to `6` and must be a non-negative integer; it bounds output-limit recovery retries in each tool run. `[agent] max_identical_tool_failures` / `BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES` defaults to `0` (disabled) and must be a non-negative integer; positive values enable the repeated-identical-failure guard. See [Tools, images, and context](tools.md#model-response-recovery-in-tool-runs) for recovery behavior.
@@ -272,6 +294,32 @@ defaults such as HOME, PATH, and LANG. Without an environment file, command
 execution is unchanged. The file is trusted operator shell input; sourcing it
 does not make it a confidentiality boundary.
 
+### Wayland passthrough
+
+When the host environment sets `WAYLAND_DISPLAY`, the default sandbox wrapper
+mounts that display's socket into the sandbox and sets `WAYLAND_DISPLAY`,
+`XDG_RUNTIME_DIR`, and `XDG_SESSION_TYPE` inside it. The sandbox receives a
+private writable `XDG_RUNTIME_DIR` at `/tmp/wayland-runtime` with mode `0700`;
+only the display socket is mounted from the host, so other host runtime
+sockets are not exposed. An absolute `WAYLAND_DISPLAY` path is mounted under
+its basename in that private directory. A relative `WAYLAND_DISPLAY` requires
+`XDG_RUNTIME_DIR` on the host, and the wrapper fails with an explicit error if
+that socket is missing. The wrapper also sets `GDK_BACKEND=wayland`,
+`QT_QPA_PLATFORM=wayland`, `SDL_VIDEODRIVER=wayland`, and
+`MOZ_ENABLE_WAYLAND=1` unless the host already set those variables, so toolkit
+applications choose the Wayland backend.
+
+When the host also sets a local `DISPLAY` of the form `:<number>`, the wrapper
+mounts `/tmp/.X11-unix/X<number>` read-only at the same path and passes
+`DISPLAY` into the sandbox, along with `XAUTHORITY` if that file exists. This
+supports X11 applications through `xwayland-satellite` without exposing other
+sockets in the host runtime directory; a missing X11 socket is an explicit
+error. X11 has no per-client isolation, so mounting the X11 socket lets the
+agent capture the display and inject input into it. This lets applications
+launched by the agent display through remote
+Wayland proxies such as Waypipe. For a step-by-step remote setup, see
+[Run boilerplate with remote Wayland windows](waypipe-remote.md).
+
 ### Sandbox network and secrets mounts
 
 `[sandbox] network` / `BOILERPLATE_SANDBOX_NETWORK` selects the sandbox
@@ -395,7 +443,10 @@ slots, yellow, and dim; state labels use bold instead of dim.
 the trailing space. `[terminal] agent_prefix` / `BOILERPLATE_AGENT_PREFIX` defaults
 to empty, so replies have no `agent> ` prefix. An interactive TTY entry prompt is
 green/bold in the dark theme and blue/bold in the light theme when styling is
-enabled; a custom assistant prefix is cyan in dark and blue in light. Tool-result
+enabled; a custom assistant prefix is cyan in dark and blue in light.
+`[terminal] title_prefix` / `BOILERPLATE_TITLE_PREFIX` defaults to empty; when set,
+its trimmed value prefixes the terminal window title set for the active session,
+separated by a space and sanitised like the title. Tool-result
 labels, statuses, and errors retain their styling. No input prompt is printed for
 piped stdin. To restore the previous presentation, use:
 

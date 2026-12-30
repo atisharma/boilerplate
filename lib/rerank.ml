@@ -6,6 +6,8 @@ type result = {
   position : int;
 }
 
+type rank_result = Disabled | Ranked of float list
+
 let dedup results =
   let rec loop seen acc = function
     | [] -> List.rev acc
@@ -175,12 +177,12 @@ let endpoint_status_error api_key status path =
 
 let document_text result = result.title ^ "\n" ^ result.content
 
-let endpoint_request_json ~format ~model query results =
+let endpoint_request_json ~format ~model query documents =
   match format with
   | `Deepinfra ->
     `Assoc
       ["queries", `List [`String query];
-       "documents", `List (List.map (fun result -> `String (document_text result)) results)]
+       "documents", `List (List.map (fun document -> `String document) documents)]
   | `Cohere ->
     let model_fields =
       match model with
@@ -190,8 +192,8 @@ let endpoint_request_json ~format ~model query results =
     `Assoc
       (model_fields
        @ ["query", `String query;
-          "documents", `List (List.map (fun result -> `String (document_text result)) results);
-          "top_n", `Int (List.length results)])
+          "documents", `List (List.map (fun document -> `String document) documents);
+          "top_n", `Int (List.length documents)])
 
 let escape_curl_config value =
   let buffer = Buffer.create (String.length value) in
@@ -287,13 +289,15 @@ let validate_endpoint_scores expected scores =
   in
   loop [] scores
 
-let sort_endpoint_results results scores =
+let scores_in_input_order expected scores =
+  let ordered = Array.make expected 0.0 in
+  List.iter (fun (index, score) -> ordered.(index) <- score) scores;
+  Array.to_list ordered
+
+let sort_results_by_scores results scores =
   let scored =
-    List.map
-      (fun (index, score) ->
-        let result = List.nth results index in
-        result, score, index)
-      scores
+    List.mapi (fun index (result, score) -> result, score, index)
+      (List.combine results scores)
   in
   let sorted =
     List.sort
@@ -301,14 +305,12 @@ let sort_endpoint_results results scores =
         let score_order = Stdlib.compare right_score left_score in
         if score_order <> 0 then score_order
         else
-          let position_order =
-            Stdlib.compare left.position right.position
-          in
+          let position_order = Stdlib.compare left.position right.position in
           if position_order <> 0 then position_order
           else Stdlib.compare left_index right_index)
       scored
   in
-  Ok (List.map (fun (result, _, _) -> result) sorted)
+  List.map (fun (result, _, _) -> result) sorted
 
 let bracket_ipv6 value =
   if String.contains value ':' then "[" ^ value ^ "]" else value
@@ -322,8 +324,7 @@ let resolve_arguments host port addresses =
              (bracket_ipv6 address) ])
        addresses)
 
-let rank_with_endpoint ~query results =
-  let results = dedup results in
+let rank_documents_with_endpoint ~query documents =
   let* url =
     match optional_env "BOILERPLATE_RERANK_URL" with
     | Some url -> Ok url
@@ -355,7 +356,7 @@ let rank_with_endpoint ~query results =
       let* error_path = temp "boilerplate-rerank-endpoint-error" ".txt" in
       let* () =
         Util.write_text ~chmod:0o600 request_path
-          (Yojson.Basic.to_string (endpoint_request_json ~format ~model query results))
+          (Yojson.Basic.to_string (endpoint_request_json ~format ~model query documents))
       in
       let authorization =
         match api_key with
@@ -389,15 +390,30 @@ let rank_with_endpoint ~query results =
               ~max_message:"rerank endpoint response exceeds 1 MiB" response_path
           in
           let* scores = parse_endpoint_scores ~format response in
-          let* () = validate_endpoint_scores (List.length results) scores in
-          sort_endpoint_results results scores)
+          let* () = validate_endpoint_scores (List.length documents) scores in
+          Ok (scores_in_input_order (List.length documents) scores))
+
+let rank_documents ~query documents =
+  match optional_env "BOILERPLATE_RERANK_URL" with
+  | None -> Ok Disabled
+  | Some _ ->
+    if documents = [] then Ok (Ranked [])
+    else
+      let* scores = rank_documents_with_endpoint ~query documents in
+      Ok (Ranked scores)
 
 let rank ~query results =
+  let results = dedup results in
   if results = [] then Ok []
   else
-    match optional_env "BOILERPLATE_RERANK_URL" with
-    | Some _ -> rank_with_endpoint ~query results
-    | None -> Ok (dedup results)
+    let* ranked =
+      rank_documents ~query (List.map document_text results)
+    in
+    match ranked with
+    | Disabled -> Ok results
+    | Ranked scores when List.length scores = List.length results ->
+      Ok (sort_results_by_scores results scores)
+    | Ranked _ -> Error "rerank endpoint returned missing scores"
 
 let format_label = function
   | `Cohere -> "cohere"

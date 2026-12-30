@@ -62,8 +62,16 @@ let sanitize text =
 
 let last_title = ref None
 
+let title_prefix () =
+  match Sys.getenv_opt "BOILERPLATE_TITLE_PREFIX" with
+  | Some value when String.trim value <> "" -> String.trim value ^ " "
+  | _ -> ""
+
+let compose ~prefix title =
+  if sanitize title = "" then "" else sanitize (prefix ^ title)
+
 let set title =
-  let clean = sanitize title in
+  let clean = compose ~prefix:(title_prefix ()) title in
   if clean <> "" && !last_title <> Some clean then (
     last_title := Some clean;
     try

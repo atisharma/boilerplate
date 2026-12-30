@@ -137,39 +137,61 @@ let reference_target = function
   | Rollback_reference target
   | Context_edit_reference target -> target
 
-let find_entry_for_validation id entries =
-  List.find_opt (fun (entry : entry) -> entry.id = Some id) entries
-
-let rec visit_entry entries finished visiting (entry : entry) =
-  match entry.id with
-  | None -> Error "version 2 or 3 entry has no id"
-  | Some id when List.mem id finished -> Ok finished
-  | Some id when List.mem id visiting ->
-    Error (Printf.sprintf "entry parent cycle at %s" id)
-  | Some id ->
-    let visiting = id :: visiting in
-    (match entry.parent_id with
-     | None -> Ok (id :: finished)
-     | Some parent -> (
-       match find_entry_for_validation parent entries with
-       | None -> Error (Printf.sprintf "missing parent entry %s" parent)
-       | Some parent_entry ->
-         let* finished = visit_entry entries finished visiting parent_entry in
-         Ok (id :: finished)))
+let entry_table entries =
+  let table = Hashtbl.create 64 in
+  List.iter
+    (fun (entry : entry) ->
+      match entry.id with
+      | Some id -> Hashtbl.replace table id entry
+      | None -> ())
+    entries;
+  table
 
 let validate_parent_graph entries =
-  let rec loop finished = function
-    | [] -> Ok ()
-    | (entry : entry) :: rest ->
-      let* finished = visit_entry entries finished [] entry in
-      loop finished rest
+  let by_id = entry_table entries in
+  let finished = Hashtbl.create 64 in
+  let visiting = Hashtbl.create 64 in
+  let rec visit (entry : entry) =
+    match entry.id with
+    | None -> Error "version 2 or 3 entry has no id"
+    | Some id when Hashtbl.mem finished id -> Ok ()
+    | Some id when Hashtbl.mem visiting id ->
+        Error (Printf.sprintf "entry parent cycle at %s" id)
+    | Some id ->
+        Hashtbl.add visiting id ();
+        Fun.protect
+          ~finally:(fun () -> Hashtbl.remove visiting id)
+          (fun () ->
+            match entry.parent_id with
+            | None ->
+                Hashtbl.add finished id ();
+                Ok ()
+            | Some parent -> (
+                match Hashtbl.find_opt by_id parent with
+                | None ->
+                    Error (Printf.sprintf "missing parent entry %s" parent)
+                | Some parent_entry ->
+                    let* () = visit parent_entry in
+                    Hashtbl.add finished id ();
+                    Ok ()))
   in
-  loop [] entries
+  let rec loop = function
+    | [] -> Ok ()
+    | entry :: rest ->
+        let* () = visit entry in
+        loop rest
+  in
+  loop entries
 
 let validate_references entries =
-  let target_exists target =
-    List.exists (fun (entry : entry) -> entry.id = Some target) entries
-  in
+  let ids = Hashtbl.create 64 in
+  List.iter
+    (fun (entry : entry) ->
+      match entry.id with
+      | Some id -> Hashtbl.add ids id ()
+      | None -> ())
+    entries;
+  let target_exists target = Hashtbl.mem ids target in
   let rec loop = function
     | [] -> Ok ()
     | (entry : entry) :: rest -> (
@@ -200,7 +222,9 @@ let parse_values values =
     match parse_header header_value with
     | Error error -> Error error
     | Ok header ->
-      let rec loop acc seen = function
+      let seen = Hashtbl.create 64 in
+      Hashtbl.add seen header.id ();
+      let rec loop acc = function
         | [] ->
           let session = { header; entries = List.rev acc } in
           if header.version = 1 then Ok session
@@ -215,13 +239,14 @@ let parse_values values =
             match entry.id with
             | None when header.version >= 2 ->
               Error (Printf.sprintf "JSONL line %d has no entry id" value.line)
-            | Some id when List.mem id seen ->
+            | Some id when Hashtbl.mem seen id ->
               Error (Printf.sprintf "duplicate entry id %s" id)
-            | _ ->
-              let seen = match entry.id with Some id -> id :: seen | None -> seen in
-              loop (entry :: acc) seen remaining))
+            | Some id ->
+                Hashtbl.add seen id ();
+                loop (entry :: acc) remaining
+            | None -> loop (entry :: acc) remaining))
       in
-      loop [] [header.id] rest)
+      loop [] rest)
 
 let read_file path =
   match Jsonl.parse_file path with
@@ -234,21 +259,28 @@ let read_header path =
   | Ok None -> Error "session has no header"
   | Ok (Some value) -> parse_header value
 
-let find_entry id entries =
-  List.find_opt (fun entry -> entry.id = Some id) entries
-
-let rec walk entries seen entry acc =
-  match entry.id with
-  | None -> Error "cannot walk an entry without an id"
-  | Some id when List.mem id seen -> Error (Printf.sprintf "entry parent cycle at %s" id)
-  | Some id ->
-    let acc = entry :: acc in
-    (match entry.parent_id with
-     | None -> Ok acc
-     | Some parent -> (
-       match find_entry parent entries with
-       | Some parent_entry -> walk entries (id :: seen) parent_entry acc
-       | None -> Error (Printf.sprintf "missing parent entry %s" parent)))
+let walk by_id entry acc =
+  let seen = Hashtbl.create 64 in
+  let rec loop entry acc =
+    match entry.id with
+    | None -> Error "cannot walk an entry without an id"
+    | Some id when Hashtbl.mem seen id ->
+        Error (Printf.sprintf "entry parent cycle at %s" id)
+    | Some id ->
+        Hashtbl.add seen id ();
+        Fun.protect
+          ~finally:(fun () -> Hashtbl.remove seen id)
+          (fun () ->
+            let acc = entry :: acc in
+            match entry.parent_id with
+            | None -> Ok acc
+            | Some parent -> (
+                match Hashtbl.find_opt by_id parent with
+                | Some parent_entry -> loop parent_entry acc
+                | None ->
+                    Error (Printf.sprintf "missing parent entry %s" parent)))
+  in
+  loop entry acc
 
 let json (entry : entry) = entry.raw.json
 
@@ -270,6 +302,7 @@ let active_path session =
   if session.header.version = 1 then
     Ok (List.filter (fun entry -> not (is_usage entry)) session.entries)
   else
+    let by_id = entry_table session.entries in
     let rec choose_leaf state = function
       | [] -> Ok (fst state)
       | entry :: rest when is_usage entry -> choose_leaf state rest
@@ -277,7 +310,7 @@ let active_path session =
         match rollback_target entry with
         | Error error -> Error error
         | Ok (Some target) -> (
-          match find_entry target session.entries with
+          match Hashtbl.find_opt by_id target with
           | Some target_entry -> choose_leaf (Some target_entry, true) rest
           | None -> Error (Printf.sprintf "rollback target %s not found" target))
         | Ok None ->
@@ -297,7 +330,7 @@ let active_path session =
     match leaf with
     | None -> Ok []
     | Some entry ->
-      let* path = walk session.entries [] entry [] in
+      let* path = walk by_id entry [] in
       Ok (List.filter (fun entry -> not (is_usage entry)) path)
 
 let message_role entry =
@@ -344,20 +377,21 @@ let session_info_name entry =
     | Some name -> Some (normalize_name name)
     | None -> None
 
+let explicit_name_from_path path =
+  List.fold_left
+    (fun current entry ->
+      match session_info_name entry with
+      | Some name -> Some name
+      | None -> current)
+    None path
+
 let explicit_name session =
   let* path = active_path session in
-  Ok
-    (List.fold_left
-       (fun current entry ->
-         match session_info_name entry with
-         | Some name -> Some name
-         | None -> current)
-       None path)
+  Ok (explicit_name_from_path path)
 
-let first_user_name session =
-  let* path = active_path session in
+let first_user_name_from_path path =
   let rec loop = function
-    | [] -> Ok None
+    | [] -> None
     | entry :: rest ->
       if message_role entry <> Some "user" then loop rest
       else
@@ -369,15 +403,15 @@ let first_user_name session =
           | Ok text ->
             let name = normalize_name text in
             if name = "" then loop rest
-            else Ok (Some (clip_utf8 ~max_bytes:80 name)))
+            else Some (clip_utf8 ~max_bytes:80 name))
   in
   loop path
 
 let display_name session =
-  let* explicit = explicit_name session in
-  match explicit with
+  let* path = active_path session in
+  match explicit_name_from_path path with
   | Some name when name <> "" -> Ok (Some name)
-  | _ -> first_user_name session
+  | _ -> Ok (first_user_name_from_path path)
 
 let compaction_first_kept entry =
   if entry.kind <> "compaction" then Ok None
@@ -543,8 +577,9 @@ let path_to session id =
     in
     prefix [] session.entries
   else
-    match find_entry id session.entries with
-    | Some entry -> walk session.entries [] entry []
+    let by_id = entry_table session.entries in
+    match Hashtbl.find_opt by_id id with
+    | Some entry -> walk by_id entry []
     | None -> Error (Printf.sprintf "entry %s not found" id)
 
 let raw_line (entry : entry) = entry.raw.raw

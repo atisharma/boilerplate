@@ -333,6 +333,46 @@ let test_endpoint_response_size_limit () =
       | Error error -> assert (contains error "exceeds 1 MiB")
       | Ok _ -> failwith "oversized endpoint response was accepted")
 
+let test_rank_documents_disabled_without_request () =
+  with_temp_dir (fun directory ->
+      let fixture = configure_endpoint directory "{\"results\":[]}" in
+      Unix.putenv "BOILERPLATE_RERANK_URL" "";
+      (match Rerank.rank_documents ~query:"test" [] with
+       | Ok Rerank.Disabled -> ()
+       | Ok (Rerank.Ranked _) -> failwith "empty disabled reranker returned scores"
+       | Error error -> failwith ("empty disabled reranker failed: " ^ error));
+      match Rerank.rank_documents ~query:"test" ["first"; "second"] with
+      | Ok Rerank.Disabled ->
+        assert (not (Sys.file_exists fixture.args_log));
+        assert (not (Sys.file_exists fixture.request_log))
+      | Ok (Rerank.Ranked _) -> failwith "disabled reranker returned scores"
+      | Error error -> failwith ("disabled reranker failed: " ^ error))
+
+let test_rank_documents_returns_scores_in_input_order () =
+  with_temp_dir (fun directory ->
+      let _ =
+        configure_endpoint directory
+          "{\"results\":[{\"index\":2,\"score\":0.1},{\"index\":0,\"score\":0.9},{\"index\":1,\"score\":0.5}]}"
+      in
+      match Rerank.rank_documents ~query:"test" ["first"; "second"; "third"] with
+      | Ok (Rerank.Ranked scores) -> assert (scores = [0.9; 0.5; 0.1])
+      | Ok Rerank.Disabled -> failwith "configured reranker was disabled"
+      | Error error -> failwith ("reranking failed: " ^ error))
+
+let test_rank_documents_rejects_bad_scores () =
+  with_temp_dir (fun directory ->
+      let expect_error response fragment =
+        let _ = configure_endpoint directory response in
+        match Rerank.rank_documents ~query:"test" ["first"; "second"] with
+        | Error error -> assert (contains error fragment)
+        | Ok _ -> failwith ("invalid score response was accepted: " ^ fragment)
+      in
+      expect_error "{\"results\":[{\"index\":0,\"score\":0.9}]}"
+        "missing scores";
+      expect_error
+        "{\"results\":[{\"index\":0,\"score\":\"bad\"},{\"index\":1,\"score\":0.5}]}"
+        "invalid relevance score")
+
 let test_status_disabled () =
   with_temp_dir (fun _directory ->
       Unix.putenv "BOILERPLATE_RERANK_URL" "";
@@ -421,6 +461,9 @@ let test_status_disabled_reports_configuration_errors () =
 let () =
   Test_support.run_tests
     [ test_no_endpoint_preserves_order;
+      test_rank_documents_disabled_without_request;
+      test_rank_documents_returns_scores_in_input_order;
+      test_rank_documents_rejects_bad_scores;
       test_cohere_rank_request_and_credentials;
       test_deepinfra_rank_request_and_scores;
       test_data_shape_and_dedup;

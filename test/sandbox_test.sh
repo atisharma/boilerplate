@@ -3,7 +3,7 @@ set -euo pipefail
 
 project_dir=$(cd "$(dirname "$0")/.." && pwd)
 workspace_root=$(mktemp -d)
-mount_root=$(mktemp -d /var/tmp/boilerplate-sandbox-mounts.XXXXXX)
+mount_root=$(mktemp -d "${TMPDIR:-/tmp}/boilerplate-sandbox-mounts.XXXXXX")
 session_dir="$workspace_root"
 workspace="$workspace_root/session.workspace"
 mkdir "$workspace"
@@ -84,6 +84,67 @@ BOILERPLATE_SANDBOX_ENV_FILE="$env_file" \
 test "$env_status" = 7
 run_sandbox /bin/sh -c 'test ! -e /opt/boilerplate-env; test -z "${SANDBOX_ENV_VALUE:-}"'
 BOILERPLATE_SANDBOX_ENV_FILE='' run_sandbox /bin/sh -c 'test ! -e /opt/boilerplate-env; test -z "${SANDBOX_ENV_VALUE:-}"'
+
+unset WAYLAND_DISPLAY XDG_RUNTIME_DIR DISPLAY XAUTHORITY
+run_sandbox /bin/sh -c 'test -z "${WAYLAND_DISPLAY:-}" && test ! -e /tmp/wayland-runtime'
+if WAYLAND_DISPLAY=wayland-test run_sandbox /bin/true >/dev/null 2>&1; then
+    echo 'sandbox accepted WAYLAND_DISPLAY without XDG_RUNTIME_DIR' >&2
+    exit 1
+fi
+wayland_dir="$mount_root/wayland"
+mkdir "$wayland_dir"
+python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(sys.argv[1]); s.listen(1); conn, _ = s.accept(); conn.sendall(b"ok"); conn.close()' \
+    "$wayland_dir/wayland-test" &
+wayland_pid=$!
+for _ in {1..50}; do
+    [ -S "$wayland_dir/wayland-test" ] && break
+    sleep 0.1
+done
+WAYLAND_DISPLAY=wayland-test XDG_RUNTIME_DIR="$wayland_dir" SDL_VIDEODRIVER=wayland \
+    run_sandbox /usr/bin/python3 -c '
+import os, socket
+assert os.environ["WAYLAND_DISPLAY"] == "wayland-test"
+assert os.environ["XDG_RUNTIME_DIR"] == "/tmp/wayland-runtime"
+assert os.environ["XDG_SESSION_TYPE"] == "wayland"
+for key, value in [("GDK_BACKEND", "wayland"), ("QT_QPA_PLATFORM", "wayland"),
+                   ("SDL_VIDEODRIVER", "wayland"), ("MOZ_ENABLE_WAYLAND", "1")]:
+    assert os.environ.get(key) == value, key
+st = os.stat(os.environ["XDG_RUNTIME_DIR"])
+assert (st.st_mode & 0o777) == 0o700
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"], os.environ["WAYLAND_DISPLAY"]))
+    assert s.recv(2) == b"ok"
+'
+wait "$wayland_pid"
+if WAYLAND_DISPLAY=wayland-missing XDG_RUNTIME_DIR="$wayland_dir" \
+    run_sandbox /bin/true >/dev/null 2>&1; then
+    echo 'sandbox accepted a missing Wayland socket' >&2
+    exit 1
+fi
+mkdir -p /tmp/.X11-unix
+x11_socket=/tmp/.X11-unix/X97
+python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(sys.argv[1]); s.listen(1); conn, _ = s.accept(); conn.sendall(b"x11"); conn.close()' \
+    "$x11_socket" &
+x11_pid=$!
+for _ in {1..50}; do
+    [ -S "$x11_socket" ] && break
+    sleep 0.1
+done
+DISPLAY=:97 WAYLAND_DISPLAY=wayland-test XDG_RUNTIME_DIR="$wayland_dir" \
+    run_sandbox /usr/bin/python3 -c '
+import os, socket
+assert os.environ["DISPLAY"] == ":97"
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.connect("/tmp/.X11-unix/X97")
+    assert s.recv(3) == b"x11"
+'
+wait "$x11_pid"
+rm -f "$x11_socket"
+if DISPLAY=:96 WAYLAND_DISPLAY=wayland-test XDG_RUNTIME_DIR="$wayland_dir" \
+    run_sandbox /bin/true >/dev/null 2>&1; then
+    echo 'sandbox accepted a missing X11 socket' >&2
+    exit 1
+fi
 
 rm -f /tmp/escape
 run_sandbox /bin/sh -c 'printf bad > /tmp/escape'
@@ -305,7 +366,7 @@ fi
 
 # Network policy tests use local listeners and never contact public Internet hosts.
 (
-    network_root=$(mktemp -d /var/tmp/boilerplate-sandbox-network.XXXXXX)
+    network_root=$(mktemp -d "${TMPDIR:-/tmp}/boilerplate-sandbox-network.XXXXXX")
     server_pid=
     trap 'if [ -n "$server_pid" ]; then kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; fi; rm -rf "$network_root"' EXIT
 

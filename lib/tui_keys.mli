@@ -14,6 +14,8 @@ type action =
   | Word_right
   | Up
   | Down
+  | History_previous
+  | History_next
   | Home
   | End
   | Bot

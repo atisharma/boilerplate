@@ -34,3 +34,6 @@ val undo : t -> unit
 
 (** [cursor_coordinates] returns display-row and display-column coordinates. *)
 val cursor_coordinates : t -> int * int
+
+(** [cursor_character_column] returns the cursor's character column in its line. *)
+val cursor_character_column : t -> int

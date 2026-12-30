@@ -635,6 +635,46 @@ let test_auto_compact_mappings () =
   expect_error "agent.auto_compact_max_tokens" (Config.Boolean true)
     "must be an integer"
 
+let test_session_index_mappings () =
+  let document =
+    ok
+      (Config.parse
+         {|[search.session_index]
+candidate_limit = 50
+recency_weight_percent = 10
+half_life_days = 30
+busy_timeout_seconds = 5
+|})
+  in
+  let mappings = ok (Config.mappings document) in
+  let check name expected =
+    assert (List.assoc_opt name mappings = Some expected)
+  in
+  check "BOILERPLATE_SESSION_INDEX_CANDIDATES" "50";
+  check "BOILERPLATE_SESSION_INDEX_RECENCY_WEIGHT_PERCENT" "10";
+  check "BOILERPLATE_SESSION_INDEX_HALF_LIFE_DAYS" "30";
+  check "BOILERPLATE_SESSION_INDEX_BUSY_TIMEOUT" "5"
+
+let test_session_index_rejects_excessive_recency_weight () =
+  let expect_error text fragment =
+    let document = ok (Config.parse text) in
+    match Config.mappings document with
+    | Error error -> assert (contains error fragment)
+    | Ok _ -> failwith ("excessive session-index value was accepted: " ^ text)
+  in
+  expect_error
+    "[search.session_index]\nrecency_weight_percent = 101\n"
+    "must be at most 100";
+  expect_error
+    "[search.session_index]\ncandidate_limit = 1001\n"
+    "must be at most 1000";
+  expect_error
+    "[search.session_index]\nhalf_life_days = 36501\n"
+    "must be at most 36500";
+  expect_error
+    "[search.session_index]\nbusy_timeout_seconds = 3601\n"
+    "must be at most 3600"
+
 let test_default_profile_selection () =
   let mappings_of text =
     let document = ok (Config.parse text) in
@@ -2020,6 +2060,8 @@ let () =
     test_mappings ();
     test_tilde_path_mappings ();
     test_auto_compact_mappings ();
+    test_session_index_mappings ();
+    test_session_index_rejects_excessive_recency_weight ();
     test_default_profile_selection ();
     test_profile_validation ();
     test_profile_name_config_boundaries ();
