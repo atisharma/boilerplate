@@ -216,7 +216,7 @@ let cache_hit_text state =
 
 let cost_text state =
   match state.Tui_state.cost with
-  | Some amount -> Printf.sprintf "$%.6f" amount
+  | Some amount -> Printf.sprintf "$%.2f" amount
   | None -> "unknown"
 
 (* U+2500 BOX DRAWINGS LIGHT HORIZONTAL. *)

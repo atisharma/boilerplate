@@ -1512,8 +1512,8 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   medium second lines also show `subagents:N`, including zero; narrow second
   lines keep `q:` and `i:` first, show `a:N` only when the count is positive,
   and include the context readout after those fields. Wide footers show cost as
-  `cost:<USD>` with six decimal places, or `cost:unknown` when the cumulative
-  total is unknown.
+  `cost:<USD>` with two decimal places, rounded to the nearest cent, or
+  `cost:unknown` when the cumulative total is unknown.
   Medium and narrow footers omit cost to preserve their compact status fields.
   The footer does not display the separate known subtotal; `/state` exposes it.
   Total cumulative tokens are retained in `get_state` but not shown as a footer

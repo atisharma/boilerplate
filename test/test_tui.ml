@@ -4044,10 +4044,18 @@ let test_state_cost_and_footer () =
     (`Assoc
        ["type", `String "response"; "command", `String "get_state";
         "success", `Bool true;
-        "data", `Assoc ["cost", `Float 0.125]]);
-  assert (state.cost = Some 0.125);
+        "data", `Assoc ["cost", `Float 0.126]]);
+  assert (state.cost = Some 0.126);
   let footer = plain (View.footer_lines state ~image_count:0 ~width:120) in
-  assert (contains footer "cost:$0.125000");
+  assert (contains footer "cost:$0.13");
+  State.handle_record state
+    (`Assoc
+       ["type", `String "response"; "command", `String "get_state";
+        "success", `Bool true;
+        "data", `Assoc ["cost", `Float 0.124]]);
+  assert (state.cost = Some 0.124);
+  let footer = plain (View.footer_lines state ~image_count:0 ~width:120) in
+  assert (contains footer "cost:$0.12");
   List.iter
     (fun width ->
       let footer = plain (View.footer_lines state ~image_count:0 ~width) in

@@ -39,9 +39,10 @@ showing the current reasoning display state; the indicator is shown when the
 status line is wide enough to include the thinking value. The second status line shows cumulative input/output tokens
 as `↑`/`↓`, current estimated context usage as `<percent>%/<window>` when both
 values are known, cache hit rate as a rounded whole percent `CH:<percent>`
-(`n/a` when unavailable), cost as `cost:<USD>` with six decimal places or
-`cost:unknown`, pending work, and image count as `images:<count>` in the wide
-footer; medium and narrow footers omit cost to preserve compact status fields.
+(`n/a` when unavailable), cost as `cost:<USD>` rounded to the nearest cent (two
+decimal places) or `cost:unknown`,
+pending work, and image count as `images:<count>` in the wide footer; medium and
+narrow footers omit cost to preserve compact status fields.
 The context percentage is rounded to the nearest whole percent with ties
 rounded up. Zero renders as `0%`; over-window usage is not capped at 100%.
 The `context:` label is omitted. Known tokens with an unknown
