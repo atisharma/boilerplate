@@ -69,7 +69,7 @@ type statements = {
   delete_source : Sqlite3.stmt;
 }
 
-let schema_version = "2"
+let schema_version = "3"
 
 let contains_substring text needle =
   let text_length = String.length text in
@@ -655,13 +655,16 @@ let replace_all text needle replacement =
     loop 0;
     Buffer.contents buffer
 
-let fts_match_expr terms =
-  String.concat " OR "
-    (List.map
-       (fun term ->
-         let escaped = replace_all term "\"" "\"\"" in
-         "\"" ^ escaped ^ "\"")
-       terms)
+let fts_match_expr mode terms =
+  let quote term =
+    let escaped = replace_all term "\"" "\"\"" in
+    "\"" ^ escaped ^ "\""
+  in
+  match mode with
+  | "or" -> String.concat " OR " (List.map quote terms)
+  | "and" -> String.concat " AND " (List.map quote terms)
+  | "phrase" -> quote (String.concat " " terms)
+  | _ -> invalid_arg "fts_match_expr: invalid mode"
 
 let literal_score_lower text query =
   let rec loop offset score =
@@ -1069,6 +1072,19 @@ let iter_complete_lines_from path start_offset f =
       done;
       !consumed)
 
+let skippable_empty_message entry =
+  if entry.Session.kind <> "message" then false
+  else
+    match Util.field "message" (Session.json entry) with
+    | Some (`Assoc _ as message) -> (
+      match Util.field "content" message with
+      | None -> true
+      | Some _ -> (
+        match Content.answer_text message with
+        | Ok text -> text = ""
+        | Error _ -> false))
+    | Some _ | None -> false
+
 let process_entry_line db statements ~session_id ~index ~line ~offset ~errors =
   match
     parse_entry_line ~line_number:(index + 1) ~offset:(Int64.to_int offset) line
@@ -1078,7 +1094,11 @@ let process_entry_line db statements ~session_id ~index ~line ~offset ~errors =
       Printf.sprintf "session %s raw offset %d: %s" session_id index error
       :: !errors
   | Ok entry -> (
-    match Session_source.render_entry index entry with
+    let skip_empty = skippable_empty_message entry in
+    let rendered =
+      if skip_empty then Ok "" else Session_source.render_entry index entry
+    in
+    match rendered with
     | Error error ->
       errors :=
         Printf.sprintf "session %s raw offset %d: %s" session_id index error
@@ -1118,6 +1138,7 @@ let process_entry_line db statements ~session_id ~index ~line ~offset ~errors =
                Printf.sprintf "session %s raw offset %d: invalid UTF-8"
                  session_id index
                :: !errors
+           else if skip_empty then ()
            else
              insert_document db statements
                ~doc_id:(Printf.sprintf "s:%s:%d" session_id index)
@@ -1672,6 +1693,14 @@ let search ~session_dir arguments =
   in
   let terms = query_terms query in
   let* () = if terms = [] then Error "query must be non-empty" else Ok () in
+  let* mode =
+    match Util.field "mode" arguments with
+    | None -> Ok "or"
+    | Some (`String mode) ->
+      if List.mem mode [ "or"; "and"; "phrase" ] then Ok mode
+      else Error "invalid mode; expected 'or', 'and', or 'phrase'"
+    | Some _ -> Error "mode must be a string"
+  in
   let* limit =
     match Util.field "limit" arguments with
     | None -> Ok 5
@@ -1708,7 +1737,7 @@ let search ~session_dir arguments =
           let source_errors = read_source_errors db in
           let meta_diagnostics = refresh_outcome.diagnostics in
           let bounded = refresh_outcome.bounded in
-          let match_expr = fts_match_expr terms in
+          let match_expr = fts_match_expr mode terms in
           let since_text =
             Option.map format_utc_timestamp since
           in

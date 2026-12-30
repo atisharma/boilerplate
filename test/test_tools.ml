@@ -2855,6 +2855,30 @@ let test_memory_recall_schemas () =
   let session_search_text = Yojson.Basic.to_string Tools.session_search_schema in
   assert (contains session_search_text "\"since\"");
   assert (contains session_search_text "\"until\"");
+  let session_function =
+    match json_field "function" Tools.session_search_schema with
+    | Some value -> value
+    | None -> failwith "session_search function is missing"
+  in
+  let session_parameters =
+    match json_field "parameters" session_function with
+    | Some value -> value
+    | None -> failwith "session_search parameters are missing"
+  in
+  let session_properties =
+    match json_field "properties" session_parameters with
+    | Some value -> value
+    | None -> failwith "session_search properties are missing"
+  in
+  let session_mode =
+    match json_field "mode" session_properties with
+    | Some value -> value
+    | None -> failwith "session_search mode is missing"
+  in
+  assert
+    (json_list_field "enum" session_mode
+     = [ `String "or"; `String "and"; `String "phrase" ]);
+  assert (json_field "default" session_mode = Some (`String "or"));
   let read_text = Yojson.Basic.to_string Tools.session_read_schema in
   assert (contains read_text "offset");
   assert (contains read_text "50");

@@ -14,11 +14,13 @@ val execute_session_list :
 (** Search rendered raw session entries and bounded workspace artifacts through
     the persistent SQLite FTS5 session index.
 
-    [query] is required and non-empty; whitespace-separated terms are quoted and
-    OR-matched with porter stemming. [limit] is a page size from 1 through 20
-    (default 5), and [page] is a 1-based page number (default 1). Optional
+    [query] is required and non-empty; whitespace-separated terms are quoted
+    with porter stemming. [mode] is [or] (the default, matching any term),
+    [and] (requiring all terms), or [phrase] (matching the exact term sequence).
+    [limit] is a page size from 1 through 20 (default 5), and [page] is a
+    1-based page number (default 1). Optional
     [since] and [until] are ISO 8601 UTC bounds: inclusive lower and exclusive
-    upper; invalid timestamps or [since >= until] return an error.
+    upper; invalid modes, timestamps, or [since >= until] return an error.
 
     The index covers every rendered entry kind and at most 100 workspace
     artifact sources, with a 1,048,576-byte limit per artifact and a

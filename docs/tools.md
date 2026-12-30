@@ -416,12 +416,16 @@ size. Corrupt or unreadable sessions still show `?` and add a diagnostic to
 `session_search` uses a persistent SQLite FTS5 index under
 `<search.cache_dir>/session-index/`. The index contains rendered entries from
 all valid session JSONL files, regardless of file size, plus bounded workspace
-artifacts. It refreshes incrementally when sources change. Artifact sources
-remain bounded at 100 sources, 1 MiB per file, and 16 MiB in total.
+artifacts. Message entries with missing or empty content have no indexable text
+and are skipped without a source diagnostic. It refreshes incrementally when
+sources change. Artifact sources remain bounded at 100 sources, 1 MiB per file,
+and 16 MiB in total.
 
-The required non-empty `query` is whitespace-tokenised into quoted OR terms.
-Optional `since` and `until` filters use UTC timestamps, with `since` inclusive
-and `until` exclusive. Invalid timestamps or `since >= until` are errors.
+The required non-empty `query` is whitespace-tokenised into quoted terms. The
+optional `mode` selects `or` (the default, matching any term), `and` (requiring
+all terms), or `phrase` (matching the exact term sequence). Optional `since`
+and `until` filters use UTC timestamps, with `since` inclusive and `until`
+exclusive. Invalid modes, timestamps, or `since >= until` are errors.
 FTS5 BM25 selects at most K candidates, where K defaults to 50, and
 `Total matches: <n>` counts all matches before that cap. `limit` remains the
 page size (1..20, default 5), and `page` is 1-based (default 1).
@@ -609,6 +613,11 @@ using connection and total timeouts from `BOILERPLATE_RERANK_TIMEOUT` /
 When the endpoint is unset or empty, search results keep their provider order
 after URL deduplication; there is no local Python reranker or weights
 provisioning step.
+If a configured reranker fails, web search immediately falls back to that
+deduplicated provider order without retrying and adds
+`reranker unavailable; results not reranked: <error>` to `search.notes`, rendered
+in `Engine notes`.
+A successful reranker still orders results by score.
 
 `Rerank.status_json` exposes reranker status to the `state` tool, RPC
 `get_state`, and the prompt environment without making an HTTP request. It

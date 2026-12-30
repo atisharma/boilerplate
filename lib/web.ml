@@ -457,9 +457,17 @@ let format_response ~query ~result_limit ~domain_filter response =
         let text, truncated = render_results_text ~notes:(notes) [] in
         Ok (make_search_output ~text ~truncated ~notes [])
       else
-        let* ranked = Rerank.rank ~query parsed in
+        let ranked, notes =
+          match Rerank.rank ~query parsed with
+          | Ok ranked -> ranked, notes
+          | Error error ->
+            let note =
+              Printf.sprintf "reranker unavailable; results not reranked: %s" error
+            in
+            Rerank.dedup parsed, notes @ [note]
+        in
         let selected = take result_limit ranked in
-        let text, truncated = render_results_text ~notes:(notes) selected in
+        let text, truncated = render_results_text ~notes selected in
         Ok (make_search_output ~text ~truncated ~notes selected)
     | _ -> Error "search response has no results array"
 

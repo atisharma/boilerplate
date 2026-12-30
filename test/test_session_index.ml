@@ -105,6 +105,17 @@ let with_db path f =
     ~finally:(fun () -> ignore (Sqlite3.db_close db))
     (fun () -> f db)
 
+let with_rw_db path f =
+  let db = Sqlite3.db_open path in
+  Fun.protect
+    ~finally:(fun () -> ignore (Sqlite3.db_close db))
+    (fun () -> f db)
+
+let exec_sql db sql =
+  match Sqlite3.exec db sql with
+  | Sqlite3.Rc.OK | Sqlite3.Rc.DONE -> ()
+  | rc -> failwith ("SQLite exec failed: " ^ Sqlite3.Rc.to_string rc)
+
 let query_int path sql =
   with_db path (fun db ->
       let stmt = Sqlite3.prepare db sql in
@@ -140,8 +151,25 @@ let expect_error fragment result =
 
 let test_pure_helpers () =
   assert
-    (Session_index.fts_match_expr [ "alpha"; "a\"b" ]
+    (Session_index.fts_match_expr "or" [ "alpha"; "a\"b" ]
      = "\"alpha\" OR \"a\"\"b\"");
+  assert
+    (Session_index.fts_match_expr "and" [ "alpha"; "a\"b" ]
+     = "\"alpha\" AND \"a\"\"b\"");
+  assert
+    (Session_index.fts_match_expr "phrase" [ "alpha"; "a\"b" ]
+     = "\"alpha a\"\"b\"");
+  List.iter
+    (fun mode ->
+      assert (Session_index.fts_match_expr mode [ "alpha" ] = "\"alpha\""))
+    [ "or"; "and"; "phrase" ];
+  List.iter
+    (fun mode ->
+      try
+        ignore (Session_index.fts_match_expr mode [ "alpha" ]);
+        failwith ("expected Invalid_argument for mode: " ^ mode)
+      with Invalid_argument _ -> ())
+    [ "xor" ];
   let format input =
     match Session_index.parse_utc_timestamp input with
     | Ok timestamp -> Session_index.format_utc_timestamp timestamp
@@ -302,6 +330,60 @@ let test_date_filters_and_validation () =
         (Session_index.search ~session_dir:directory
            (`Assoc [ "query", `String "date-needle"; "since", `Int 1 ])))
 
+let test_search_modes () =
+  with_temp_dir (fun directory ->
+      let timestamp = "2026-01-01T00:00:00Z" in
+      write_session directory "modes"
+        [ message_line "both" "user" "alpha beta" timestamp;
+          message_line "left" "user" "alpha gamma" timestamp;
+          message_line "right" "user" "beta gamma" timestamp;
+          message_line "separated" "user" "alpha gamma beta" timestamp ];
+      let default_or = search directory [ "query", string "alpha beta" ] in
+      let explicit_or =
+        search directory
+          [ "query", string "alpha beta"; "mode", string "or" ]
+      in
+      assert (default_or.Tool.stdout = explicit_or.Tool.stdout);
+      assert (contains default_or.Tool.stdout "Total matches: 4");
+      let and_output =
+        search directory
+          [ "query", string "alpha beta"; "mode", string "and" ]
+      in
+      assert (contains and_output.Tool.stdout "Total matches: 2");
+      assert (contains and_output.Tool.stdout "entry=both");
+      assert (contains and_output.Tool.stdout "entry=separated");
+      assert (not (contains and_output.Tool.stdout "entry=left"));
+      assert (not (contains and_output.Tool.stdout "entry=right"));
+      let phrase_output =
+        search directory
+          [ "query", string "alpha beta"; "mode", string "phrase" ]
+      in
+      assert (contains phrase_output.Tool.stdout "Total matches: 1");
+      assert (contains phrase_output.Tool.stdout "entry=both");
+      assert (not (contains phrase_output.Tool.stdout "entry=separated"));
+      let single_default = search directory [ "query", string "alpha" ] in
+      assert (contains single_default.Tool.stdout "Total matches: 3");
+      List.iter
+        (fun mode ->
+          let output =
+            search directory
+              [ "query", string "alpha"; "mode", string mode ]
+          in
+          assert (output.Tool.stdout = single_default.Tool.stdout))
+        [ "or"; "and"; "phrase" ])
+
+let test_search_rejects_invalid_mode () =
+  with_temp_dir (fun directory ->
+      List.iter
+        (fun mode ->
+          expect_error "invalid mode"
+            (Session_index.search ~session_dir:directory
+               (`Assoc [ "query", `String "alpha"; "mode", `String mode ])))
+        [ "xor" ];
+      expect_error "mode must be a string"
+        (Session_index.search ~session_dir:directory
+           (`Assoc [ "query", `String "alpha"; "mode", `Int 1 ])))
+
 let test_incremental_append_and_partial_line () =
   with_temp_dir (fun directory ->
       let path = session_path directory "append" in
@@ -436,6 +518,89 @@ let test_artifact_change_and_deletion_reconciliation () =
       let db = ok (Session_index.db_path ()) in
       assert (query_int db "SELECT count(*) FROM documents" = 0L);
       assert (query_int db "SELECT count(*) FROM sources" = 0L))
+
+let test_empty_message_content_is_skipped () =
+  with_temp_dir (fun directory ->
+      let timestamp = "2026-01-01T00:00:00Z" in
+      write_session directory "empty-content"
+        [ entry_line "missing" "message" timestamp
+            [ "message", `Assoc [ "role", `String "user" ] ];
+          entry_line "empty" "message" timestamp
+            [ "message",
+              `Assoc [ "role", `String "user"; "content", `List [] ] ];
+          message_line "empty-string" "user" "" timestamp;
+          message_line "valid" "user" "indexable-needle" timestamp ];
+      write_session directory "malformed-content"
+        [ entry_line "malformed" "message" timestamp
+            [ "message",
+              `Assoc
+                [ "role", `String "user";
+                  "content",
+                  `List [ `Assoc [ "type", `String "text" ] ] ] ] ];
+      let output = search directory [ "query", string "indexable-needle" ] in
+      assert (contains output.Tool.stdout "Total matches: 1");
+      assert (not (contains output.Tool.stderr "message has no content"));
+      assert
+        (contains output.Tool.stderr
+           "session malformed-content raw offset 0: text content block has no text");
+      let db = ok (Session_index.db_path ()) in
+      assert
+        (query_int db
+           "SELECT count(*) FROM documents WHERE session_id = 'empty-content'"
+         = 1L);
+      assert
+        (query_int db
+           (Printf.sprintf
+              "SELECT count(*) FROM sources WHERE path = %s AND error IS NOT NULL"
+              (sql_string (session_path directory "empty-content")))
+         = 0L);
+      assert
+        (query_int db
+           (Printf.sprintf
+              "SELECT count(*) FROM sources WHERE path = %s AND error IS NOT NULL"
+              (sql_string (session_path directory "malformed-content")))
+         = 1L))
+
+let test_old_schema_cache_is_rebuilt () =
+  with_temp_dir (fun directory ->
+      let timestamp = "2026-01-01T00:00:00Z" in
+      let path = session_path directory "old-schema" in
+      write_session directory "old-schema"
+        [ entry_line "empty" "message" timestamp
+            [ "message", `Assoc [ "role", `String "user" ] ];
+          message_line "valid" "user" "schema-needle" timestamp ];
+      let initial = search directory [ "query", string "schema-needle" ] in
+      assert (contains initial.Tool.stdout "Total matches: 1");
+      let db_path = ok (Session_index.db_path ()) in
+      with_rw_db db_path (fun db ->
+          exec_sql db
+            "UPDATE meta SET value = '2' WHERE key = 'schema_version'";
+          exec_sql db
+            (Printf.sprintf
+               "UPDATE sources SET error = 'stale empty-content error' WHERE path = %s"
+               (sql_string path));
+          exec_sql db
+            "INSERT INTO documents (doc_id, source_type, session_id, entry_index, entry_id, kind, role, workspace_id, relative_path, line_number, ts, text) VALUES ('s:old-schema:0', 'entry', 'old-schema', 0, 'empty', 'message', 'user', NULL, NULL, NULL, '2026-01-01T00:00:00.000000Z', '')");
+      let refreshed = search directory [ "query", string "schema-needle" ] in
+      assert (contains refreshed.Tool.stdout "Total matches: 1");
+      assert
+        (query_int db_path
+           "SELECT count(*) FROM documents WHERE doc_id = 's:old-schema:0'"
+         = 0L);
+      assert
+        (query_int db_path
+           (Printf.sprintf
+              "SELECT count(*) FROM sources WHERE path = %s AND error IS NOT NULL"
+              (sql_string path))
+         = 0L);
+      assert
+        (query_text db_path
+           "SELECT value FROM meta WHERE key = 'schema_version'"
+         = "3");
+      assert
+        (query_int db_path
+           "SELECT count(*) FROM documents WHERE session_id = 'old-schema'"
+         = 1L))
 
 let test_invalid_utf8_session_and_artifact () =
   with_temp_dir (fun directory ->
@@ -873,6 +1038,8 @@ let () =
     [ test_pure_helpers;
       test_index_all_entry_kinds_and_artifacts;
       test_date_filters_and_validation;
+      test_search_modes;
+      test_search_rejects_invalid_mode;
       test_incremental_append_and_partial_line;
       test_session_rewrite_and_truncation;
       test_equal_size_in_place_rewrite;
@@ -882,6 +1049,8 @@ let () =
       test_bm25_relevance_ordering;
       test_artifact_trailing_newline;
       test_artifact_change_and_deletion_reconciliation;
+      test_empty_message_content_is_skipped;
+      test_old_schema_cache_is_rebuilt;
       test_invalid_utf8_session_and_artifact;
       test_transient_read_error_retries;
       test_artifact_size_bound;

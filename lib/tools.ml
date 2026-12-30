@@ -329,6 +329,12 @@ let session_search_schema =
     "Search rendered raw session entries and text workspace artifacts read-only with SQLite FTS5, optional UTC bounds, reranking, recency boost, and paging"
     (`Assoc
        ["query", string_property;
+        "mode",
+        described "Match mode: or (default), and, or exact phrase"
+          (`Assoc
+             ["type", `String "string";
+              "enum", `List [ `String "or"; `String "and"; `String "phrase" ];
+              "default", `String "or" ]);
         "limit", bounded_int_property ~default:(Some 5) ~minimum:1 ~maximum:20;
         "page",
         described "1-based result page (default 1)"

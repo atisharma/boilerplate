@@ -9,6 +9,10 @@ type result = {
   position : int;
 }
 
+(** Remove results with duplicate URLs, preserving the first occurrence and
+    input order. *)
+val dedup : result list -> result list
+
 (** Ranking result for plain document strings. [Disabled] means no endpoint is
     configured; [Ranked] contains one finite score per input document, in input
     order. Scores are raw endpoint values and may fall outside [0,1]. *)

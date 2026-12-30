@@ -1380,6 +1380,82 @@ esac
         (List.map (fun result -> result.Rerank.position) search.Web.results = [1; 0]);
       assert (contains (read args_log) "http://127.0.0.1:9/rerank"))
 
+let test_web_search_reranker_fallback () =
+  with_temp_dir (fun directory ->
+      let search_response = Filename.concat directory "search-response.json" in
+      write search_response
+        "{\"results\":[{\"title\":\"first\",\"url\":\"https://a.example\",\"content\":\"a\"},{\"title\":\"duplicate\",\"url\":\"https://a.example\",\"content\":\"duplicate\"},{\"title\":\"second\",\"url\":\"https://b.example\",\"content\":\"b\"}]}";
+      let rerank_response = Filename.concat directory "rerank-response.json" in
+      write rerank_response
+        "{\"results\":[{\"index\":0,\"score\":0.1},{\"index\":1,\"score\":0.9}]}";
+      let args_log = Filename.concat directory "curl-args.log" in
+      let curl = Filename.concat directory "fake-curl" in
+      write curl {|#!/bin/sh
+out=
+: > "$CURL_ARGS_LOG"
+for arg in "$@"; do printf '%s\n' "$arg" >> "$CURL_ARGS_LOG"; done
+url=
+for arg in "$@"; do url=$arg; done
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) out=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "$url" in
+  *mwmbl.org*) cp "$WEB_SEARCH_RESPONSE" "$out" ;;
+  *127.0.0.1:9/rerank*)
+    if [ "${WEB_RERANK_FAIL:-}" = "1" ]; then
+      printf 'reranker down\n' >&2
+      exit 1
+    fi
+    cp "$WEB_RERANK_RESPONSE" "$out" ;;
+  *) printf 'unexpected URL: %s\n' "$url" >&2; exit 97 ;;
+esac
+|};
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_ARGS_LOG" args_log;
+      Unix.putenv "WEB_SEARCH_RESPONSE" search_response;
+      Unix.putenv "WEB_RERANK_RESPONSE" rerank_response;
+      Unix.putenv "BOILERPLATE_RERANK_URL" "http://127.0.0.1:9/rerank";
+      Unix.putenv "BOILERPLATE_RERANK_MODEL" "local-reranker";
+      Unix.putenv "BOILERPLATE_RERANK_API_KEY" "";
+      Unix.putenv "BOILERPLATE_RERANK_TIMEOUT" "5";
+      Unix.putenv "BOILERPLATE_RERANK_FORMAT" "cohere";
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
+      Unix.putenv "SEARCH_STATS_PATH" (Filename.concat directory "stats.jsonl");
+      Unix.putenv "WEB_RERANK_FAIL" "1";
+      let fallback =
+        ok (Web.execute_provider_detailed ~provider:"mwmbl" ~query:"test")
+      in
+      assert (List.map (fun result -> result.Rerank.position) fallback.Web.results = [0; 2]);
+      assert (List.map (fun result -> result.Rerank.title) fallback.Web.results = ["first"; "second"]);
+      assert
+        (List.exists
+           (fun note ->
+             contains note "reranker unavailable; results not reranked:"
+             && contains note "reranker down")
+           fallback.Web.notes);
+      assert
+        (contains fallback.Web.output.Tool.stdout
+           "Engine notes: reranker unavailable; results not reranked:");
+      Unix.putenv "WEB_RERANK_FAIL" "0";
+      let ranked =
+        ok (Web.execute_provider_detailed ~provider:"mwmbl" ~query:"test")
+      in
+      assert (List.map (fun result -> result.Rerank.position) ranked.Web.results = [2; 0]);
+      assert (List.map (fun result -> result.Rerank.title) ranked.Web.results = ["second"; "first"]);
+      assert
+        (not
+           (List.exists
+              (fun note -> contains note "reranker unavailable; results not reranked:")
+              ranked.Web.notes));
+      assert
+        (not
+           (contains ranked.Web.output.Tool.stdout
+              "reranker unavailable; results not reranked:")))
+
 let configure_web_curl directory =
   let response = Filename.concat directory "curl-response.json" in
   let args_log = Filename.concat directory "curl-args.log" in
@@ -1509,6 +1585,7 @@ let () =
       test_command_provider;
       test_command_provider_with_rerank_endpoint;
       test_web_search_uses_rerank_endpoint;
+      test_web_search_reranker_fallback;
       test_long_output;
       test_endpoint_join;
       test_domain_filter;

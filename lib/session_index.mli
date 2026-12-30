@@ -20,9 +20,11 @@ val db_path : unit -> (string, string) result
 (** Tokenise a query into whitespace-separated lower-case terms. *)
 val query_terms : string -> string list
 
-(** Build an FTS5 MATCH expression with each term double-quoted and joined by
-    [OR]. Embedded double quotes are doubled. *)
-val fts_match_expr : string list -> string
+(** Build an FTS5 MATCH expression for [or], [and], or [phrase] mode. OR and
+    AND modes double-quote each term and join them with the corresponding
+    operator; phrase mode double-quotes the complete term sequence. Embedded
+    double quotes are doubled. Raises [Invalid_argument] on an invalid mode. *)
+val fts_match_expr : string -> string list -> string
 
 (** Parse an ISO 8601 UTC timestamp (date, optional time, fractional seconds,
     and optional [Z] or numeric offset) into Unix seconds. *)
@@ -59,7 +61,8 @@ val refresh : session_dir:string -> (refresh_outcome, string) result
 (** Delete and rebuild the whole index from the current eligible sources. *)
 val rebuild : session_dir:string -> (string, string) result
 
-(** Search the session index. Supports [query], [limit], [page], and optional
-    UTC [since]/[until] bounds. Returns the normal tool output. *)
+(** Search the session index. Supports [query], [mode] ([or] by default,
+    [and], or [phrase]), [limit], [page], and optional UTC [since]/[until]
+    bounds. Invalid modes return an error. Returns the normal tool output. *)
 val search :
   session_dir:string -> Yojson.Basic.t -> (Tool.output, string) result
