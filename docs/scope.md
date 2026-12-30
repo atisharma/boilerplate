@@ -3,7 +3,7 @@
 Implemented:
 
 - JSONL parsing, session creation, append, active-branch display, and forking.
-- Pi v1/v2/v3 migration/import with deterministic ids, parent/reference conversion, parse-time graph validation, source-change detection, and read-only source preservation.
+- Legacy session migration/import with deterministic ids, parent/reference conversion, parse-time graph validation, source-change detection, and read-only source preservation.
 - Context edits, branch summaries, custom messages, and v1 read-only/mutation-guard semantics.
 - Non-destructive rollback and deterministic extractive context compaction,
   including registry-threshold automatic compaction, the `compact_context` tool,
@@ -88,8 +88,8 @@ Implemented:
 The early-context prompt directory and memory tools are implemented. The
 built-in system prompt instructs the model to append to `daily/YYYY-MM-DD.md`
 through `memory_write(target="daily")` after meaningful interactions. Automatic
-pi-mem daily-log/`contextMode` injection is intentionally not part of the target;
-no folder auto-scan parity with Pi core is claimed.
+daily-log/`contextMode` injection is intentionally not part of the target;
+folder auto-scan is not claimed.
 
 Deferred, decided, or skipped:
 
@@ -100,7 +100,7 @@ Deferred, decided, or skipped:
 - Web client beyond the CLI, terminal, and JSONL RPC client remains deferred
   until an individual specification requirement exists.
 - Wiring of the pure component, service-context, and profile-patch modules into the runtime, configuration reconciliation, and hot reload are deliberately not pursued: process restart is the reload mechanism, and the pure modules remain tested prototypes. Hot reload and untrusted plugins remain gated unless a concrete long-lived or plugin requirement appears. Named model/thinking profiles are implemented separately.
-- Memory maintenance remains judgement-based: the pi memory-maintenance prompt and trigger will be ported later. Forgetting deletes entries directly, with recovery from filesystem snapshots and Git history; automated TTL/expiry pruning and dedicated audit records are not part of the design. Optional frontmatter dates remain advisory if adopted, and the scratchpad remains a flat queue.
+- Memory maintenance remains judgement-based: the memory-maintenance prompt and trigger will be ported later. Forgetting deletes entries directly, with recovery from filesystem snapshots and Git history; automated TTL/expiry pruning and dedicated audit records are not part of the design. Optional frontmatter dates remain advisory if adopted, and the scratchpad remains a flat queue.
 - Skill resource restoration remains deferred; current skill reads are read-only
   and report missing companion resources.
 - Session tools remain separate; optional consolidation is not implemented.

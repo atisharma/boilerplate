@@ -10,13 +10,13 @@ for the version scheme and `VERSION` for the current release); not a hardened
 multi-user service.
 
 The authoritative session is one JSONL file per session. Markdown is generated
-only as a view. Skill discovery and existing pi JSONL sessions are read-only
+only as a view. Skill discovery and existing JSONL sessions are read-only
 inputs. A skill project attached with `--project` uses the normal project write
 tools. Memory is writable only through the confined memory and scratchpad tools.
 
 ## Platforms and requirements
 
-- **OS**: Linux only. BSD and other Unix-like systems are untested and
+- **OS**: Linux only. BSD and other Unix-like systems are currently untested and
   unsupported; the sandbox wrapper assumes Linux Bubblewrap, procfs, and
   `nft` behaviour.
 - **Build:** OCaml with Dune 3.19 or newer, opam, and the packages declared in

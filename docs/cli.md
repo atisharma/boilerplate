@@ -48,8 +48,8 @@ When `--id` is omitted by `rpc`, `rpc-client`, `terminal`, or `tui`, the
 session id is derived from the canonical working directory. Its readable part
 is a lowercase ASCII slug of the full path with non-alphanumeric runs collapsed
 to single `-` separators, truncated to 80 bytes, followed by an 8-character hex
-digest of the canonical path; for example `/src/llms/boilerplate` maps to
-`src-llms-boilerplate-0ecbb8eb`. Explicit `--id` overrides the derivation,
+digest of the canonical path; for example `/path/to/boilerplate` maps to
+`path-to-boilerplate-<8-hex-digest>`. Explicit `--id` overrides the derivation,
 including `--id default` for older sessions. Deriving an id does not rename or
 migrate existing sessions.
 
@@ -315,10 +315,12 @@ errors still abort. Model requests use SSE streaming with
 `stream_options.include_usage=true`; each tool run with a model call appends an
 aggregate durable usage record. Every new model call persists per-call cost
 entries in `usage.cost`, with JSON `null` entries for unpriced or incomplete
-calls. Each call retains one usage record in the session that made it. RPC
-`get_state` follows subagent child references and reports inclusive `cost` and
-known `costSubtotal` in USD, using `null` for an unknown total or subtotal. The
-`Own` and `Subagents` fields expose the own and descendant components for
-`/state`. Terminal `/state` displays cost values as USD amounts or `unknown`;
-old usage records without cost remain readable and make the cumulative total
-unknown.
+calls. Each model call's usage is recorded only in the session that made it;
+no child usage record is copied into the parent. RPC `get_state` follows
+subagent child references and reports inclusive `cost` and known `costSubtotal`
+in USD, using `null` for an unknown total or subtotal. The `Own` and `Subagents`
+fields expose the own and descendant components for `/state`.
+`subagentUsageUnknown:true` marks a missing or unreadable child; numeric token
+and call sums are partial in that case. Terminal `/state` displays cost values
+as USD amounts or `unknown`; old usage records without cost remain readable and
+make the cumulative total unknown.

@@ -1,22 +1,21 @@
 # Configuration
 
-Configuration is TOML. There is no built-in `/pi` path or LLM provider, model,
-registry, or `baseUrl` default. Fixed public web-search provider endpoints for
-mwmbl, Mojeek, and Kagi are exceptions. The optional command
-provider uses only the executable configured by the operator. SearXNG uses the
-endpoint selected by `[search] url`, `BOILERPLATE_SEARCH_URL`, or `SEARXNG_URL`.
-Select a configuration file with `--config FILE`,
-`BOILERPLATE_CONFIG=FILE`, or the standard user path
-`$XDG_CONFIG_HOME/boilerplate/config.toml` (falling back to
+Configuration is TOML. There is no built-in LLM provider, model, registry, or
+`baseUrl` default. Fixed public web-search provider endpoints for mwmbl,
+Mojeek, and Kagi are exceptions. The optional command provider uses only the
+executable configured by the operator. SearXNG uses the endpoint selected by
+`[search] url`, `BOILERPLATE_SEARCH_URL`, or `SEARXNG_URL`. Select a
+configuration file with `--config FILE`, `BOILERPLATE_CONFIG=FILE`, or the
+standard user path `$XDG_CONFIG_HOME/boilerplate/config.toml` (falling back to
 `$HOME/.config/boilerplate/config.toml`). An explicitly selected missing file
 is an error; an absent default file leaves environment variables in effect.
 `--config` and `--session-dir` may each be specified at most once; duplicates
 are usage errors. `--network MODE` and repeatable `--secrets-mount DIR` are
 also global options and override their corresponding configuration values.
-Global options are accepted before the command. Fixed-argument
-commands also accept them in trailing option positions. For prompt-bearing
-commands, use the global-option-before-command form; words after the payload
-begins are not consumed as global options.
+Global options are accepted before the command. Fixed-argument commands also
+accept them in trailing option positions. For prompt-bearing commands, use the
+global-option-before-command form; words after the payload begins are not
+consumed as global options.
 
 `--help` and `-h` are top-level pre-command flags, as in `boilerplate --help`.
 They do not provide per-command help; use [CLI and sessions](cli.md) for command documentation.
@@ -67,7 +66,7 @@ precedence over the TOML value.
 `[agent] output_limit_retries` / `BOILERPLATE_OUTPUT_LIMIT_RETRIES` defaults to `6` and must be a non-negative integer; it bounds output-limit recovery retries in each tool run. `[agent] max_identical_tool_failures` / `BOILERPLATE_MAX_IDENTICAL_TOOL_FAILURES` defaults to `0` (disabled) and must be a non-negative integer; positive values enable the repeated-identical-failure guard. See [Tools, images, and context](tools.md#model-response-recovery-in-tool-runs) for recovery behavior.
 `[agent] auto_compact_max_tokens` / `BOILERPLATE_AUTO_COMPACT_MAX_TOKENS` defaults to `0` and must be a non-negative integer. When positive, the auto-compaction threshold is `min(percent/100 * contextWindow, auto_compact_max_tokens)`; `0` (the default) disables the cap and uses only the percent threshold.
 
-Recommended Nemochonk / Mistral 5 registry profile (local vLLM): set `contextWindow` to `1048576`, `reasoning` to `true`, `thinkingLevelMap` to map `low`/`high`/`max` (with `off` mapping to `low` if a minimum is required), and `compat.supportsReasoningEffort` to `true`. For local vLLM, use `samplingParams` `temperature: 1.0`, `top_p: 1.0`, and `min_p: 0.005`; on Mistral's API, omit `temperature`/`top_p` so the API picks its own. Stored thinking is replayed automatically for models with `reasoning: true`, matching Pi; `compat.requiresReasoningContentOnAssistantMessages` only controls whether assistant messages without thinking receive an empty `reasoning_content` field (explicit false disables that empty field).
+Example local registry profile: set `contextWindow` to `1048576`, `reasoning` to `true`, `thinkingLevelMap` to map `low`/`high`/`max` (with `off` mapping to `low` if a minimum is required), and `compat.supportsReasoningEffort` to `true`. For local vLLM, use `samplingParams` `temperature: 1.0`, `top_p: 1.0`, and `min_p: 0.005`; on a hosted API, omit `temperature`/`top_p` so the API picks its own. Stored thinking is replayed automatically for models with `reasoning: true`; `compat.requiresReasoningContentOnAssistantMessages` only controls whether assistant messages without thinking receive an empty `reasoning_content` field (explicit false disables that empty field).
 
 `[subagent] max_depth` / `BOILERPLATE_SUBAGENT_MAX_DEPTH` is a positive
 integer and defaults to `1`. The root has depth `0`, and the internal
@@ -155,7 +154,7 @@ not resolve roles or load prompt files again. The prompt uses the same bounded
 file rules as other prompt files. The file is opened non-blocking, must be regular, and is
 limited to 1 MiB. Missing, empty, whitespace-only, non-regular, and oversized
 files are explicit errors; the loader does not modify or clean up the file.
-Prompt contents are raw Markdown instructions, not pi agent YAML frontmatter.
+Prompt contents are raw Markdown instructions, not YAML frontmatter.
 After the child's normal `Prompt_runtime.load`, the role prompt is appended as
 `\n\n## Subagent role: <name>\n\n<role prompt>`, preserving the base harness,
 skills, documentation, and environment instructions.

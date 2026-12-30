@@ -88,7 +88,8 @@ let metrics_of_entries entries =
   { model_calls; usage; usage_records; total_tokens = derive_total_tokens usage }
 
 let cache_hit_rate metrics =
-  match metrics.usage.Model.cached_prompt_tokens, metrics.usage.Model.prompt_tokens with
+  match metrics.usage.Model.cached_prompt_tokens,
+        metrics.usage.Model.prompt_tokens with
   | Some cached, Some prompt when prompt > 0 ->
     Some (float cached /. float prompt)
   | _ -> None
@@ -103,6 +104,8 @@ let child_session_id json =
     | Some id when id <> "" -> Some id
     | _ -> None)
 
+(* Agent_loop persists subagent details under message.details.children. Run
+   records use child id; start/status handles also carry sessionId. *)
 let subagent_child_ids entries =
   List.fold_left
     (fun ids entry ->
@@ -135,8 +138,12 @@ type cached_session = {
 
 let cache = Hashtbl.create 32
 let cache_mutex = Mutex.create ()
+(* technical-debt: reset-all at 64 entries; upgrade path: per-entry eviction if
+   large session graphs make the reset visible. *)
 let max_cached_sessions = 64
 
+(* technical-debt: path/mtime/size assumes append-only settled children;
+   upgrade path: include a content hash or ctime if rewrites must be supported. *)
 let cache_lookup path modified size =
   Mutex.lock cache_mutex;
   Fun.protect
@@ -199,23 +206,22 @@ let add_fragment a b =
     unknown = a.unknown || b.unknown }
 
 let rec collect_descendant ~session_dir ~visited id =
-  if Hashtbl.mem visited id then Ok empty_fragment
+  if Hashtbl.mem visited id then empty_fragment
   else (
     Hashtbl.add visited id ();
     match read_cached ~session_dir id with
-    | Error _ -> Ok { metrics = unknown_metrics; unknown = true }
+    | Error _ -> { metrics = unknown_metrics; unknown = true }
     | Ok cached ->
-      let* descendants =
+      let descendants =
         collect_many ~session_dir ~visited empty_fragment cached.child_ids
       in
-      Ok
-        { metrics = add_metrics cached.metrics descendants.metrics;
-          unknown = descendants.unknown })
+      { metrics = add_metrics cached.metrics descendants.metrics;
+        unknown = descendants.unknown })
 
 and collect_many ~session_dir ~visited acc = function
-  | [] -> Ok acc
+  | [] -> acc
   | id :: rest ->
-    let* next = collect_descendant ~session_dir ~visited id in
+    let next = collect_descendant ~session_dir ~visited id in
     collect_many ~session_dir ~visited (add_fragment acc next) rest
 
 let aggregate_session ~session_dir ~id =
@@ -223,7 +229,7 @@ let aggregate_session ~session_dir ~id =
   let own = metrics_of_entries session.Session.entries in
   let visited = Hashtbl.create 16 in
   Hashtbl.add visited id ();
-  let* subagents =
+  let subagents =
     collect_many ~session_dir ~visited empty_fragment
       (subagent_child_ids session.Session.entries)
   in
@@ -233,3 +239,17 @@ let aggregate_session ~session_dir ~id =
       subagents = subagents.metrics;
       inclusive = add_metrics own subagents.metrics;
       subagent_usage_unknown = subagents.unknown }
+
+let session aggregate = aggregate.session
+let own aggregate = aggregate.own
+let subagents aggregate = aggregate.subagents
+let inclusive aggregate = aggregate.inclusive
+let subagent_usage_unknown aggregate = aggregate.subagent_usage_unknown
+
+let model_calls metrics = metrics.model_calls
+let prompt_tokens metrics = metrics.usage.Model.prompt_tokens
+let completion_tokens metrics = metrics.usage.Model.completion_tokens
+let cached_prompt_tokens metrics = metrics.usage.Model.cached_prompt_tokens
+let cache_creation_tokens metrics = metrics.usage.Model.cache_creation_tokens
+let usage_records metrics = metrics.usage_records
+let total_tokens metrics = metrics.total_tokens

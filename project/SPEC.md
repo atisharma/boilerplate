@@ -392,8 +392,9 @@ concise responses with paths. A replacement file replaces this base while the do
 - In tool runs, a `length` or `max_tokens` finish reason (case-insensitive) discards the response without persisting its text/tool calls or executing them when the per-run output-limit retry budget remains and more than one loop turn remains. Usage and model-call counts still include the discarded response. The next request gets tailored ephemeral user feedback (never persisted), and accepted responses clear it. Exhausted budgets and the last turn retain the existing acceptance behavior.
 - A response with no structured tool calls whose visible prose outside fenced/inline code contains textual tool-call syntax, or an offered tool name followed by a JSON object/array, is discarded and retried with ephemeral feedback requiring one valid JSON object matching the tool input schema, or a code block for displayed syntax. At most three consecutive text recoveries are allowed; accepted responses reset the count. Code examples and ordinary prose do not trigger it.
 - Each tool run with at least one model call appends one durable `type:"usage"` entry after its model turns, containing the aggregate `modelCalls` and a `usage` object with `promptTokens`, `completionTokens`, `totalTokens`, `cachedPromptTokens`, and `cacheCreationTokens` when reported, plus a `cost` summary for every new call; legacy records may omit it. Usage entries are excluded from the model-visible active path but remain in raw
-  session history. Each model call retains one usage entry in the session that
-  made it. `get_state` follows subagent tool-result child references recursively
+  session history. Each model call's usage is recorded only in the session that
+  made it; no child usage record is copied into the parent. `get_state` follows
+  subagent tool-result child references recursively
   and includes descendant usage without copying records into the parent. A failed tool execution, including an unknown tool, execution error, or nonzero exit, is returned to the model as a failed tool result and the loop continues; only fatal store, model, usage-append, or tool-loop errors abort the run. With `max_identical_tool_failures > 0`, consecutive failures with identical tool name, canonical JSON arguments, and result text stop at the limit with exactly `Stopped this turn because the same tool call failed repeatedly. Send a new message to try a different approach.` Success or any different failure resets the count.
 - The model-facing `shell` tool, CLI `shell` command, and `edit_file` post-edit `lint` command execute commands through non-interactive bash with profiles, rc files, and `BASH_ENV` disabled (`/usr/bin/env -u BASH_ENV /bin/bash --noprofile --norc -c COMMAND`). Fixed internal helpers for `write_file` and paged reads remain POSIX `/bin/sh`; validation commands execute directly without a shell.
 - The `edit_file` tool accepts required string `path`, `oldText`, and `newText`, optional boolean `replaceAll` (default `false`), and optional string `lint`. The aliases `old_string`, `new_string`, and `replace_all` are accepted. It replaces exact, non-overlapping occurrences in a regular file in the attached project or isolated workspace, requires a unique match unless `replaceAll` is true, rejects empty search text and unsafe paths, and writes through a temporary file plus atomic rename while preserving permissions. Files are limited to 16 MiB. A non-empty `lint` command runs after the edit in the same project or session sandbox; lint failure is reported with the edit retained and does not roll back the write. A read-only project rejects the edit with `project is read-only`.
@@ -1401,7 +1402,11 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   prompt-plus-completion derivation above; the inclusive value is the sum of
   own and descendant totals. `cacheHitRate` and `contextTokens` remain
   parent-only. A missing or unreadable referenced child contributes unknown
-  cost and sets `subagentUsageUnknown:true`; known subtotals remain available.
+  cost and sets `subagentUsageUnknown:true`. Its token and call fields are
+  unavailable, so numeric subagent and inclusive token/call sums are partial
+  while that flag is true; known cost subtotals remain available. A readable
+  child with no usage entries adds no unknown call; its component cost remains
+  null under the existing no-cost-information rule.
   Forks copy raw entries, so a fork can report the same child spend as its
   source. Corpus accounting must distinguish forks by `parentSession` and must
   not sum a parent with its descendants. The model-facing `state` tool retains
@@ -1553,7 +1558,7 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   current context against the model context limit. The
   context and inclusive usage readouts refresh from a fresh `get_state` after
   `agent_settled`, `context_compacted`, or `subagent_count` events and after a
-  successful `compact` response;
+  successful `compact` or `rollback` response;
   intermediate message and tool events do not trigger state requests. Typing and
   slash commands request a redraw, and submitting a slash command clears the
   editor.
@@ -2080,18 +2085,20 @@ Requirement R147 [event]:
 
 Requirement R148 [event]:
   When an `agent_settled`, `context_compacted`, or `subagent_count` event arrives,
-  or a `compact` response succeeds, the TUI client shall request a fresh
-  `get_state` so the footer context and inclusive usage readouts reflect the
-  updated state.
-  Because the footer must not remain stale after a turn or compaction.
+  or a `compact` or `rollback` response succeeds, the TUI client shall request a
+  fresh `get_state` so the footer context and inclusive usage readouts reflect
+  the updated state.
+  Because the footer must not remain stale after a turn, compaction, rollback,
+  or subagent settlement.
 
   Verify tui-footer-context-refresh:
     Given a TUI session with a known context readout.
     When an `agent_settled`, `context_compacted`, or `subagent_count` event arrives.
     Expect a fresh `get_state` request and updated footer state.
-    When a successful `compact` response arrives.
+    When a successful `compact` or `rollback` response arrives.
     Expect a fresh `get_state` request.
-    When a failed `compact` response or an intermediate message event arrives.
+    When a failed `compact` or `rollback` response or an intermediate message
+    event arrives.
     Expect no state request.
 
 ### Errors

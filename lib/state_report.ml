@@ -6,21 +6,26 @@ let value_text = function
   | `Null -> "null"
   | json -> Yojson.Basic.to_string json
 
+let cost_labels =
+  ["cost", "cost (USD)"; "costSubtotal", "cost subtotal (USD)"]
+
+let breakdown_labels =
+  (["modelCalls", "model calls";
+    "promptTokens", "prompt tokens";
+    "completionTokens", "completion tokens";
+    "totalTokens", "total tokens";
+    "cachedPromptTokens", "cached prompt tokens";
+    "cacheCreationTokens", "cache creation tokens"]
+   @ cost_labels
+   @ ["usageRecords", "usage records"])
+
 let breakdown_label key =
   List.find_map
     (fun (prefix, label) ->
       if key = prefix ^ "Own" then Some ("own " ^ label)
       else if key = prefix ^ "Subagents" then Some ("subagent " ^ label)
       else None)
-    ["modelCalls", "model calls";
-     "promptTokens", "prompt tokens";
-     "completionTokens", "completion tokens";
-     "totalTokens", "total tokens";
-     "cachedPromptTokens", "cached prompt tokens";
-     "cacheCreationTokens", "cache creation tokens";
-     "cost", "cost (USD)";
-     "costSubtotal", "cost subtotal (USD)";
-     "usageRecords", "usage records"]
+    breakdown_labels
 
 let label key =
   match key with
@@ -86,10 +91,11 @@ let usd_number = function
   | `Int value when value >= 0 -> Some (float_of_int value)
   | _ -> None
 
-let is_cost_field = function
-  | "cost" | "costSubtotal" | "costOwn" | "costSubagents"
-  | "costSubtotalOwn" | "costSubtotalSubagents" -> true
-  | _ -> false
+let is_cost_field key =
+  List.exists
+    (fun (prefix, _) ->
+      key = prefix || key = prefix ^ "Own" || key = prefix ^ "Subagents")
+    cost_labels
 
 let value key json =
   match key, json with

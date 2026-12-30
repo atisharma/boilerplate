@@ -228,19 +228,20 @@ let optional_float_json = function
   | _ -> `Null
 
 let breakdown_fields suffix (metrics : Usage_report.metrics) =
-  let usage = metrics.Usage_report.usage in
   let cost_total, cost_subtotal = Usage_report.cost_totals metrics in
-  ["modelCalls" ^ suffix, `Int metrics.Usage_report.model_calls;
-   "promptTokens" ^ suffix, optional_int_json usage.Model.prompt_tokens;
-   "completionTokens" ^ suffix, optional_int_json usage.Model.completion_tokens;
-   "totalTokens" ^ suffix, `Int metrics.Usage_report.total_tokens;
+  ["modelCalls" ^ suffix, `Int (Usage_report.model_calls metrics);
+   "promptTokens" ^ suffix,
+   optional_int_json (Usage_report.prompt_tokens metrics);
+   "completionTokens" ^ suffix,
+   optional_int_json (Usage_report.completion_tokens metrics);
+   "totalTokens" ^ suffix, `Int (Usage_report.total_tokens metrics);
    "cachedPromptTokens" ^ suffix,
-   optional_int_json usage.Model.cached_prompt_tokens;
+   optional_int_json (Usage_report.cached_prompt_tokens metrics);
    "cacheCreationTokens" ^ suffix,
-   optional_int_json usage.Model.cache_creation_tokens;
+   optional_int_json (Usage_report.cache_creation_tokens metrics);
    "cost" ^ suffix, optional_float_json cost_total;
    "costSubtotal" ^ suffix, optional_float_json cost_subtotal;
-   "usageRecords" ^ suffix, `Int metrics.Usage_report.usage_records]
+   "usageRecords" ^ suffix, `Int (Usage_report.usage_records metrics)]
 
 let legacy_metadata provider_model profile thinking =
   match String.index_opt provider_model '/' with
@@ -292,7 +293,7 @@ let handle_get_state ~server command =
     state_snapshot server.state
   in
   let* aggregate = Usage_report.aggregate_session ~session_dir ~id in
-  let session = aggregate.Usage_report.session in
+  let session = Usage_report.session aggregate in
   let* session_name = Session.display_name session in
   let project_dir =
     match Project.of_env () with
@@ -320,13 +321,12 @@ let handle_get_state ~server command =
     | Some metadata -> metadata.Model_profile.thinking
     | None -> (match thinking with Some level -> level | None -> "off")
   in
-  let own = aggregate.Usage_report.own in
-  let subagents = aggregate.Usage_report.subagents in
-  let inclusive = aggregate.Usage_report.inclusive in
-  let model_calls = inclusive.Usage_report.model_calls in
-  let usage = inclusive.Usage_report.usage in
-  let usage_records = inclusive.Usage_report.usage_records in
-  let total_tokens = inclusive.Usage_report.total_tokens in
+  let own = Usage_report.own aggregate in
+  let subagents = Usage_report.subagents aggregate in
+  let inclusive = Usage_report.inclusive aggregate in
+  let model_calls = Usage_report.model_calls inclusive in
+  let usage_records = Usage_report.usage_records inclusive in
+  let total_tokens = Usage_report.total_tokens inclusive in
   let cache_hit_rate =
     match Usage_report.cache_hit_rate own with
     | Some rate -> `Float rate
@@ -391,11 +391,15 @@ let handle_get_state ~server command =
        "pendingQueue",
        `Assoc ["steer", `Int pending_steer; "followUp", `Int pending_follow_up];
        "modelCalls", `Int model_calls;
-       "promptTokens", optional_int_json usage.Model.prompt_tokens;
-       "completionTokens", optional_int_json usage.Model.completion_tokens;
+       "promptTokens",
+       optional_int_json (Usage_report.prompt_tokens inclusive);
+       "completionTokens",
+       optional_int_json (Usage_report.completion_tokens inclusive);
        "totalTokens", `Int total_tokens;
-       "cachedPromptTokens", optional_int_json usage.Model.cached_prompt_tokens;
-       "cacheCreationTokens", optional_int_json usage.Model.cache_creation_tokens;
+       "cachedPromptTokens",
+       optional_int_json (Usage_report.cached_prompt_tokens inclusive);
+       "cacheCreationTokens",
+       optional_int_json (Usage_report.cache_creation_tokens inclusive);
        "cacheHitRate", cache_hit_rate;
        "cost", optional_float_json cost_total;
        "costSubtotal", optional_float_json cost_subtotal;
@@ -410,7 +414,7 @@ let handle_get_state ~server command =
       @ breakdown_fields "Own" own
       @ breakdown_fields "Subagents" subagents
       @ ["subagentUsageUnknown",
-         `Bool aggregate.Usage_report.subagent_usage_unknown]
+         `Bool (Usage_report.subagent_usage_unknown aggregate)]
       @ Runtime_visibility.fields runtime)
   in
   command_response (Util.string_field "id" command) "get_state" true (`Data data)

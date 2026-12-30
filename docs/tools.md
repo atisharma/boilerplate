@@ -169,20 +169,22 @@ Reasoning tokens remain part of output and are not priced separately.
 
 New usage records include `usage.cost`, with per-call entries and a known
 subtotal when available; unpriced or incomplete calls use JSON `null` entries.
-Each model call retains one usage record in the session that made it.
-`get_state` follows subagent tool-result child references recursively and
-reports inclusive `cost` and `costSubtotal`: `cost` is the cumulative USD total
-or `null` when any contributing call is unknown, and `costSubtotal` is the known
-subtotal or `null`. Legacy records without cost remain readable. A stored
-summary whose call count disagrees with `modelCalls` contributes an unknown call
-and no trusted subtotal.
+Each model call's usage is recorded only in the session that made it; no child
+usage record is copied into the parent. `get_state` follows subagent tool-result
+child references recursively and reports inclusive `cost` and `costSubtotal`:
+`cost` is the cumulative USD total or `null` when any contributing call is
+unknown, and `costSubtotal` is the known subtotal or `null`. Legacy records
+without cost remain readable. A stored summary whose call count disagrees with
+`modelCalls` contributes an unknown call and no trusted subtotal.
 The existing token and call fields are inclusive as well. `Own` and `Subagents`
 suffixes expose own and descendant components, including `costOwn`,
-`costSubagents`, `costSubtotalOwn`, and `costSubtotalSubagents`. Terminal
-`/state` renders cost fields as USD amounts or `unknown` and labels the
-breakdown. The wide TUI footer shows the inclusive `cost:<amount>` or
-`cost:unknown` (medium and narrow footers omit it). See `project/SPEC.md` for
-the complete JSON schema.
+`costSubagents`, `costSubtotalOwn`, and `costSubtotalSubagents`. When
+`subagentUsageUnknown` is true, a referenced child could not be read. Its usage
+is unknown: cost is `null`, and numeric token and call sums are partial rather
+than complete. Known cost subtotals remain available. Terminal `/state` renders
+cost fields as USD amounts or `unknown` and labels the breakdown. The wide TUI
+footer shows the inclusive `cost:<amount>` or `cost:unknown` (medium and narrow
+footers omit it). See `project/SPEC.md` for the complete JSON schema.
 
 ## Multimodal images
 

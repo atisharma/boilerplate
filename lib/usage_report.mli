@@ -1,31 +1,32 @@
 (** Usage metrics and reference-based subagent rollups for RPC state.
 
-    Each model call remains recorded only in the session that made it. The
-    aggregate follows subagent tool-result child references recursively and
+    Each model call's usage remains recorded only in the session that made it.
+    The aggregate follows subagent tool-result child references recursively and
     never writes usage into the parent session. *)
 
-type metrics = {
-  model_calls : int;
-  usage : Model.usage;
-  usage_records : int;
-  total_tokens : int;
-}
+type metrics
+type aggregate
 
-type aggregate = {
-  session : Session.t;
-  own : metrics;
-  subagents : metrics;
-  inclusive : metrics;
-  subagent_usage_unknown : bool;
-}
+val session : aggregate -> Session.t
+val own : aggregate -> metrics
+val subagents : aggregate -> metrics
+val inclusive : aggregate -> metrics
+val subagent_usage_unknown : aggregate -> bool
 
+val model_calls : metrics -> int
+val prompt_tokens : metrics -> int option
+val completion_tokens : metrics -> int option
+val cached_prompt_tokens : metrics -> int option
+val cache_creation_tokens : metrics -> int option
+val usage_records : metrics -> int
+val total_tokens : metrics -> int
 val cache_hit_rate : metrics -> float option
 val cost_totals : metrics -> float option * float option
 
 (** [aggregate_session] reads [id] and its referenced descendants. A missing or
     unreadable descendant contributes unknown cost and sets
     [subagent_usage_unknown], rather than being treated as a zero-cost session.
-    Token and call fields for that descendant are unavailable; the boolean
-    makes that partial subagent component explicit. *)
+    Token and call fields for that descendant are unavailable; numeric token
+    and call sums are partial while the boolean is true. *)
 val aggregate_session :
   session_dir:string -> id:string -> (aggregate, string) result

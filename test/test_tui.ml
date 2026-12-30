@@ -3467,21 +3467,26 @@ let test_subagent_count_refreshes_footer () =
           Unix.putenv "RPC_SUBAGENT_COUNT_MARKER" marker;
           Unix.putenv "RPC_SUBAGENT_COUNT_LOG" log;
           let script =
-            "#!/usr/bin/env python3\nimport os, sys\nfor line in sys.stdin:\n  with open(os.environ['RPC_SUBAGENT_COUNT_LOG'], 'a') as log:\n    log.write(line)\n  if '\"get_state\"' in line:\n    print('{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"cost\":0.5,\"activeSubagents\":1}}', flush=True)\n    open(os.environ['RPC_SUBAGENT_COUNT_MARKER'], 'w').close()\n"
+            "#!/usr/bin/env python3\nimport os, sys\nfor line in sys.stdin:\n  with open(os.environ['RPC_SUBAGENT_COUNT_LOG'], 'a') as log:\n    log.write(line)\n  if '\"get_state\"' in line:\n    print('{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"cost\":0.5}}', flush=True)\n    open(os.environ['RPC_SUBAGENT_COUNT_MARKER'], 'w').close()\n"
           in
           with_runtime directory script (fun runtime ->
               Tui.handle_rpc_record runtime
                 (`Assoc ["type", `String "subagent_count"; "active", `Int 1]);
+              assert ((Tui.state runtime).active_subagents = 1);
               wait_for_path marker;
               Tui.read_rpc runtime;
-              assert ((Tui.state runtime).active_subagents = 1);
               assert ((Tui.state runtime).cost = Some 0.5);
               let footer =
                 plain
                   (View.footer_lines (Tui.state runtime) ~image_count:0 ~width:120)
               in
               assert (contains footer "cost:$0.50");
-              assert (contains (read_file log) "get_state"))))
+              let state_requests =
+                read_file log |> String.split_on_char '\n'
+                |> List.filter (fun line -> contains line "get_state")
+                |> List.length
+              in
+              assert (state_requests = 1))))
 
 let test_stderr_drains_and_eof_is_quiescent () =
   Test_support.run_isolated (fun () ->

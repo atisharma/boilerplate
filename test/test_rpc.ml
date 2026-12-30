@@ -1716,27 +1716,35 @@ let test_rpc_get_state_subagent_usage () =
              (Some (prompt + completion)) (Some cached) (Some creation)) with
           Model.cost = Some { calls = [Some cost] } }
       in
-      let child_ref id = `Assoc ["id", `String id; "sessionId", `String id] in
-      let details ids = `Assoc ["children", `List (List.map child_ref ids)] in
+      let id_ref id = `Assoc ["id", `String id] in
+      let session_ref id = `Assoc ["sessionId", `String id] in
+      let details refs = `Assoc ["children", `List refs] in
       let raw_subagent parent_id depth : Session.subagent = { parent_id; depth } in
+      (* Duplicate references and a grandchild-to-root cycle must not duplicate
+         usage or recurse forever. Run-style id and start-style sessionId
+         references are both exercised. *)
       write_raw_session directory "root"
         [ raw_message "root-user" None "user" "root";
           raw_tool_result "root-child-result" (Some "root-user") "subagent"
-            (details ["child"]);
+            (details [id_ref "child"; id_ref "child"]);
           raw_message "root-assistant" (Some "root-child-result") "assistant" "done";
           raw_usage "root-usage" (Some "root-assistant") 1
             (priced 0.1 10 2 1 1) ];
       write_raw_session ~subagent:(raw_subagent "root" 1) directory "child"
         [ raw_message "child-user" None "user" "child";
           raw_tool_result "child-grand-result" (Some "child-user") "subagent"
-            (details ["grandchild"]);
+            (details [session_ref "grandchild"]);
           raw_message "child-assistant" (Some "child-grand-result") "assistant"
             "done";
           raw_usage "child-usage" (Some "child-assistant") 1
             (priced 0.2 20 3 20 2) ];
       write_raw_session ~subagent:(raw_subagent "child" 2) directory "grandchild"
         [ raw_message "grand-user" None "user" "grand";
-          raw_usage "grand-usage" (Some "grand-user") 1
+          raw_tool_result "grand-root-result" (Some "grand-user") "subagent"
+            (details [session_ref "root"]);
+          raw_message "grand-assistant" (Some "grand-root-result") "assistant"
+            "done";
+          raw_usage "grand-usage" (Some "grand-assistant") 1
             (priced 0.4 30 4 30 3) ];
       let request id =
         let output, errors, status =
@@ -1799,6 +1807,12 @@ let test_rpc_get_state_subagent_usage () =
       assert (usage_count parent = 1);
       assert (usage_count child = 1);
       assert (List.length parent.Session.entries = 4);
+      let before_append =
+        ok (Usage_report.aggregate_session ~session_dir:directory ~id:"root")
+      in
+      assert (Usage_report.model_calls (Usage_report.own before_append) = 1);
+      assert (Usage_report.model_calls (Usage_report.subagents before_append) = 2);
+      assert (Usage_report.model_calls (Usage_report.inclusive before_append) = 3);
       let _ =
         ok
           (Store.append_usage ~session_dir:directory ~id:"child" ~model_calls:1
@@ -1808,9 +1822,9 @@ let test_rpc_get_state_subagent_usage () =
         ok
           (Usage_report.aggregate_session ~session_dir:directory ~id:"root")
       in
-      assert (aggregate.Usage_report.own.Usage_report.model_calls = 1);
-      assert (aggregate.Usage_report.subagents.Usage_report.model_calls = 3);
-      assert (aggregate.Usage_report.inclusive.Usage_report.model_calls = 4))
+      assert (Usage_report.model_calls (Usage_report.own aggregate) = 1);
+      assert (Usage_report.model_calls (Usage_report.subagents aggregate) = 3);
+      assert (Usage_report.model_calls (Usage_report.inclusive aggregate) = 4))
 
 let test_rpc_get_state_subagent_unknown_usage () =
   with_temp_dir (fun directory ->
@@ -1841,6 +1855,11 @@ let test_rpc_get_state_subagent_unknown_usage () =
           raw_usage "legacy-usage" (Some "legacy-user") 1
             (test_usage (Some 5) (Some 1) (Some 6) None None) ];
       write_raw_session directory "missing-root" (root_entries "missing-child");
+      write_raw_session directory "malformed-root" (root_entries "malformed-child");
+      write (Store.session_path directory "malformed-child") "{not jsonl}\n";
+      write_raw_session directory "empty-child-root" (root_entries "empty-child");
+      write_raw_session ~subagent:(raw_subagent "empty-child-root" 1) directory
+        "empty-child" [ raw_message "empty-user" None "user" "empty" ];
       let request id =
         let output, errors, status =
           run_rpc_commands ~id ~directory ~config
@@ -1861,7 +1880,36 @@ let test_rpc_get_state_subagent_unknown_usage () =
        | _ -> failwith "known own cost subtotal was lost");
       let data = request "missing-root" in
       assert (json_field "cost" data = Some `Null);
-      assert (json_field "subagentUsageUnknown" data = Some (`Bool true)))
+      (match json_field "costSubtotal" data with
+       | Some (`Float subtotal) -> assert (abs_float (subtotal -. 0.25) < 0.0000001)
+       | _ -> failwith "missing child discarded the known own subtotal");
+      assert (json_field "modelCalls" data = Some (`Int 1));
+      assert (json_field "promptTokens" data = Some (`Int 10));
+      assert (json_field "modelCallsSubagents" data = Some (`Int 0));
+      assert (json_field "promptTokensSubagents" data = Some (`Int 0));
+      assert (json_field "usageRecordsSubagents" data = Some (`Int 0));
+      assert (json_field "costSubagents" data = Some `Null);
+      assert (json_field "subagentUsageUnknown" data = Some (`Bool true));
+      let data = request "malformed-root" in
+      assert (json_field "cost" data = Some `Null);
+      assert (json_field "costSubagents" data = Some `Null);
+      assert (json_field "subagentUsageUnknown" data = Some (`Bool true));
+      (match json_field "costSubtotal" data with
+       | Some (`Float subtotal) -> assert (abs_float (subtotal -. 0.25) < 0.0000001)
+       | _ -> failwith "malformed child discarded the known own subtotal");
+      (* A readable child with no usage adds no unknown call. Its component
+         has no cost information, so the existing empty-cost rule stays null. *)
+      let data = request "empty-child-root" in
+      assert (json_field "subagentUsageUnknown" data = Some (`Bool false));
+      assert (json_field "costSubagents" data = Some `Null);
+      assert (json_field "costSubtotalSubagents" data = Some `Null);
+      assert (json_field "modelCallsSubagents" data = Some (`Int 0));
+      assert (json_field "usageRecordsSubagents" data = Some (`Int 0));
+      (match json_field "cost" data, json_field "costSubtotal" data with
+       | Some (`Float total), Some (`Float subtotal) ->
+         assert (abs_float (total -. 0.25) < 0.0000001);
+         assert (abs_float (subtotal -. 0.25) < 0.0000001)
+       | _ -> failwith "readable empty child made the parent cost unknown"))
 
 let test_rpc_prompt_multiple_tool_failures_allow_recovery () =
   (* Two unknown tools in one turn both produce failed results; the model can
