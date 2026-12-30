@@ -176,7 +176,10 @@ tool_timeout_seconds = 30
 
 [search]
 # url = "http://127.0.0.1:8080/search"
-cache_dir = "./search-cache"
+# Web search and fetch cache root; use an absolute path. Defaults to
+# $XDG_CACHE_HOME/boilerplate/search, falling back to
+# $HOME/.cache/boilerplate/search.
+# cache_dir = "/home/you/.cache/boilerplate/search"
 # SQLite FTS5 session-index settings. Environment equivalents are
 # BOILERPLATE_SESSION_INDEX_CANDIDATES,
 # BOILERPLATE_SESSION_INDEX_RECENCY_WEIGHT_PERCENT,

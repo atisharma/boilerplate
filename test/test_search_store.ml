@@ -349,7 +349,7 @@ let test_slice_and_find_edges () =
   in
   assert (contains long_match ("position 0: " ^ String.make 200 'x' ^ "..."))
 
-let test_prune_keeps_search_entries () =
+let test_prune_keeps_search_entries_below_limit () =
   with_temp_dir (fun directory ->
       let cache = Filename.concat directory "cache" in
       Unix.putenv "BOILERPLATE_SEARCH_CACHE" cache;
@@ -362,6 +362,59 @@ let test_prune_keeps_search_entries () =
         ()
       done;
       assert (ok (Search_store.load_search ~id:search_id) = "search body"))
+
+let test_prune_keeps_newest_search_entries () =
+  with_temp_dir (fun directory ->
+      let cache = Filename.concat directory "cache" in
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" cache;
+      let fetch_id =
+        ok
+          (Search_store.save_fetch ~url:"https://example.com/keep"
+             ~text:"fetch body")
+      in
+      let search_ids =
+        List.init 66 (fun index ->
+            let id =
+              ok
+                (Search_store.save_search ~query:("q" ^ string_of_int index)
+                   ~text:("search " ^ string_of_int index))
+            in
+            let path = Filename.concat cache (id ^ ".json") in
+            let stamp = float_of_int (1000 + index) in
+            Unix.utimes path stamp stamp;
+            id)
+      in
+      let last = ok (Search_store.save_search ~query:"last" ~text:"last search") in
+      let evicted = List.filteri (fun index _ -> index < 3) search_ids in
+      let retained = List.filteri (fun index _ -> index >= 3) search_ids in
+      List.iter
+        (fun id ->
+          assert (
+            match Search_store.load_search ~id with
+            | Error _ -> true
+            | Ok _ -> false))
+        evicted;
+      List.iteri
+        (fun index id ->
+          assert (ok (Search_store.load_search ~id) = "search " ^ string_of_int (index + 3)))
+        retained;
+      assert (ok (Search_store.load_search ~id:last) = "last search");
+      assert (ok (Search_store.load_fetch ~id:fetch_id) = "fetch body");
+      let count kind =
+        Sys.readdir cache |> Array.to_list
+        |> List.filter (fun name -> Filename.check_suffix name ".json")
+        |> List.filter (fun name ->
+               match Boilerplate.Util.read_text (Filename.concat cache name) with
+               | Error _ -> false
+               | Ok text -> (
+                 match Yojson.Basic.from_string text with
+                 | `Assoc fields ->
+                   List.assoc_opt "kind" fields = Some (`String kind)
+                 | _ -> false))
+        |> List.length
+      in
+      assert (count "search" = 64);
+      assert (count "fetch" = 1))
 
 let test_prune_skips_symlinks_and_malformed_entries () =
   with_temp_dir (fun directory ->
@@ -405,11 +458,61 @@ let test_prune_skips_symlinks_and_malformed_entries () =
       in
       assert (List.length names = 64))
 
+let test_directory_defaults () =
+  let saved name = Sys.getenv_opt name in
+  let restore name = function
+    | Some value -> Unix.putenv name value
+    | None -> Unix.putenv name ""
+  in
+  let search_cache = saved "BOILERPLATE_SEARCH_CACHE" in
+  let xdg = saved "XDG_CACHE_HOME" in
+  let home = saved "HOME" in
+  Fun.protect
+    ~finally:(fun () ->
+      restore "BOILERPLATE_SEARCH_CACHE" search_cache;
+      restore "XDG_CACHE_HOME" xdg;
+      restore "HOME" home)
+    (fun () ->
+      with_temp_dir (fun directory ->
+          let xdg_dir = Filename.concat directory "xdg" in
+          let home_dir = Filename.concat directory "home" in
+          Unix.putenv "BOILERPLATE_SEARCH_CACHE" "";
+          Unix.putenv "XDG_CACHE_HOME" xdg_dir;
+          Unix.putenv "HOME" home_dir;
+          assert (
+            ok (Search_store.directory ())
+            = Filename.concat xdg_dir "boilerplate/search");
+          Unix.putenv "BOILERPLATE_SEARCH_CACHE"
+            (Filename.concat directory "explicit");
+          assert (
+            ok (Search_store.directory ()) = Filename.concat directory "explicit");
+          Unix.putenv "BOILERPLATE_SEARCH_CACHE" "";
+          Unix.putenv "XDG_CACHE_HOME" "relative/cache";
+          assert (
+            ok (Search_store.directory ())
+            = Filename.concat home_dir ".cache/boilerplate/search");
+          Unix.putenv "XDG_CACHE_HOME" "";
+          assert (
+            ok (Search_store.directory ())
+            = Filename.concat home_dir ".cache/boilerplate/search");
+          Unix.putenv "HOME" "relative/home";
+          assert (
+            match Search_store.directory () with
+            | Error _ -> true
+            | Ok _ -> false);
+          Unix.putenv "HOME" "";
+          assert (
+            match Search_store.directory () with
+            | Error _ -> true
+            | Ok _ -> false)))
+
 let () =
+  test_directory_defaults ();
   test_cache_round_trip_and_views ();
   test_fetch_retention_and_truncation ();
   test_load_validation ();
   test_slice_and_find_edges ();
-  test_prune_keeps_search_entries ();
+  test_prune_keeps_search_entries_below_limit ();
+  test_prune_keeps_newest_search_entries ();
   test_prune_skips_symlinks_and_malformed_entries ();
   print_endline "test_search_store: ok"

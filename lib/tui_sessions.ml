@@ -237,8 +237,145 @@ let classify id ids = function
       | Some () -> Some ({ parent_id = None; depth = 1 } : subagent)
       | None -> None))
 
-let file_mtime session_dir id =
-  try (Unix.stat (Store.session_path session_dir id)).Unix.st_mtime with _ -> 0.0
+module String_map = Map.Make (String)
+
+(* Per-session metadata cache, kept beside the session files. Validation uses
+   the file modification time and size, so a session that was appended to is
+   parsed again; readability is checked on each list. The cache is best
+   effort: a missing, corrupt or unwritable cache only costs a full parse of
+   the session files. *)
+let cache_version = 1
+let cache_filename = ".resume-cache.json"
+let cache_max_bytes = 32 * 1024 * 1024
+
+type cache_entry = {
+  cache_mtime_key : string;
+  cache_size : int;
+  cache_name : string option;
+  cache_cwd : string option;
+  cache_marker : Session.subagent option;
+}
+
+let cache_path session_dir = Filename.concat session_dir cache_filename
+
+let mtime_text mtime = Printf.sprintf "%.17g" mtime
+
+let opt_string_field name json =
+  match Util.field name json with
+  | Some `Null -> Some None
+  | Some (`String value) -> Some (Some value)
+  | Some _ | None -> None
+
+let opt_int_field name json =
+  match Util.field name json with
+  | Some (`Int value) -> Some value
+  | _ -> None
+
+let decode_marker json =
+  match Util.field "marker" json with
+  | Some `Null -> Some None
+  | Some (`Assoc _ as marker) -> (
+    match opt_string_field "parent_id" marker, opt_int_field "depth" marker with
+    | Some (Some parent_id), Some depth ->
+      Some (Some ({ Session.parent_id; depth } : Session.subagent))
+    | _ -> None)
+  | Some _ | None -> None
+
+let decode_cache_entry json =
+  match json with
+  | `Assoc _ -> (
+    match
+      ( opt_string_field "mtime" json,
+        opt_int_field "size" json,
+        opt_string_field "name" json,
+        opt_string_field "cwd" json,
+        decode_marker json )
+    with
+    | Some (Some mtime), Some size, Some name, Some cwd, Some marker ->
+      Some
+        { cache_mtime_key = mtime;
+          cache_size = size;
+          cache_name = name;
+          cache_cwd = cwd;
+          cache_marker = marker }
+    | _ -> None)
+  | _ -> None
+
+let load_cache session_dir =
+  match Util.read_text ~max_bytes:cache_max_bytes (cache_path session_dir) with
+  | Error _ -> String_map.empty
+  | Ok text -> (
+    try
+      let json = Yojson.Basic.from_string text in
+      match Util.field "version" json, Util.field "entries" json with
+      | Some (`Int version), Some (`Assoc entries) when version = cache_version ->
+        List.fold_left
+          (fun cache (id, entry_json) ->
+            match decode_cache_entry entry_json with
+            | Some entry -> String_map.add id entry cache
+            | None -> cache)
+          String_map.empty entries
+      | _ -> String_map.empty
+    with Yojson.Json_error _ -> String_map.empty)
+
+let encode_marker = function
+  | None -> `Null
+  | Some (marker : Session.subagent) ->
+    `Assoc
+      [ ("parent_id", `String marker.parent_id); ("depth", `Int marker.depth) ]
+
+let encode_cache_entry entry =
+  `Assoc
+    [ ("mtime", `String entry.cache_mtime_key);
+      ("size", `Int entry.cache_size);
+      ( "name",
+        match entry.cache_name with Some name -> `String name | None -> `Null );
+      ( "cwd",
+        match entry.cache_cwd with Some cwd -> `String cwd | None -> `Null );
+      ("marker", encode_marker entry.cache_marker) ]
+
+(* technical-debt: a crash between temp file creation and rename leaves a
+   hidden .resume-cache*.tmp file in the session directory; no sweep runs and
+   the litter is harmless. *)
+let save_cache session_dir entries =
+  let json =
+    `Assoc
+      [ ("version", `Int cache_version);
+        ( "entries",
+          `Assoc
+            (String_map.bindings entries
+            |> List.map (fun (id, entry) -> (id, encode_cache_entry entry))) )
+      ]
+  in
+  match Filename.temp_file ~temp_dir:session_dir ".resume-cache" ".tmp" with
+  | exception Sys_error _ -> ()
+  | temporary -> (
+    match
+      Util.write_text ~chmod:0o600 temporary (Yojson.Basic.to_string json)
+    with
+    | Error _ -> (try Sys.remove temporary with Sys_error _ -> ())
+    | Ok () -> (
+      try Sys.rename temporary (cache_path session_dir)
+      with Sys_error _ -> (try Sys.remove temporary with Sys_error _ -> ())))
+
+let entry_of_session ~mtime_key ~size session =
+  { cache_mtime_key = mtime_key;
+    cache_size = size;
+    cache_name =
+      (match Session.display_name session with
+      | Ok name -> name
+      | Error _ -> None);
+    cache_cwd = Session.cwd session;
+    cache_marker = Session.subagent session }
+
+let cwd_detail cwd =
+  match cwd with Some path -> path | None -> "no cwd metadata"
+
+let readable_path path =
+  try
+    Unix.access path [Unix.R_OK];
+    true
+  with Unix.Unix_error _ -> false
 
 let list session_dir =
   try
@@ -252,29 +389,67 @@ let list session_dir =
                if Store.valid_id id then Some id else None
              else None)
       in
+      let cached = load_cache session_dir in
+      let entries = ref String_map.empty in
+      let stat_failed = ref false in
       let infos =
         List.map
           (fun id ->
-            let mtime = file_mtime session_dir id in
-            match Store.read ~session_dir ~id with
-            | Ok session ->
-              let subagent = classify id ids (Session.subagent session) in
-              let cwd = Session.cwd session in
-              let name =
-                match Session.display_name session with
-                | Ok name -> name
-                | Error _ -> None
-              in
-              { id; name; cwd; readable = true;
-                detail =
-                  (match cwd with Some path -> path | None -> "no cwd metadata");
-                mtime; subagent }
+            let path = Store.session_path session_dir id in
+            let mtime, size =
+              try
+                let stats = Unix.stat path in
+                (stats.Unix.st_mtime, stats.Unix.st_size)
+              with _ ->
+                stat_failed := true;
+                (0.0, -1)
+            in
+            let mtime_key = mtime_text mtime in
+            let cached_entry =
+              match String_map.find_opt id cached with
+              | Some entry
+                when size >= 0
+                     && entry.cache_mtime_key = mtime_key
+                     && entry.cache_size = size
+                     && readable_path path ->
+                Some entry
+              | _ -> None
+            in
+            let entry_result =
+              match cached_entry with
+              | Some entry ->
+                entries := String_map.add id entry !entries;
+                Ok entry
+              | None -> (
+                match Store.read ~session_dir ~id with
+                | Ok session ->
+                  let entry = entry_of_session ~mtime_key ~size session in
+                  if size >= 0 then
+                    entries := String_map.add id entry !entries;
+                  Ok entry
+                | Error error -> Error error)
+            in
+            match entry_result with
+            | Ok entry ->
+              { id;
+                name = entry.cache_name;
+                cwd = entry.cache_cwd;
+                readable = true;
+                detail = cwd_detail entry.cache_cwd;
+                mtime;
+                subagent = classify id ids entry.cache_marker }
             | Error error ->
-              let subagent = classify id ids None in
-              { id; name = None; cwd = None; readable = false; detail = error;
-                mtime; subagent })
+              { id;
+                name = None;
+                cwd = None;
+                readable = false;
+                detail = error;
+                mtime;
+                subagent = classify id ids None })
           ids
       in
+      if (not !stat_failed) && not (String_map.equal ( = ) cached !entries)
+      then save_cache session_dir !entries;
       Ok (List.sort compare_infos infos)
   with Sys_error message -> Error message
 

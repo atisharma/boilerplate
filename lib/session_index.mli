@@ -1,10 +1,11 @@
 (** Persistent SQLite FTS5 session search index.
 
-    The index is a rebuildable cache under
-    [<search.cache_dir>/session-index/index.sqlite3]. It covers rendered
-    session entries and bounded text workspace artifacts. Queries use FTS5
-    BM25, optional UTC date bounds, the configured reranker, and a bounded
-    recency boost. SQLite WAL permits concurrent readers during a refresh. *)
+    The index is a rebuildable cache of one session directory, stored at
+    [<session_dir>/.session-index/index.sqlite3]; the session directory must be
+    writable. It covers rendered session entries and bounded text workspace
+    artifacts. Queries use FTS5 BM25, optional UTC date bounds, the configured
+    reranker, and a bounded recency boost. SQLite WAL permits concurrent
+    readers during a refresh. *)
 
 type refresh_status = Refreshed | Busy
 
@@ -14,8 +15,8 @@ type refresh_outcome = {
   bounded : bool;
 }
 
-val index_dir : unit -> (string, string) result
-val db_path : unit -> (string, string) result
+val index_dir : session_dir:string -> (string, string) result
+val db_path : session_dir:string -> (string, string) result
 
 (** Tokenise a query into whitespace-separated lower-case terms. *)
 val query_terms : string -> string list

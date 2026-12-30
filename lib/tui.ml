@@ -78,7 +78,7 @@ let help_text =
    Home/End: line; Ctrl-A/Ctrl-E: line; Ctrl-B: left; Ctrl-Home/Ctrl-End: buffer\n\
    Ctrl-K/Ctrl-U: kill line; Ctrl-Y: paste killed text; Ctrl-W: delete word\n\
    Ctrl-C or Esc: cancel generation, or clear the editor while idle; Ctrl-D: quit\n\
-   Ctrl-T: toggle thinking; F1: help; Ctrl-L: redraw; Ctrl-Z: undo\n\
+   Ctrl-T: toggle thinking; F1: help; Ctrl-L: redraw and refresh the footer; Ctrl-Z: undo\n\
    Bracketed paste: Enter inserts a newline until the paste ends\n\
    /resume selector: Up/Down or j/k choose, n new session, Right/Left expand/collapse, Enter reconnect, Esc cancel\n\
    Entry selector: Up/Down or j/k choose, PageUp/PageDown scroll, Right expand, Left collapse, Enter select, Esc cancel\n\
@@ -537,7 +537,8 @@ let refresh_state_requested record =
   match record with
   | `Assoc fields -> (
     match List.assoc_opt "type" fields with
-    | Some (`String ("agent_settled" | "context_compacted")) -> true
+    | Some (`String ("agent_settled" | "context_compacted" | "subagent_count")) ->
+      true
     | Some (`String "response") -> (
       match List.assoc_opt "command" fields, List.assoc_opt "success" fields with
       | Some (`String ("compact" | "rollback")), Some (`Bool true) -> true
@@ -724,9 +725,10 @@ let handle_selector_action runtime action =
       Tui_keys.Up
     | _ -> action
   in
-  match runtime.selector with
-  | None -> false
-  | Some selected_selector -> (
+  match runtime.selector, action with
+  | None, _ -> false
+  | _, Tui_keys.Redraw -> false
+  | Some selected_selector, _ -> (
     match selected_selector with
     | Resume selector -> (
     match action with
@@ -891,7 +893,9 @@ let handle_action runtime redraw action =
       else (
         clear_history runtime;
         Tui_editor.set_text editor "")
-    | Redraw -> redraw ()
+    | Redraw ->
+      redraw ();
+      send_state runtime
     | Paste_start -> runtime.paste <- true
     | Paste_end -> runtime.paste <- false
     | Ignore -> ());

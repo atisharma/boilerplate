@@ -6,6 +6,22 @@ let value_text = function
   | `Null -> "null"
   | json -> Yojson.Basic.to_string json
 
+let breakdown_label key =
+  List.find_map
+    (fun (prefix, label) ->
+      if key = prefix ^ "Own" then Some ("own " ^ label)
+      else if key = prefix ^ "Subagents" then Some ("subagent " ^ label)
+      else None)
+    ["modelCalls", "model calls";
+     "promptTokens", "prompt tokens";
+     "completionTokens", "completion tokens";
+     "totalTokens", "total tokens";
+     "cachedPromptTokens", "cached prompt tokens";
+     "cacheCreationTokens", "cache creation tokens";
+     "cost", "cost (USD)";
+     "costSubtotal", "cost subtotal (USD)";
+     "usageRecords", "usage records"]
+
 let label key =
   match key with
   | "sessionId" -> "session"
@@ -40,7 +56,11 @@ let label key =
   | "lastModel" -> "last model"
   | "profile" -> "profile"
   | "thinking" -> "thinking"
-  | _ -> key
+  | "subagentUsageUnknown" -> "subagent usage unknown"
+  | _ -> (
+    match breakdown_label key with
+    | Some label -> label
+    | None -> key)
 
 let model_text json =
   match json with
@@ -66,6 +86,11 @@ let usd_number = function
   | `Int value when value >= 0 -> Some (float_of_int value)
   | _ -> None
 
+let is_cost_field = function
+  | "cost" | "costSubtotal" | "costOwn" | "costSubagents"
+  | "costSubtotalOwn" | "costSubtotalSubagents" -> true
+  | _ -> false
+
 let value key json =
   match key, json with
   | ("model" | "lastModel"), _ -> model_text json
@@ -82,7 +107,7 @@ let value key json =
   | "tokenStreaming", `Bool enabled -> if enabled then "enabled" else "disabled"
   | "cacheHitRate", `Float rate -> Printf.sprintf "%.1f%%" (rate *. 100.0)
   | "cacheHitRate", `Null -> "n/a"
-  | ("cost" | "costSubtotal"), json -> (
+  | key, json when is_cost_field key -> (
     match usd_number json with
     | Some amount -> Printf.sprintf "$%.6f" amount
     | None -> "unknown")

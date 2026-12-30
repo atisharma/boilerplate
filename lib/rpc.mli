@@ -1,7 +1,9 @@
 (** Persistent RPC server/client process management and line-oriented JSON
     messages. Blocking reads consume complete lines; nonblocking descriptor
     reads are for event loops and have separate buffering rules. In [get_state],
-    missing numeric usage fields are reported as zero and a missing cache-hit
+    usage and call metrics include referenced subagent descendants, with [Own]
+    and [Subagents] breakdown fields; [cacheHitRate] remains parent-only.
+    Missing numeric usage fields are reported as zero and a missing cache-hit
     rate is null. Prompt queue enqueue/drain holds the state mutex across
     session/model I/O and durable append callbacks, so unrelated state
     operations can wait for that I/O. *)

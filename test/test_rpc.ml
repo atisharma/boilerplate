@@ -9,6 +9,7 @@ module Tools = Boilerplate.Tools
 module Search_store = Boilerplate.Search_store
 module Util = Boilerplate.Util
 module Version = Boilerplate.Version
+module Usage_report = Boilerplate.Usage_report
 
 let ok = function
   | Ok value -> value
@@ -1341,11 +1342,11 @@ let test_usage prompt completion total cached creation =
     total_tokens = total; cached_prompt_tokens = cached;
     cache_creation_tokens = creation; cost = None }
 
-let write_raw_session directory id entries =
+let write_raw_session ?subagent directory id entries =
   let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
   let header =
     Session.header_json ~id ~cwd:"/tmp/work"
-      ~timestamp:"2026-12-22T00:00:00.000Z" ()
+      ~timestamp:"2026-12-22T00:00:00.000Z" ?subagent ()
   in
   let lines = Yojson.Basic.to_string header :: List.map Yojson.Basic.to_string entries in
   write (Store.session_path directory id) (String.concat "\n" lines ^ "\n")
@@ -1357,6 +1358,11 @@ let raw_message id parent_id role text =
 let raw_usage id parent_id model_calls usage =
   Session.usage_json ~id ~parent_id ~timestamp:"2026-12-22T00:00:00.000Z"
     ~model_calls ~usage:(Model.usage_to_json usage)
+
+let raw_tool_result id parent_id tool_name details =
+  Session.tool_result_json ~id ~parent_id ~timestamp:"2026-12-22T00:00:00.000Z"
+    ~tool_call_id:(id ^ "-call") ~tool_name ~text:"result" ~is_error:false
+    ~message_timestamp:0 ~details:(Some details)
 
 let test_rpc_get_state_metadata () =
   with_temp_dir (fun directory ->
@@ -1698,6 +1704,164 @@ let test_rpc_get_state_cost_aggregation () =
       in
       assert (contains text "cost (USD): $0.250000");
       assert (contains text "cost subtotal (USD): unknown"))
+
+let test_rpc_get_state_subagent_usage () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let priced total prompt completion cached creation =
+        let cost : Model.cost =
+          { input = total; output = 0.; cache_read = 0.; cache_write = 0.; total }
+        in
+        { (test_usage (Some prompt) (Some completion)
+             (Some (prompt + completion)) (Some cached) (Some creation)) with
+          Model.cost = Some { calls = [Some cost] } }
+      in
+      let child_ref id = `Assoc ["id", `String id; "sessionId", `String id] in
+      let details ids = `Assoc ["children", `List (List.map child_ref ids)] in
+      let raw_subagent parent_id depth : Session.subagent = { parent_id; depth } in
+      write_raw_session directory "root"
+        [ raw_message "root-user" None "user" "root";
+          raw_tool_result "root-child-result" (Some "root-user") "subagent"
+            (details ["child"]);
+          raw_message "root-assistant" (Some "root-child-result") "assistant" "done";
+          raw_usage "root-usage" (Some "root-assistant") 1
+            (priced 0.1 10 2 1 1) ];
+      write_raw_session ~subagent:(raw_subagent "root" 1) directory "child"
+        [ raw_message "child-user" None "user" "child";
+          raw_tool_result "child-grand-result" (Some "child-user") "subagent"
+            (details ["grandchild"]);
+          raw_message "child-assistant" (Some "child-grand-result") "assistant"
+            "done";
+          raw_usage "child-usage" (Some "child-assistant") 1
+            (priced 0.2 20 3 20 2) ];
+      write_raw_session ~subagent:(raw_subagent "child" 2) directory "grandchild"
+        [ raw_message "grand-user" None "user" "grand";
+          raw_usage "grand-usage" (Some "grand-user") 1
+            (priced 0.4 30 4 30 3) ];
+      let request id =
+        let output, errors, status =
+          run_rpc_commands ~id ~directory ~config
+            ~commands:[ "{\"id\":\"1\",\"type\":\"get_state\"}" ]
+        in
+        assert_clean_exit status;
+        assert (errors = "");
+        get_state_data output
+      in
+      let assert_int_field name expected data =
+        assert (json_field name data = Some (`Int expected))
+      in
+      let assert_float_field name expected data =
+        match json_field name data with
+        | Some (`Float value) ->
+          assert (abs_float (value -. expected) < 0.0000001)
+        | _ -> failwith ("missing numeric field " ^ name)
+      in
+      let data = request "root" in
+      assert_int_field "modelCalls" 3 data;
+      assert_int_field "promptTokens" 60 data;
+      assert_int_field "completionTokens" 9 data;
+      assert_int_field "totalTokens" 69 data;
+      assert_int_field "cachedPromptTokens" 51 data;
+      assert_int_field "cacheCreationTokens" 6 data;
+      assert_int_field "usageRecords" 3 data;
+      assert_int_field "modelCallsOwn" 1 data;
+      assert_int_field "promptTokensOwn" 10 data;
+      assert_int_field "completionTokensOwn" 2 data;
+      assert_int_field "totalTokensOwn" 12 data;
+      assert_int_field "modelCallsSubagents" 2 data;
+      assert_int_field "promptTokensSubagents" 50 data;
+      assert_int_field "completionTokensSubagents" 7 data;
+      assert_int_field "totalTokensSubagents" 57 data;
+      assert_int_field "cachedPromptTokensSubagents" 50 data;
+      assert_int_field "usageRecordsOwn" 1 data;
+      assert_int_field "usageRecordsSubagents" 2 data;
+      assert (json_field "subagentUsageUnknown" data = Some (`Bool false));
+      (match json_field "cacheHitRate" data with
+       | Some (`Float rate) -> assert (abs_float (rate -. 0.1) < 0.0001)
+       | _ -> failwith "cacheHitRate was not a float");
+      assert_float_field "cost" 0.7 data;
+      assert_float_field "costSubtotal" 0.7 data;
+      assert_float_field "costOwn" 0.1 data;
+      assert_float_field "costSubtotalOwn" 0.1 data;
+      assert_float_field "costSubagents" 0.6 data;
+      assert_float_field "costSubtotalSubagents" 0.6 data;
+      let text = Boilerplate.State_report.text data in
+      assert (contains text "own cost (USD): $0.100000");
+      assert (contains text "subagent cost (USD): $0.600000");
+      assert (contains text "subagent usage unknown: false");
+      let parent = ok (Store.read ~session_dir:directory ~id:"root") in
+      let child = ok (Store.read ~session_dir:directory ~id:"child") in
+      let usage_count session =
+        List.length
+          (List.filter (fun entry -> entry.Session.kind = "usage")
+             session.Session.entries)
+      in
+      assert (usage_count parent = 1);
+      assert (usage_count child = 1);
+      assert (List.length parent.Session.entries = 4);
+      let _ =
+        ok
+          (Store.append_usage ~session_dir:directory ~id:"child" ~model_calls:1
+             ~usage:(priced 0.5 40 5 40 4))
+      in
+      let aggregate =
+        ok
+          (Usage_report.aggregate_session ~session_dir:directory ~id:"root")
+      in
+      assert (aggregate.Usage_report.own.Usage_report.model_calls = 1);
+      assert (aggregate.Usage_report.subagents.Usage_report.model_calls = 3);
+      assert (aggregate.Usage_report.inclusive.Usage_report.model_calls = 4))
+
+let test_rpc_get_state_subagent_unknown_usage () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let priced =
+        let cost : Model.cost =
+          { input = 0.25; output = 0.; cache_read = 0.; cache_write = 0.;
+            total = 0.25 }
+        in
+        { (test_usage (Some 10) (Some 2) (Some 12) None None) with
+          Model.cost = Some { calls = [Some cost] } }
+      in
+      let child_ref id = `Assoc ["id", `String id; "sessionId", `String id] in
+      let details ids = `Assoc ["children", `List (List.map child_ref ids)] in
+      let raw_subagent parent_id depth : Session.subagent = { parent_id; depth } in
+      let root_entries child =
+        [ raw_message "root-user" None "user" "root";
+          raw_tool_result "root-child-result" (Some "root-user") "subagent"
+            (details [child]);
+          raw_message "root-assistant" (Some "root-child-result") "assistant"
+            "done";
+          raw_usage "root-usage" (Some "root-assistant") 1 priced ]
+      in
+      write_raw_session directory "unknown-root" (root_entries "legacy-child");
+      write_raw_session ~subagent:(raw_subagent "unknown-root" 1) directory
+        "legacy-child"
+        [ raw_message "legacy-user" None "user" "legacy";
+          raw_usage "legacy-usage" (Some "legacy-user") 1
+            (test_usage (Some 5) (Some 1) (Some 6) None None) ];
+      write_raw_session directory "missing-root" (root_entries "missing-child");
+      let request id =
+        let output, errors, status =
+          run_rpc_commands ~id ~directory ~config
+            ~commands:[ "{\"id\":\"1\",\"type\":\"get_state\"}" ]
+        in
+        assert_clean_exit status;
+        assert (errors = "");
+        get_state_data output
+      in
+      let data = request "unknown-root" in
+      assert (json_field "cost" data = Some `Null);
+      assert (json_field "costSubagents" data = Some `Null);
+      assert (json_field "subagentUsageUnknown" data = Some (`Bool false));
+      (match json_field "costSubtotal" data, json_field "costOwn" data with
+       | Some (`Float subtotal), Some (`Float own) ->
+         assert (abs_float (subtotal -. 0.25) < 0.0000001);
+         assert (abs_float (own -. 0.25) < 0.0000001)
+       | _ -> failwith "known own cost subtotal was lost");
+      let data = request "missing-root" in
+      assert (json_field "cost" data = Some `Null);
+      assert (json_field "subagentUsageUnknown" data = Some (`Bool true)))
 
 let test_rpc_prompt_multiple_tool_failures_allow_recovery () =
   (* Two unknown tools in one turn both produce failed results; the model can
@@ -4733,6 +4897,8 @@ let () =
       test_rpc_get_state_usage_metrics;
       test_rpc_get_state_derives_total_tokens;
       test_rpc_get_state_cost_aggregation;
+      test_rpc_get_state_subagent_usage;
+      test_rpc_get_state_subagent_unknown_usage;
       test_rpc_prompt_multiple_tool_failures_allow_recovery;
       test_rpc_prompt_tool_failure_then_recovery;
       test_rpc_get_messages_details_serialization;

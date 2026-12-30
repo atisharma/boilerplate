@@ -38,7 +38,12 @@ type switch_plan = Immediate_switch | Switch_after_settlement
 (** [list] returns session metadata sorted newest first (mtime descending,
     ties by id ascending), with per-session read errors. Subagent children are
     classified from the session header marker or, for older files, from the
-    legacy child id formats. *)
+    legacy child id formats. Metadata for unchanged readable session files is
+    read from [.resume-cache.json] in the session directory, validated by file
+    modification time and size, with readability checked on each call; entries
+    that fail to decode are ignored and the cache is rewritten when cached
+    metadata changes, unless a session stat fails during that call. A missing
+    or unwritable cache only costs a full parse. *)
 val list : string -> (info list, string) result
 
 (** [resume_sandbox_notices] returns the effective launch project and network,

@@ -1,9 +1,26 @@
 let ( let* ) = Result.bind
 
+let default_directory () =
+  let base =
+    match Sys.getenv_opt "XDG_CACHE_HOME" with
+    | Some path when path <> "" && not (Filename.is_relative path) -> Some path
+    | _ -> (
+      match Sys.getenv_opt "HOME" with
+      | Some home when home <> "" && not (Filename.is_relative home) ->
+        Some (Filename.concat home ".cache")
+      | _ -> None)
+  in
+  match base with
+  | Some base -> Ok (Filename.concat base "boilerplate/search")
+  | None ->
+    Error
+      "search cache directory is unset; set search.cache_dir, \
+       BOILERPLATE_SEARCH_CACHE, XDG_CACHE_HOME, or HOME"
+
 let directory () =
   match Sys.getenv_opt "BOILERPLATE_SEARCH_CACHE" with
   | Some path when path <> "" -> Ok path
-  | _ -> Ok "./search-cache"
+  | _ -> default_directory ()
 
 let rec ensure_directory path =
   if path = "" || path = "." || path = "/" then Ok ()
@@ -71,8 +88,6 @@ let save (kind : string) (key : string) (value : string) (text : string) =
       (try Sys.remove temporary_path with Sys_error _ -> ());
       Error (Unix.error_message error)
 
-let save_search ~query ~text = save "search" "query" query text
-
 let is_continuation c = Char.code c land 0xc0 = 0x80
 
 let rec safe_cut text index =
@@ -85,13 +100,31 @@ let truncate_text text limit =
   if String.length text <= limit then text
   else String.sub text 0 (safe_cut text limit)
 
+let max_entries_per_kind = 64
+
+let prune_kind keep entries =
+  let sorted =
+    List.sort
+      (fun (left, left_time) (right, right_time) ->
+        let order = Stdlib.compare left_time right_time in
+        if order <> 0 then order else Stdlib.compare left right)
+      entries
+  in
+  let rec remove_old count = function
+    | [] -> ()
+    | (path, _) :: rest when count > keep ->
+      (try Sys.remove path with Sys_error _ | Unix.Unix_error _ -> ());
+      remove_old (count - 1) rest
+    | _ -> ()
+  in
+  remove_old (List.length sorted) sorted
+
 (* Pruning is best-effort. lstat keeps symlinks out of the retention set,
    and unreadable or malformed entries are skipped without aborting the rest. *)
-let prune_fetch_cache directory =
+let prune_cache directory =
   try
-    let files =
-      Sys.readdir directory
-      |> Array.to_list
+    let entries =
+      Sys.readdir directory |> Array.to_list
       |> List.filter (fun name -> Filename.check_suffix name ".json")
       |> List.filter_map (fun name ->
              let path = Filename.concat directory name in
@@ -105,29 +138,34 @@ let prune_fetch_cache directory =
                    match Yojson.Basic.from_string text with
                    | `Assoc fields -> (
                      match List.assoc_opt "kind" fields with
-                     | Some (`String "fetch") -> Some (path, stats.Unix.st_mtime)
+                     | Some (`String (("fetch" | "search") as kind)) ->
+                       Some (kind, (path, stats.Unix.st_mtime))
                      | _ -> None)
                    | _ -> None)
              with _ -> None)
-      |> List.sort (fun (left, left_time) (right, right_time) ->
-             let order = Stdlib.compare left_time right_time in
-             if order <> 0 then order else Stdlib.compare left right)
     in
-    let rec remove_old count = function
-      | [] -> ()
-      | (path, _) :: rest when count > 64 ->
-        (try Sys.remove path with Sys_error _ | Unix.Unix_error _ -> ());
-        remove_old (count - 1) rest
-      | _ -> ()
+    let of_kind kind =
+      List.filter_map
+        (fun (entry_kind, entry) ->
+          if entry_kind = kind then Some entry else None)
+        entries
     in
-    remove_old (List.length files) files
+    prune_kind max_entries_per_kind (of_kind "fetch");
+    prune_kind max_entries_per_kind (of_kind "search")
   with _ -> ()
+
+let save_search ~query ~text =
+  let* directory = directory () in
+  let* () = ensure_directory directory in
+  let* id = save "search" "query" query text in
+  prune_cache directory;
+  Ok id
 
 let save_fetch ~url ~text =
   let* directory = directory () in
   let* () = ensure_directory directory in
   let* id = save "fetch" "url" url (truncate_text text 500000) in
-  prune_fetch_cache directory;
+  prune_cache directory;
   Ok id
 
 let read_entry id =

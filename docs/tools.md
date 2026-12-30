@@ -168,12 +168,19 @@ are rejected for every model.
 Reasoning tokens remain part of output and are not priced separately.
 
 New usage records include `usage.cost`, with per-call entries and a known
-subtotal when available; unpriced or incomplete calls use JSON `null` entries. `get_state` reports `cost` as the cumulative USD total or `null` when
-any contributing call is unknown, and `costSubtotal` as the known subtotal or
-`null`. Legacy records without cost remain readable. A stored summary whose call
-count disagrees with `modelCalls` contributes an unknown call and no trusted
-subtotal. Terminal `/state` renders
-these as USD amounts or `unknown`; the wide TUI footer shows `cost:<amount>` or
+subtotal when available; unpriced or incomplete calls use JSON `null` entries.
+Each model call retains one usage record in the session that made it.
+`get_state` follows subagent tool-result child references recursively and
+reports inclusive `cost` and `costSubtotal`: `cost` is the cumulative USD total
+or `null` when any contributing call is unknown, and `costSubtotal` is the known
+subtotal or `null`. Legacy records without cost remain readable. A stored
+summary whose call count disagrees with `modelCalls` contributes an unknown call
+and no trusted subtotal.
+The existing token and call fields are inclusive as well. `Own` and `Subagents`
+suffixes expose own and descendant components, including `costOwn`,
+`costSubagents`, `costSubtotalOwn`, and `costSubtotalSubagents`. Terminal
+`/state` renders cost fields as USD amounts or `unknown` and labels the
+breakdown. The wide TUI footer shows the inclusive `cost:<amount>` or
 `cost:unknown` (medium and narrow footers omit it). See `project/SPEC.md` for
 the complete JSON schema.
 
@@ -413,8 +420,9 @@ each valid session it counts raw entries via `Store.read`, regardless of file
 size. Corrupt or unreadable sessions still show `?` and add a diagnostic to
 `stderr`.
 
-`session_search` uses a persistent SQLite FTS5 index under
-`<search.cache_dir>/session-index/`. The index contains rendered entries from
+`session_search` uses a persistent SQLite FTS5 index at
+`<session_dir>/.session-index/index.sqlite3`; the session directory must be
+writable. The index contains rendered entries from
 all valid session JSONL files, regardless of file size, plus bounded workspace
 artifacts. Message entries with missing or empty content have no indexable text
 and are skipped without a source diagnostic. It refreshes incrementally when
@@ -681,9 +689,16 @@ a retained search; the second pages through stored text or, with `FIND_TEXT`,
 searches the whole retained text and pages over matches.
 
 Search and fetch results are cached as JSON files under `BOILERPLATE_SEARCH_CACHE`
-(or `[search] cache_dir`, default `./search-cache`) so retrieval works across CLI
-invocations. Cache writes are best-effort and parent directories are created
-recursively. The CLI find-only form is
+(or `[search] cache_dir`, default `$XDG_CACHE_HOME/boilerplate/search`, falling
+back to `$HOME/.cache/boilerplate/search`; a relative or empty value is ignored
+and the lookup fails when neither variable is usable) so retrieval works across
+CLI invocations. The previous shared index at
+`<search.cache_dir>/session-index/` and the old `./search-cache` default are no
+longer read and can be deleted. Cache writes are best-effort and parent
+directories are created recursively. Each kind keeps the newest 64 entries by
+modification time; older entries are removed on save, while symlinks,
+unreadable, non-JSON and other-kind files are left alone. The CLI find-only
+form is
 `get-search-content RESPONSE_ID 0 0 FIND_TEXT`; in find mode the offset and
 limit arguments page over matches. Standalone search-attempt usage
 records include a UTC timestamp; aggregate

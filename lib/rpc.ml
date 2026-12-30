@@ -218,24 +218,6 @@ let replay_messages messages =
             | None -> message))
     messages
 
-let usage_parser_json json =
-  match json with
-  | `Assoc fields ->
-    let aliases =
-      List.filter_map
-        (fun (durable_name, provider_name) ->
-          match List.assoc_opt durable_name fields with
-          | Some value -> Some (provider_name, value)
-          | None -> None)
-        ["promptTokens", "prompt_tokens";
-         "completionTokens", "completion_tokens";
-         "totalTokens", "total_tokens";
-         "cachedPromptTokens", "prompt_cache_hit_tokens";
-         "cacheCreationTokens", "cache_creation_input_tokens"]
-    in
-    `Assoc (fields @ aliases)
-  | _ -> json
-
 (* State JSON uses zero for absent numeric usage fields; callers distinguish
    absence from a reported zero only through the raw usage records. *)
 let optional_int_json value =
@@ -245,58 +227,20 @@ let optional_float_json = function
   | Some value when value >= 0. && value <= max_float -> `Float value
   | _ -> `Null
 
-let reconcile_cost_summary calls (summary : Model.cost_summary) =
-  if calls <= 0 || List.length summary.Model.calls <> calls then
-    Model.unknown_cost_summary
-  else summary
-
-let usage_metrics entries =
-  let model_calls, usage, cost, usage_records =
-    List.fold_left
-      (fun (model_calls, usage, cost, usage_records) entry ->
-        if entry.Session.kind <> "usage" then
-          model_calls, usage, cost, usage_records
-        else
-          let json = Session.json entry in
-          let calls =
-            match Util.field "modelCalls" json with
-            | Some (`Int calls) -> calls
-            | _ -> 0
-          in
-          let entry_usage =
-            match Util.field "usage" json with
-            | Some usage -> Model.usage_of_json (usage_parser_json usage)
-            | None -> Model.empty_usage
-          in
-          let token_usage = { entry_usage with Model.cost = None } in
-          let entry_cost =
-            match entry_usage.Model.cost with
-            | Some summary -> reconcile_cost_summary calls summary
-            | None -> Model.unknown_cost_summary
-          in
-          let cost = Model.add_cost_summary cost (Some entry_cost) in
-          model_calls + calls, Model.add_usage usage token_usage, cost,
-          usage_records + 1)
-      (0, Model.empty_usage, Some Model.empty_cost_summary, 0) entries
-  in
-  let usage = { usage with Model.cost = cost } in
-  let prompt_tokens = usage.Model.prompt_tokens in
-  let completion_tokens = usage.Model.completion_tokens in
-  let total_tokens =
-    match usage.Model.total_tokens, prompt_tokens, completion_tokens with
-    | Some total, _, _ -> total
-    | None, Some prompt, Some completion -> prompt + completion
-    | None, _, _ -> 0
-  in
-  let cache_hit_rate =
-    match usage.Model.cached_prompt_tokens, prompt_tokens with
-    | Some cached, Some prompt when prompt > 0 ->
-      `Float (float cached /. float prompt)
-    | _ -> `Null
-  in
-  let cost_total, cost_subtotal = Model.cost_totals cost in
-  model_calls, usage, usage_records, total_tokens, cache_hit_rate,
-  cost_total, cost_subtotal
+let breakdown_fields suffix (metrics : Usage_report.metrics) =
+  let usage = metrics.Usage_report.usage in
+  let cost_total, cost_subtotal = Usage_report.cost_totals metrics in
+  ["modelCalls" ^ suffix, `Int metrics.Usage_report.model_calls;
+   "promptTokens" ^ suffix, optional_int_json usage.Model.prompt_tokens;
+   "completionTokens" ^ suffix, optional_int_json usage.Model.completion_tokens;
+   "totalTokens" ^ suffix, `Int metrics.Usage_report.total_tokens;
+   "cachedPromptTokens" ^ suffix,
+   optional_int_json usage.Model.cached_prompt_tokens;
+   "cacheCreationTokens" ^ suffix,
+   optional_int_json usage.Model.cache_creation_tokens;
+   "cost" ^ suffix, optional_float_json cost_total;
+   "costSubtotal" ^ suffix, optional_float_json cost_subtotal;
+   "usageRecords" ^ suffix, `Int metrics.Usage_report.usage_records]
 
 let legacy_metadata provider_model profile thinking =
   match String.index_opt provider_model '/' with
@@ -347,7 +291,8 @@ let handle_get_state ~server command =
   let prompt_active, pending_steer, pending_follow_up =
     state_snapshot server.state
   in
-  let* session = Store.read ~session_dir ~id in
+  let* aggregate = Usage_report.aggregate_session ~session_dir ~id in
+  let session = aggregate.Usage_report.session in
   let* session_name = Session.display_name session in
   let project_dir =
     match Project.of_env () with
@@ -375,10 +320,19 @@ let handle_get_state ~server command =
     | Some metadata -> metadata.Model_profile.thinking
     | None -> (match thinking with Some level -> level | None -> "off")
   in
-  let model_calls, usage, usage_records, total_tokens, cache_hit_rate,
-      cost_total, cost_subtotal =
-    usage_metrics session.Session.entries
+  let own = aggregate.Usage_report.own in
+  let subagents = aggregate.Usage_report.subagents in
+  let inclusive = aggregate.Usage_report.inclusive in
+  let model_calls = inclusive.Usage_report.model_calls in
+  let usage = inclusive.Usage_report.usage in
+  let usage_records = inclusive.Usage_report.usage_records in
+  let total_tokens = inclusive.Usage_report.total_tokens in
+  let cache_hit_rate =
+    match Usage_report.cache_hit_rate own with
+    | Some rate -> `Float rate
+    | None -> `Null
   in
+  let cost_total, cost_subtotal = Usage_report.cost_totals inclusive in
   let last_model = last_usage_metadata session.Session.entries in
   let* messages = Context.messages session in
   let context_messages = List.length messages in
@@ -453,6 +407,10 @@ let handle_get_state ~server command =
         | None -> `Null);
        "sessionEntries", `Int (List.length session.Session.entries);
        "usageRecords", `Int usage_records]
+      @ breakdown_fields "Own" own
+      @ breakdown_fields "Subagents" subagents
+      @ ["subagentUsageUnknown",
+         `Bool aggregate.Usage_report.subagent_usage_unknown]
       @ Runtime_visibility.fields runtime)
   in
   command_response (Util.string_field "id" command) "get_state" true (`Data data)

@@ -95,7 +95,12 @@ let write_text ?chmod path text =
       (fun () -> output_string channel text);
     (match chmod with Some mode -> Unix.chmod path mode | None -> ());
     Ok ()
-  with Sys_error message -> Error message
+  with
+  | Sys_error message -> Error message
+  | Unix.Unix_error (error, operation, argument) ->
+    Error
+      (Printf.sprintf "%s: %s %s: %s" path operation argument
+         (Unix.error_message error))
 
 let temp_file prefix suffix =
   try Ok (Filename.temp_file prefix suffix) with Sys_error message -> Error message

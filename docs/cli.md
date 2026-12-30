@@ -14,6 +14,8 @@ SESSION_DIR/
   ID.jsonl             authoritative session entries
   ID.workspace/        isolated workspace for direct no-project callers (CLI session commands default to invocation directory)
   ID.jsonl.lock        mutation lock
+  .resume-cache.json   regenerable TUI /resume metadata cache
+  .session-index/      regenerable SQLite FTS5 session search index
 ```
 
 Sessions use versioned headers and `id`/`parentId` entry links. Session display
@@ -245,8 +247,9 @@ Build the executable with `dune build @all` (see
 ```
 
 Use `boilerplate session-index rebuild` to delete and rebuild the SQLite FTS5
-session index from the current eligible sources. The command can be scheduled
-with cron; normal searches refresh changed sources incrementally.
+session index at `SESSION_DIR/.session-index/index.sqlite3` from the current
+eligible sources. The command can be scheduled with cron; normal searches
+refresh changed sources incrementally.
 
 The `shell` command runs its argument through the same non-interactive bash
 invocation as the model shell tool; see
@@ -312,7 +315,10 @@ errors still abort. Model requests use SSE streaming with
 `stream_options.include_usage=true`; each tool run with a model call appends an
 aggregate durable usage record. Every new model call persists per-call cost
 entries in `usage.cost`, with JSON `null` entries for unpriced or incomplete
-calls. RPC `get_state` reports cumulative `cost` and known
-`costSubtotal` in USD, using `null` for an unknown total or subtotal. Terminal
-`/state` displays those values as USD amounts or `unknown`; old usage records
-without cost remain readable and make the cumulative total unknown.
+calls. Each call retains one usage record in the session that made it. RPC
+`get_state` follows subagent child references and reports inclusive `cost` and
+known `costSubtotal` in USD, using `null` for an unknown total or subtotal. The
+`Own` and `Subagents` fields expose the own and descendant components for
+`/state`. Terminal `/state` displays cost values as USD amounts or `unknown`;
+old usage records without cost remain readable and make the cumulative total
+unknown.

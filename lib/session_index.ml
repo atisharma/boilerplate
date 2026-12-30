@@ -348,10 +348,9 @@ let with_ro_db ~busy_ms path f =
       check_fts5 db;
       f db)
 
-let index_dir () =
-  let* cache = Search_store.directory () in
-  let* () = Search_store.ensure_directory cache in
-  let directory = Filename.concat cache "session-index" in
+let index_dir ~session_dir =
+  let* root = Session_source.canonical_directory session_dir in
+  let directory = Filename.concat root ".session-index" in
   let* directory =
     try
       Unix.mkdir directory 0o700;
@@ -375,8 +374,8 @@ let index_dir () =
     Error
       (directory ^ ": " ^ Session_source.unix_error operation argument error)
 
-let db_path () =
-  let* directory = index_dir () in
+let db_path ~session_dir =
+  let* directory = index_dir ~session_dir in
   Ok (Filename.concat directory "index.sqlite3")
 
 let env_int name ~default ~minimum ~maximum =
@@ -1444,7 +1443,7 @@ let ingest db ~session_dir discovery ~full_rebuild =
 let refresh_internal ~session_dir ~full_rebuild =
   let* discovery = discover_sources ~session_dir in
   let* busy_ms = busy_timeout_ms () in
-  let* path = db_path () in
+  let* path = db_path ~session_dir in
   let outcome status discovery =
     { status;
       diagnostics = meta_diagnostics discovery;
@@ -1492,7 +1491,7 @@ let rebuild ~session_dir =
   match refresh_internal ~session_dir ~full_rebuild:true with
   | Ok { status = Busy; _ } -> Error "session index database is busy"
   | Ok { status = Refreshed; _ } ->
-    let* path = db_path () in
+    let* path = db_path ~session_dir in
     let* busy_ms = busy_timeout_ms () in
     (try
        with_ro_db ~busy_ms path (fun db ->
@@ -1728,7 +1727,7 @@ let search ~session_dir arguments =
   let* busy_ms = busy_timeout_ms () in
   let* refresh_outcome = refresh ~session_dir in
   let refresh_busy = refresh_outcome.status = Busy in
-  let* path = db_path () in
+  let* path = db_path ~session_dir in
   if refresh_busy && not (Sys.file_exists path) then
     Error "session index refresh busy; no index is available"
   else

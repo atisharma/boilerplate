@@ -1405,6 +1405,241 @@ let test_resume_names () =
                "sessionName", `String "Custom label"]]);
       assert (state.project_dir = Some "/tmp/work"))
 
+let resume_cache_path directory =
+  Filename.concat directory ".resume-cache.json"
+
+let read_file_text path = In_channel.with_open_bin path In_channel.input_all
+
+let replace_once text needle replacement =
+  let index = index_of text needle in
+  assert (index >= 0);
+  let tail = index + String.length needle in
+  String.sub text 0 index ^ replacement
+  ^ String.sub text tail (String.length text - tail)
+
+let cache_entries directory =
+  let json =
+    Yojson.Basic.from_string (read_file_text (resume_cache_path directory))
+  in
+  match Boilerplate.Util.field "version" json, Boilerplate.Util.field "entries" json with
+  | Some (`Int version), Some (`Assoc entries) -> (version, entries)
+  | _ -> assert false
+
+let test_resume_cache_reuses_unchanged_session () =
+  with_temp_dir (fun directory ->
+      ignore (ok (Store.create ~session_dir:directory ~id:"a" ~cwd:"/tmp/a"));
+      ignore
+        (ok
+           (Store.append_message ~session_dir:directory ~id:"a" ~role:"user"
+              ~text:"Original name"));
+      let path = Store.session_path directory "a" in
+      Unix.utimes path 1000.0 1000.0;
+      let infos = ok (Sessions.list directory) in
+      assert ((List.hd infos).Sessions.name = Some "Original name");
+      let original = read_file_text path in
+      let tampered = replace_once original "Original name" "Tampered name" in
+      assert (String.length tampered = String.length original);
+      write path tampered;
+      Unix.utimes path 1000.0 1000.0;
+      let infos = ok (Sessions.list directory) in
+      assert ((List.hd infos).Sessions.name = Some "Original name");
+      Unix.utimes path 2000.0 2000.0;
+      let infos = ok (Sessions.list directory) in
+      assert ((List.hd infos).Sessions.name = Some "Tampered name");
+      let restored = replace_once tampered "Tampered name" "Original name" in
+      assert (String.length restored = String.length tampered);
+      write path restored;
+      Unix.utimes path 2000.0 2000.0;
+      let infos = ok (Sessions.list directory) in
+      assert ((List.hd infos).Sessions.name = Some "Tampered name");
+      ignore
+        (ok
+           (Store.append_message ~session_dir:directory ~id:"a" ~role:"user"
+              ~text:"second message"));
+      Unix.utimes path 2000.0 2000.0;
+      let infos = ok (Sessions.list directory) in
+      assert ((List.hd infos).Sessions.name = Some "Original name"))
+
+let test_resume_cache_rebuilds_corrupt_cache () =
+  with_temp_dir (fun directory ->
+      ignore (ok (Store.create ~session_dir:directory ~id:"a" ~cwd:"/tmp/a"));
+      ignore
+        (ok
+           (Store.append_message ~session_dir:directory ~id:"a" ~role:"user"
+              ~text:"Alpha"));
+      let expect_rebuilt () =
+        let infos = ok (Sessions.list directory) in
+        assert ((List.hd infos).Sessions.name = Some "Alpha");
+        let version, entries = cache_entries directory in
+        assert (version = 1);
+        assert (List.mem_assoc "a" entries)
+      in
+      write (resume_cache_path directory) "{not json";
+      expect_rebuilt ();
+      write (resume_cache_path directory) "[]";
+      expect_rebuilt ();
+      write (resume_cache_path directory) "null";
+      expect_rebuilt ();
+      let stats = Unix.stat (Store.session_path directory "a") in
+      let stale =
+        Printf.sprintf
+          "{\"mtime\":\"%.17g\",\"size\":%d,\"name\":\"Stale name\",\"cwd\":\"/tmp/a\",\"marker\":null}"
+          stats.Unix.st_mtime stats.Unix.st_size
+      in
+      write (resume_cache_path directory)
+        (Printf.sprintf "{\"version\":99,\"entries\":{\"a\":%s}}" stale);
+      expect_rebuilt ();
+      let without_marker =
+        "{\"mtime\":\"" ^ Printf.sprintf "%.17g" stats.Unix.st_mtime
+        ^ "\",\"size\":" ^ string_of_int stats.Unix.st_size
+        ^ ",\"name\":\"Stale name\",\"cwd\":\"/tmp/a\"}"
+      in
+      write (resume_cache_path directory)
+        (Printf.sprintf "{\"version\":1,\"entries\":{\"a\":%s}}" without_marker);
+      expect_rebuilt ())
+
+let test_resume_cache_skips_unwritable_directory () =
+  with_temp_dir (fun directory ->
+      ignore (ok (Store.create ~session_dir:directory ~id:"a" ~cwd:"/tmp/a"));
+      ignore
+        (ok
+           (Store.append_message ~session_dir:directory ~id:"a" ~role:"user"
+              ~text:"Alpha"));
+      Unix.chmod directory 0o555;
+      Fun.protect
+        ~finally:(fun () -> Unix.chmod directory 0o755)
+        (fun () ->
+          let infos = ok (Sessions.list directory) in
+          assert ((List.hd infos).Sessions.name = Some "Alpha");
+          assert (not (Sys.file_exists (resume_cache_path directory)))))
+
+let test_resume_cache_tracks_removed_sessions () =
+  with_temp_dir (fun directory ->
+      ignore
+        (ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp/p"));
+      ignore
+        (ok
+           (Store.create ~session_dir:directory ~id:"parent-sub-0-aaaaaa"
+              ~cwd:"/tmp/c"));
+      let find id infos =
+        List.find (fun info -> info.Sessions.id = id) infos
+      in
+      let infos = ok (Sessions.list directory) in
+      assert (
+        match (find "parent-sub-0-aaaaaa" infos).Sessions.subagent with
+        | Some child ->
+          child.Sessions.parent_id = Some "parent" && child.Sessions.depth = 1
+        | None -> false);
+      Sys.remove (Store.session_path directory "parent");
+      let infos = ok (Sessions.list directory) in
+      assert (
+        match (find "parent-sub-0-aaaaaa" infos).Sessions.subagent with
+        | Some child ->
+          child.Sessions.parent_id = None && child.Sessions.depth = 1
+        | None -> false);
+      let _, entries = cache_entries directory in
+      assert (List.mem_assoc "parent-sub-0-aaaaaa" entries);
+      assert (not (List.mem_assoc "parent" entries)))
+
+let test_resume_cache_reuses_header_marker () =
+  with_temp_dir (fun directory ->
+      ignore
+        (ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp/p"));
+      ignore
+        (ok
+           (Store.create_subagent ~session_dir:directory ~id:"child1"
+              ~cwd:"/tmp/c" ~parent_id:"parent" ~depth:1));
+      let child_path = Store.session_path directory "child1" in
+      Unix.utimes child_path 1000.0 1000.0;
+      let child_subagent infos =
+        (List.find (fun info -> info.Sessions.id = "child1") infos).Sessions.subagent
+      in
+      let expect_marked = function
+        | Some sub ->
+          sub.Sessions.parent_id = Some "parent" && sub.Sessions.depth = 1
+        | None -> false
+      in
+      let first = ok (Sessions.list directory) in
+      assert (expect_marked (child_subagent first));
+      let original = read_file_text child_path in
+      let tampered =
+        replace_once original "\"parentId\":\"parent\""
+          "\"parentId\":\"father\""
+      in
+      assert (String.length tampered = String.length original);
+      write child_path tampered;
+      Unix.utimes child_path 1000.0 1000.0;
+      let second = ok (Sessions.list directory) in
+      assert (expect_marked (child_subagent second));
+      let _, entries = cache_entries directory in
+      let stored = List.assoc "child1" entries in
+      match Boilerplate.Util.field "marker" stored with
+      | Some (`Assoc fields) ->
+        assert (List.assoc_opt "parent_id" fields = Some (`String "parent"));
+        assert (List.assoc_opt "depth" fields = Some (`Int 1))
+      | _ -> assert false)
+
+let test_resume_cache_rechecks_readability () =
+  with_temp_dir (fun directory ->
+      ignore (ok (Store.create ~session_dir:directory ~id:"a" ~cwd:"/tmp/a"));
+      ignore
+        (ok
+           (Store.append_message ~session_dir:directory ~id:"a" ~role:"user"
+              ~text:"Alpha"));
+      let path = Store.session_path directory "a" in
+      let infos = ok (Sessions.list directory) in
+      assert ((List.hd infos).Sessions.readable);
+      Unix.chmod path 0o000;
+      Fun.protect
+        ~finally:(fun () -> Unix.chmod path 0o600)
+        (fun () ->
+          let infos = ok (Sessions.list directory) in
+          assert (not (List.hd infos).Sessions.readable);
+          let _, entries = cache_entries directory in
+          assert (not (List.mem_assoc "a" entries)));
+      let infos = ok (Sessions.list directory) in
+      assert ((List.hd infos).Sessions.readable);
+      assert ((List.hd infos).Sessions.name = Some "Alpha"))
+
+let test_resume_cache_keeps_entries_on_stat_failure () =
+  with_temp_dir (fun directory ->
+      ignore (ok (Store.create ~session_dir:directory ~id:"a" ~cwd:"/tmp/a"));
+      ignore (ok (Store.create ~session_dir:directory ~id:"b" ~cwd:"/tmp/b"));
+      let infos = ok (Sessions.list directory) in
+      assert (List.length infos = 2);
+      let path = Store.session_path directory "a" in
+      Sys.remove path;
+      Unix.symlink "/nonexistent/session" path;
+      let infos = ok (Sessions.list directory) in
+      let broken = List.find (fun info -> info.Sessions.id = "a") infos in
+      assert (not broken.Sessions.readable);
+      let _, entries = cache_entries directory in
+      assert (List.mem_assoc "a" entries);
+      assert (List.mem_assoc "b" entries);
+      Sys.remove path;
+      ignore (ok (Store.create ~session_dir:directory ~id:"a" ~cwd:"/tmp/a"));
+      let infos = ok (Sessions.list directory) in
+      let restored = List.find (fun info -> info.Sessions.id = "a") infos in
+      assert restored.Sessions.readable)
+
+let test_resume_cache_skips_unreadable_session () =
+  with_temp_dir (fun directory ->
+      ignore (ok (Store.create ~session_dir:directory ~id:"a" ~cwd:"/tmp/a"));
+      write (Store.session_path directory "bad") "not a session\n";
+      let find infos =
+        List.find (fun info -> info.Sessions.id = "bad") infos
+      in
+      let infos = ok (Sessions.list directory) in
+      assert (not (find infos).Sessions.readable);
+      let _, entries = cache_entries directory in
+      assert (List.mem_assoc "a" entries);
+      assert (not (List.mem_assoc "bad" entries));
+      Sys.remove (Store.session_path directory "bad");
+      ignore (ok (Store.create ~session_dir:directory ~id:"bad" ~cwd:"/tmp/b"));
+      let infos = ok (Sessions.list directory) in
+      assert (find infos).Sessions.readable;
+      assert ((find infos).Sessions.cwd = Some "/tmp/b"))
+
 let mk_info ?name ?(mtime = 0.0) ?subagent id : Sessions.info =
   { Sessions.id; Sessions.name = name; Sessions.cwd = Some "/tmp";
     Sessions.readable = true; Sessions.detail = ""; Sessions.mtime = mtime;
@@ -3188,6 +3423,66 @@ let test_footer_refreshes_from_get_state () =
               assert (contains cleared "CH:n/a");
               assert (not (contains cleared "CH:18%")))))
 
+let test_ctrl_l_refreshes_footer () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let marker = Filename.concat directory "ctrl-l-state" in
+          let log = Filename.concat directory "ctrl-l-requests" in
+          Unix.putenv "RPC_CTRL_L_MARKER" marker;
+          Unix.putenv "RPC_CTRL_L_LOG" log;
+          let script =
+            "#!/usr/bin/env python3\nimport os, sys\nfor line in sys.stdin:\n  f = open(os.environ['RPC_CTRL_L_LOG'], 'a')\n  f.write(line)\n  f.close()\n  if '\"get_state\"' not in line:\n    continue\n  print('{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"projectDir\":\"/tmp/example/project\",\"gitBranch\":\"develop\"}}', flush=True)\n  open(os.environ['RPC_CTRL_L_MARKER'], 'w').close()\n"
+          in
+          with_runtime directory script (fun runtime ->
+              let footer () =
+                plain
+                  (View.footer_lines (Tui.state runtime) ~image_count:0 ~width:120)
+              in
+              assert (not (contains (footer ()) "@develop"));
+              Tui.handle_action runtime (fun () -> ())
+                (Keys.of_event (`Key (`ASCII 'L', [ `Ctrl ])));
+              wait_for_path marker;
+              Tui.read_rpc runtime;
+              assert (contains (footer ()) "/tmp/example/project@develop");
+              assert (State.entries (Tui.state runtime) = []);
+              let state_requests () =
+                read_file log |> String.split_on_char '\n'
+                |> List.filter (fun line -> contains line "get_state")
+                |> List.length
+              in
+              assert (state_requests () = 1);
+              ignore (ok (Store.create ~session_dir:directory ~id:"other" ~cwd:"/tmp/other"));
+              Tui.open_resume runtime;
+              Tui.handle_action runtime (fun () -> ())
+                (Keys.of_event (`Key (`ASCII 'L', [ `Ctrl ])));
+              wait_for_lines log 2;
+              Tui.read_rpc runtime;
+              assert (state_requests () = 2))))
+
+let test_subagent_count_refreshes_footer () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let marker = Filename.concat directory "subagent-count-state" in
+          let log = Filename.concat directory "subagent-count-requests" in
+          Unix.putenv "RPC_SUBAGENT_COUNT_MARKER" marker;
+          Unix.putenv "RPC_SUBAGENT_COUNT_LOG" log;
+          let script =
+            "#!/usr/bin/env python3\nimport os, sys\nfor line in sys.stdin:\n  with open(os.environ['RPC_SUBAGENT_COUNT_LOG'], 'a') as log:\n    log.write(line)\n  if '\"get_state\"' in line:\n    print('{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"cost\":0.5,\"activeSubagents\":1}}', flush=True)\n    open(os.environ['RPC_SUBAGENT_COUNT_MARKER'], 'w').close()\n"
+          in
+          with_runtime directory script (fun runtime ->
+              Tui.handle_rpc_record runtime
+                (`Assoc ["type", `String "subagent_count"; "active", `Int 1]);
+              wait_for_path marker;
+              Tui.read_rpc runtime;
+              assert ((Tui.state runtime).active_subagents = 1);
+              assert ((Tui.state runtime).cost = Some 0.5);
+              let footer =
+                plain
+                  (View.footer_lines (Tui.state runtime) ~image_count:0 ~width:120)
+              in
+              assert (contains footer "cost:$0.50");
+              assert (contains (read_file log) "get_state"))))
+
 let test_stderr_drains_and_eof_is_quiescent () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
@@ -4172,6 +4467,14 @@ let () =
       test_resume_sandbox_notices_unreadable_session;
       test_resume_sandbox_notices_reject_malformed_metadata;
       test_resume_names;
+      test_resume_cache_reuses_unchanged_session;
+      test_resume_cache_rebuilds_corrupt_cache;
+      test_resume_cache_skips_unwritable_directory;
+      test_resume_cache_tracks_removed_sessions;
+      test_resume_cache_reuses_header_marker;
+      test_resume_cache_rechecks_readability;
+      test_resume_cache_keeps_entries_on_stat_failure;
+      test_resume_cache_skips_unreadable_session;
       test_resume_subagent_grouping;
       test_resume_subagent_listing;
       test_resume_selector_subagent_keys;
@@ -4195,6 +4498,8 @@ let () =
       test_idle_ctrl_f_is_noop;
       test_rpc_burst_is_drained;
       test_footer_refreshes_from_get_state;
+      test_ctrl_l_refreshes_footer;
+      test_subagent_count_refreshes_footer;
       test_stderr_drains_and_eof_is_quiescent;
       test_resume_selector_switches_session;
       test_session_switch_clears_history_browsing;

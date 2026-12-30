@@ -39,8 +39,8 @@ showing the current reasoning display state; the indicator is shown when the
 status line is wide enough to include the thinking value. The second status line shows cumulative input/output tokens
 as `↑`/`↓`, current estimated context usage as `<percent>%/<window>` when both
 values are known, cache hit rate as a rounded whole percent `CH:<percent>`
-(`n/a` when unavailable), cost as `cost:<USD>` rounded to the nearest cent (two
-decimal places) or `cost:unknown`,
+(`n/a` when unavailable), inclusive cost as `cost:<USD>` rounded to the nearest
+cent (two decimal places) or `cost:unknown`,
 pending work, and image count as `images:<count>` in the wide footer; medium and
 narrow footers omit cost to preserve compact status fields.
 The context percentage is rounded to the nearest whole percent with ties
@@ -51,10 +51,15 @@ show `?%/<window>`; when both are unknown, the existing message-count fallback
 is retained. The readout appears in narrow, medium, and wide footer second
 lines; narrow footers retain their existing queue, image, and positive
 subagent fields.
-The separate known subtotal is available through `/state`, not the footer. The context readout refreshes from a fresh
-`get_state` after each `agent_settled` event, after `context_compacted`, and
-after a successful `/compact` response; intermediate message events do not
-trigger a state request. The editor shows one content row when idle. With
+The separate known subtotal and the own/subagent breakdown are available
+through `/state`, not the footer. Context and cache-hit rate remain parent-only;
+the footer's token and cost totals include referenced subagent descendants. The
+footer, including the `@<branch>` suffix, refreshes from a fresh `get_state` on
+startup and session switch, after `/state`, after each `agent_settled` event,
+after `context_compacted` or `subagent_count`, after a successful `/compact` or
+`/rollback` response, and on Ctrl-L; intermediate message events do not trigger
+a state request. The editor
+shows one content row when idle. With
 wrapping enabled (the default), logical lines wrap at the terminal width without
 changing the submitted text; the input grows to at most eight content rows and
 scrolls to keep the cursor visible. `/wrap` toggles wrapping at runtime, while
@@ -153,8 +158,9 @@ Keybindings:
   sessions clears recall state.
 - Ctrl-C or Esc cancels an active generation; while idle it clears the editor.
   Cancellation sends `clear_queue` before signalling the RPC server with SIGINT.
-- Ctrl-D quits. Ctrl-T toggles thinking, F1 shows help, Ctrl-L redraws, and
-  Ctrl-Z undoes an editor action. Typing and slash commands request a redraw.
+- Ctrl-D quits. Ctrl-T toggles thinking, F1 shows help, Ctrl-L redraws and
+  refreshes the footer from a fresh `get_state`, and Ctrl-Z undoes an editor
+  action. Typing and slash commands request a redraw.
   Toggling thinking updates the footer indicator without adding a transcript
   entry.
 - Home/End and Ctrl-A/Ctrl-E move within a line; Ctrl-B moves left.
@@ -201,7 +207,11 @@ session is marked with `*`, and opening the selector expands the ancestors of
 the current session when it is a subagent child. Switching during an active
 generation cancels and settles the old generation before closing its
 connection; the target connection is opened first so an open failure leaves
-the current session connected.
+the current session connected. Session metadata for unchanged files is cached
+in `SESSION_DIR/.resume-cache.json`, keyed by file modification time and size,
+with readability checked on each call; entries that fail to decode are ignored
+and the cache is rewritten when cached metadata changes, unless a session stat
+fails during that call.
 
 `/fork [ENTRY_ID [NEW_ID]]` forks the current session at an entry and switches
 to the new session. With no entry id, it opens an entry selector titled

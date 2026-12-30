@@ -1,18 +1,23 @@
 (** File-backed search and fetch retention with retained-text views. *)
 
-(** Cache root from BOILERPLATE_SEARCH_CACHE, defaulting to ./search-cache. *)
+(** Cache root from BOILERPLATE_SEARCH_CACHE; otherwise
+    [$XDG_CACHE_HOME/boilerplate/search] (a relative or empty XDG_CACHE_HOME is
+    ignored), falling back to [$HOME/.cache/boilerplate/search] (a relative or
+    empty HOME is ignored). Returns [Error] when neither variable is usable. *)
 val directory : unit -> (string, string) result
 
 (** Create a cache directory and missing parents, rejecting non-directories. *)
 val ensure_directory : string -> (unit, string) result
 
-(** Retain search text and return its cache ID. *)
+(** Retain search text and return its cache ID. After each save, the internal
+    prune pass is best-effort and keeps the newest 64 entries of each kind,
+    search and fetch alike. *)
 val save_search : query:string -> text:string -> (string, string) result
 
 (** Retain at most 500000 bytes of fetch text. After each save, the internal
-    prune_fetch_cache pass is best-effort and keeps the newest 64 fetch
-    entries; search entries are not pruned. It uses lstat, skips symlinks and
-    unreadable or malformed entries, and ignores removal failures. *)
+    prune pass is best-effort and keeps the newest 64 entries of each kind,
+    search and fetch alike. Pruning uses lstat, skips symlinks and unreadable
+    or malformed entries, and ignores removal failures. *)
 val save_fetch : url:string -> text:string -> (string, string) result
 
 (** Load a retained search by ID. *)

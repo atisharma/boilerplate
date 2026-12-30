@@ -258,7 +258,7 @@ let test_index_all_entry_kinds_and_artifacts () =
           "workspace:kinds/notes.txt:1";
           "workspace:kinds/notes.txt:2";
           "ts=2026-01-02T03:04:05.000000Z" ];
-      let db = ok (Session_index.db_path ()) in
+      let db = ok (Session_index.db_path ~session_dir:directory) in
       assert (query_int db "SELECT count(*) FROM documents" = 9L);
       assert (query_int db "SELECT count(*) FROM sources" = 2L);
       assert
@@ -391,7 +391,7 @@ let test_incremental_append_and_partial_line () =
       write_session directory "append" [ first ];
       let initial = search directory [ "query", string "append-old-needle" ] in
       assert (contains initial.Tool.stdout "Total matches: 1");
-      let db = ok (Session_index.db_path ()) in
+      let db = ok (Session_index.db_path ~session_dir:directory) in
       let first_offset =
         query_int db
           (Printf.sprintf "SELECT offset_bytes FROM sources WHERE path = %s"
@@ -490,7 +490,7 @@ let test_artifact_trailing_newline () =
         "trailing-needle\n";
       let output = search directory [ "query", string "trailing-needle" ] in
       assert (contains output.Tool.stdout "Total matches: 1");
-      let db = ok (Session_index.db_path ()) in
+      let db = ok (Session_index.db_path ~session_dir:directory) in
       assert
         (query_int db
            "SELECT count(*) FROM documents WHERE workspace_id = 'trailing'"
@@ -515,7 +515,7 @@ let test_artifact_change_and_deletion_reconciliation () =
       Sys.remove (session_path directory "artifact");
       let removed = search directory [ "query", string "artifact-new-needle" ] in
       assert (contains removed.Tool.stdout "Total matches: 0");
-      let db = ok (Session_index.db_path ()) in
+      let db = ok (Session_index.db_path ~session_dir:directory) in
       assert (query_int db "SELECT count(*) FROM documents" = 0L);
       assert (query_int db "SELECT count(*) FROM sources" = 0L))
 
@@ -543,7 +543,7 @@ let test_empty_message_content_is_skipped () =
       assert
         (contains output.Tool.stderr
            "session malformed-content raw offset 0: text content block has no text");
-      let db = ok (Session_index.db_path ()) in
+      let db = ok (Session_index.db_path ~session_dir:directory) in
       assert
         (query_int db
            "SELECT count(*) FROM documents WHERE session_id = 'empty-content'"
@@ -571,7 +571,7 @@ let test_old_schema_cache_is_rebuilt () =
           message_line "valid" "user" "schema-needle" timestamp ];
       let initial = search directory [ "query", string "schema-needle" ] in
       assert (contains initial.Tool.stdout "Total matches: 1");
-      let db_path = ok (Session_index.db_path ()) in
+      let db_path = ok (Session_index.db_path ~session_dir:directory) in
       with_rw_db db_path (fun db ->
           exec_sql db
             "UPDATE meta SET value = '2' WHERE key = 'schema_version'";
@@ -617,7 +617,7 @@ let test_invalid_utf8_session_and_artifact () =
       assert (contains before.Tool.stdout "Total matches: 1");
       let after = search directory [ "query", string "valid-after-needle" ] in
       assert (contains after.Tool.stdout "Total matches: 1");
-      let db = ok (Session_index.db_path ()) in
+      let db = ok (Session_index.db_path ~session_dir:directory) in
       let error =
         query_text db
           (Printf.sprintf "SELECT error FROM sources WHERE path = %s"
@@ -707,7 +707,7 @@ let test_artifact_aggregate_bound () =
       assert (contains output.Tool.stderr "skipped by search size bound");
       assert (contains output.Tool.stderr "search bounds reached");
       assert output.Tool.truncated;
-      let db = ok (Session_index.db_path ()) in
+      let db = ok (Session_index.db_path ~session_dir:directory) in
       assert
         (query_int db
            "SELECT count(*) FROM documents WHERE relative_path = 'file-16.txt'"
@@ -770,7 +770,7 @@ let test_incremental_append_after_failed_tail () =
       let after = search directory [ "query", string "tail-after-needle" ] in
       assert (contains after.Tool.stdout "Total matches: 1");
       assert (contains after.Tool.stdout "session:failed-tail entry=m2 offset=2");
-      let db = ok (Session_index.db_path ()) in
+      let db = ok (Session_index.db_path ~session_dir:directory) in
       assert
         (query_int db
            (Printf.sprintf
@@ -943,7 +943,7 @@ let test_busy_refresh_warning () =
       write_session directory "busy"
         [ message_line "m1" "user" "busy-old-needle" "2026-01-01T00:00:00Z" ];
       let _ = search directory [ "query", string "busy-old-needle" ] in
-      let db_path = ok (Session_index.db_path ()) in
+      let db_path = ok (Session_index.db_path ~session_dir:directory) in
       with_writer_lock db_path (fun () ->
           let channel = open_out_gen [ Open_append; Open_binary ] 0o600 path in
           output_string channel
@@ -963,7 +963,7 @@ let test_concurrent_reader_during_writer () =
       write_session directory "reader"
         [ message_line "m1" "user" "reader-needle" "2026-01-01T00:00:00Z" ];
       let _ = search directory [ "query", string "reader-needle" ] in
-      let db_path = ok (Session_index.db_path ()) in
+      let db_path = ok (Session_index.db_path ~session_dir:directory) in
       with_writer_lock db_path (fun () ->
           let output = search directory [ "query", string "reader-needle" ] in
           assert (contains output.Tool.stdout "Total matches: 1");
@@ -1033,9 +1033,43 @@ let test_candidate_cap_paging () =
       assert (contains sixth.Tool.stdout "candidate cap was reached");
       assert (contains sixth.Tool.stdout "retained available pages: 1..5"))
 
+let test_index_lives_in_session_directory () =
+  with_temp_dir (fun directory ->
+      let first = Filename.concat directory "first" in
+      let second = Filename.concat directory "second" in
+      make_dirs first;
+      make_dirs second;
+      write_session first "alpha"
+        [ message_line "m1" "user" "alpha-needle" "2026-01-01T00:00:00Z" ];
+      write_session second "beta"
+        [ message_line "m1" "user" "beta-needle" "2026-01-01T00:00:00Z" ];
+      let first_output = search first [ "query", string "alpha-needle" ] in
+      assert (contains first_output.Tool.stdout "Total matches: 1");
+      let first_db = Filename.concat first ".session-index/index.sqlite3" in
+      assert (Sys.file_exists first_db);
+      assert (
+        not
+          (Sys.file_exists
+             (Filename.concat directory "cache/session-index/index.sqlite3")));
+      ignore (search second [ "query", string "beta-needle" ]);
+      let second_db = Filename.concat second ".session-index/index.sqlite3" in
+      assert (Sys.file_exists second_db);
+      assert (query_int first_db "SELECT count(*) FROM documents" = 1L);
+      assert (query_int second_db "SELECT count(*) FROM documents" = 1L);
+      let again = search first [ "query", string "alpha-needle" ] in
+      assert (contains again.Tool.stdout "Total matches: 1");
+      assert (query_int first_db "SELECT count(*) FROM documents" = 1L);
+      let files, _ = ok (Boilerplate.Session_source.session_files first) in
+      assert (List.length files = 1);
+      let workspaces, _ =
+        ok (Boilerplate.Session_source.workspace_directories first)
+      in
+      assert (workspaces = []))
+
 let () =
   Test_support.run_tests
     [ test_pure_helpers;
+      test_index_lives_in_session_directory;
       test_index_all_entry_kinds_and_artifacts;
       test_date_filters_and_validation;
       test_search_modes;
