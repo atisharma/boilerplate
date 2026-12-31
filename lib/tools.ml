@@ -354,12 +354,17 @@ let session_read_schema =
     (`Assoc
        ["id", string_property;
         "entry_id",
-        described "Select exactly one raw entry; cannot be combined with offset or limit"
+        described "Select exactly one raw entry; cannot be combined with offset, limit, or tail"
           string_property;
         "offset",
-        described "Zero-based raw entry offset; cannot be combined with entry_id"
+        described "Zero-based raw entry offset; cannot be combined with entry_id or tail"
           (`Assoc ["type", `String "integer"; "minimum", `Int 0]);
-        "limit", bounded_int_property ~default:(Some 20) ~minimum:1 ~maximum:50])
+        "limit",
+        described "Page size from 1 through 50 (default 20); cannot be combined with entry_id or tail"
+          (bounded_int_property ~default:(Some 20) ~minimum:1 ~maximum:50);
+        "tail",
+        described "Select the last message entry only; cannot be combined with entry_id, offset, or limit"
+          (`Assoc ["type", `String "boolean"; "default", `Bool false])])
     [`String "id"]
 
 let state_schema =
@@ -377,16 +382,17 @@ let compact_context_schema =
 
 let subagent_schema =
   function_schema "subagent"
-    "Run blocking tasks or start, inspect, steer, and cancel process-scoped child subagents"
+    "Run blocking tasks or start, inspect, steer, cancel, read, wait, and list roles for process-scoped child subagents"
     (`Assoc
        ["action",
         `Assoc
           ["type", `String "string";
            "enum", `List (List.map (fun action -> `String action)
-                              ["run"; "start"; "status"; "steer"; "cancel"]);
+                              ["run"; "start"; "status"; "steer"; "cancel";
+                               "read"; "wait"; "roles"]);
            "default", `String "run";
            "description",
-           `String "run blocks and returns replies (default); start returns running handles without waiting; status inspects tracked children; steer queues a message for one running child; cancel terminates one child"];
+           `String "run blocks and returns replies (default); start returns running handles without waiting; status inspects tracked children; steer queues a message for one running child; cancel terminates one child; read returns a bounded page of a child's transcript; wait blocks until a tracked child finishes or the wait deadline passes; roles lists configured subagent roles"];
         "tasks",
         `Assoc
           ["type", `String "array"; "items", string_property; "minItems", `Int 1;
@@ -394,8 +400,23 @@ let subagent_schema =
            `String "Required for run and start; run accepts batches of four, start accepts at most four tasks"];
         "id",
         described
-          "Optional filter for status; required for steer and cancel; identifies a child id or sessionId"
+          "Optional filter for status; required for steer, cancel, read, and wait; identifies a child id or sessionId"
           string_property;
+        "entry_id",
+        described "For read: select exactly one raw entry; cannot be combined with offset, limit, or tail"
+          string_property;
+        "offset",
+        described "For read: zero-based raw entry offset; cannot be combined with entry_id or tail"
+          (`Assoc ["type", `String "integer"; "minimum", `Int 0]);
+        "limit",
+        described "For read: page size from 1 through 50 (default 20); cannot be combined with entry_id or tail"
+          (bounded_int_property ~default:(Some 20) ~minimum:1 ~maximum:50);
+        "tail",
+        described "For read: select the last message entry only; cannot be combined with entry_id, offset, or limit"
+          (`Assoc ["type", `String "boolean"; "default", `Bool false]);
+        "reason",
+        described "For cancel: optional reason recorded as cancelReason; at most 256 bytes"
+          (`Assoc ["type", `String "string"; "maxLength", `Int 256]);
         "message",
         described
           "Required non-empty steering text for steer; at most 4096 bytes; queued only for the selected running child"
@@ -418,7 +439,7 @@ let subagent_schema =
         `Assoc
           ["type", `String "integer"; "minimum", `Int 1;
            "description",
-           `String "Optional parent-set timeout in seconds for this subagent invocation; overrides [subagent] timeout_seconds and BOILERPLATE_SUBAGENT_TIMEOUT for this call (default 600 seconds)"]])
+           `String "Optional parent-set timeout in seconds: for run and start, overrides [subagent] timeout_seconds and BOILERPLATE_SUBAGENT_TIMEOUT for this call (default 600 seconds); for wait, the wait deadline is now plus this many seconds (default: the child's own deadline)"]])
     []
 
 let skill_list_schema =
@@ -2304,10 +2325,12 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
       match Util.field "action" call.Model.arguments with
       | None -> Ok "run"
       | Some (`String action)
-        when List.mem action ["run"; "start"; "status"; "steer"; "cancel"] ->
+        when List.mem action
+               ["run"; "start"; "status"; "steer"; "cancel"; "read"; "wait";
+                "roles"] ->
         Ok action
       | Some (`String _) ->
-        Error "subagent action must be run|start|status|steer|cancel"
+        Error "subagent action must be run|start|status|steer|cancel|read|wait|roles"
       | Some _ -> Error "subagent action must be a string"
     in
     let* agent_name = optional_string "agent" call.Model.arguments in
@@ -2334,8 +2357,65 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
         (Subagent.steer_detailed ~session_dir ~parent_id:id ~id:child_id ~message))
     | "cancel" -> (
       let* child_id = required_string "id" call.Model.arguments in
+      let* reason = optional_string "reason" call.Model.arguments in
       finish_control
-        (Subagent.cancel_detailed ~session_dir ~parent_id:id ~id:child_id))
+        (Subagent.cancel_detailed ~session_dir ~parent_id:id ~id:child_id ?reason ()))
+    | "read" -> (
+      let* child_id = required_string "id" call.Model.arguments in
+      let* entry_id =
+        match Util.field "entry_id" call.Model.arguments with
+        | None -> Ok None
+        | Some (`String value) -> Ok (Some value)
+        | Some _ -> Error "entry_id must be a string"
+      in
+      let* tail =
+        match Util.field "tail" call.Model.arguments with
+        | None -> Ok false
+        | Some (`Bool value) -> Ok value
+        | Some _ -> Error "tail must be a boolean"
+      in
+      let* offset = optional_int "offset" call.Model.arguments in
+      let* limit = optional_positive_int "limit" call.Model.arguments in
+      finish_control
+        (Subagent.read_detailed ~tail ~session_dir ~parent_id:id ~id:child_id
+           ~entry_id ~offset ~limit))
+    | "wait" -> (
+      let* child_id = required_string "id" call.Model.arguments in
+      let* timeout_seconds =
+        optional_positive_int "timeout_seconds" call.Model.arguments
+      in
+      finish_control
+        (Subagent.wait_detailed ~session_dir ~parent_id:id ~id:child_id
+           ?timeout_seconds ()))
+    | "roles" -> (
+      let* roles = Subagent_role.all () in
+      let lines =
+        List.map
+          (fun role ->
+            Printf.sprintf
+              "%s profile=%s thinking=%s tools=%s prompt=%s"
+              role.Subagent_role.name
+              (Option.value ~default:"unset" role.Subagent_role.profile)
+              (Option.value ~default:"unset" role.Subagent_role.thinking)
+              (match role.Subagent_role.tools with
+              | None -> "unset"
+              | Some [] -> "none"
+              | Some tools -> String.concat "," tools)
+              (if role.Subagent_role.system_prompt_file <> None then
+                 "present"
+               else "absent"))
+          roles
+      in
+      let stdout =
+        if lines = [] then "No subagent roles configured.\n"
+        else String.concat "\n" lines ^ "\n"
+      in
+      details_out :=
+        Some
+          (`Assoc
+             ["action", `String "roles";
+              "roles", `List (List.map Subagent_role.to_json roles)]);
+      Ok { Tool.stdout; stderr = ""; exit_code = 0; truncated = false })
     | "run" | "start" -> (
       let* depth = Subagent_depth.current_depth () in
       let* max_depth = Subagent_depth.max_depth () in
@@ -2421,7 +2501,7 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
           (Subagent.execute_detailed_with_options ?timeout_seconds ?role:agent_name ?role_prompt ~tools
              ~tool_capability:capability ~profile ~thinking ~session_dir
              ~parent_id:id ~provider_model ~models_path tasks))
-    | _ -> Error "subagent action must be run|start|status|steer|cancel")
+    | _ -> Error "subagent action must be run|start|status|steer|cancel|read|wait|roles")
   | name -> Error ("unsupported tool: " ^ name)
 
 and execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~call =

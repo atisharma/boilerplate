@@ -467,8 +467,10 @@ implementation.
 `session_read` reads raw session JSONL entries via `Store.read`, not the
 compacted active context, and has no whole-file 16 MiB rejection. It takes a
 required valid `id`, an optional `entry_id` selecting exactly one entry, and
-optional `offset` (zero-based raw entry index, default 0) and `limit`
-(1..50, default 20); `entry_id` cannot be combined with `offset` or `limit`.
+optional `offset` (zero-based raw entry index, default 0), `limit`
+(1..50, default 20), and `tail` (select the last message entry only).
+`entry_id` cannot be combined with `offset` or `limit`, and `tail` cannot be
+combined with `entry_id`, `offset`, or `limit`.
 Output includes the raw offset, entry id, kind, and rendered
 message/tool-call/tool-result content (thinking excluded), with per-entry
 (16 KiB) and total (1 MiB) output bounds.
@@ -478,9 +480,10 @@ message/tool-call/tool-result content (thinking excluded), with per-entry
 Design inspiration: pi-subagents for the subagent lifecycle and named role model.
 
 The model-facing `subagent` tool accepts optional `action` values `run`, `start`,
-`status`, `steer`, and `cancel`; the default is `run`. `tasks` is required only
-for `run` and `start`. The existing `tools`, `profile`, `thinking`, and
-`timeout_seconds` arguments apply to those execution actions. The optional
+`status`, `steer`, `cancel`, `read`, `wait`, and `roles`; the default is `run`.
+`tasks` is required only for `run` and `start`. The existing `tools`,
+`profile`, `thinking`, and `timeout_seconds` arguments apply to those
+execution actions (`timeout_seconds` also sets the `wait` deadline). The optional
 `agent` string selects a named role from `BOILERPLATE_SUBAGENTS` for `run` and
 `start`; supplying it for another action is an error. A child allowlist may
 include `subagent` only when `current_depth + 1 < max_depth`.
@@ -515,10 +518,22 @@ timeout. `status` returns tracked children for the calling parent session in
 this process, optionally filtered by `id`; it does not discover children from a
 previous process. `steer` requires `id` and a non-empty `message` of at most
 4096 bytes and queues the message only for a currently running child. Its queue
-holds at most 32 messages. `cancel` requires `id` and terminates only that
-child's process tree. Unknown IDs and non-running steering are errors;
-cancelling an already terminal child returns its snapshot with
-`alreadyFinished=true`.
+holds at most 32 messages. `steer` returns `steerQueued` and the 0-based
+`steerSequence` of the enqueued message. `cancel` requires `id` and terminates
+only that child's process tree. `cancel` accepts an optional `reason` of at
+most 256 bytes, recorded as `cancelReason` only when the child was still
+running. Unknown IDs and non-running steering are errors; cancelling an
+already terminal child returns its snapshot with `alreadyFinished=true`.
+`read` requires `id` and returns a bounded page of a child's transcript
+through the same core as `session_read`, with optional `entry_id`, `offset`,
+`limit`, and `tail`; untracked ids fall back to the parent's session
+directory only when the session header records the calling parent as the
+subagent parent. `wait` requires `id` and blocks until a tracked child
+reaches a terminal status or the wait deadline passes (now plus
+`timeout_seconds` when supplied, otherwise the child's own deadline, which
+`wait` never mutates); expiry returns the current snapshot with
+`waitedTimedOut=true`, and `wait` returns a status snapshot only. `roles`
+takes no parameters and lists the configured named roles read-only.
 
 Children write an atomic, bounded JSON progress sidecar in a per-child control
 directory. Model text is coalesced and throttled, with at most 2 KiB of last

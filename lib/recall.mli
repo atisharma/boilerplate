@@ -51,6 +51,16 @@ val execute_session_search :
     Message content uses [Content.answer_text], so tool calls and results are
     visible without thinking. Invalid IDs, invalid arguments, missing or
     unreadable sessions, unknown entry IDs, and malformed selected entries
-    return errors. *)
+    return errors.
+
+    [tail] selects the last entry of kind [message], skipping trailing
+    entries such as [usage], and cannot be combined with [entry_id],
+    [offset], or [limit]. *)
+val read_session :
+  tail:bool -> session_dir:string -> id:string -> entry_id:string option ->
+  offset:int option -> limit:int option -> (Tool.output, string) result
+
+(** JSON-argument form of [read_session]; fields absent from the arguments
+    are passed as absent, preserving explicit-presence conflict checks. *)
 val execute_session_read :
   session_dir:string -> Yojson.Basic.t -> (Tool.output, string) result

@@ -96,14 +96,39 @@ val status_detailed :
   session_dir:string -> parent_id:string -> ?id:string -> unit ->
   (Tool.output * Yojson.Basic.t, string) result
 
-(** Enqueue a bounded steering message for one running child. *)
+(** Enqueue a bounded steering message for one running child. The result
+    includes [steerQueued] and the 0-based [steerSequence] assigned to the
+    message. *)
 val steer_detailed :
   session_dir:string -> parent_id:string -> id:string -> message:string ->
   (Tool.output * Yojson.Basic.t, string) result
 
 (** Cancel only the selected running child and return its terminal snapshot.
     Cancelling an already terminal child returns that snapshot with
-    [alreadyFinished=true]. *)
+    [alreadyFinished=true]. An optional [reason] (at most 256 bytes,
+    non-empty after trimming) is recorded as [cancelReason] only when the
+    child was still running. *)
 val cancel_detailed :
-  session_dir:string -> parent_id:string -> id:string ->
+  session_dir:string -> parent_id:string -> id:string -> ?reason:string ->
+  unit -> (Tool.output * Yojson.Basic.t, string) result
+
+(** Read the transcript of a child by id, reusing [Recall.read_session].
+    Tracked children are resolved in their own [session_dir]; untracked
+    ids fall back to the parent's [session_dir] only when the session
+    header records [parent_id] as the subagent parent. [tail] selects
+    the last entry of kind [message]. *)
+val read_detailed :
+  tail:bool -> session_dir:string -> parent_id:string -> id:string ->
+  entry_id:string option -> offset:int option -> limit:int option ->
   (Tool.output * Yojson.Basic.t, string) result
+
+(** Block until the selected tracked child reaches a terminal status or
+    the wait deadline passes. The deadline is [now + timeout_seconds]
+    when supplied, otherwise the child's own deadline; the child's
+    deadline is never mutated. On expiry the current snapshot is
+    returned with [waitedTimedOut=true] and [waitedSeconds], not an
+    error. Returns a status snapshot only; use [read_detailed] for the
+    full transcript. *)
+val wait_detailed :
+  session_dir:string -> parent_id:string -> id:string -> ?timeout_seconds:int ->
+  unit -> (Tool.output * Yojson.Basic.t, string) result

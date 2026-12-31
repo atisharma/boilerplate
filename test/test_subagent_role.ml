@@ -218,6 +218,36 @@ let test_find_and_env_empty () =
       expect_error "unknown subagent role" (Subagent_role.find ~name:"missing"));
   expect_error "invalid subagent role name" (Subagent_role.find ~name:"Bad_Name")
 
+let json_field name json =
+  match json with
+  | `Assoc fields -> List.assoc_opt name fields
+  | _ -> None
+
+let test_all_and_to_json () =
+  let json =
+    `Assoc
+      ["scout", `Assoc ["profile", `String "light"; "tools", `List [`String "read_file"]];
+       "bare", `Assoc ["tools", `List []];
+       "prompted", `Assoc ["system_prompt_file", `String "/tmp/prompt.md"]]
+    |> Yojson.Basic.to_string
+  in
+  with_env "BOILERPLATE_SUBAGENTS" (Some json) (fun () ->
+      let roles = ok (Subagent_role.all ()) in
+      assert (List.map (fun role -> role.Subagent_role.name) roles
+              = ["scout"; "bare"; "prompted"]);
+      let scout_json = Subagent_role.to_json (List.hd roles) in
+      assert (json_field "name" scout_json = Some (`String "scout"));
+      assert (json_field "profile" scout_json = Some (`String "light"));
+      assert (json_field "system_prompt_file" scout_json = Some (`Bool false));
+      let bare_json = Subagent_role.to_json (List.nth roles 1) in
+      assert (json_field "tools" bare_json = Some (`List []));
+      let prompted_json = Subagent_role.to_json (List.nth roles 2) in
+      assert (json_field "system_prompt_file" prompted_json = Some (`Bool true));
+      assert (json_field "tools" prompted_json = Some `Null);
+      assert (json_field "profile" prompted_json = Some `Null);
+      expect_error "malformed JSON"
+        (with_env "BOILERPLATE_SUBAGENTS" (Some "{") (fun () -> Subagent_role.all ())) )
+
 let with_cwd directory f =
   let previous = Sys.getcwd () in
   Unix.chdir directory;
@@ -290,5 +320,6 @@ let () =
   test_tilde_expansion_toml_and_env ();
   test_strict_invalid_roles ();
   test_find_and_env_empty ();
+  test_all_and_to_json ();
   test_load_prompt ();
   print_endline "test_subagent_role: ok"

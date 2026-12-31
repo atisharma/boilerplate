@@ -148,6 +148,19 @@ let env () =
   | None | Some "" -> Ok []
   | Some text -> parse_env text
 
+let all () = env ()
+
+let to_json role =
+  `Assoc
+    ["name", `String role.name;
+     "profile", option_string role.profile;
+     "thinking", option_string role.thinking;
+     "tools",
+     (match role.tools with
+     | None -> `Null
+     | Some tools -> `List (List.map (fun tool -> `String tool) tools));
+     "system_prompt_file", `Bool (role.system_prompt_file <> None)]
+
 let find ~name =
   if not (Model_profile.valid_name name) then invalid_name ()
   else

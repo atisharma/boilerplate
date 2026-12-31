@@ -77,6 +77,7 @@ type tracked_child = {
   timeout_seconds : int;
   mutable watcher : Thread.t option;
   mutable cancel_requested : bool;
+  mutable cancel_reason : string option;
   mutable ended_at : float option;
   progress : progress;
   mutable next_steer : int;
@@ -915,12 +916,13 @@ let evict_terminal_locked () =
       Ok ()))
   else Ok ()
 
-let request_background_cancel tracked =
+let request_background_cancel ?reason tracked =
   let was_running =
     with_registry (fun () ->
         if tracked.progress.status <> Running then false
         else (
           tracked.cancel_requested <- true;
+          tracked.cancel_reason <- reason;
           true))
   in
   if was_running then (
@@ -1193,6 +1195,7 @@ let tracked_entry tracked =
          @ ["elapsedSeconds", `Int (elapsed_seconds tracked.started_at finish);
             "updatedAgeSeconds", `Int updated_age;
             "agent", option_string tracked.role;
+            "cancelReason", option_string tracked.cancel_reason;
             "timeoutSeconds", `Int tracked.timeout_seconds;
             "timeout_seconds", `Int tracked.timeout_seconds])
     | json -> json
@@ -1343,7 +1346,8 @@ let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds 
                           { child; role; session_dir; control_dir; started_at;
                             deadline = started_at +. float_of_int timeout;
                             timeout_seconds = timeout; watcher = None;
-                            cancel_requested = false; ended_at = None;
+                            cancel_requested = false; cancel_reason = None;
+                            ended_at = None;
                             progress; next_steer = 0 }
                         in
                         tracked_children := tracked :: !tracked_children;
@@ -1412,10 +1416,8 @@ let steer_detailed ~session_dir ~parent_id ~id ~message =
                 else if pending_steer_count tracked.control_dir >= max_steer_queue then
                   Error "subagent steering queue is full"
                 else
-                  let name =
-                    Printf.sprintf "message-%06d" tracked.next_steer
-                  in
-                  tracked.next_steer <- tracked.next_steer + 1;
+                  let sequence = tracked.next_steer in
+                  let name = Printf.sprintf "message-%06d" sequence in
                   let path =
                     Filename.concat (steering_directory tracked.control_dir) name
                   in
@@ -1424,14 +1426,26 @@ let steer_detailed ~session_dir ~parent_id ~id ~message =
                   with
                   | Error error -> Error error
                   | Ok () ->
+                    tracked.next_steer <- tracked.next_steer + 1;
                     let queued = pending_steer_count tracked.control_dir in
                     let entries = [tracked_entry tracked] in
                     Ok
                       (control_result ~agent:(control_agent entries)
-                         ~extra_fields:["steerQueued", `Int queued]
+                         ~extra_fields:
+                           ["steerQueued", `Int queued;
+                            "steerSequence", `Int sequence]
                          "steer" parent_id entries)))
 
-let cancel_detailed ~session_dir ~parent_id ~id =
+let cancel_detailed ~session_dir ~parent_id ~id ?reason () =
+  let* () =
+    match reason with
+    | None -> Ok ()
+    | Some value when String.trim value = "" ->
+      Error "subagent cancel reason must be non-empty"
+    | Some value when String.length value > 256 ->
+      Error "subagent cancel reason exceeds 256 bytes"
+    | Some _ -> Ok ()
+  in
   let* session_dir = canonical_session_directory session_dir in
   let target =
     with_registry (fun () ->
@@ -1444,7 +1458,7 @@ let cancel_detailed ~session_dir ~parent_id ~id =
     let already_finished =
       with_registry (fun () -> tracked.progress.status <> Running)
     in
-    if not already_finished then request_background_cancel tracked;
+    if not already_finished then request_background_cancel ?reason tracked;
     with_registry (fun () ->
         if tracked.progress.status = Running then
           Error ("could not cancel subagent child: " ^ id)
@@ -1454,5 +1468,103 @@ let cancel_detailed ~session_dir ~parent_id ~id =
             (control_result ~agent:(control_agent entries)
                ~extra_fields:["alreadyFinished", `Bool already_finished]
                "cancel" parent_id entries))
+
+let read_detailed ~tail ~session_dir ~parent_id ~id ~entry_id ~offset ~limit =
+  let* session_dir = canonical_session_directory session_dir in
+  let tracked_dir =
+    with_registry (fun () ->
+        poll_tracked_children_locked ();
+        match find_tracked ~session_dir ~parent_id ~id () with
+        | Some tracked -> Some tracked.session_dir
+        | None -> None)
+  in
+  let read_from dir =
+    let* output =
+      Recall.read_session ~tail ~session_dir:dir ~id ~entry_id ~offset ~limit
+    in
+    Ok
+      (output,
+       `Assoc
+         ["action", `String "read";
+          "id", `String id;
+          "sessionId", `String id;
+          "tail", `Bool tail])
+  in
+  match tracked_dir with
+  | Some dir -> read_from dir
+  | None -> (
+    match Store.read ~session_dir ~id with
+    | Ok session ->
+      if
+        match Session.subagent session with
+        | Some { Session.parent_id = marker_parent; _ } -> marker_parent = parent_id
+        | None -> false
+      then read_from session_dir
+      else Error ("unknown subagent child: " ^ id)
+    | Error error -> Error error)
+
+let wait_detailed ~session_dir ~parent_id ~id ?timeout_seconds () =
+  let* () =
+    match timeout_seconds with
+    | Some seconds when seconds <= 0 ->
+      Error "subagent wait timeout_seconds must be a positive integer"
+    | _ -> Ok ()
+  in
+  let* session_dir = canonical_session_directory session_dir in
+  let start = Unix.gettimeofday () in
+  let* child_deadline =
+    with_registry (fun () ->
+        poll_tracked_children_locked ();
+        match find_tracked ~session_dir ~parent_id ~id () with
+        | Some tracked -> Ok tracked.deadline
+        | None -> Error ("unknown subagent child: " ^ id))
+  in
+  let deadline =
+    match timeout_seconds with
+    | Some seconds -> start +. float_of_int seconds
+    | None -> child_deadline
+  in
+  let snapshot () =
+    with_registry (fun () ->
+        poll_tracked_children_locked ();
+        match find_tracked ~session_dir ~parent_id ~id () with
+        | Some tracked -> Some (tracked, tracked_entry tracked)
+        | None -> None)
+  in
+  let rec loop last_entry () =
+    match snapshot () with
+    | Some (tracked, entry) when tracked.progress.status <> Running ->
+      let entries = [ entry ] in
+      Ok
+        (control_result ~agent:(control_agent entries)
+           ~extra_fields:
+             ["waitedTimedOut", `Bool false;
+              "waitedSeconds", `Int (int_of_float (Unix.gettimeofday () -. start))]
+           "wait" parent_id entries)
+    | Some (_, entry) ->
+      if Unix.gettimeofday () >= deadline then
+        let entries = [ entry ] in
+        Ok
+          (control_result ~agent:(control_agent entries)
+             ~extra_fields:
+               ["waitedTimedOut", `Bool true;
+                "waitedSeconds", `Int (int_of_float (Unix.gettimeofday () -. start))]
+             "wait" parent_id entries)
+      else (
+        Thread.delay 0.1;
+        loop (Some entry) ())
+    | None ->
+      (match last_entry with
+      | Some entry ->
+        let entries = [ entry ] in
+        Ok
+          (control_result ~agent:(control_agent entries)
+             ~extra_fields:
+               ["waitedTimedOut", `Bool true;
+                "waitedSeconds", `Int (int_of_float (Unix.gettimeofday () -. start))]
+             "wait" parent_id entries)
+      | None -> Error ("unknown subagent child: " ^ id))
+  in
+  loop (Option.map snd (snapshot ())) ()
 
 let () = at_exit cleanup_tracked_on_exit

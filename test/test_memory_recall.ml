@@ -1101,6 +1101,42 @@ let test_session_read_output_bound () =
       assert (String.length output.Tool.stdout <= 1024 * 1024);
       assert (contains output.Tool.stdout "[output truncated]"))
 
+let test_session_read_tail_selects_last_message () =
+  with_temp_dir (fun directory ->
+      let store = make_session directory "tail" ["user", "first"; "assistant", "last reply"] in
+      ignore (ok (store.append_usage ~id:"tail" ~model_calls:1 ~usage:Model.empty_usage));
+      let output =
+        ok
+          (Recall.execute_session_read ~session_dir:directory
+             (arguments ["id", string "tail"; "tail", bool true]))
+      in
+      assert (contains output.Tool.stdout "last reply");
+      assert (not (contains output.Tool.stdout "first"));
+      assert (contains output.Tool.stdout "Raw entry range: 1..1");
+      expect_error "tail cannot be combined"
+        (Recall.execute_session_read ~session_dir:directory
+           (arguments ["id", string "tail"; "tail", bool true; "offset", int 0]));
+      expect_error "tail cannot be combined"
+        (Recall.execute_session_read ~session_dir:directory
+           (arguments ["id", string "tail"; "tail", bool true; "limit", int 1]));
+      expect_error "tail cannot be combined"
+        (Recall.execute_session_read ~session_dir:directory
+           (arguments ["id", string "tail"; "tail", bool true; "entry_id", string "x"]));
+      let core =
+        ok
+          (Recall.read_session ~tail:true ~session_dir:directory ~id:"tail"
+             ~entry_id:None ~offset:None ~limit:None)
+      in
+      assert (contains core.Tool.stdout "last reply");
+      assert (contains core.Tool.stdout "Raw entry range: 1..1");
+      let _ = make_session directory "empty" [] in
+      let empty =
+        ok
+          (Recall.read_session ~tail:true ~session_dir:directory ~id:"empty"
+             ~entry_id:None ~offset:None ~limit:None)
+      in
+      assert (contains empty.Tool.stdout "No message entries"))
+
 let test_session_search_file_bound () =
   with_temp_dir (fun directory ->
       let _ = make_session directory "alpha" ["user", "safe"] in
@@ -1731,6 +1767,7 @@ let () =
   test_memory_mutations_reject_unsafe_paths ();
   test_session_list_search_and_read ();
   test_session_read_output_bound ();
+  test_session_read_tail_selects_last_message ();
   test_session_search_file_bound ();
   test_session_search_skips_unreadable_artifact ();
   test_session_search_nested_bounds_skip_later_workspaces ();

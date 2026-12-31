@@ -1670,7 +1670,16 @@ let test_subagent_steer_reaches_running_child () =
                   "message", `String "please continue"])
           in
           assert (json_field "steerQueued" steer_details = Some (`Int 1));
-          for _ = 1 to 31 do
+          assert (json_field "steerSequence" steer_details = Some (`Int 0));
+          let _, second_details =
+            ok
+              (execute_control directory config
+                 ["action", `String "steer"; "id", `String id;
+                  "message", `String "second"])
+          in
+          assert (json_field "steerQueued" second_details = Some (`Int 2));
+          assert (json_field "steerSequence" second_details = Some (`Int 1));
+          for _ = 1 to 30 do
             ignore
               (ok
                  (execute_control directory config
@@ -1883,6 +1892,148 @@ let test_subagent_history_is_bounded () =
           | Some (`List children) -> assert (List.length children = 16)
           | _ -> failwith "bounded history details are missing"))
 
+let test_subagent_read_and_wait_completed_child () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () -> cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let _ = write_sequence_curl directory [model_response "readable reply" []] in
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let _, details = ok (start_control directory config ["work"] []) in
+          let id = string_json_field "id" (child_from_details details) in
+          let _, wait_details =
+            ok
+              (execute_control directory config
+                 ["action", `String "wait"; "id", `String id;
+                  "timeout_seconds", `Int 10])
+          in
+          let waited = child_from_details ~id wait_details in
+          assert (json_field "status" waited = Some (`String "completed"));
+          assert (json_field "waitedTimedOut" wait_details = Some (`Bool false));
+          let output, _ =
+            ok
+              (execute_control directory config
+                 ["action", `String "read"; "id", `String id; "tail", `Bool true])
+          in
+          assert (contains output.Tool.stdout "readable reply")))
+
+let test_subagent_wait_unknown_and_timeout_expiry () =
+  expect_error "unknown subagent child"
+    (execute_control "/tmp" ""
+       ["action", `String "wait"; "id", `String "missing"; "timeout_seconds", `Int 60]);
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () -> cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let pid_path = Filename.concat directory "wait-timeout.pid" in
+          let _ =
+            write_curl directory "wait-slow-curl"
+              ("#!/bin/sh\nprintf '%s' \"$$\" > \"$WAIT_TIMEOUT_PID\"\nsleep 5\n")
+          in
+          Unix.putenv "WAIT_TIMEOUT_PID" pid_path;
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let _, details = ok (start_control directory config ["slow"] []) in
+          let id = string_json_field "id" (child_from_details details) in
+          wait_for_path pid_path;
+          let _, wait_details =
+            ok
+              (execute_control directory config
+                 ["action", `String "wait"; "id", `String id;
+                  "timeout_seconds", `Int 1])
+          in
+          assert (json_field "waitedTimedOut" wait_details = Some (`Bool true));
+          assert (json_field "status" (child_from_details ~id wait_details)
+                  = Some (`String "running"))))
+
+let test_subagent_read_untracked_session_fallback () =
+  with_temp_dir (fun directory ->
+      let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+      let _ =
+        ok
+          (Store.create_subagent ~session_dir:directory ~id:"child-1" ~cwd:"/tmp"
+             ~parent_id:"parent" ~depth:1)
+      in
+      let store = Store.jsonl ~session_dir:directory in
+      ignore (ok (store.append_message ~id:"child-1" ~role:"assistant" ~text:"fallback reply"));
+      let output, _ =
+        ok
+          (execute_control directory ""
+             ["action", `String "read"; "id", `String "child-1"; "tail", `Bool true])
+      in
+      assert (contains output.Tool.stdout "fallback reply");
+      let _ =
+        ok
+          (Store.create_subagent ~session_dir:directory ~id:"child-2" ~cwd:"/tmp"
+             ~parent_id:"other" ~depth:1)
+      in
+      expect_error "unknown subagent child"
+        (execute_control directory ""
+           ["action", `String "read"; "id", `String "child-2"]))
+
+let test_subagent_roles_lists_configured_roles () =
+  let previous = Sys.getenv_opt "BOILERPLATE_SUBAGENTS" in
+  Fun.protect
+    ~finally:(fun () ->
+      match previous with
+      | Some value -> Unix.putenv "BOILERPLATE_SUBAGENTS" value
+      | None -> Unix.putenv "BOILERPLATE_SUBAGENTS" "")
+    (fun () ->
+      Unix.putenv "BOILERPLATE_SUBAGENTS"
+        "{\"scout\":{\"profile\":\"light\",\"thinking\":\"high\",\"tools\":[\"read_file\"]},\"bare\":{\"tools\":[]},\"prompted\":{\"system_prompt_file\":\"/tmp/prompt.md\"}}";
+      let output, details =
+        ok (execute_control "/tmp" "" ["action", `String "roles"])
+      in
+      assert (contains output.Tool.stdout "scout profile=light thinking=high tools=read_file prompt=absent");
+      assert (contains output.Tool.stdout "bare profile=unset thinking=unset tools=none prompt=absent");
+      assert (contains output.Tool.stdout "prompted profile=unset thinking=unset tools=unset prompt=present");
+      match json_field "roles" details with
+      | Some (`List roles) -> assert (List.length roles = 3)
+      | _ -> failwith "roles details are missing")
+
+let test_subagent_cancel_records_reason () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () -> cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let pid_path = Filename.concat directory "cancel-reason.pid" in
+          let _ =
+            write_curl directory "cancel-reason-curl"
+              ("#!/bin/sh\nprintf '%s' \"$$\" > \"$CANCEL_REASON_PID\"\nsleep 30\n")
+          in
+          Unix.putenv "CANCEL_REASON_PID" pid_path;
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "15";
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let _, details = ok (start_control directory config ["slow"] []) in
+          let id = string_json_field "id" (child_from_details details) in
+          wait_for_path pid_path;
+          let _, cancelled_details =
+            ok
+              (execute_control directory config
+                 ["action", `String "cancel"; "id", `String id;
+                  "reason", `String "operator stop"])
+          in
+          let cancelled = child_from_details ~id cancelled_details in
+          assert (json_field "status" cancelled = Some (`String "cancelled"));
+          assert (json_field "cancelReason" cancelled = Some (`String "operator stop"));
+          let _, again_details =
+            ok
+              (execute_control directory config
+                 ["action", `String "cancel"; "id", `String id;
+                  "reason", `String "too late"])
+          in
+          assert (json_field "alreadyFinished" again_details = Some (`Bool true));
+          assert
+            (json_field "cancelReason" (child_from_details ~id again_details)
+             = Some (`String "operator stop"));
+          expect_error "exceeds 256 bytes"
+            (execute_control directory config
+               ["action", `String "cancel"; "id", `String id;
+                "reason", `String (String.make 257 'x')])))
+
 let test_subagent_control_validation_and_schema () =
   with_temp_dir (fun directory ->
       let config = write_config directory in
@@ -1919,7 +2070,23 @@ let test_subagent_control_validation_and_schema () =
            assert
              (List.for_all
                 (fun action -> List.mem (`String action) values)
-                ["run"; "start"; "status"; "steer"; "cancel"])
+                ["run"; "start"; "status"; "steer"; "cancel"; "read"; "wait";
+                 "roles"]);
+           assert (List.mem_assoc "entry_id" properties);
+           assert (List.mem_assoc "offset" properties);
+           assert (List.mem_assoc "limit" properties);
+           assert (List.mem_assoc "tail" properties);
+           assert (List.mem_assoc "reason" properties);
+           (match json_field "function" Tools.session_read_schema with
+           | Some function_json -> (
+             match json_field "parameters" function_json with
+             | Some parameters -> (
+               match json_field "properties" parameters with
+               | Some (`Assoc read_properties) ->
+                 assert (List.mem_assoc "tail" read_properties)
+               | _ -> failwith "session_read properties missing")
+             | _ -> failwith "session_read parameters missing")
+           | _ -> failwith "session_read function missing")
          | _ -> failwith "action enum missing")
        | _ -> failwith "action schema missing");
       assert (List.mem_assoc "id" properties);
@@ -2505,6 +2672,11 @@ let run_standard_tests () =
       test_subagent_steer_reaches_running_child;
       test_subagent_cancel_only_target_child;
       test_subagent_background_timeout;
+      test_subagent_read_and_wait_completed_child;
+      test_subagent_wait_unknown_and_timeout_expiry;
+      test_subagent_read_untracked_session_fallback;
+      test_subagent_roles_lists_configured_roles;
+      test_subagent_cancel_records_reason;
       test_subagent_parent_cancel_cleans_background;
       test_subagent_background_failure;
       test_subagent_exit_cleans_background_child;

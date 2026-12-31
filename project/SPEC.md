@@ -495,7 +495,9 @@ paths inside granted read-write mounts are unaffected.
   active context, with no whole-file 16 MiB rejection: required valid `id`;
   optional `entry_id` selecting exactly one entry and not combinable with
   `offset` or `limit`; optional `offset` (zero-based raw entry index, default
-  0) and `limit` (1..50, default 20). Output shall include raw offset, entry
+  0) and `limit` (1..50, default 20); optional `tail`, selecting the last
+  entry of kind `message` and not combinable with `entry_id`, `offset`, or
+  `limit`. Output shall include raw offset, entry
   id, kind, and rendered message/tool-call/tool-result content (thinking
   excluded), bounded per entry (16 KiB) and in total (1 MiB).
 - The model-facing read-only `state` tool takes no arguments and returns bounded JSON with `sessionId`, `sessionName`, effective `model` (`provider`, `modelId`, `profile`, `thinking`), top-level `profile` and `thinking`, `systemPromptSource` (source kinds only), `contextMessages`, `sessionEntries`, `contextCompacted`, `modelCalls`, and `usage`. It also exposes `network`, `sessionNetwork`, `mounts`, `rerank`, `valid`, `error`, and `credentialsGranted:false`. Mount entries identify sandbox-visible paths, access, kind/source, and read-only status; secrets entries use kind/source `secrets` and access `read-only`. Agent-loop calls use the running model's effective metadata and current-run usage; direct capability calls fall back to latest durable usage metadata or null. It exposes no prompt contents, prompt source file paths, arbitrary RPC response fields, or reranker API key values.
@@ -949,10 +951,11 @@ Requirement R33 [state]:
 ### Subagent tool capabilities
 
 - The `subagent` tool accepts optional `action` values `run`, `start`, `status`,
-  `steer`, and `cancel`, defaulting to `run`. `tasks` is required only for `run`
+  `steer`, `cancel`, `read`, `wait`, and `roles`, defaulting to `run`. `tasks` is required only for `run`
   and `start`; `run` retains blocking batches while `start` accepts one through
   four tasks and returns handles without waiting. The existing `tools`,
-  `profile`, `thinking`, and `timeout_seconds` fields apply to execution actions.
+  `profile`, `thinking`, and `timeout_seconds` fields apply to execution actions
+  (`timeout_seconds` also sets the `wait` deadline).
   The optional `agent` string selects a named role for `run` and `start` and is
   rejected for other actions. Explicit call `tools`, `profile`, and `thinking`
   fields override role defaults field by field; an omitted field inherits the
@@ -975,6 +978,29 @@ Requirement R33 [state]:
   running child. `cancel` requires `id` and terminates only that child's process
   tree. Unknown ids and non-running steering are errors. Cancelling an already
   terminal child returns its snapshot with `alreadyFinished=true`.
+  `steer` returns `steerQueued` and the 0-based `steerSequence` of the
+  enqueued message. `cancel` accepts an optional `reason` of at most 256
+  bytes; it is recorded as `cancelReason` only when the child was still
+  running and is not recorded for an already-finished child.
+- `read` requires `id` and returns a bounded page of a child's transcript
+  through the same `Recall.read_session` core as `session_read`: optional
+  `entry_id`, `offset` (default 0), `limit` (1 through 50, default 20),
+  and `tail`, which selects the last entry of kind `message`. `entry_id`
+  cannot combine with `offset` or `limit`, and `tail` cannot combine with
+  any of them. Tracked children are read in their own session directory;
+  untracked ids fall back to the parent's session directory only when the
+  session header records the calling parent as the subagent parent.
+- `wait` requires `id` and blocks until a tracked child reaches a terminal
+  status or the wait deadline passes. The deadline is now plus
+  `timeout_seconds` when supplied, otherwise the child's own deadline,
+  which `wait` never mutates. Expiry returns the current snapshot with
+  `waitedTimedOut=true` and `waitedSeconds` instead of an error, and
+  `wait` returns a status snapshot only; the full final reply comes from
+  `read`.
+- `roles` takes no parameters and lists the configured named roles read-only,
+  one line per role with profile, thinking, tools (`unset`, `none` for an
+  explicit empty allowlist, or a comma-separated list), and prompt
+  presence. Malformed role configuration is an error, not an empty list.
 - Child control is limited to the current process and parent session. Status
   entries contain bounded ids, session ids, status, phase, elapsed/update ages,
   last text, last tool and summary, and terminal result previews or errors.

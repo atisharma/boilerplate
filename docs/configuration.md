@@ -85,13 +85,16 @@ It must be a positive integer.
 
 The configured subagent timeout is a fresh per-invocation bound at each nesting
 level, not a global budget shared with ancestors. The `subagent` tool accepts an
-optional positive integer `timeout_seconds` argument. It overrides
-`[subagent] timeout_seconds` and `BOILERPLATE_SUBAGENT_TIMEOUT` for that call;
-when omitted, the configured or environment value is validated and defaults to
-600 seconds. The effective value applies to every batch in the invocation. Nested
-calls resolve their own argument or environment/config default, and expiry of a
-parent still terminates its descendants. An override is invocation state only;
-it is not written to the parent or child environment with `putenv`.
+optional positive integer `timeout_seconds` argument. For `run` and `start`
+it overrides `[subagent] timeout_seconds` and `BOILERPLATE_SUBAGENT_TIMEOUT`
+for that call; when omitted, the configured or environment value is validated
+and defaults to 600 seconds. The effective value applies to every batch in
+the invocation. For `wait`, `timeout_seconds` instead sets the wait deadline
+(now plus that many seconds); when omitted, the child's own deadline applies
+and no config or environment lookup happens. Nested calls resolve their own
+argument or environment/config default, and expiry of a parent still
+terminates its descendants. An override is invocation state only; it is not
+written to the parent or child environment with `putenv`.
 
 On timeout or abort, Linux procfs descendant discovery signals the process tree
 leaf-first with TERM then KILL, with a `kill -pid` fallback when procfs discovery

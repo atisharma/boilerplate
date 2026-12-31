@@ -28,6 +28,15 @@ val parse_env : string -> (t list, string) result
     malformed JSON and invalid role data are errors. *)
 val env : unit -> (t list, string) result
 
+(** Return all configured roles. Same errors as [env]. *)
+val all : unit -> (t list, string) result
+
+(** Project a role to JSON with [name], [profile], [thinking], [tools]
+    (null for unset, empty list for an explicit empty allowlist), and
+    [system_prompt_file] as a presence boolean. The prompt path is not
+    exposed. *)
+val to_json : t -> Yojson.Basic.t
+
 (** Find a named role in [BOILERPLATE_SUBAGENTS]. Invalid names, malformed
     environment data, and unknown roles are errors. *)
 val find : name:string -> (t, string) result

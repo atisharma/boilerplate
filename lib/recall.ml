@@ -47,35 +47,30 @@ let execute_session_list ~session_dir _arguments =
 let execute_session_search ~session_dir arguments =
   Session_index.search ~session_dir arguments
 
-let execute_session_read ~session_dir arguments =
-  let* id = required_string "id" arguments in
+let read_session ~tail ~session_dir ~id ~entry_id ~offset ~limit =
   let* () =
     if not (Store.valid_id id) then Error "id is not a valid session id" else Ok ()
   in
-  let* entry_id =
-    match Util.field "entry_id" arguments with
-    | None -> Ok None
-    | Some (`String value) -> Ok (Some value)
-    | Some _ -> Error "entry_id must be a string"
-  in
   let* () =
-    if entry_id <> None
-       && (Util.field "offset" arguments <> None
-           || Util.field "limit" arguments <> None)
+    if entry_id <> None && (offset <> None || limit <> None)
     then Error "entry_id cannot be combined with offset or limit"
     else Ok ()
   in
+  let* () =
+    if tail && (entry_id <> None || offset <> None || limit <> None)
+    then Error "tail cannot be combined with entry_id, offset, or limit"
+    else Ok ()
+  in
   let* offset =
-    match optional_int "offset" arguments with
-    | Ok (Some value) when value >= 0 -> Ok value
-    | Ok None -> Ok 0
-    | Ok (Some _) -> Error "offset must be a non-negative integer"
-    | Error error -> Error error
+    match offset with
+    | Some value when value >= 0 -> Ok value
+    | None -> Ok 0
+    | Some _ -> Error "offset must be a non-negative integer"
   in
   let* limit =
-    match Util.field "limit" arguments with
+    match limit with
     | None -> Ok 20
-    | Some (`Int value) when value >= 1 && value <= 50 -> Ok value
+    | Some value when value >= 1 && value <= 50 -> Ok value
     | Some _ -> Error "limit must be an integer between 1 and 50"
   in
   let* () =
@@ -92,18 +87,25 @@ let execute_session_read ~session_dir arguments =
   let* session = Store.read ~session_dir ~id in
   let indexed = List.mapi (fun index entry -> index, entry) session.Session.entries in
   let* selected =
-    match entry_id with
-    | Some target -> (
-      match
-        List.find_opt (fun (_, entry) -> entry.Session.id = Some target) indexed
-      with
-      | Some selected -> Ok [ selected ]
-      | None -> Error (Printf.sprintf "entry %s not found" target))
-    | None ->
+    if tail then
       Ok
-        (indexed
-        |> List.filter (fun (index, _) -> index >= offset)
-        |> Session_source.take limit)
+        (List.find_opt
+           (fun (_, entry) -> entry.Session.kind = "message")
+           (List.rev indexed)
+         |> Option.to_list)
+    else
+      match entry_id with
+      | Some target -> (
+        match
+          List.find_opt (fun (_, entry) -> entry.Session.id = Some target) indexed
+        with
+        | Some selected -> Ok [ selected ]
+        | None -> Error (Printf.sprintf "entry %s not found" target))
+      | None ->
+        Ok
+          (indexed
+          |> List.filter (fun (index, _) -> index >= offset)
+          |> Session_source.take limit)
   in
   let rendered = ref [] in
   let truncated = ref false in
@@ -123,8 +125,13 @@ let execute_session_read ~session_dir arguments =
   let body, range =
     match selected with
     | [] ->
-      ( Printf.sprintf "No entries at raw offset %d; total raw entries: %d.\n" offset total,
-        Printf.sprintf "none (requested offset %d)" offset )
+      if tail then
+        ( Printf.sprintf "No message entries; total raw entries: %d.\n" total,
+          "none (tail)" )
+      else
+        ( Printf.sprintf "No entries at raw offset %d; total raw entries: %d.\n"
+            offset total,
+          Printf.sprintf "none (requested offset %d)" offset )
     | selected ->
       let first = fst (List.hd selected) in
       let last = fst (List.hd (List.rev selected)) in
@@ -139,3 +146,21 @@ let execute_session_read ~session_dir arguments =
     let text, _ = Session_source.truncate text max_read_output_bytes in
     success text ~truncated:true)
   else success text ~truncated:!truncated
+
+let execute_session_read ~session_dir arguments =
+  let* id = required_string "id" arguments in
+  let* entry_id =
+    match Util.field "entry_id" arguments with
+    | None -> Ok None
+    | Some (`String value) -> Ok (Some value)
+    | Some _ -> Error "entry_id must be a string"
+  in
+  let* tail =
+    match Util.field "tail" arguments with
+    | None -> Ok false
+    | Some (`Bool value) -> Ok value
+    | Some _ -> Error "tail must be a boolean"
+  in
+  let* offset = optional_int "offset" arguments in
+  let* limit = optional_int "limit" arguments in
+  read_session ~tail ~session_dir ~id ~entry_id ~offset ~limit
