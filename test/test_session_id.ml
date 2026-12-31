@@ -36,8 +36,8 @@ let has_hash_suffix id =
 
 let test_canonical_path_id () =
   assert
-    (Session_id.of_canonical_path "/src/llms/boilerplate"
-     = "src-llms-boilerplate-0ecbb8eb");
+    (Session_id.of_canonical_path "/home/user/projects/boilerplate"
+     = "home-user-projects-boilerplate-d584487f");
   assert (Session_id.of_canonical_path "/" = "root-6666cd76");
   assert (Store.valid_id (Session_id.of_canonical_path "/"))
 
