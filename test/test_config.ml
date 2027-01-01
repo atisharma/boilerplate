@@ -1739,12 +1739,34 @@ let test_cli_help () =
       assert (contains out "usage:");
       assert (contains out "docs/cli.md");
       assert (contains out "--provider-model");
-      assert (contains out "pre-command");
       assert (contains out "Per-command help is not provided"))
-    [ "--help"; "-h" ];
-  let status, out, _err = run_command [ "run"; "--help" ] env in
-  assert (status <> Unix.WEXITED 0);
-  assert (not (contains out "usage:"))
+    [ "--help"; "-h" ]
+
+let test_cli_cmdliner_regressions () =
+  let env = environment_without config_env_names in
+  List.iter
+    (fun arguments ->
+      let status, out, err = run_command arguments env in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      assert (contains out "usage:"))
+    [ ["--help"; "run"]; ["run"; "--help"];
+      ["-h"; "run"]; ["run"; "-h"] ];
+  let status, _out, err =
+    run_command
+      ["run"; "--profile"; "one"; "--profile"; "two"; "session"; "hello"]
+      env
+  in
+  assert (status = Unix.WEXITED 2);
+  assert (contains err "cannot be repeated");
+  let status, _out, err =
+    run_command ["rpc"; "--provider-model"; "--models-path"; "x"] env
+  in
+  assert (status = Unix.WEXITED 2);
+  assert (contains err "needs an argument");
+  let status, _out, err = run_command ["rpc"; "--thinking"; "invalid"] env in
+  assert (status = Unix.WEXITED 2);
+  assert (contains err "thinking")
 
 let test_cli_version () =
   let env = environment_without config_env_names in
@@ -1752,10 +1774,13 @@ let test_cli_version () =
   assert (status = Unix.WEXITED 0);
   assert (err = "");
   assert (String.trim out = Version.version);
-  let status, out, err = run_command [ "run"; "--version" ] env in
-  assert (status <> Unix.WEXITED 0);
-  assert (out = "");
-  assert (not (contains err Version.version))
+  List.iter
+    (fun arguments ->
+      let status, out, err = run_command arguments env in
+      assert (status <> Unix.WEXITED 0);
+      assert (out = "");
+      assert (not (contains err Version.version)))
+    [ [ "run"; "--version" ]; [ "--version"; "run" ] ]
 
 let test_cli_global_options_stop_at_prompt_words () =
   with_temp_dir (fun directory ->
@@ -1866,7 +1891,19 @@ let test_cli_pager_shell_words () =
       assert (err = "");
       let args = read_text log in
       assert (contains args "--flag\n");
-      assert (contains args "two words\n"))
+      assert (contains args "two words\n");
+      let pager_value = "\"" ^ pager ^ "\" \"a\\q\"" in
+      let env =
+        Array.append clean_env
+          (Array.of_list [ "PAGER=" ^ pager_value; "PAGER_LOG=" ^ log ])
+      in
+      let status, _out, err =
+        run_command [ "--session-dir"; sessions; "page"; "page-demo" ] env
+      in
+      assert (status = Unix.WEXITED 0);
+      assert (err = "");
+      let args = read_text log in
+      assert (contains args "a\\q\n"))
 
 let test_cli_list_filters_invalid_ids () =
   with_temp_dir (fun directory ->
@@ -2104,6 +2141,7 @@ let () =
     test_project_rpc_server_inheritance ();
     test_terminal_style_color_decision ();
     test_cli_help ();
+    test_cli_cmdliner_regressions ();
     test_cli_version ();
     test_cli_global_options_stop_at_prompt_words ();
     test_cli_duplicate_global_options ();

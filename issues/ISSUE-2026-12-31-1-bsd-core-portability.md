@@ -2,8 +2,8 @@
 artifact_id: issue-2026-12-31-1
 type: issue
 version: 1
-status: open
-priority: low
+status: deferred
+priority: deferred
 ---
 
 # ISSUE-2026-12-31-1: Make the OCaml core portable so an operator-supplied sandbox wrapper works on BSD

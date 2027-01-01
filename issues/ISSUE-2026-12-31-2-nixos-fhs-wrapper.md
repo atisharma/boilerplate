@@ -2,8 +2,8 @@
 artifact_id: issue-2026-12-31-2
 type: issue
 version: 1
-status: open
-priority: low
+status: deferred
+priority: deferred
 ---
 
 # ISSUE-2026-12-31-2: Support NixOS, presumably via a documented FHS wrapper

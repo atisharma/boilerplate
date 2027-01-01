@@ -65,12 +65,12 @@ or `BOILERPLATE_CONFIG` to select another file, and `--models-path` /
 
 ## Build and test
 
-Create a switch (any name; `boilerplate` below) and install the `lib/dune`
-packages, then build and test inside it:
+Create a switch (any name; `boilerplate` below) and install the OCaml packages
+used by the library and executable, then build and test inside it:
 
 ```sh
 opam switch create boilerplate 5.3.0
-opam install --switch=boilerplate base64 yojson uri zed uucp notty-community cmarkit yaml otoml ctypes bos fmt logs fpath rresult dune sqlite3
+opam install --switch=boilerplate base64 yojson uri cmdliner zed uucp notty-community cmarkit yaml otoml ctypes bos fmt logs fpath rresult dune sqlite3
 opam exec --switch=boilerplate -- dune build @all
 cp _build/default/bin/main.exe ./boilerplate
 opam exec --switch=boilerplate -- dune runtest --force
@@ -97,7 +97,7 @@ install the OCaml dependencies from opam rather than nixpkgs:
 
 ```sh
 opam switch create boilerplate ocaml-system
-opam install --switch=boilerplate base64 yojson uri zed uucp notty-community cmarkit yaml otoml ctypes bos fmt logs fpath rresult dune sqlite3
+opam install --switch=boilerplate base64 yojson uri cmdliner zed uucp notty-community cmarkit yaml otoml ctypes bos fmt logs fpath rresult dune sqlite3
 opam exec --switch=boilerplate -- dune build @all
 cp _build/default/bin/main.exe ./boilerplate
 ```
@@ -120,8 +120,9 @@ Skill tests use checked-in frontmatter fixtures by default. To also validate a
 local skill corpus, set `BOILERPLATE_SKILLS_CORPUS` to its root when running
 `test_skills`; no external corpus is required by the default test suite.
 
-The JSON dependency is `yojson` 3.0.0 (BSD-3-Clause), and URL parsing uses
-`uri` 4.4.0 (ISC). Base64 encoding and decoding use `base64` 3.5.2 (ISC). The
+CLI parsing uses `cmdliner`. The JSON dependency is `yojson` 3.0.0
+(BSD-3-Clause), and URL parsing uses `uri` 4.4.0 (ISC). Base64 encoding and
+decoding use `base64` 3.5.2 (ISC). The
 full-screen TUI uses `notty-community` 0.2.4, `zed` 3.2.3, and `cmarkit` 0.4.0
 (ISC). YAML frontmatter parsing uses `yaml` 3.2.0 (ISC), with `ctypes`, `bos`,
 `fmt`, `logs`, `fpath`, and `rresult` supplied by opam. TOML parsing uses

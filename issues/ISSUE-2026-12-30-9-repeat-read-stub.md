@@ -9,7 +9,7 @@ status: open
 
 **Kind**: work
 **Raised by**: 2026-12-30 nanocoder assessment (conversation with Ati)
-**Decision needed**: no; implementation unscheduled
+**Decision needed**: no; active
 **Closing condition**: Reading the same canonical path and the same line or byte
 range again while the file is unchanged returns a one-line stub instead of the
 body, returns the body again after a change or after compaction or resume, and

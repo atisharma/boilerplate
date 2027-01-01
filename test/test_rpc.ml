@@ -2141,29 +2141,23 @@ let test_rpc_prompt_empty_message_and_id_handling () =
 
 let test_rpc_client_rejects_missing_option_values () =
   with_temp_dir (fun directory ->
-      let config = write_models_config directory in
-      with_fake_server "/definitely/no-such-executable" (fun () ->
-          let check option =
-            let arguments =
-              [| main_exe (); "--session-dir"; directory; "rpc-client"; "--id";
-                 "client"; "--provider-model"; "local/model-name";
-                 "--models-path"; config; option |]
-            in
-            let server_out, server_in, server_err =
-              Unix.open_process_args_full (main_exe ()) arguments
-                (Unix.environment ())
-            in
-            close_out server_in;
-            let output = read_all server_out in
-            let errors = read_all server_err in
-            let status = Unix.close_process_full (server_out, server_in, server_err) in
-            assert (status <> Unix.WEXITED 0);
-            assert (output = "");
-            assert (contains errors "invalid RPC options")
+      List.iter
+        (fun option ->
+          let arguments =
+            [| main_exe (); "--session-dir"; directory; "rpc-client"; option |]
           in
-          check "--id";
-          check "--provider-model";
-          check "--models-path"))
+          let server_out, server_in, server_err =
+            Unix.open_process_args_full (main_exe ()) arguments
+              (Unix.environment ())
+          in
+          close_out server_in;
+          let output = read_all server_out in
+          let errors = read_all server_err in
+          let status = Unix.close_process_full (server_out, server_in, server_err) in
+          assert (status = Unix.WEXITED 2);
+          assert (output = "");
+          assert (contains errors "needs an argument"))
+        [ "--id"; "--provider-model"; "--models-path" ])
 
 let test_rpc_client_without_boilerplate_bin () =
   (* With BOILERPLATE_BIN unset, Rpc.client spawns Sys.executable_name;
@@ -2877,17 +2871,17 @@ let test_main_cli_argument_parsing () =
   expect_main_exit ["compact-auto"; "id"; "-1"] 2 "keep must be a non-negative integer";
   expect_main_exit ["compact-auto"; "id"; "1"; "2"] 2
     "compact-auto accepts at most one keep count";
-  expect_main_exit ["--session-dir"] 2 "--session-dir requires a directory";
+  expect_main_exit ["--session-dir"] 2 "option '--session-dir' needs an argument";
   expect_main_exit ["bogus-command"] 2 "invalid command or arguments";
   expect_main_exit
-    ["rpc"; "--provider-model"; ""; "--models-path"; "x"] 1
+    ["rpc"; "--provider-model"; ""; "--models-path"; "x"] 2
     "--provider-model must not be empty";
   expect_main_exit
-    ["rpc"; "--provider-model"; "provider/model"; "--models-path"; ""] 1
+    ["rpc"; "--provider-model"; "provider/model"; "--models-path"; ""] 2
     "--models-path must not be empty";
   expect_main_exit
     ["rpc"; "--id"; ""; "--provider-model"; "provider/model";
-     "--models-path"; "x"] 1 "--id must not be empty";
+     "--models-path"; "x"] 2 "--id must not be empty";
   expect_main_exit ["run"; "session"; ""; "hello"] 1
     "provider model must not be empty";
   expect_main_exit ["run-tools"; "session"; ""; "hello"] 1
@@ -3007,6 +3001,19 @@ let test_run_tools_stream_prints_deltas_without_duplicate_reply () =
                  && contains
                       (Yojson.Basic.to_string message.Context.content) "Hello")
                messages);
+          let _ =
+            ok
+              (Store.create ~session_dir:directory ~id:"cli-stream-after-id"
+                 ~cwd:"/tmp/work")
+          in
+          let status, output, errors =
+            run_main
+              [ "--session-dir"; directory; "run-tools"; "cli-stream-after-id";
+                "--stream"; "local/model-name"; "go" ]
+          in
+          assert_clean_exit status;
+          assert (errors = "");
+          assert (output = "Hello\n");
           let status, output, errors =
             run_main
               [ "--session-dir"; directory; "run-tools"; "--stream";

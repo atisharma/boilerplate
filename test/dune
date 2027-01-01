@@ -201,3 +201,9 @@
  (name test_todo)
  (modules test_todo)
  (libraries boilerplate yojson unix))
+
+(test
+ (name test_cli)
+ (modules test_cli)
+ (libraries boilerplate unix)
+ (deps ../bin/main.exe))

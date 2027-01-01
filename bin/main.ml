@@ -15,6 +15,7 @@ module Session_index = Boilerplate.Session_index
 module State_report = Boilerplate.State_report
 module Rpc = Boilerplate.Rpc
 module Config = Boilerplate.Config
+module Cli_commands = Boilerplate.Cli_commands
 module Network_policy = Boilerplate.Network_policy
 module Project = Boilerplate.Project
 module Model = Boilerplate.Model
@@ -26,13 +27,22 @@ module Tui = Boilerplate.Tui
 module Util = Boilerplate.Util
 module Version = Boilerplate.Version
 
+open Cmdliner
+open Cmdliner.Term.Syntax
+
 exception Usage of string
-exception Help
-exception Show_version
 
 type project_selection = {
   directory : string;
   read_only : bool;
+}
+
+type global_selection = {
+  config_path : string option;
+  session_dir : string option;
+  project : project_selection option;
+  network : string option;
+  secrets_mounts : string list option;
 }
 
 let usage_text =
@@ -46,8 +56,8 @@ let usage_text =
       "  --project-read-only DIR       attach a read-only project";
       "  --network MODE                set sandbox network policy";
       "  --secrets-mount DIR           add a read-only secrets mount (repeatable)";
-      "  --help, -h                  show top-level help (pre-command only)";
-      "  --version                   print the version (pre-command only)";
+      "  --help, -h                    show help before or after a command";
+      "  --version                     print the version (pre-command only)";
       "";
       "RPC and model options:";
       "  --id ID                       select the session id (default: derived from the working directory)";
@@ -56,12 +66,13 @@ let usage_text =
       "  --profile NAME                select a named profile";
       "  --thinking LEVEL              off|minimal|low|medium|high|xhigh|max";
       "  --show-thinking / --hide-thinking";
+      "  --stream                      stream run-tools output";
+      "  --context                     show context for the show command";
+      "  --delete                      delete a context-edit target";
       "";
-      "Commands include new, append, continue, run, run-tools, rpc, rpc-client,";
-      "terminal, tui, shell, web-search, fetch-content, get-search-results,";
-      "get-search-content, skills-list, skill, memory, show, page, search, fork,";
-      "rollback, context-edit, branch-summary, custom-message, compact,";
-      "compact-auto, import-pi, list, and session-index rebuild.";
+      "Commands include "
+      ^ String.concat ", " Cli_commands.known_commands
+      ^ ".";
       "";
       "Per-command help is not provided; see docs/cli.md for command documentation.";
       "See docs/cli.md for the complete command and option reference." ]
@@ -73,79 +84,6 @@ let print_usage channel =
 
 let usage () = print_usage stderr
 let help () = print_usage stdout
-
-let select_project project directory read_only =
-  match project with
-  | Some selection when selection.read_only <> read_only ->
-    raise (Usage "--project and --project-read-only are mutually exclusive")
-  | Some _ -> raise (Usage "duplicate project option")
-  | _ ->
-    if String.trim directory = "" then
-      raise (Usage "project directory must not be empty");
-    { directory; read_only }
-
-let set_once option current value =
-  match current with
-  | Some _ -> raise (Usage ("duplicate " ^ option ^ " option"))
-  | None -> Some value
-
-type global_scan = Scan_all | Scan_until of int
-
-let global_scan command =
-  match command with
-  | "rpc-client" | "web-search" | "search" -> Scan_until 0
-  | "run" | "run-tools" | "continue" | "shell" | "branch-summary"
-  | "get-search-content" -> Scan_until 1
-  | "append" | "compact" -> Scan_until 2
-  | _ -> Scan_all
-
-let options_with_value command =
-  match command with
-  | "rpc-client" | "rpc" | "terminal" | "tui" ->
-    [ "--id"; "--provider-model"; "--models-path"; "--profile"; "--thinking" ]
-  | "run" | "run-tools" ->
-    [ "--provider-model"; "--models-path"; "--profile"; "--thinking" ]
-  | _ -> []
-
-let flags_without_value command =
-  match command with
-  | "run-tools" -> [ "--stream" ]
-  | "terminal" | "tui" -> [ "--show-thinking"; "--hide-thinking" ]
-  | "show" -> [ "--context" ]
-  | "context-edit" -> [ "--delete" ]
-  | _ -> []
-
-type global_selection = {
-  config_path : string option;
-  session_dir : string option;
-  project : project_selection option;
-  network : string option;
-  secrets_mounts : string list option;
-}
-
-let empty_global_selection =
-  { config_path = None; session_dir = None; project = None; network = None;
-    secrets_mounts = None }
-
-let select_network selection mode =
-  let mode =
-    match set_once "--network" selection.network mode with
-    | Some mode -> mode
-    | None -> assert false
-  in
-  match Network_policy.parse mode with
-  | Error error -> raise (Usage error)
-  | Ok policy -> { selection with network = Some (Network_policy.to_string policy) }
-
-let add_secrets_mount selection directory =
-  if String.trim directory = "" then
-    raise (Usage "--secrets-mount requires a non-empty directory");
-  let mounts =
-    match selection.secrets_mounts with
-    | None -> []
-    | Some mounts -> mounts
-  in
-  { selection with secrets_mounts = Some (mounts @ [directory]) }
 
 let apply_cli_environment selection =
   (match selection.network with
@@ -159,103 +97,527 @@ let apply_cli_environment selection =
     in
     Unix.putenv "BOILERPLATE_SANDBOX_SECRETS_MOUNTS" json
 
-let rec parse_global selection = function
-  | [] -> (selection, [])
-  | "--config" :: path :: rest ->
-    parse_global
-      { selection with config_path = set_once "--config" selection.config_path path }
-      rest
-  | "--config" :: [] -> raise (Usage "--config requires a file")
-  | "--session-dir" :: new_directory :: rest ->
-    parse_global
-      { selection with
-        session_dir = set_once "--session-dir" selection.session_dir new_directory }
-      rest
-  | "--session-dir" :: [] -> raise (Usage "--session-dir requires a directory")
-  | "--project" :: project_directory :: rest ->
-    let project = Some (select_project selection.project project_directory false) in
-    parse_global { selection with project } rest
-  | "--project" :: [] -> raise (Usage "--project requires a directory")
-  | "--project-read-only" :: project_directory :: rest ->
-    let project = Some (select_project selection.project project_directory true) in
-    parse_global { selection with project } rest
-  | "--project-read-only" :: [] ->
-    raise (Usage "--project-read-only requires a directory")
-  | "--network" :: mode :: rest -> parse_global (select_network selection mode) rest
-  | "--network" :: [] -> raise (Usage "--network requires a mode")
-  | "--secrets-mount" :: directory :: rest ->
-    parse_global (add_secrets_mount selection directory) rest
-  | "--secrets-mount" :: [] ->
-    raise (Usage "--secrets-mount requires a directory")
-  | ("--help" | "-h") :: [] -> raise Help
-  | "--version" :: [] -> raise Show_version
-  | first :: rest ->
-    let selection, arguments = parse_command_globals first selection rest in
-    (selection, first :: arguments)
-and parse_command_globals command selection arguments =
-  let scan = global_scan command in
-  let option_with_value = options_with_value command in
-  let option_without_value = flags_without_value command in
-  let extract_globals =
-    match scan with Scan_all -> true | Scan_until limit -> limit > 0
+let session_commands = Cli_commands.session_commands
+let known_commands = Cli_commands.known_commands
+
+type cli_options = {
+  cli_config : string list;
+  cli_session_dir : string list;
+  cli_project : string list;
+  cli_project_read_only : string list;
+  cli_network : string list;
+  cli_secrets_mounts : string list;
+  cli_id : string option;
+  cli_provider_model : string option;
+  cli_models_path : string option;
+  cli_profile : string option;
+  cli_thinking : string option;
+  cli_stream : bool;
+  cli_show_thinking : bool;
+  cli_hide_thinking : bool;
+  cli_context : bool;
+  cli_delete : bool;
+  cli_version : bool;
+  cli_short_help : bool;
+  cli_words : string list;
+}
+
+type cli_action =
+  | Help_action
+  | Version_action
+  | Run of global_selection * cli_options * string list
+
+type option_kind = Value | Flag
+type option_scope = Global | Command
+
+type cli_option_spec = {
+  names : string list;
+  kind : option_kind;
+  scope : option_scope;
+  commands : string list;
+  term : (cli_options -> cli_options) Term.t;
+}
+
+let option_arg_name name =
+  if String.length name > 2 && name.[0] = '-' && name.[1] = '-' then
+    String.sub name 2 (String.length name - 2)
+  else String.sub name 1 (String.length name - 1)
+
+let value_option ~name ~docv ~scope ~commands ~apply =
+  let argument_info = Arg.info [ option_arg_name name ] ~docv in
+  let term =
+    Arg.(value & opt_all string [] & argument_info)
+    |> Term.map (fun values options -> apply values options)
   in
-  let rec loop selection positional acc = function
-    | [] -> (selection, List.rev acc)
-    | remaining ->
-      let stopped =
-        match scan with
-        | Scan_all -> false
-        | Scan_until limit -> limit > 0 && positional >= limit
-      in
-      if stopped then (selection, List.rev acc @ remaining)
+  { names = [ name ]; kind = Value; scope; commands; term }
+
+let single_value_option ~name ~docv ~scope ~commands ~apply =
+  let argument_info = Arg.info [ option_arg_name name ] ~docv in
+  let term =
+    Arg.(value & opt (some string) None & argument_info)
+    |> Term.map (fun value options -> apply value options)
+  in
+  { names = [ name ]; kind = Value; scope; commands; term }
+
+let flag_option ~aliases ~name ~scope ~commands ~apply =
+  let argument_info = Arg.info [ option_arg_name name ] in
+  let term =
+    Arg.(value & flag & argument_info)
+    |> Term.map (fun present options -> apply present options)
+  in
+  { names = name :: aliases; kind = Flag; scope; commands; term }
+
+let rpc_command_names = [ "rpc"; "rpc-client"; "terminal"; "tui" ]
+let model_command_names = [ "run"; "run-tools" ]
+
+let option_specs =
+  [ value_option ~name:"--config" ~docv:"FILE" ~scope:Global ~commands:[]
+      ~apply:(fun values options -> { options with cli_config = values });
+    value_option ~name:"--session-dir" ~docv:"DIR" ~scope:Global ~commands:[]
+      ~apply:(fun values options -> { options with cli_session_dir = values });
+    value_option ~name:"--project" ~docv:"DIR" ~scope:Global ~commands:[]
+      ~apply:(fun values options -> { options with cli_project = values });
+    value_option ~name:"--project-read-only" ~docv:"DIR" ~scope:Global ~commands:[]
+      ~apply:(fun values options -> { options with cli_project_read_only = values });
+    value_option ~name:"--network" ~docv:"MODE" ~scope:Global ~commands:[]
+      ~apply:(fun values options -> { options with cli_network = values });
+    value_option ~name:"--secrets-mount" ~docv:"DIR" ~scope:Global ~commands:[]
+      ~apply:(fun values options -> { options with cli_secrets_mounts = values });
+    single_value_option ~name:"--id" ~docv:"ID" ~scope:Command
+      ~commands:rpc_command_names
+      ~apply:(fun value options -> { options with cli_id = value });
+    single_value_option ~name:"--provider-model" ~docv:"PROVIDER/MODEL"
+      ~scope:Command ~commands:(rpc_command_names @ model_command_names)
+      ~apply:(fun value options -> { options with cli_provider_model = value });
+    single_value_option ~name:"--models-path" ~docv:"FILE" ~scope:Command
+      ~commands:(rpc_command_names @ model_command_names)
+      ~apply:(fun value options -> { options with cli_models_path = value });
+    single_value_option ~name:"--profile" ~docv:"NAME" ~scope:Command
+      ~commands:(rpc_command_names @ model_command_names)
+      ~apply:(fun value options -> { options with cli_profile = value });
+    single_value_option ~name:"--thinking" ~docv:"LEVEL" ~scope:Command
+      ~commands:(rpc_command_names @ model_command_names)
+      ~apply:(fun value options -> { options with cli_thinking = value });
+    flag_option ~aliases:[] ~name:"--stream" ~scope:Command ~commands:[ "run-tools" ]
+      ~apply:(fun present options -> { options with cli_stream = present });
+    flag_option ~aliases:[] ~name:"--show-thinking" ~scope:Command
+      ~commands:[ "terminal"; "tui" ]
+      ~apply:(fun present options -> { options with cli_show_thinking = present });
+    flag_option ~aliases:[] ~name:"--hide-thinking" ~scope:Command
+      ~commands:[ "terminal"; "tui" ]
+      ~apply:(fun present options -> { options with cli_hide_thinking = present });
+    flag_option ~aliases:[] ~name:"--context" ~scope:Command ~commands:[ "show" ]
+      ~apply:(fun present options -> { options with cli_context = present });
+    flag_option ~aliases:[] ~name:"--delete" ~scope:Command ~commands:[ "context-edit" ]
+      ~apply:(fun present options -> { options with cli_delete = present });
+    flag_option ~aliases:[] ~name:"--version" ~scope:Global ~commands:[]
+      ~apply:(fun present options -> { options with cli_version = present });
+    (* Cmdliner supplies --help itself. Keep it as a normalisation alias,
+       but declare only -h as an Arg so the built-in help remains authoritative. *)
+    flag_option ~name:"-h" ~aliases:[ "--help" ] ~scope:Global ~commands:[]
+      ~apply:(fun present options -> { options with cli_short_help = present }) ]
+
+let spec_names specs = List.flatten (List.map (fun spec -> spec.names) specs)
+
+let global_value_options =
+  option_specs
+  |> List.filter (fun spec -> spec.scope = Global && spec.kind = Value)
+  |> spec_names
+
+let global_flag_options =
+  option_specs
+  |> List.filter (fun spec -> spec.scope = Global && spec.kind = Flag)
+  |> spec_names
+
+let command_value_options command =
+  option_specs
+  |> List.filter (fun spec ->
+       spec.scope = Command && spec.kind = Value
+       && List.mem command spec.commands)
+  |> spec_names
+
+let rpc_value_options = command_value_options "rpc"
+
+let command_option_names command =
+  option_specs
+  |> List.filter (fun spec ->
+       spec.scope = Command && List.mem command spec.commands)
+  |> spec_names
+
+let value_options =
+  option_specs |> List.filter (fun spec -> spec.kind = Value) |> spec_names
+let flag_options =
+  option_specs |> List.filter (fun spec -> spec.kind = Flag) |> spec_names
+let all_option_names = value_options @ flag_options
+
+let option_name token =
+  if List.mem token all_option_names then Some token
+  else
+    match String.index_opt token '=' with
+    | Some index ->
+      let name = String.sub token 0 index in
+      if List.mem name all_option_names then Some name else None
+    | None -> None
+
+let option_takes_value token =
+  match option_name token with
+  | Some name when List.mem name value_options && token = name -> true
+  | _ -> false
+
+let is_dash token = String.length token > 0 && token.[0] = '-'
+let is_option_like token = String.length token > 1 && is_dash token
+
+let is_long_help token =
+  token = "--help" || String.starts_with ~prefix:"--help=" token
+
+let is_help token = token = "-h" || is_long_help token
+
+let rec force_plain_help acc = function
+  | [] -> List.rev acc
+  | "--" :: rest -> List.rev acc @ ("--" :: rest)
+  | token :: rest when is_long_help token ->
+    force_plain_help ("--help=plain" :: acc) rest
+  | token :: rest -> force_plain_help (token :: acc) rest
+
+let rec has_help_before_delimiter = function
+  | [] | "--" :: _ -> false
+  | token :: rest -> is_help token || has_help_before_delimiter rest
+
+let rec locate_command index = function
+  | [] -> None
+  | "--" :: _ -> None
+  | token :: rest -> (
+    match option_name token with
+    | Some name when List.mem name value_options && token = name -> (
+      match rest with
+      | value :: rest' when not (is_option_like value) ->
+        locate_command (index + 2) rest'
+      | _ -> locate_command (index + 1) rest)
+    | Some _ -> locate_command (index + 1) rest
+    | None when is_dash token -> locate_command (index + 1) rest
+    | None -> Some (token, index))
+
+let rec extract_delimiter acc = function
+  | [] -> None
+  | "--" :: rest -> Some (List.rev acc @ rest)
+  | token :: rest -> extract_delimiter (token :: acc) rest
+
+let with_delimiter acc rest =
+  let reversed = List.rev acc in
+  match rest with
+  | "--" :: _ -> reversed @ rest
+  | _ when has_help_before_delimiter rest -> reversed @ rest
+  | _ -> (
+    match extract_delimiter [] rest with
+    | Some tokens -> reversed @ ("--" :: tokens)
+    | None -> reversed @ ("--" :: rest))
+
+let rec insert_after_positionals wanted seen acc = function
+  | [] -> List.rev acc
+  | "--" :: rest -> List.rev acc @ ("--" :: rest)
+  | token :: rest -> (
+    match option_name token with
+    | Some name when List.mem name value_options && token = name -> (
+      match rest with
+      | value :: rest' when not (is_option_like value) ->
+        insert_after_positionals wanted seen (value :: token :: acc) rest'
+      | _ -> insert_after_positionals wanted seen (token :: acc) rest)
+    | Some _ -> insert_after_positionals wanted seen (token :: acc) rest
+    | None when is_option_like token ->
+      insert_after_positionals wanted seen (token :: acc) rest
+    | None ->
+      let seen = seen + 1 in
+      let acc = token :: acc in
+      if seen = wanted then with_delimiter acc rest
+      else insert_after_positionals wanted seen acc rest)
+
+let insert_delimiter = function
+  | [] -> []
+  | tokens -> with_delimiter [] tokens
+
+let rec normalize_model_options command seen_id acc = function
+  | [] -> List.rev acc
+  | "--" :: rest -> List.rev acc @ ("--" :: rest)
+  | token :: rest -> (
+    match option_name token with
+    | Some name when List.mem name value_options ->
+      if option_takes_value token then (
+        match rest with
+        | value :: rest' when not (is_option_like value) ->
+          normalize_model_options command seen_id (value :: token :: acc) rest'
+        | _ -> normalize_model_options command seen_id (token :: acc) rest)
+      else normalize_model_options command seen_id (token :: acc) rest
+    | Some name
+      when List.mem name (command_option_names command)
+           && List.mem name flag_options ->
+      normalize_model_options command seen_id (token :: acc) rest
+    | Some _ when not seen_id ->
+      normalize_model_options command false (token :: acc) rest
+    | Some _ -> normalize_model_options command seen_id (token :: acc) rest
+    | None when is_option_like token && not seen_id ->
+      normalize_model_options command false (token :: acc) rest
+    | None when seen_id && is_option_like token -> (
+      match acc with
+      | previous :: _ when option_takes_value previous ->
+        with_delimiter acc (token :: rest)
+      | _ -> normalize_model_options command true (token :: acc) rest)
+    | None when seen_id -> with_delimiter acc (token :: rest)
+    | None -> normalize_model_options command true (token :: acc) rest)
+
+let rec normalize_rpc_client_options acc = function
+  | [] -> List.rev acc
+  | "--" :: rest -> List.rev acc @ ("--" :: rest)
+  | token :: rest -> (
+    match option_name token with
+    | Some name when List.mem name rpc_value_options ->
+      if option_takes_value token then (
+        match rest with
+        | value :: rest' when not (is_option_like value) ->
+          normalize_rpc_client_options (value :: token :: acc) rest'
+        | _ -> normalize_rpc_client_options (token :: acc) rest)
+      else normalize_rpc_client_options (token :: acc) rest
+    | _ -> with_delimiter acc (token :: rest))
+
+let is_negative_integer token =
+  let rec digits index =
+    index = String.length token
+    || (token.[index] >= '0' && token.[index] <= '9' && digits (index + 1))
+  in
+  String.length token > 1 && token.[0] = '-' && digits 1
+
+let rec normalize_compact_auto acc = function
+  | [] -> List.rev acc
+  | "--" :: rest -> List.rev acc @ ("--" :: rest)
+  | token :: rest when is_negative_integer token ->
+    with_delimiter acc (token :: rest)
+  | token :: rest -> (
+    match option_name token with
+    | Some name when List.mem name value_options && token = name -> (
+      match rest with
+      | value :: rest' when not (is_option_like value) ->
+        normalize_compact_auto (value :: token :: acc) rest'
+      | _ -> normalize_compact_auto (token :: acc) rest)
+    | _ -> normalize_compact_auto (token :: acc) rest)
+
+let normalize_command command rest =
+  match command with
+  | "append" | "compact" -> insert_after_positionals 2 0 [] rest
+  | "continue" | "shell" | "branch-summary" | "get-search-content" ->
+    insert_after_positionals 1 0 [] rest
+  | "compact-auto" -> normalize_compact_auto [] rest
+  | "run" -> normalize_model_options "run" false [] rest
+  | "run-tools" -> normalize_model_options "run-tools" false [] rest
+  | "rpc-client" -> normalize_rpc_client_options [] rest
+  | "search" | "web-search" -> insert_delimiter rest
+  | _ -> rest
+
+let normalize_arguments arguments =
+  let located = locate_command 0 arguments in
+  match located with
+  | None -> arguments, None
+  | Some (command, command_index) ->
+    let rec split index acc = function
+      | [] -> List.rev acc, []
+      | token :: rest when index = 0 -> List.rev acc, token :: rest
+      | token :: rest -> split (index - 1) (token :: acc) rest
+    in
+    let before, from_command = split command_index [] arguments in
+    let rest =
+      match from_command with
+      | _ :: rest -> rest
+      | [] -> assert false
+    in
+    before @ (command :: normalize_command command rest), Some command_index
+
+let rec collect_options index acc = function
+  | [] -> List.rev acc
+  | "--" :: _ -> List.rev acc
+  | token :: rest -> (
+    match option_name token with
+    | Some name when List.mem name value_options && token = name ->
+      let acc = (index, name) :: acc in
+      (match rest with
+       | value :: rest' when not (is_option_like value) ->
+         collect_options (index + 2) acc rest'
+       | _ -> collect_options (index + 1) acc rest)
+    | Some name -> collect_options (index + 1) ((index, name) :: acc) rest
+    | None -> collect_options (index + 1) acc rest)
+
+let validate_option_usage command command_index arguments =
+  let* command_index =
+    match command_index with
+    | Some index -> Ok index
+    | None -> Error "-- must appear after the command"
+  in
+  let allowed =
+    global_value_options @ global_flag_options @ command_option_names command
+  in
+  let global = global_value_options @ global_flag_options in
+  let rec check = function
+    | [] -> Ok ()
+    | (index, name) :: rest ->
+      if index < command_index && not (List.mem name global) then
+        Error (name ^ " is only valid after the command")
+      else if not (List.mem name allowed) then
+        Error ("invalid option " ^ name ^ " for " ^ command)
+      else check rest
+  in
+  check (collect_options 0 [] arguments)
+
+let single_global option values =
+  match values with
+  | [] -> Ok None
+  | [ value ] -> Ok (Some value)
+  | _ -> Error ("duplicate " ^ option ^ " option")
+
+let single_project values =
+  match values with
+  | [] -> Ok None
+  | [ value ] -> Ok (Some value)
+  | _ -> Error "duplicate project option"
+
+let make_global_selection options =
+  let make_project directory read_only =
+    if String.trim directory = "" then
+      Error "project directory must not be empty"
+    else Ok (Some { directory; read_only })
+  in
+  let* config_path = single_global "--config" options.cli_config in
+  let* session_dir = single_global "--session-dir" options.cli_session_dir in
+  let* project_option = single_project options.cli_project in
+  let* read_only_option = single_project options.cli_project_read_only in
+  let* project =
+    match project_option, read_only_option with
+    | Some _, Some _ ->
+      Error "--project and --project-read-only are mutually exclusive"
+    | Some directory, None -> make_project directory false
+    | None, Some directory -> make_project directory true
+    | None, None -> Ok None
+  in
+  let* network_mode = single_global "--network" options.cli_network in
+  let* network =
+    match network_mode with
+    | None -> Ok None
+    | Some mode -> (
+      match Network_policy.parse mode with
+      | Error error -> Error error
+      | Ok policy -> Ok (Some (Network_policy.to_string policy)))
+  in
+  let rec validate_mounts = function
+    | [] -> Ok ()
+    | directory :: rest ->
+      if String.trim directory = "" then
+        Error "--secrets-mount requires a non-empty directory"
+      else validate_mounts rest
+  in
+  let* () = validate_mounts options.cli_secrets_mounts in
+  let secrets_mounts =
+    match options.cli_secrets_mounts with
+    | [] -> None
+    | mounts -> Some mounts
+  in
+  Ok
+    { config_path;
+      session_dir;
+      project;
+      network;
+      secrets_mounts }
+
+let require_non_empty label value =
+  if String.trim value = "" then Error (label ^ " must not be empty") else Ok ()
+
+let require_cli_value label = function
+  | Some value -> require_non_empty label value
+  | None -> Ok ()
+
+let validate_invocation arguments command_index options =
+  if options.cli_short_help then Ok Help_action
+  else if options.cli_version then
+    if options.cli_words = [] then Ok Version_action
+    else Error "invalid command or arguments"
+  else
+    match options.cli_words with
+    | [] -> Error "invalid command or arguments"
+    | command :: _ ->
+      if not (List.mem command known_commands) then
+        Error "invalid command or arguments"
       else
-        match remaining with
-        | [] -> (selection, List.rev acc)
-        | "--config" :: path :: rest when extract_globals ->
-          loop
-            { selection with
-              config_path = set_once "--config" selection.config_path path }
-            positional acc rest
-        | "--config" :: [] when extract_globals ->
-          raise (Usage "--config requires a file")
-        | "--session-dir" :: new_directory :: rest when extract_globals ->
-          loop
-            { selection with
-              session_dir =
-                set_once "--session-dir" selection.session_dir new_directory }
-            positional acc rest
-        | "--session-dir" :: [] when extract_globals ->
-          raise (Usage "--session-dir requires a directory")
-        | "--project" :: project_directory :: rest when extract_globals ->
-          let project = Some (select_project selection.project project_directory false) in
-          loop { selection with project } positional acc rest
-        | "--project" :: [] when extract_globals ->
-          raise (Usage "--project requires a directory")
-        | "--project-read-only" :: project_directory :: rest when extract_globals ->
-          let project = Some (select_project selection.project project_directory true) in
-          loop { selection with project } positional acc rest
-        | "--project-read-only" :: [] when extract_globals ->
-          raise (Usage "--project-read-only requires a directory")
-        | "--network" :: mode :: rest when extract_globals ->
-          loop (select_network selection mode) positional acc rest
-        | "--network" :: [] when extract_globals ->
-          raise (Usage "--network requires a mode")
-        | "--secrets-mount" :: directory :: rest when extract_globals ->
-          loop (add_secrets_mount selection directory) positional acc rest
-        | "--secrets-mount" :: [] when extract_globals ->
-          raise (Usage "--secrets-mount requires a directory")
-        | option :: value :: rest when List.mem option option_with_value ->
-          loop selection positional (value :: option :: acc) rest
-        | option :: rest when List.mem option option_without_value ->
-          loop selection positional (option :: acc) rest
-        | first :: rest -> (
-          match scan with
-          | Scan_all -> loop selection positional (first :: acc) rest
-          | Scan_until 0 -> (selection, List.rev acc @ (first :: rest))
-          | Scan_until _ ->
-            loop selection (positional + 1) (first :: acc) rest)
+        let* () = validate_option_usage command command_index arguments in
+        let* () =
+          match options.cli_words with
+          | ["context-edit"; _; _; _] when options.cli_delete ->
+            Error "--delete cannot be used with a replacement file"
+          | _ -> Ok ()
+        in
+        let* () = require_cli_value "--id" options.cli_id in
+        let* () = require_cli_value "--provider-model" options.cli_provider_model in
+        let* () = require_cli_value "--models-path" options.cli_models_path in
+        let* () = require_cli_value "--profile" options.cli_profile in
+        let* () = require_cli_value "--thinking" options.cli_thinking in
+        let* () =
+          match options.cli_profile with
+          | Some value when not (Model_profile.valid_name value) ->
+            Error ("invalid profile name " ^ value)
+          | _ -> Ok ()
+        in
+        let* () =
+          match options.cli_thinking with
+          | Some value when not (Model_profile.valid_thinking value) ->
+            Error "thinking must be off|minimal|low|medium|high|xhigh|max"
+          | _ -> Ok ()
+        in
+        let* () =
+          if options.cli_show_thinking && options.cli_hide_thinking then
+            Error "duplicate terminal thinking option"
+          else Ok ()
+        in
+        let* selection = make_global_selection options in
+        Ok (Run (selection, options, options.cli_words))
+
+let empty_cli_options =
+  { cli_config = [];
+    cli_session_dir = [];
+    cli_project = [];
+    cli_project_read_only = [];
+    cli_network = [];
+    cli_secrets_mounts = [];
+    cli_id = None;
+    cli_provider_model = None;
+    cli_models_path = None;
+    cli_profile = None;
+    cli_thinking = None;
+    cli_stream = false;
+    cli_show_thinking = false;
+    cli_hide_thinking = false;
+    cli_context = false;
+    cli_delete = false;
+    cli_version = false;
+    cli_short_help = false;
+    cli_words = [] }
+
+let rec combine_option_updates specs =
+  match specs with
+  | [] -> Term.const (fun (options : cli_options) -> options)
+  | spec :: rest ->
+    let rest_updates = combine_option_updates rest in
+    Term.map
+      (fun (update, rest_update) options -> rest_update (update options))
+      (Term.product spec.term rest_updates)
+
+let cli_options_term =
+  let updates = combine_option_updates option_specs in
+  let+ options = Term.map (fun update -> update empty_cli_options) updates
+  and+ words = Arg.(value & pos_all string [] & info []) in
+  { options with cli_words = words }
+
+let make_cli_cmd arguments command_index =
+  let action =
+    Term.cli_parse_result'
+      (Term.map (validate_invocation arguments command_index) cli_options_term)
   in
-  loop selection 0 [] arguments
+  Cmd.make
+    (Cmd.info "boilerplate" ~doc:"File-backed OCaml agent CLI")
+    action
 
 let configured_models_path () =
   match Sys.getenv_opt "BOILERPLATE_MODELS" with
@@ -263,9 +625,6 @@ let configured_models_path () =
   | _ -> Error "no model registry configured: set [models] registry or BOILERPLATE_MODELS"
 
 let join_words words = String.concat " " words
-
-let require_non_empty label value =
-  if String.trim value = "" then Error (label ^ " must not be empty") else Ok ()
 
 let read_json_file path =
   try
@@ -1165,8 +1524,20 @@ let shell_words text =
     else
       let character = text.[index] in
       if escaped then (
-        Buffer.add_char buffer character;
-        loop (index + 1) quote false true acc)
+        match quote, character with
+        | Some Double_quote, ('$' | '`' | '"' | '\\') ->
+          Buffer.add_char buffer character;
+          loop (index + 1) quote false true acc
+        | Some Double_quote, '\n' ->
+          loop (index + 1) quote false true acc
+        | Some Double_quote, _ ->
+          Buffer.add_char buffer '\\';
+          Buffer.add_char buffer character;
+          loop (index + 1) quote false true acc
+        | None, '\n' -> loop (index + 1) None false started acc
+        | _, _ ->
+          Buffer.add_char buffer character;
+          loop (index + 1) quote false true acc)
       else
         match quote with
         | Some Single_quote ->
@@ -1176,7 +1547,7 @@ let shell_words text =
             loop (index + 1) quote false true acc)
         | Some Double_quote ->
           if character = '"' then loop (index + 1) None false true acc
-          else if character = '\\' then loop (index + 1) quote true true acc
+          else if character = '\\' then loop (index + 1) quote true started acc
           else (
             Buffer.add_char buffer character;
             loop (index + 1) quote false true acc)
@@ -1193,7 +1564,7 @@ let shell_words text =
             loop (index + 1) (Some Single_quote) false true acc
           else if character = '"' then
             loop (index + 1) (Some Double_quote) false true acc
-          else if character = '\\' then loop (index + 1) None true true acc
+          else if character = '\\' then loop (index + 1) None true started acc
           else (
             Buffer.add_char buffer character;
             loop (index + 1) None false true acc)
@@ -1239,15 +1610,7 @@ let list_sessions session_dir =
     Ok ()
   with Sys_error message -> Error message
 
-let validate_profile_name value =
-  if Model_profile.valid_name value then Ok ()
-  else Error ("invalid profile name " ^ value)
-
-let validate_thinking_level value =
-  if Model_profile.valid_thinking value then Ok ()
-  else Error "thinking must be off|minimal|low|medium|high|xhigh|max"
-
-let parse_rpc_options arguments =
+let resolve_rpc_options options =
   let default_provider_model =
     match Sys.getenv_opt "BOILERPLATE_MODEL" with
     | Some model when model <> "" -> Some model
@@ -1263,71 +1626,37 @@ let parse_rpc_options arguments =
     | Some path when path <> "" -> Some path
     | _ -> None
   in
-  let rec loop id provider_model models_path profile thinking = function
-    | [] ->
-      let* id =
-        match id with
-        | Some id -> Ok id
-        | None -> Boilerplate.Session_id.of_directory (Sys.getcwd ())
-      in
-      let* provider_model =
-        match provider_model with
-        | Some model -> Ok model
-        | None when profile <> None -> Ok ""
-        | None -> (
-          match default_provider_model with
-          | Some model -> Ok model
-          | None ->
-            Error
-              "no default model configured: use --provider-model, --profile, or set [models] default/profile")
-      in
-      let* models_path =
-        match models_path with
-        | Some path -> Ok path
-        | None ->
-          Error
-            "no model registry configured: use --models-path or set [models] registry"
-      in
-      Ok (id, provider_model, models_path, profile, thinking)
-    | "--id" :: value :: rest ->
-      let* () = require_non_empty "--id" value in
-      loop (Some value) provider_model models_path profile thinking rest
-    | "--provider-model" :: value :: rest ->
-      let* () = require_non_empty "--provider-model" value in
-      loop id (Some value) models_path profile thinking rest
-    | "--models-path" :: value :: rest ->
-      let* () = require_non_empty "--models-path" value in
-      loop id provider_model (Some value) profile thinking rest
-    | "--profile" :: value :: rest ->
-      let* () = require_non_empty "--profile" value in
-      let* () = validate_profile_name value in
-      loop id provider_model models_path (Some value) thinking rest
-    | "--thinking" :: value :: rest ->
-      let* () = require_non_empty "--thinking" value in
-      let* () = validate_thinking_level value in
-      loop id provider_model models_path profile (Some value) rest
-    | _ -> Error "invalid RPC options"
+  let profile =
+    match options.cli_profile with
+    | Some _ -> options.cli_profile
+    | None -> default_profile
   in
-  loop None None default_models_path default_profile None arguments
-
-let split_rpc_options arguments =
-  let rec loop acc = function
-    | [] -> (List.rev acc, [])
-    | ((("--id" | "--provider-model" | "--models-path" | "--profile" | "--thinking") as option) :: value :: rest) ->
-      let options, prompt = loop (value :: option :: acc) rest in
-      (options, prompt)
-    | (("--id" | "--provider-model" | "--models-path" | "--profile" | "--thinking") as option) :: rest ->
-      loop (option :: acc) rest
-    | first :: rest -> (List.rev acc, first :: rest)
+  let* id =
+    match options.cli_id with
+    | Some id -> Ok id
+    | None -> Boilerplate.Session_id.of_directory (Sys.getcwd ())
   in
-  loop [] arguments
-
-type model_options = {
-  option_provider_model : string option;
-  option_models_path : string option;
-  option_profile : string option;
-  option_thinking : string option;
-}
+  let* provider_model =
+    match options.cli_provider_model with
+    | Some model -> Ok model
+    | None when profile <> None -> Ok ""
+    | None -> (
+      match default_provider_model with
+      | Some model -> Ok model
+      | None ->
+        Error
+          "no default model configured: use --provider-model, --profile, or set [models] default/profile")
+  in
+  let* models_path =
+    match options.cli_models_path with
+    | Some path -> Ok path
+    | None -> (
+      match default_models_path with
+      | Some path -> Ok path
+      | None ->
+        Error "no model registry configured: use --models-path or set [models] registry")
+  in
+  Ok (id, provider_model, models_path, profile, options.cli_thinking)
 
 type model_command = {
   command_id : string;
@@ -1338,50 +1667,19 @@ type model_command = {
   prompt : string;
 }
 
-let empty_model_options : model_options =
-  { option_provider_model = None; option_models_path = None; option_profile = None;
-    option_thinking = None }
-
-let parse_model_options (options : model_options) arguments =
-  let rec loop options = function
-    | [] -> Ok (options, [])
-    | (option :: value :: rest)
-      when List.mem option
-             ["--provider-model"; "--models-path"; "--profile"; "--thinking"] ->
-      let* () = require_non_empty option value in
-      let options =
-        match option with
-        | "--provider-model" -> { options with option_provider_model = Some value }
-        | "--models-path" -> { options with option_models_path = Some value }
-        | "--profile" -> (
-          match validate_profile_name value with
-          | Error error -> raise (Usage error)
-          | Ok () -> { options with option_profile = Some value })
-        | "--thinking" -> (
-          match validate_thinking_level value with
-          | Error error -> raise (Usage error)
-          | Ok () -> { options with option_thinking = Some value })
-        | _ -> options
-      in
-      loop options rest
-    | option :: _
-      when List.mem option
-             ["--provider-model"; "--models-path"; "--profile"; "--thinking"] ->
-      Error (option ^ " requires a value")
-    | rest -> Ok (options, rest)
+let resolve_model_command command_name options words =
+  let rest =
+    match words with
+    | _ :: rest -> rest
+    | [] -> []
   in
-  loop options arguments
-
-let parse_model_command command_name arguments =
-  let* options, rest = parse_model_options empty_model_options arguments in
   match rest with
   | [] -> Error (command_name ^ " requires id and prompt")
-  | command_id :: rest -> (
-    let* options, words = parse_model_options options rest in
-    if words = [] then Error (command_name ^ " requires id and prompt")
+  | command_id :: rest ->
+    if rest = [] then Error (command_name ^ " requires id and prompt")
     else
       let default_selected =
-        options.option_provider_model <> None || options.option_profile <> None
+        options.cli_provider_model <> None || options.cli_profile <> None
         || (match Sys.getenv_opt "BOILERPLATE_MODEL" with
            | Some value when value <> "" -> true
            | _ -> false)
@@ -1389,24 +1687,24 @@ let parse_model_command command_name arguments =
            | Some value when value <> "" -> true
            | _ -> false)
       in
-      let first = List.hd words in
+      let first = List.hd rest in
       let legacy_provider =
-        options.option_provider_model = None
+        options.cli_provider_model = None
         && (String.contains first '/'
-            || (first = "" && List.length words >= 2)
-            || (List.length words >= 2 && not default_selected))
+            || (first = "" && List.length rest >= 2)
+            || (List.length rest >= 2 && not default_selected))
       in
       let positional_provider, prompt_words =
-        if legacy_provider then Some first, List.tl words else None, words
+        if legacy_provider then Some first, List.tl rest else None, rest
       in
       let* provider_model =
-        match positional_provider, options.option_provider_model with
+        match positional_provider, options.cli_provider_model with
         | Some value, _ ->
           let* () = require_non_empty "provider model" value in
           Ok value
         | None, Some value -> Ok value
         | None, None -> (
-          if options.option_profile <> None then Ok ""
+          if options.cli_profile <> None then Ok ""
           else
             match Sys.getenv_opt "BOILERPLATE_PROFILE" with
             | Some profile when profile <> "" -> Ok ""
@@ -1422,16 +1720,10 @@ let parse_model_command command_name arguments =
       Ok
         { command_id;
           provider_model;
-          models_path = options.option_models_path;
-          profile = options.option_profile;
-          thinking = options.option_thinking;
-          prompt = join_words prompt_words })
-
-let session_commands =
-  [ "new"; "append"; "continue"; "run"; "run-tools"; "rpc"; "rpc-client";
-    "terminal"; "tui"; "shell"; "show"; "page"; "search"; "fork"; "rollback";
-    "context-edit"; "branch-summary"; "custom-message"; "compact";
-    "compact-auto"; "import-pi"; "list" ]
+          models_path = options.cli_models_path;
+          profile = options.cli_profile;
+          thinking = options.cli_thinking;
+          prompt = join_words prompt_words }
 
 let ensure_command_session_dir session_dir = function
   | command :: _ when List.mem command session_commands ->
@@ -1477,25 +1769,14 @@ let configure_project ~command selection =
       Project.set_env attachment;
       Ok ())
 
-let rec parse_terminal_thinking_options selected = function
-  | [] -> Ok (selected, [])
-  | "--show-thinking" :: rest -> (
-    match selected with
-    | Some _ -> Error "duplicate terminal thinking option"
-    | None -> parse_terminal_thinking_options (Some true) rest)
-  | "--hide-thinking" :: rest -> (
-    match selected with
-    | Some _ -> Error "duplicate terminal thinking option"
-    | None -> parse_terminal_thinking_options (Some false) rest)
-  | argument :: rest -> (
-    match parse_terminal_thinking_options selected rest with
-    | Error error -> Error error
-    | Ok (selected, arguments) -> Ok (selected, argument :: arguments))
+let terminal_thinking_selection options =
+  if options.cli_show_thinking then Some true
+  else if options.cli_hide_thinking then Some false
+  else None
 
-let execute session_dir = function
-  | "rpc-client" :: arguments -> (
-    let option_arguments, prompt_words = split_rpc_options arguments in
-    match parse_rpc_options option_arguments with
+let execute session_dir options = function
+  | "rpc-client" :: prompt_words -> (
+    match resolve_rpc_options options with
     | Error error -> Error error
     | Ok (id, provider_model, models_path, profile, thinking) -> (
       if prompt_words = [] then Error "rpc-client requires a prompt"
@@ -1510,50 +1791,47 @@ let execute session_dir = function
         Ok ()))
 
   | "rpc" :: arguments -> (
-    match parse_rpc_options arguments with
-    | Error error -> Error error
-    | Ok (id, provider_model, models_path, profile, thinking) ->
-      Rpc.serve_with_options ~session_dir ~id ~provider_model ~models_path ~profile
-        ~thinking)
+    if arguments <> [] then Error "invalid RPC options"
+    else
+      match resolve_rpc_options options with
+      | Error error -> Error error
+      | Ok (id, provider_model, models_path, profile, thinking) ->
+        Rpc.serve_with_options ~session_dir ~id ~provider_model ~models_path ~profile
+          ~thinking)
 
   | "tui" :: arguments ->
-    let* () = Tui.require_tty () in
-    let* _ = configured_terminal_color_mode () in
-    (match parse_terminal_thinking_options None arguments with
-    | Error error -> Error error
-    | Ok (selected_show_thinking, arguments) -> (
-      match configured_terminal_show_thinking () with
-      | Error error -> Error error
-      | Ok configured_show_thinking -> (
-        let show_thinking =
-          match selected_show_thinking with
-          | Some enabled -> enabled
-          | None -> configured_show_thinking
-        in
-        match parse_rpc_options arguments with
-        | Error error -> Error error
-        | Ok (id, provider_model, models_path, profile, thinking) ->
-          Tui.run
-            { Tui.session_dir; id; provider_model; models_path; profile; thinking;
-              show_thinking })))
+    if arguments <> [] then Error "invalid RPC options"
+    else
+      let* () = Tui.require_tty () in
+      let* _ = configured_terminal_color_mode () in
+      let* configured_show_thinking = configured_terminal_show_thinking () in
+      let show_thinking =
+        match terminal_thinking_selection options with
+        | Some enabled -> enabled
+        | None -> configured_show_thinking
+      in
+      let* id, provider_model, models_path, profile, thinking =
+        resolve_rpc_options options
+      in
+      Tui.run
+        { Tui.session_dir; id; provider_model; models_path; profile; thinking;
+          show_thinking }
 
-  | "terminal" :: arguments -> (
-    match parse_terminal_thinking_options None arguments with
-    | Error error -> Error error
-    | Ok (selected_show_thinking, arguments) -> (
-      match configured_terminal_color_mode (), configured_terminal_show_thinking () with
-      | Error error, _ | _, Error error -> Error error
-      | Ok mode, Ok configured_show_thinking ->
-        terminal_theme := Terminal_style.default_theme;
-        terminal_styling := terminal_mode_enables_color mode;
-        terminal_show_thinking :=
-          (match selected_show_thinking with
-           | Some enabled -> enabled
-           | None -> configured_show_thinking);
-        (match parse_rpc_options arguments with
-         | Error error -> Error error
-         | Ok (id, provider_model, models_path, profile, thinking) ->
-           run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinking)))
+  | "terminal" :: arguments ->
+    if arguments <> [] then Error "invalid RPC options"
+    else
+      let* mode = configured_terminal_color_mode () in
+      let* configured_show_thinking = configured_terminal_show_thinking () in
+      terminal_theme := Terminal_style.default_theme;
+      terminal_styling := terminal_mode_enables_color mode;
+      terminal_show_thinking :=
+        (match terminal_thinking_selection options with
+         | Some enabled -> enabled
+         | None -> configured_show_thinking);
+      let* id, provider_model, models_path, profile, thinking =
+        resolve_rpc_options options
+      in
+      run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinking
 
   | ["new"; id] ->
     let* path = Store.create ~session_dir ~id ~cwd:(Sys.getcwd ()) in
@@ -1567,8 +1845,10 @@ let execute session_dir = function
       Store.append_message ~session_dir ~id ~role:"user" ~text:(join_words words)
     in
     Ok ()
-  | "run-tools" :: "--stream" :: arguments ->
-    let* command = parse_model_command "run-tools --stream" arguments in
+  | "run-tools" :: arguments when options.cli_stream ->
+    let* command =
+      resolve_model_command "run-tools --stream" options ("run-tools" :: arguments)
+    in
     let* models_path =
       match command.models_path with
       | Some path -> Ok path
@@ -1589,7 +1869,7 @@ let execute session_dir = function
        | Some _ -> Ok ()
        | None -> Error "tool run ended without a reply"))
   | "run-tools" :: arguments ->
-    let* command = parse_model_command "run-tools" arguments in
+    let* command = resolve_model_command "run-tools" options ("run-tools" :: arguments) in
     let* models_path =
       match command.models_path with
       | Some path -> Ok path
@@ -1609,7 +1889,7 @@ let execute session_dir = function
          Ok ()
        | None -> Error "tool run ended without a reply"))
   | "run" :: arguments ->
-    let* command = parse_model_command "run" arguments in
+    let* command = resolve_model_command "run" options ("run" :: arguments) in
     let* models_path =
       match command.models_path with
       | Some path -> Ok path
@@ -1687,7 +1967,7 @@ let execute session_dir = function
     let* text = Inputs.read_memory ~root ~relative_path in
     print_string text;
     Ok ()
-  | ["show"; "--context"; id] ->
+  | ["show"; id] when options.cli_context ->
     let* session = Store.read ~session_dir ~id in
     let* markdown = View.render_context session in
     print_string markdown;
@@ -1709,7 +1989,7 @@ let execute session_dir = function
   | ["rollback"; id; target_id] ->
     let* _ = Store.rollback ~session_dir ~id ~target_id in
     Ok ()
-  | ["context-edit"; id; target_id; "--delete"] ->
+  | ["context-edit"; id; target_id] when options.cli_delete ->
     let* entry_id =
       Store.append_context_edit ~session_dir ~id ~target_id ~replacement:`Null
     in
@@ -1754,46 +2034,70 @@ let execute session_dir = function
   | ["list"] -> list_sessions session_dir
   | _ -> raise (Usage "invalid command or arguments")
 
+let execute_invocation selection options command =
+  apply_cli_environment selection;
+  match Config.apply ?path:selection.config_path () with
+  | Error error ->
+    prerr_endline error;
+    1
+  | Ok _ ->
+    let session_dir =
+      match selection.session_dir with
+      | Some directory -> directory
+      | None -> (
+        match Sys.getenv_opt "BOILERPLATE_SESSION_DIR" with
+        | Some directory when directory <> "" -> directory
+        | _ -> "./sessions")
+    in
+    Unix.putenv "BOILERPLATE_SESSION_DIR" session_dir;
+    (match ensure_command_session_dir session_dir command with
+     | Error error ->
+       prerr_endline error;
+       1
+     | Ok () -> (
+       match configure_project ~command selection.project with
+       | Error error ->
+         prerr_endline error;
+         1
+       | Ok () -> (
+         match execute session_dir options command with
+         | Ok () -> 0
+         | Error error ->
+           (match command with
+            | "terminal" :: _ -> terminal_print_error error
+            | _ -> prerr_endline error);
+           1)))
+
+let run_cli arguments =
+  let normalized, command_index = normalize_arguments arguments in
+  (* Keep bare --help away from Cmdliner's pager; -h retains term parsing. *)
+  let normalized = force_plain_help [] normalized in
+  let argv = Array.of_list (Sys.argv.(0) :: normalized) in
+  (* Capture and deliberately drop Cmdliner's generated help; the CLI prints
+     its own usage_text for both built-in and -h help. *)
+  let help_buffer = Buffer.create 256 in
+  let help_formatter = Format.formatter_of_buffer help_buffer in
+  match
+    Cmd.eval_value ~argv ~help:help_formatter
+      (make_cli_cmd normalized command_index)
+  with
+  | Ok (`Ok Help_action) | Ok `Help ->
+    help ();
+    0
+  | Ok (`Ok Version_action) | Ok `Version ->
+    print_endline Version.version;
+    0
+  | Ok (`Ok (Run (selection, options, command))) ->
+    execute_invocation selection options command
+  | Error `Parse | Error `Term -> 2
+  | Error `Exn -> 1
+
 let () =
   Model.set_attempt_error_listener terminal_print_error;
   try
     let arguments = List.tl (Array.to_list Sys.argv) in
-    let selection, command = parse_global empty_global_selection arguments in
-    apply_cli_environment selection;
-    (match Config.apply ?path:selection.config_path () with
-     | Error error ->
-       prerr_endline error;
-       exit 1
-     | Ok _ ->
-       let session_dir =
-         match selection.session_dir with
-         | Some directory -> directory
-         | None -> (
-           match Sys.getenv_opt "BOILERPLATE_SESSION_DIR" with
-           | Some directory when directory <> "" -> directory
-           | _ -> "./sessions")
-       in
-       Unix.putenv "BOILERPLATE_SESSION_DIR" session_dir;
-       match ensure_command_session_dir session_dir command with
-       | Error error ->
-         prerr_endline error;
-         exit 1
-       | Ok () -> (
-         match configure_project ~command selection.project with
-         | Error error ->
-           prerr_endline error;
-           exit 1
-         | Ok () -> (
-           match execute session_dir command with
-           | Ok () -> ()
-           | Error error ->
-             (match command with
-              | "terminal" :: _ -> terminal_print_error error
-              | _ -> prerr_endline error);
-             exit 1)))
+    exit (run_cli arguments)
   with
-  | Help -> help ()
-  | Show_version -> print_endline Version.version
   | Usage message ->
     prerr_endline message;
     usage ();

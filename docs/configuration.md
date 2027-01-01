@@ -17,8 +17,10 @@ accept them in trailing option positions. For prompt-bearing commands, use the
 global-option-before-command form; words after the payload begins are not
 consumed as global options.
 
-`--help` and `-h` are top-level pre-command flags, as in `boilerplate --help`.
-They do not provide per-command help; use [CLI and sessions](cli.md) for command documentation.
+`--help` and `-h` are accepted before or after a command, as in
+`boilerplate --help run` and `boilerplate run --help`. They do not provide
+per-command help; use [CLI and sessions](cli.md) for command documentation.
+`--version` is a pre-command only global option.
 
 `boilerplate.example.toml` documents every supported key. Config values are applied
 to the process environment only when the corresponding environment variable is

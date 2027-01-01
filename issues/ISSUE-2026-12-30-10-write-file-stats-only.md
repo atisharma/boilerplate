@@ -9,7 +9,7 @@ status: open
 
 **Kind**: work
 **Raised by**: 2026-12-30 nanocoder assessment (conversation with Ati)
-**Decision needed**: no; implementation unscheduled
+**Decision needed**: no; active
 **Closing condition**: Every successful `write_file` returns a bounded stats-only
 confirmation naming created or overwritten plus line, character, and byte
 counts, preserves the existing `wrote <path>: +<added>/<removed>` line and

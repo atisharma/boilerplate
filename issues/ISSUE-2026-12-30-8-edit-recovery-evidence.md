@@ -9,7 +9,7 @@ status: open
 
 **Kind**: work
 **Raised by**: 2026-12-30 nanocoder assessment (conversation with Ati)
-**Decision needed**: no; implementation unscheduled
+**Decision needed**: no; active
 **Closing condition**: When `edit_file` finds zero occurrences of `oldText`, the
 error names up to two candidate line ranges with exact `actualText` (or an
 explicit `no_candidate` or `budget_exceeded` status), writes nothing, and tests

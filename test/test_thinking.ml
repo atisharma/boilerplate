@@ -687,12 +687,13 @@ let test_terminal_cli_flags_and_style () =
   assert (contains styled "\027[2;35m");
   assert (contains styled "thinking> secret");
   List.iter
-    (fun arguments ->
+    (fun (arguments, message) ->
       let status, error = terminal_conflict arguments in
-      assert (status = Unix.WEXITED 1);
-      assert (contains error "duplicate terminal thinking option"))
-    [["--show-thinking"; "--show-thinking"];
-     ["--show-thinking"; "--hide-thinking"]]
+      assert (status = Unix.WEXITED 2);
+      assert (contains error message))
+    [ (["--show-thinking"; "--show-thinking"], "cannot be repeated");
+      (["--show-thinking"; "--hide-thinking"],
+       "duplicate terminal thinking option") ]
 
 let test_terminal_config_mapping () =
   let document = ok (Config.parse "[terminal]\nshow_thinking = true\n") in

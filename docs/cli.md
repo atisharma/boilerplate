@@ -3,9 +3,58 @@
 ## Version
 
 `boilerplate --version` prints the application version from `VERSION` before
-loading any configuration. `--version` is a pre-command global option, like
-`--help`. The same version appears as `version` in RPC `get_state` and `/state`.
+loading any configuration. `--version` is a pre-command global option. `--help`,
+`--help=FORMAT`, and `-h` are accepted before or after a command and do not
+provide per-command help. Before the payload delimiter, every `--help` or
+`--help=FORMAT` token is handled as plain top-level help so Cmdliner cannot
+invoke a pager. After the delimiter, option-like tokens are literal payload.
+The same version appears as `version` in RPC `get_state` and `/state`.
 See [docs/versioning.md](versioning.md) for the version scheme.
+
+## Parser architecture
+
+Cmdliner parses a flat option term. A small pre-normalisation layer preserves
+free-form payload boundaries and help handling. Per-command Cmdliner subcommands
+are not used; this hybrid is a known limitation of the replacement.
+
+For `run` and `run-tools`, declared value options and flags valid for the
+command remain options after the session id. To pass a literal option-like
+payload word, including `-h` or `--help`, put `--` before it; otherwise help
+is displayed. Command execution rejects a `--` before the command; the
+delimiter only delimits payload after the command. Help flags retain their
+normal precedence over command validation.
+
+## Option reference
+
+Global options are accepted before the command. Commands without a free-form
+payload also accept them after the command. Apart from help handling, option
+parsing stops at the command's payload boundary; later option-like words are
+payload. Use an explicit `--` for literal help tokens. For `run` and
+`run-tools`, declared options may also appear after the session id until the
+first payload word.
+
+| Option | Commands or scope | Description |
+| --- | --- | --- |
+| `--config FILE` | Global | Select a TOML configuration file. |
+| `--session-dir DIR` | Global | Select the session directory. |
+| `--project DIR` | Global | Attach a read-write project. |
+| `--project-read-only DIR` | Global | Attach a read-only project. |
+| `--network MODE` | Global | Set the sandbox network policy. |
+| `--secrets-mount DIR` | Global, repeatable | Add a read-only secrets mount. |
+| `--help`, `-h` | Before or after a command | Show the CLI usage text; this is not per-command help. |
+| `--version` | Global, before the command | Print the application version. |
+| `--id ID` | `rpc`, `rpc-client`, `terminal`, `tui` | Select the session id. |
+| `--provider-model PROVIDER/MODEL` | `rpc`, `rpc-client`, `terminal`, `tui`, `run`, `run-tools` | Select the provider and model. |
+| `--models-path FILE` | `rpc`, `rpc-client`, `terminal`, `tui`, `run`, `run-tools` | Select the model registry. |
+| `--profile NAME` | `rpc`, `rpc-client`, `terminal`, `tui`, `run`, `run-tools` | Select a named profile. |
+| `--thinking LEVEL` | `rpc`, `rpc-client`, `terminal`, `tui`, `run`, `run-tools` | Set `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. |
+| `--stream` | `run-tools` | Stream tool-run output. |
+| `--show-thinking`, `--hide-thinking` | `terminal`, `tui` | Show or hide thinking output. |
+| `--context` | `show` | Show the rendered session context. |
+| `--delete` | `context-edit` | Delete the targeted context entry. |
+
+`context-edit` takes either `ID TARGET FILE` or `ID TARGET --delete`. Combining
+a replacement file with `--delete` is a usage error.
 
 ## Session layout
 

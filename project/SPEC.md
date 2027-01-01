@@ -69,12 +69,41 @@ boilerplate [--config FILE] [--session-dir DIR] [--project DIR | --project-read-
 
 Commands include session creation, append/continue, model run and tool run, display/page/search, fork/rollback/compact, pi import, skill discovery, confined memory reads/writes, and web search.
 
-`--help` and `-h` are top-level pre-command flags, as in `boilerplate --help`.
-They do not provide per-command help.
+`--help`, `--help=FORMAT`, and `-h` are accepted before or after a command, as
+in `boilerplate --help run` and `boilerplate run --help`. They do not provide
+per-command help. Before the payload delimiter, every `--help` or
+`--help=FORMAT` token is normalised to `--help=plain`; after the delimiter,
+option-like tokens are literal payload. To pass a literal `-h` or `--help`
+payload word, put `--` before it; otherwise the CLI displays help. Command
+execution rejects a `--` before the command; the delimiter only delimits
+payload after the command. Help flags retain their normal precedence over
+command validation.
+
+The CLI uses a flat Cmdliner term with custom pre-normalisation and post-parse
+validation. Per-command Cmdliner subcommands are not used; the normalisation
+layer preserves free-form payload boundaries.
+
+For `run` and `run-tools`, declared value options and flags valid for the
+command remain options after the session id. Use `--` before literal
+option-like payload words. `context-edit` accepts either `ID TARGET FILE` or
+`ID TARGET --delete`; combining a replacement file with `--delete` is a usage
+error.
+
+In the separate-value form, a value-taking option consumes the following token
+only when that token is not option-like. A token starting with `-` is
+option-like except a bare `-`; use `--option=value` to pass a value that starts
+with `-`.
 
 ### Configuration
 
-- `--config` and `--session-dir` may each be specified at most once; duplicates are usage errors. `--network MODE` and repeatable `--secrets-mount DIR` are global options. Global options are accepted before the command. Fixed-argument commands also accept trailing global options; for prompt-bearing commands, use the global-option-before-command form because words after the payload begins are not consumed as global options.
+- `--config` and `--session-dir` may each be specified at most once; duplicates are usage errors.
+  `--network MODE` and repeatable `--secrets-mount DIR` are global options.
+  Global options are accepted before the command. Commands without a free-form
+  payload also accept them after the command. Apart from help handling, option
+  parsing stops at the command's payload boundary; later option-like words are
+  payload. Use an explicit `--` for literal help tokens. For `run` and
+  `run-tools`, declared options may also appear after the session id until the
+  first payload word.
 - `PAGER` supports quoted and escaped words and is executed directly without a shell; malformed quoting and an empty value are errors. The `list` command prints only valid session ids.
 - Settings are loaded from an optional TOML file selected by `--config FILE`, `BOILERPLATE_CONFIG`, or the standard user path `$XDG_CONFIG_HOME/boilerplate/config.toml` (falling back to `$HOME/.config/boilerplate/config.toml`). An explicitly selected missing file is an error; an absent default file is allowed.
 - Supported tables are `[agent]` (`session_dir`, `project_dir`, `project_read_only`, `max_turns`, `output_limit_retries`, `max_identical_tool_failures`, `auto_compact`, `auto_compact_percent`, `auto_compact_keep_user_turns`, `auto_compact_max_tokens`, `system_prompt_file`, `append_system_prompt_file`, `context_dir`, `docs_dir`), `[models]` (`registry`, `default`, `profile`, `connect_timeout_seconds`, `timeout_seconds`), named `[profiles.<name>]` (`provider`, `model`, `thinking`), `[sandbox]` (`wrapper`, `env_file`, `tool_timeout_seconds`, `network`, `read_only_mounts`, `read_write_mounts`, `secrets_mounts`, `path_prepend`), `[search]` (`url`, `cache_dir`, `stats_path`, `command`, `command_timeout_seconds`, `kagi_api_key`, `mojeek_api_key`, `session_index.candidate_limit`, `session_index.recency_weight_percent`, `session_index.half_life_days`, `session_index.busy_timeout_seconds`), `[rerank]` (`endpoint`, `endpoint_model`, `endpoint_api_key`, `format`, `timeout_seconds`), `[runtime]` (`curl`, `pager`), `[inputs]` (`skills`, `memory`), `[subagent]` (`timeout_seconds`, `max_depth`), `[rpc]` (`binary`), `[terminal]` (`color`, `input_prompt`, `agent_prefix`, `show_thinking`), named `[subagents.<name>]` (`profile`, `thinking`, `tools`, `system_prompt_file`), and named `[validation.<name>]` (`stdin`, `block`, `timeout_seconds`, `extensions`, `command`). Unknown keys, duplicate keys, malformed TOML, and wrong types or invalid integers fail closed without echoing values.
@@ -1570,7 +1599,9 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   `a:N` for a positive count in the narrow layout. The spinner does not render
   the active-subagent count, and the RPC event and state field are unchanged. The TUI requests a fresh `get_state` on this event so inclusive usage and footer cost update when a child settles.
 - `Rpc` exposes persistent connection operations with this contract: `type connection`; `open_connection : session_dir:string -> id:string -> provider_model:string -> models_path:string -> (connection, string) result` spawns one server process; `send_request : connection -> Yojson.Basic.t -> (unit, string) result` writes one JSON line and flushes; `read_line : connection -> (string option, string) result` returns `Ok (Some line)` for one complete line without its newline, `Ok None` at EOF, or `Error` for transport failure; `close_connection : connection -> (unit, string) result` closes stdin and reaps the process. One-shot client functions are wrappers that close stdin after the prompt, read to EOF, retain the 1 MiB capped transcript and marker with `check_response` validation, and preserve per-line callback delivery before process exit. Persistent connections do not cap across requests; each read returns one line before parsing.
-- The global `--version` option prints the application version from `VERSION` before loading configuration and is pre-command only, like `--help`.
+- The global `--version` option prints the application version from `VERSION` before
+  loading configuration and is pre-command only. `--help` and `-h` are accepted
+  before or after a command.
 - The `terminal` command accepts the global `--session-dir` plus the same `--id`, `--provider-model`, and `--models-path` options as `rpc-client`, and accepts `--show-thinking`/`--hide-thinking` overrides. It opens one persistent RPC connection and uses no direct session file operations. It reads stdin lines: blank lines outside a continuation are ignored; `/quit` or stdin EOF closes the connection cleanly; an unknown slash command prints an error and continues; other input sends a prompt with a monotonically increasing unique string request id (`terminal-<n>`).
 - A line ending in a backslash continues on the next line with the `... ` prompt. The backslash is removed, lines are joined with a literal newline, and one RPC prompt is sent. A blank line inside a continuation is retained. EOF with an open continuation returns `unterminated multi-line input` and sends nothing. `/help` and the interactive startup hint describe the shortcut. Native Readline is not built in; optional external `rlwrap` provides Readline editing and its multi-line/prompt substitution facilities.
 - The interactive entry prompt defaults to `> ` including the trailing space, configured by `[terminal] input_prompt` / `BOILERPLATE_INPUT_PROMPT`. The assistant prefix defaults to empty, configured by `[terminal] agent_prefix` / `BOILERPLATE_AGENT_PREFIX`; setting them to `you> ` and `agent> ` restores the previous presentation. Piped stdin prints no entry prompt.
