@@ -3,7 +3,7 @@
 **Severity**: Medium - file tools reject absolute workspace paths; the error message is misleading
 **Component**: `lib/tools.ml` (`read_file`, `write_file`, and the other file tools)
 **Discovered**: 2026-12-31 - found during a code review of the boilerplate project
-**Status**: OPEN
+**Status**: RESOLVED 2027-01-01
 
 **Symptom**
 The file tools succeed with a relative path but fail with an absolute path under the
