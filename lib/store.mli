@@ -71,6 +71,9 @@ type capability = {
   append_todo :
     id:string -> todo_id:string -> text:string -> status:string -> sequence:int ->
     (string, string) result;
+  append_todo_unlocked :
+    id:string -> todo_id:string -> text:string -> status:string -> sequence:int ->
+    (string, string) result;
   set_session_name : id:string -> name:string -> (string, string) result;
   append_tool_call :
     id:string -> text:string ->
@@ -128,6 +131,22 @@ val create :
 val create_subagent :
   session_dir:string -> id:string -> cwd:string -> parent_id:string -> depth:int ->
   (string, string) result
+
+(** Validate a resume source without creating a destination. The source must
+    be a mutable child session owned by [parent_id], and its non-blocking lock
+    must be available. The lock is released before this function returns. *)
+val validate_resume_subagent :
+  session_dir:string -> parent_id:string -> resume_from:string ->
+  (unit, string) result
+
+(** Create a new subagent session seeded with every non-usage entry from
+    [resume_from]. The source must be a mutable child session owned by
+    [parent_id]. An active source lock, an invalid id, a destination collision,
+    or invalid transcript data returns an error without replacing either
+    session. *)
+val resume_subagent :
+  session_dir:string -> id:string -> cwd:string -> parent_id:string -> depth:int ->
+  resume_from:string -> (string, string) result
 
 (** Hold the cross-process run lock for [f]. Unlocked mutations must execute
     inside this callback. The lock is non-blocking: if another process holds
@@ -240,6 +259,12 @@ val append_custom_message :
 
 (** Append a todo entry for session-scoped task tracking. *)
 val append_todo :
+  session_dir:string -> id:string -> todo_id:string -> text:string ->
+  status:string -> sequence:int -> (string, string) result
+
+(** Append a todo entry without acquiring the per-append lock. The caller must
+    hold the session run lock. *)
+val append_todo_unlocked :
   session_dir:string -> id:string -> todo_id:string -> text:string ->
   status:string -> sequence:int -> (string, string) result
 

@@ -3,6 +3,7 @@ let ( let* ) = Result.bind
 type tool_capability = {
   schemas : Yojson.Basic.t list;
   execute_detailed :
+    store:Store.capability ->
     provider_model:string -> models_path:string -> session_dir:string -> id:string ->
     call:Model.tool_call ->
     (Tool.output * Yojson.Basic.t option, string) result;
@@ -235,10 +236,13 @@ let timeout_capable_tool = function
 
 let format_elapsed seconds =
   let seconds = max 0.0 seconds in
-  if seconds < 60.0 then
-    Printf.sprintf "%ds" (int_of_float (floor (seconds +. 0.5)))
+  let total_seconds = int_of_float (floor (seconds +. 0.5)) in
+  if seconds < 60.0 then Printf.sprintf "%ds" total_seconds
+  else if seconds < 3600.0 then
+    Printf.sprintf "%dm%ds" (total_seconds / 60) (total_seconds mod 60)
   else
-    Printf.sprintf "%dm" (int_of_float (floor ((seconds /. 60.0) +. 0.5)))
+    Printf.sprintf "%dh%dm%ds" (total_seconds / 3600)
+      ((total_seconds mod 3600) / 60) (total_seconds mod 60)
 
 let summary_status ?elapsed_seconds output =
   match output.Tool.exit_code, elapsed_seconds with
@@ -1976,7 +1980,7 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
               else
                 Ok
                   (match
-                     tools.execute_detailed ~provider_model ~models_path
+                     tools.execute_detailed ~store ~provider_model ~models_path
                        ~session_dir:store.Store.session_dir ~id ~call
                    with
                    | Ok (output, details) -> output, details, None

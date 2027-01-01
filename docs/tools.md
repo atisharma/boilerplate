@@ -500,6 +500,16 @@ once, then passes the effective fields and optional loaded text to Subagent;
 Subagent does not resolve roles or load prompt files again. Role and prompt
 validation happens before children are spawned.
 
+For `run` and `start`, optional `resume_from` names a previous child session
+owned by the calling parent. The source is validated under a non-blocking lock
+before children are spawned and again while creating the new child; invalid,
+unrelated, or active sources return an error. The new child receives every
+non-usage entry from the source transcript, so old usage records are not copied
+and counted again. If copied tool calls are unmatched, the new child records an
+error result for each before continuing. A blocking `run` timeout error includes
+`sessionId=<child id>`; use that ID as `resume_from` in a later invocation. The
+source session remains unchanged.
+
 The child system prompt is the normal `Prompt_runtime.load` result followed by
 `\n\n## Subagent role: <name>\n\n<role prompt>`. Prompt files are raw Markdown,
 not YAML frontmatter, and are limited to 1 MiB regular non-blocking files with

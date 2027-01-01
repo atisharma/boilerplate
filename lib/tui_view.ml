@@ -5,10 +5,13 @@ let safe_text text =
 
 let format_elapsed seconds =
   let seconds = max 0.0 seconds in
-  if seconds < 60.0 then
-    Printf.sprintf "%ds" (int_of_float (floor (seconds +. 0.5)))
+  let total_seconds = int_of_float (floor (seconds +. 0.5)) in
+  if seconds < 60.0 then Printf.sprintf "%ds" total_seconds
+  else if seconds < 3600.0 then
+    Printf.sprintf "%dm%ds" (total_seconds / 60) (total_seconds mod 60)
   else
-    Printf.sprintf "%dm" (int_of_float (floor ((seconds /. 60.0) +. 0.5)))
+    Printf.sprintf "%dh%dm%ds" (total_seconds / 3600)
+      ((total_seconds mod 3600) / 60) (total_seconds mod 60)
 
 let span ?(style=Tui_markdown.default_style) text =
   { Tui_markdown.text = safe_text text; style }

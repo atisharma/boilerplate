@@ -86,11 +86,14 @@ let collect_ids arguments =
    use a snapshot read before append. Single-threaded tool dispatch makes
    concurrent access unlikely. Upgrade: compute sequence inside append_with
    under the lock, or use a per-session todo lock.
-   technical-debt: Store.append_todo takes the per-append lock. Tool dispatch
-   is assumed to run outside with_run_lock; if called under the run lock, the
-   nested lock acquisition may silently drop the outer lock on close.
-   Upgrade: add append_todo_unlocked and pass lock context into Todo.execute. *)
-let execute ~session_dir ~id arguments =
+   The caller supplies the append capability when dispatch already holds the
+   session run lock. *)
+let execute ?append_todo ~session_dir ~id arguments =
+  let append_todo =
+    match append_todo with
+    | Some append -> append
+    | None -> Store.append_todo ~session_dir
+  in
   let* action = parse_action arguments in
   let* session = Store.read ~session_dir ~id in
   let* active = Session.active_path session in
@@ -122,8 +125,7 @@ let execute ~session_dir ~id arguments =
     in
     let sequence = max_sequence items + 1 in
     let* _ =
-      Store.append_todo ~session_dir ~id ~todo_id ~text ~status:"pending"
-        ~sequence
+      append_todo ~id ~todo_id ~text ~status:"pending" ~sequence
     in
     success (Printf.sprintf "added %s\n" todo_id))
   | Update -> (
@@ -179,7 +181,7 @@ let execute ~session_dir ~id arguments =
     in
     let sequence = max_sequence items + 1 in
     let* _ =
-      Store.append_todo ~session_dir ~id ~todo_id ~text:new_text
+      append_todo ~id ~todo_id ~text:new_text
         ~status:(Core.status_to_string new_status) ~sequence
     in
     success (Printf.sprintf "updated %s\n" todo_id))
@@ -215,8 +217,8 @@ let execute ~session_dir ~id arguments =
         | (item : Todo_core.item) :: rest ->
           let* () =
             Result.map ignore
-              (Store.append_todo ~session_dir ~id ~todo_id:item.todo_id
-                 ~text:item.text ~status:"cancelled" ~sequence:seq)
+              (append_todo ~id ~todo_id:item.todo_id ~text:item.text
+                 ~status:"cancelled" ~sequence:seq)
           in
           loop (seq + 1) rest
       in

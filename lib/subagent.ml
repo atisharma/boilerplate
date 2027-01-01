@@ -25,9 +25,9 @@ let prepare_capability ~depth ~max_depth ~tools
           | None -> false)
         capability.Agent_loop.schemas
     in
-    let execute_detailed ~provider_model ~models_path ~session_dir ~id ~call =
+    let execute_detailed ~store ~provider_model ~models_path ~session_dir ~id ~call =
       if List.mem call.Model.name tools then
-        capability.Agent_loop.execute_detailed ~provider_model ~models_path
+        capability.Agent_loop.execute_detailed ~store ~provider_model ~models_path
           ~session_dir ~id ~call
       else Error ("subagent tool is not allowed: " ^ call.Model.name)
     in
@@ -41,6 +41,7 @@ type child_spec = {
   parent_id : string;
   depth : int;
   lineage : string list;
+  resume_from : string option;
 }
 
 type child_process = {
@@ -362,7 +363,7 @@ let empty_output_text output =
 let empty_tool_capability =
   { Agent_loop.schemas = [];
     execute_detailed =
-      (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+      (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
         Error "subagent tool is not allowed");
     output_text = empty_output_text }
 
@@ -372,9 +373,90 @@ let append_role_prompt role role_prompt system_prompt =
     system_prompt ^ "\n\n## Subagent role: " ^ name ^ "\n\n" ^ prompt
   | _ -> system_prompt
 
+let complete_interrupted_tool_calls ~session_dir ~id =
+  let store = Store.jsonl ~session_dir in
+  let* session = store.Store.read ~id in
+  let* messages = Context.messages session in
+  let completed =
+    List.fold_left
+      (fun ids message ->
+        match message.Context.tool_call_id with
+        | Some call_id -> call_id :: ids
+        | None -> ids)
+      [] messages
+  in
+  let missing, _ =
+    List.fold_left
+      (fun (acc, seen) message ->
+        if message.Context.role <> "assistant" then (acc, seen)
+        else
+          List.fold_left
+            (fun (acc, seen) call ->
+              match Util.field "id" call, Util.field "name" call with
+              | Some (`String call_id), Some (`String tool_name)
+                when not (List.mem call_id seen) ->
+                (call_id, tool_name) :: acc, call_id :: seen
+              | _ -> acc, seen)
+            (acc, seen) message.Context.tool_calls)
+      ([], completed) messages
+  in
+  let rec append = function
+    | [] -> Ok ()
+    | (tool_call_id, tool_name) :: rest ->
+      let* _ =
+        store.Store.append_tool_result_unlocked ~id ~tool_call_id ~tool_name
+          ~text:"The previous subagent session ended before this tool call completed."
+          ~is_error:true
+      in
+      append rest
+  in
+  append (List.rev missing)
+
+let validate_resume_source ~session_dir ~parent_id = function
+  | None -> Ok ()
+  | Some resume_from ->
+    Store.validate_resume_subagent ~session_dir ~parent_id ~resume_from
+
+let create_child_session ~session_dir ~id ~parent_id ~depth ~resume_from =
+  match resume_from with
+  | None ->
+    Store.create_subagent ~session_dir ~id ~cwd:(Sys.getcwd ()) ~parent_id ~depth
+  | Some resume_from ->
+    let* path =
+      Store.resume_subagent ~session_dir ~id ~cwd:(Sys.getcwd ()) ~parent_id ~depth
+        ~resume_from
+    in
+    Result.map (fun () -> path)
+      (complete_interrupted_tool_calls ~session_dir ~id)
+
+(* Hold the child run lock from session creation through completion. *)
+let with_child_run_lock ~session_dir ~id ~on_error f =
+  let invoked = ref false in
+  match Store.with_run_lock ~session_dir ~id (fun () ->
+      invoked := true;
+      f ();
+      Ok ()) with
+  | Error error -> on_error error
+  | Ok () when !invoked -> ()
+  | Ok () -> on_error "child run lock did not invoke callback"
+
+let run_child_with_lock ~session_dir ~id ~parent_id ~depth ~resume_from ~on_error f =
+  match Store.ensure_session_dir ~session_dir with
+  | Error error -> on_error error
+  | Ok () ->
+    with_child_run_lock ~session_dir ~id ~on_error (fun () ->
+        match create_child_session ~session_dir ~id ~parent_id ~depth ~resume_from with
+        | Error error -> on_error error
+        | Ok _ -> f ())
+
+(* The agent loop must not acquire the child run lock a second time. *)
+let child_store_with_run_lock_held ~session_dir =
+  let store = Store.jsonl ~session_dir in
+  { store with Store.with_run_lock = fun ~id:_ f -> f () }
+
 let background_child_main session_dir id provider_model models_path ~profile
     ~thinking ~role ~role_prompt prompt result_path error_path ~tool_capability
-    ~max_turns ~parent_id ~child_depth ~child_lineage ~control_dir =
+    ~max_turns ~parent_id ~child_depth ~child_lineage ~resume_from ~control_dir =
   let progress = new_progress () in
   let text = ref "" in
   let text_full = ref false in
@@ -445,10 +527,8 @@ let background_child_main session_dir id provider_model models_path ~profile
     Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" (string_of_int child_depth);
     Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE"
       (String.concat "," child_lineage);
-    match Store.create_subagent ~session_dir ~id ~cwd:(Sys.getcwd ()) ~parent_id
-          ~depth:child_depth with
-    | Error error -> finish (Error error)
-    | Ok _ -> (
+    run_child_with_lock ~session_dir ~id ~parent_id ~depth:child_depth
+      ~resume_from ~on_error:(fun error -> finish (Error error)) (fun () ->
       match Model.load_selected_capability ?profile ?thinking ~path:models_path
               ~provider_model ()
       with
@@ -458,7 +538,7 @@ let background_child_main session_dir id provider_model models_path ~profile
         | Error error -> finish (Error error)
         | Ok base_system_prompt ->
           let system_prompt = append_role_prompt role role_prompt base_system_prompt in
-          let store = Store.jsonl ~session_dir in
+          let store = child_store_with_run_lock_held ~session_dir in
           let metadata = loaded.Model.effective.metadata in
           let capability =
             match tool_capability with
@@ -491,7 +571,7 @@ let background_child_main session_dir id provider_model models_path ~profile
 
 let child_main session_dir id provider_model models_path ~profile ~thinking ~role
     ~role_prompt prompt result_path error_path ~tools ~tool_capability ~max_turns
-    ~parent_id ~child_depth ~child_lineage =
+    ~parent_id ~child_depth ~child_lineage ~resume_from =
   let finish result =
     let path, text, status =
       match result with
@@ -512,10 +592,8 @@ let child_main session_dir id provider_model models_path ~profile ~thinking ~rol
     Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" (string_of_int child_depth);
     Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE"
       (String.concat "," child_lineage);
-    match Store.create_subagent ~session_dir ~id ~cwd:(Sys.getcwd ()) ~parent_id
-          ~depth:child_depth with
-    | Error error -> finish (Error error)
-    | Ok _ -> (
+    run_child_with_lock ~session_dir ~id ~parent_id ~depth:child_depth
+      ~resume_from ~on_error:(fun error -> finish (Error error)) (fun () ->
       match Model.load_selected_capability ?profile ?thinking ~path:models_path
               ~provider_model ()
       with
@@ -525,7 +603,7 @@ let child_main session_dir id provider_model models_path ~profile ~thinking ~rol
         | Error error -> finish (Error error)
         | Ok base_system_prompt ->
           let system_prompt = append_role_prompt role role_prompt base_system_prompt in
-          let store = Store.jsonl ~session_dir in
+          let store = child_store_with_run_lock_held ~session_dir in
           let metadata = loaded.Model.effective.metadata in
           match tools, tool_capability with
           | [], _ -> (
@@ -564,17 +642,17 @@ let rec reap_child pid =
   try ignore (Unix.waitpid [] pid) with
   | Unix.Unix_error (Unix.EINTR, _, _) -> reap_child pid
 
-let rec wait_child pid deadline =
+let rec wait_child ~session_id pid deadline =
   try
     if Unix.gettimeofday () >= deadline then (
       terminate_process_tree pid;
       reap_child pid;
-      Error "subagent timed out")
+      Error (Printf.sprintf "subagent timed out: sessionId=%s" session_id))
     else
       let waited, status = Unix.waitpid [Unix.WNOHANG] pid in
       if waited = 0 then (
         (try ignore (Unix.select [] [] [] 0.05) with Unix.Unix_error _ -> ());
-        wait_child pid deadline)
+        wait_child ~session_id pid deadline)
       else
         match status with
         | Unix.WEXITED 0 -> Ok ()
@@ -584,18 +662,18 @@ let rec wait_child pid deadline =
           Error (Printf.sprintf "subagent killed by signal %d" signal)
         | Unix.WSTOPPED signal ->
           Error (Printf.sprintf "subagent stopped by signal %d" signal)
-  with Unix.Unix_error (Unix.EINTR, _, _) -> wait_child pid deadline
+  with Unix.Unix_error (Unix.EINTR, _, _) -> wait_child ~session_id pid deadline
 
-let prepare_child parent_id index ~depth ~lineage =
+let prepare_child ?resume_from parent_id index ~depth ~lineage =
   let id =
     Printf.sprintf "%s-sub-%d-%06x" parent_id index (Random.State.int random_state 0x1000000)
   in
   match Subagent_depth.child_context ~parent_id ~child_id:id ~depth ~lineage with
   | Error error -> Error error
   | Ok (child_depth, child_lineage) ->
-    Ok { id; parent_id; depth = child_depth; lineage = child_lineage }
+    Ok { id; parent_id; depth = child_depth; lineage = child_lineage; resume_from }
 
-let rec prepare_background_child session_dir parent_id index ~depth ~lineage attempts =
+let rec prepare_background_child ?resume_from session_dir parent_id index ~depth ~lineage attempts =
   if attempts = 0 then Error "could not allocate a unique subagent child id"
   else
     let id =
@@ -606,12 +684,13 @@ let rec prepare_background_child session_dir parent_id index ~depth ~lineage att
     if id = parent_id || List.mem id lineage
        || Sys.file_exists (Store.session_path session_dir id)
        || Sys.file_exists (Store.workspace_path session_dir id)
-    then prepare_background_child session_dir parent_id index ~depth ~lineage (attempts - 1)
+    then prepare_background_child ?resume_from session_dir parent_id index ~depth ~lineage
+         (attempts - 1)
     else
       match Subagent_depth.child_context ~parent_id ~child_id:id ~depth ~lineage with
       | Error error -> Error error
       | Ok (child_depth, child_lineage) ->
-        Ok { id; parent_id; depth = child_depth; lineage = child_lineage }
+        Ok { id; parent_id; depth = child_depth; lineage = child_lineage; resume_from }
 
 let spawn_child session_dir provider_model models_path ~profile ~thinking ~role
     ~role_prompt spec prompt ~tools ~tool_capability ~max_turns ?control_dir () =
@@ -637,20 +716,21 @@ let spawn_child session_dir provider_model models_path ~profile ~thinking ~role
       reset_inherited_registry ();
       (try ignore (Unix.setsid ()) with Unix.Unix_error _ -> ());
       (try Sys.set_signal Sys.sigint Sys.Signal_default with _ -> ());
-      match control_dir with
+      (match control_dir with
       | Some directory ->
         background_child_main session_dir spec.id provider_model models_path
           ~profile ~thinking ~role ~role_prompt prompt (Option.get !result_path)
           (Option.get !error_path) ~tool_capability
           ~max_turns:(Option.get max_turns) ~parent_id:spec.parent_id
           ~child_depth:spec.depth
-          ~child_lineage:spec.lineage ~control_dir:directory
+          ~child_lineage:spec.lineage ~resume_from:spec.resume_from ~control_dir:directory
       | None ->
         child_main session_dir spec.id provider_model models_path ~profile ~thinking
           ~role ~role_prompt prompt (Option.get !result_path) (Option.get !error_path)
           ~tools ~tool_capability ~max_turns ~parent_id:spec.parent_id
           ~child_depth:spec.depth
-          ~child_lineage:spec.lineage)
+          ~child_lineage:spec.lineage ~resume_from:spec.resume_from);
+      Unix._exit 1)
     else if pid < 0 then (
       remove (Option.get !result_path);
       remove (Option.get !error_path);
@@ -695,7 +775,7 @@ let wait_child_result child deadline =
       remove child.result_path;
       remove child.error_path)
     (fun () ->
-      match wait_child child.pid deadline with
+      match wait_child ~session_id:child.spec.id child.pid deadline with
       | Error error ->
         let detail =
           match Util.read_text child.error_path with
@@ -951,12 +1031,12 @@ let cleanup_tracked_on_exit () =
   List.iter request_background_cancel children;
   with_registry (fun () -> tracked_children := [])
 
-let run_batch session_dir parent_id provider_model models_path ~profile ~thinking
+let run_batch ?resume_from session_dir parent_id provider_model models_path ~profile ~thinking
     ~role ~role_prompt ~tools ~tool_capability ~max_turns ~depth ~lineage tasks deadline =
   let rec prepare acc = function
     | [] -> Ok (List.rev acc)
     | (index, prompt) :: rest -> (
-      match prepare_child parent_id index ~depth ~lineage with
+      match prepare_child ?resume_from parent_id index ~depth ~lineage with
       | Error error -> Error error
       | Ok spec -> prepare ((spec, prompt) :: acc) rest)
   in
@@ -995,7 +1075,7 @@ let run_batch session_dir parent_id provider_model models_path ~profile ~thinkin
   in
   collect [] children
 
-let rec run_batches session_dir parent_id provider_model models_path ~profile ~thinking
+let rec run_batches ?resume_from session_dir parent_id provider_model models_path ~profile ~thinking
     ~role ~role_prompt ~tools ~tool_capability ~max_turns ~depth ~lineage timeout tasks
     acc =
   if Cancel.cancel_requested () then Error Cancel.cancellation_message
@@ -1017,11 +1097,11 @@ let rec run_batches session_dir parent_id provider_model models_path ~profile ~t
     in
     let deadline = Unix.gettimeofday () +. float_of_int timeout in
     let* results =
-      run_batch session_dir parent_id provider_model models_path ~profile ~thinking
+      run_batch ?resume_from session_dir parent_id provider_model models_path ~profile ~thinking
         ~role ~role_prompt ~tools ~tool_capability ~max_turns ~depth ~lineage batch
         deadline
     in
-    run_batches session_dir parent_id provider_model models_path ~profile ~thinking
+    run_batches ?resume_from session_dir parent_id provider_model models_path ~profile ~thinking
       ~role ~role_prompt ~tools ~tool_capability ~max_turns ~depth ~lineage timeout rest
       (results :: acc)
 
@@ -1034,8 +1114,8 @@ let subagent_max_turns () =
   Util.timeout_seconds ~env ~default:default_max_turns
 
 let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds ?role
-    ?role_prompt ~profile ~thinking ~session_dir ~parent_id ~provider_model ~models_path
-    tasks =
+    ?role_prompt ?resume_from ~profile ~thinking ~session_dir ~parent_id ~provider_model
+    ~models_path tasks =
   if tasks = [] then Error "subagent requires at least one task"
   else if role = None && role_prompt <> None then
     Error "subagent role prompt requires a role name"
@@ -1079,8 +1159,9 @@ let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_second
       if tools = [] then Ok None
       else Result.map Option.some (subagent_max_turns ())
     in
+    let* () = validate_resume_source ~session_dir ~parent_id resume_from in
     let* results =
-      run_batches session_dir parent_id provider_model models_path ~profile ~thinking
+      run_batches ?resume_from session_dir parent_id provider_model models_path ~profile ~thinking
         ~role ~role_prompt ~tools ~tool_capability ~max_turns ~depth ~lineage
         timeout tasks []
     in
@@ -1137,10 +1218,11 @@ let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_second
     Ok
       ({ Tool.stdout = output; stderr = ""; exit_code = 0; truncated = false }, details)
 
-let execute_detailed ?tools ?tool_capability ?timeout_seconds ?role ?role_prompt
+let execute_detailed ?tools ?tool_capability ?timeout_seconds ?role ?role_prompt ?resume_from
     ~session_dir ~parent_id ~provider_model ~models_path tasks =
   execute_detailed_with_options ?tools ?tool_capability ?timeout_seconds ?role ?role_prompt
-    ~profile:None ~thinking:None ~session_dir ~parent_id ~provider_model ~models_path tasks
+    ?resume_from ~profile:None ~thinking:None ~session_dir ~parent_id ~provider_model
+    ~models_path tasks
 
 let execute_with_options ~profile ~thinking ~session_dir ~parent_id ~provider_model
     ~models_path ~tasks =
@@ -1148,11 +1230,11 @@ let execute_with_options ~profile ~thinking ~session_dir ~parent_id ~provider_mo
     (execute_detailed_with_options ~tools:[] ~profile ~thinking ~session_dir ~parent_id
        ~provider_model ~models_path tasks)
 
-let execute ?tools ?tool_capability ?timeout_seconds ?role ?role_prompt ~session_dir
-    ~parent_id ~provider_model ~models_path tasks =
+let execute ?tools ?tool_capability ?timeout_seconds ?role ?role_prompt ?resume_from
+    ~session_dir ~parent_id ~provider_model ~models_path tasks =
   Result.map fst
     (execute_detailed ?tools ?tool_capability ?timeout_seconds ?role ?role_prompt
-       ~session_dir ~parent_id ~provider_model ~models_path tasks)
+       ?resume_from ~session_dir ~parent_id ~provider_model ~models_path tasks)
 
 let canonical_session_directory path =
   try
@@ -1261,8 +1343,8 @@ let find_tracked ~session_dir ~parent_id ?id () =
     !tracked_children
 
 let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds ?role
-    ?role_prompt ~profile ~thinking ~session_dir ~parent_id ~provider_model ~models_path
-    tasks =
+    ?role_prompt ?resume_from ~profile ~thinking ~session_dir ~parent_id ~provider_model
+    ~models_path tasks =
   if tasks = [] then Error "subagent requires at least one task"
   else if List.length tasks > 4 then
     Error "subagent start accepts at most 4 tasks"
@@ -1307,6 +1389,7 @@ let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds 
     in
     let* max_turns = subagent_max_turns () in
     let* session_dir = canonical_session_directory session_dir in
+    let* () = validate_resume_source ~session_dir ~parent_id resume_from in
     let started = ref [] in
     let spawn_result =
       with_registry (fun () ->
@@ -1319,7 +1402,8 @@ let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds 
               | Error error -> Error error
               | Ok () -> (
                 match
-                  prepare_background_child session_dir parent_id index ~depth ~lineage 16
+                  prepare_background_child ?resume_from session_dir parent_id index ~depth
+                    ~lineage 16
                 with
                 | Error error -> Error error
                 | Ok spec -> (

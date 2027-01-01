@@ -231,7 +231,7 @@ let test_streaming_reasoning_callbacks () =
 let tool_capability =
   { Agent_loop.schemas = [];
     execute_detailed =
-      (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+      (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
         Ok
           ({ Tool.stdout = "tool output"; stderr = ""; exit_code = 0;
              truncated = false },

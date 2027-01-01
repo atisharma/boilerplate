@@ -2093,8 +2093,41 @@ let test_create_subagent_header () =
            ~cwd:"/tmp/work" ~parent_id:"parent" ~depth:0);
       assert (not (Sys.file_exists (Store.session_path directory "child-2"))))
 
+let test_resume_subagent_omits_usage_entries () =
+  with_temp_dir (fun directory ->
+      let _ =
+        ok
+          (Store.create_subagent ~session_dir:directory ~id:"source"
+             ~cwd:"/tmp" ~parent_id:"parent" ~depth:1)
+      in
+      let _ =
+        ok
+          (Store.append_message ~session_dir:directory ~id:"source"
+             ~role:"user" ~text:"original task")
+      in
+      let _ =
+        ok
+          (Store.append_usage ~session_dir:directory ~id:"source" ~model_calls:1
+             ~usage:Model.empty_usage)
+      in
+      let _ =
+        ok
+          (Store.resume_subagent ~session_dir:directory ~id:"destination"
+             ~cwd:"/tmp" ~parent_id:"parent" ~depth:1 ~resume_from:"source")
+      in
+      let resumed =
+        ok (Store.read ~session_dir:directory ~id:"destination")
+      in
+      assert
+        (List.exists (fun entry -> entry.Session.kind = "message")
+           resumed.Session.entries);
+      assert
+        (List.for_all (fun entry -> entry.Session.kind <> "usage")
+           resumed.Session.entries))
+
 let () =
   test_create_subagent_header ();
+  test_resume_subagent_omits_usage_entries ();
   test_normalize_entry_references ();
   test_session_names ();
   test_usage_metadata ();

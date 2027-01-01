@@ -703,8 +703,10 @@ let test_transcript_elapsed_format_boundaries () =
   let render now = plain (View.transcript_lines ~now state ~width:80) in
   assert (contains (render 0.5) "(1s)");
   assert (contains (render 59.5) "(60s)");
-  assert (contains (render 60.0) "(1m)");
-  assert (contains (render 90.0) "(2m)")
+  assert (contains (render 60.0) "(1m0s)");
+  assert (contains (render 143.0) "(2m23s)");
+  assert (contains (render 3600.0) "(1h0m0s)");
+  assert (contains (render 3723.0) "(1h2m3s)")
 
 let test_transcript_streaming_tool_result_is_not_italic () =
   let state = State.create ~session_id:"s" ~show_thinking:false in

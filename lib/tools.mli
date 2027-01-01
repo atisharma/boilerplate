@@ -30,13 +30,15 @@ val compact_context_schema : Yojson.Basic.t
 (** The default schema list. *)
 val schemas : Yojson.Basic.t list
 
-(** A replaceable tool schema and execution capability. *)
+(** A replaceable tool schema and execution capability. The detailed executor
+    receives the agent loop's store capability, whose run lock is already held. *)
 type capability = {
   schemas : Yojson.Basic.t list;
   execute :
     session_dir:string -> id:string -> call:Model.tool_call ->
     (Tool.output, string) result;
   execute_detailed :
+    store:Store.capability ->
     provider_model:string -> models_path:string -> session_dir:string -> id:string ->
     call:Model.tool_call ->
     (Tool.output * Yojson.Basic.t option, string) result;
@@ -46,7 +48,8 @@ type capability = {
 (** The default schemas and environment-configured dispatcher. *)
 val default_capability : capability
 
-(** Build a subagent capability restricted to the named tools. *)
+(** Build a subagent capability restricted to the named tools. The child run
+    lock is held when its executor receives [store]. *)
 val subagent_capability :
   tools:string list -> (Agent_loop.tool_capability, string) result
 
@@ -70,6 +73,13 @@ val combined_search_details :
     directory (read-only inside the sandbox) and replaced by a bounded excerpt
     notice. *)
 val execute_with_models_detailed :
+  provider_model:string -> models_path:string -> session_dir:string -> id:string ->
+  call:Model.tool_call -> (Tool.output * Yojson.Basic.t option, string) result
+
+(** Agent-loop variant using the supplied store's unlocked todo append. The
+    caller must hold that store's session run lock. *)
+val execute_with_models_detailed_with_store :
+  store:Store.capability ->
   provider_model:string -> models_path:string -> session_dir:string -> id:string ->
   call:Model.tool_call -> (Tool.output * Yojson.Basic.t option, string) result
 

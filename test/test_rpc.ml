@@ -2489,7 +2489,7 @@ let test_run_tools_injected_capabilities () =
       let details = `Assoc ["responseId", `String "injected-details"] in
       let tools =
         injected_tools_capability
-          ~execute_detailed:(fun ~provider_model ~models_path ~session_dir ~id ~call ->
+          ~execute_detailed:(fun ~store:_ ~provider_model ~models_path ~session_dir ~id ~call ->
             forwarded :=
               (provider_model, models_path, session_dir, id, call) :: !forwarded;
             Ok
@@ -2555,7 +2555,7 @@ let test_run_tools_injected_tool_error_allows_retry () =
       let executions = ref 0 in
       let tools =
         injected_tools_capability
-          ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+          ~execute_detailed:(fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
             executions := !executions + 1;
             Error "injected tool failure")
       in

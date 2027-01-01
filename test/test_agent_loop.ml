@@ -529,7 +529,7 @@ let test_run_tools_system_prompt_is_first_on_every_turn () =
       let tools =
         injected_tools_capability
           ~execute_detailed:
-            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
               Ok
                 ({ Tool.stdout = "output"; stderr = ""; exit_code = 0;
                    truncated = false },
@@ -591,7 +591,7 @@ let test_tool_result_summary_is_persisted_for_replay () =
       let tools =
         compact_tools_capability
           ~execute_detailed:
-            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
               Ok
                 ({ Tool.stdout = "hello\n"; stderr = ""; exit_code = 0;
                    truncated = false },
@@ -656,7 +656,7 @@ let test_offloaded_skill_list_summary_uses_full_catalogue () =
           in
           let tools =
             compact_tools_capability
-              ~execute_detailed:Tools.execute_with_models_detailed
+              ~execute_detailed:Tools.execute_with_models_detailed_with_store
           in
           let _ =
             ok
@@ -719,7 +719,7 @@ let test_run_tools_injected_capabilities_success () =
       let tools =
         injected_tools_capability
           ~execute_detailed:
-            (fun ~provider_model ~models_path ~session_dir ~id ~call ->
+            (fun ~store:_ ~provider_model ~models_path ~session_dir ~id ~call ->
               forwarded :=
                 (provider_model, models_path, session_dir, id, call) :: !forwarded;
               let details =
@@ -831,7 +831,7 @@ let test_run_tools_tool_error_allows_retry () =
       let tools =
         injected_tools_capability
           ~execute_detailed:
-            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
               executions := !executions + 1;
               Error "injected tool failure")
       in
@@ -903,7 +903,7 @@ let test_run_tools_malformed_arguments_allow_sibling_and_retry () =
       let tools =
         injected_tools_capability
           ~execute_detailed:
-            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call ->
+            (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call ->
               if call.Model.id = "bad" then
                 failwith "malformed arguments reached tool execution";
               executed := call.Model.id :: !executed;
@@ -979,7 +979,7 @@ let test_run_tools_reports_usage_append_failure () =
       let tools =
         injected_tools_capability
           ~execute_detailed:
-            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
               Error "unexpected tool execution")
       in
       let run =
@@ -1063,7 +1063,7 @@ let test_run_tools_max_turns_guard () =
       let tools =
         injected_tools_capability
           ~execute_detailed:
-            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call ->
+            (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call ->
               executions := !executions + 1;
               Ok
                 ({ Tool.stdout = "output " ^ call.Model.id; stderr = "";
@@ -1406,14 +1406,16 @@ let test_tool_result_summary_elapsed_format () =
   in
   assert (summary 0.5 = Some "shell \"printf hello\" (ok 1s)");
   assert (summary 59.5 = Some "shell \"printf hello\" (ok 60s)");
-  assert (summary 60.0 = Some "shell \"printf hello\" (ok 1m)");
-  assert (summary 90.0 = Some "shell \"printf hello\" (ok 2m)");
+  assert (summary 60.0 = Some "shell \"printf hello\" (ok 1m0s)");
+  assert (summary 143.0 = Some "shell \"printf hello\" (ok 2m23s)");
+  assert (summary 3600.0 = Some "shell \"printf hello\" (ok 1h0m0s)");
+  assert (summary 3723.0 = Some "shell \"printf hello\" (ok 1h2m3s)");
   let failed =
     { output with Tool.exit_code = 1 }
   in
   assert
     (Agent_loop.tool_result_summary ~elapsed_seconds:90.0 call failed
-     = Some "shell \"printf hello\" (exit 1 2m)")
+     = Some "shell \"printf hello\" (exit 1 1m30s)")
 
 let test_tool_result_summary_excludes_elapsed_for_non_timeout_tools () =
   let output = { Tool.stdout = ""; stderr = ""; exit_code = 0; truncated = false } in
@@ -1480,7 +1482,7 @@ let test_tool_call_start_callback () =
       let tools =
         injected_tools_capability
           ~execute_detailed:
-            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
               events := "execute" :: !events;
               Ok
                 ({ Tool.stdout = "ok"; stderr = ""; exit_code = 0;
@@ -1573,7 +1575,7 @@ let test_run_tools_system_prompt_metadata_replaces_persisted_system () =
       let tools =
         injected_tools_capability
           ~execute_detailed:
-            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
               Ok
                 ({ Tool.stdout = "output"; stderr = ""; exit_code = 0;
                    truncated = false },
@@ -1675,7 +1677,7 @@ let test_run_tools_empty_prompt_filters_persisted_system () =
         let tools =
           injected_tools_capability
             ~execute_detailed:
-              (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+              (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
                 Ok
                   ({ Tool.stdout = "output"; stderr = ""; exit_code = 0;
                      truncated = false },
@@ -1899,7 +1901,7 @@ let test_auto_compact_uses_provider_prompt_tokens () =
           let tools =
             injected_tools_capability
               ~execute_detailed:
-                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
                   Ok
                     ({ Tool.stdout = "output"; stderr = ""; exit_code = 0;
                        truncated = false },
@@ -2029,7 +2031,7 @@ let test_auto_compact_tool_run_has_one_attempt () =
           let tools =
             injected_tools_capability
               ~execute_detailed:
-                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
                   Ok
                     ({ Tool.stdout = "output"; stderr = ""; exit_code = 0;
                        truncated = false },
@@ -2101,7 +2103,7 @@ let test_manual_compaction_consumes_auto_attempt () =
           let tools =
             compact_tools_capability
               ~execute_detailed:
-                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call ->
+                (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call ->
                   if call.Model.name = "ordinary" then
                     Ok
                       ({ Tool.stdout = "ordinary output"; stderr = "";
@@ -2157,7 +2159,7 @@ let test_compact_context_runs_after_current_appends () =
           let tools =
             compact_tools_capability
               ~execute_detailed:
-                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
                   Error "unexpected non-compact tool")
           in
           let events = ref [] in
@@ -2227,7 +2229,7 @@ let test_compact_context_duplicate_ids_rejected_before_execution () =
           let tools =
             compact_tools_capability
               ~execute_detailed:
-                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
                   Error "unexpected tool execution")
           in
           let events = ref [] in
@@ -2282,7 +2284,7 @@ let test_compact_context_batch_order_is_preserved () =
           let tools =
             compact_tools_capability
               ~execute_detailed:
-                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call ->
+                (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call ->
                   executed := call.Model.id :: !executed;
                   Ok
                     ({ Tool.stdout = "first output"; stderr = ""; exit_code = 0;
@@ -2329,7 +2331,7 @@ let test_model_compact_context_tool () =
           let tools : Agent_loop.tool_capability =
             { schemas = Tools.schemas;
               execute_detailed =
-                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
                   Error "compact_context must be intercepted");
               output_text = Tools.output_text }
           in
@@ -2412,7 +2414,7 @@ let test_model_compact_context_rejects_invalid_keep_counts () =
             let tools =
               compact_tools_capability
                 ~execute_detailed:
-                  (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                  (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
                     Error "unexpected tool execution")
             in
             let callbacks = ref [] in
@@ -2471,7 +2473,7 @@ let test_model_compact_context_failure_allows_retry () =
           let tools : Agent_loop.tool_capability =
             { schemas = Tools.schemas;
               execute_detailed =
-                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
                   Error "compact_context must be intercepted");
               output_text = Tools.output_text }
           in
@@ -2536,7 +2538,7 @@ let test_model_compact_context_store_failure_is_fatal () =
           let tools : Agent_loop.tool_capability =
             { schemas = Tools.schemas;
               execute_detailed =
-                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+                (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
                   Error "compact_context must be intercepted");
               output_text = Tools.output_text }
           in
@@ -2781,7 +2783,7 @@ let test_tool_run_compaction_uses_model_summary () =
           in
           let tools =
             injected_tools_capability
-              ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+              ~execute_detailed:(fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
                 Error "unexpected tool execution")
           in
           let run =
@@ -2845,7 +2847,7 @@ let test_output_limit_retry_preserves_provider_prompt_tokens () =
           in
           let tools =
             injected_tools_capability
-              ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+              ~execute_detailed:(fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
                 Error "unexpected tool execution")
           in
           let run =
@@ -2879,7 +2881,7 @@ let run_steering_case ~responses ~steering_texts ~follow_up_texts ~max_turns =
       let tools =
         injected_tools_capability
           ~execute_detailed:
-            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
               Ok
                 ({ Tool.stdout = "tool output"; stderr = ""; exit_code = 0;
                    truncated = false },
@@ -3030,7 +3032,7 @@ let test_state_tool_uses_effective_metadata () =
       let tools =
         compact_tools_capability
           ~execute_detailed:
-            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
               failwith "state tool should be intercepted")
       in
       let metadata =
@@ -3112,7 +3114,7 @@ let test_output_limit_retries_discard_tool_call () =
       in
       let run, turns, completions =
         run_recovery_case directory ~responses
-          ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+          ~execute_detailed:(fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
             executions := !executions + 1;
             Ok ({ Tool.stdout = "unexpected"; stderr = ""; exit_code = 0;
                   truncated = false }, None))
@@ -3151,7 +3153,7 @@ let test_output_limit_feedback_variants () =
         in
         let _, turns, _ =
           run_recovery_case ~output_limit_retries:"1" directory ~responses
-            ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            ~execute_detailed:(fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
               Error "unexpected tool execution")
         in
         let feedback = List.hd (List.rev (List.nth turns 1)) in
@@ -3176,7 +3178,7 @@ let test_output_limit_retries_are_bounded () =
       in
       let run, turns, completions =
         run_recovery_case ~output_limit_retries:"1" directory ~responses
-          ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+          ~execute_detailed:(fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
             executions := !executions + 1;
             Ok ({ Tool.stdout = "ok"; stderr = ""; exit_code = 0;
                   truncated = false }, None))
@@ -3210,7 +3212,7 @@ let test_text_tool_call_recovery () =
           in
           let run, turns, completions =
             run_recovery_case directory ~responses
-              ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+              ~execute_detailed:(fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
                 executions := !executions + 1;
                 Ok ({ Tool.stdout = "unexpected"; stderr = ""; exit_code = 0;
                       truncated = false }, None))
@@ -3232,7 +3234,7 @@ let test_text_tool_call_code_blocks_do_not_retry () =
       let responses = [recovery_response ~text ()] in
       let run, _, completions =
         run_recovery_case directory ~responses
-          ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+          ~execute_detailed:(fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
             Error "unexpected tool execution")
       in
       assert (completions = 1);
@@ -3248,7 +3250,7 @@ let test_text_tool_call_retries_are_bounded () =
       in
       let run, _, completions =
         run_recovery_case directory ~responses
-          ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+          ~execute_detailed:(fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
             Error "unexpected tool execution")
       in
       assert (completions = 4);
@@ -3366,7 +3368,7 @@ let test_mixed_response_strips_text_markup () =
           let run, _, completions =
             run_recovery_case directory ~responses
               ~execute_detailed:
-                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:c ->
+                (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:c ->
                   executed_args_list := c.Model.arguments :: !executed_args_list;
                   Ok
                     ({ Tool.stdout = "ok"; stderr = ""; exit_code = 0;
@@ -3408,7 +3410,7 @@ let test_repeated_identical_tool_failures_stop () =
       let run, _, completions =
         run_recovery_case ~max_identical_tool_failures:"3"
           ~output_limit_retries:"0" directory ~responses
-          ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+          ~execute_detailed:(fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
             executions := !executions + 1;
             Ok ({ Tool.stdout = "same failure"; stderr = ""; exit_code = 1;
                   truncated = false }, None))
@@ -3440,7 +3442,7 @@ let test_different_tool_failures_and_success_reset_guard () =
       let run, _, completions =
         run_recovery_case ~max_identical_tool_failures:"3"
           ~output_limit_retries:"0" directory ~responses
-          ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call ->
+          ~execute_detailed:(fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call ->
             executions := !executions + 1;
             if call.Model.id = "success" then
               Ok ({ Tool.stdout = "ok"; stderr = ""; exit_code = 0;
@@ -3470,7 +3472,7 @@ let test_tool_recovery_env_validation () =
         in
         let tools =
           injected_tools_capability
-            ~execute_detailed:(fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            ~execute_detailed:(fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
               Error "unexpected tool execution")
         in
         with_env "BOILERPLATE_OUTPUT_LIMIT_RETRIES" (Some "6") (fun () ->
@@ -3520,7 +3522,7 @@ let test_usage_persists_per_call_cost_summary () =
       let tools =
         injected_tools_capability
           ~execute_detailed:
-            (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+            (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
               Ok
                 ({ Tool.stdout = "tool done"; stderr = ""; exit_code = 0;
                    truncated = false },
@@ -3590,7 +3592,7 @@ let test_agent_loop_repeat_read_uses_visible_body () =
             in
             let tools =
               compact_tools_capability
-                ~execute_detailed:Tools.execute_with_models_detailed
+                ~execute_detailed:Tools.execute_with_models_detailed_with_store
             in
             let run =
               ok

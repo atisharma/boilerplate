@@ -99,7 +99,7 @@ let model_capability ?context_window ~supports_images ~responses ~requests () =
 let tools_capability () =
   { Agent_loop.schemas = Tools.schemas;
     execute_detailed =
-      (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
+      (fun ~store:_ ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:_ ->
         Error "view_image must not reach ordinary tool dispatch");
     output_text = Tools.output_text }
 

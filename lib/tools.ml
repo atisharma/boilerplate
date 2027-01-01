@@ -7,6 +7,7 @@ type capability = {
     session_dir:string -> id:string -> call:Model.tool_call ->
     (Tool.output, string) result;
   execute_detailed :
+    store:Store.capability ->
     provider_model:string -> models_path:string -> session_dir:string -> id:string ->
     call:Model.tool_call ->
     (Tool.output * Yojson.Basic.t option, string) result;
@@ -416,6 +417,10 @@ let subagent_schema =
           ["type", `String "array"; "items", string_property; "minItems", `Int 1;
            "description",
            `String "Required for run and start; run accepts batches of four, start accepts at most four tasks"];
+        "resume_from",
+        described
+          "Optional previous child session id for run/start; copies its non-usage transcript entries into the new child"
+          string_property;
         "id",
         described
           "Optional filter for status; required for steer, cancel, read, and wait; identifies a child id or sessionId"
@@ -2235,7 +2240,7 @@ let record_read_result ~session_dir ~id ~call ~path ~paging output =
 (* technical-debt: this dispatcher and its web_search argument parser are
    large; upgrade path: extract a private parser only with focused tests. *)
 let rec execute_with_models_and_details ~details_out ~details_items ~details_fetch_items
-    ~provider_model ~models_path ~session_dir ~id ~call =
+    ~append_todo ~provider_model ~models_path ~session_dir ~id ~call =
   match call.Model.name with
   | "memory_read" ->
     Memory_runtime.execute_read ~root:(Memory_runtime.root ()) call.Model.arguments
@@ -2249,7 +2254,7 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
     Memory_runtime.execute_delete ~root:(Memory_runtime.root ()) call.Model.arguments
   | "scratchpad" ->
     Memory_runtime.execute_scratchpad ~root:(Memory_runtime.root ()) call.Model.arguments
-  | "todo" -> Todo.execute ~session_dir ~id call.Model.arguments
+  | "todo" -> Todo.execute ~append_todo ~session_dir ~id call.Model.arguments
   | "memory_search" ->
     Memory_runtime.execute_search ~root:(Memory_runtime.root ()) call.Model.arguments
   | "session_list" -> Recall.execute_session_list ~session_dir call.Model.arguments
@@ -2765,6 +2770,13 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
       | _, Some _ -> Error "subagent agent is only valid for run and start"
       | _, None -> Ok ()
     in
+    let* resume_from = optional_string "resume_from" call.Model.arguments in
+    let* () =
+      match action, resume_from with
+      | ("run" | "start"), _ -> Ok ()
+      | _, Some _ -> Error "subagent resume_from is only valid for run and start"
+      | _, None -> Ok ()
+    in
     let finish_control result =
       let* output, details = result in
       details_out := Some details;
@@ -2918,24 +2930,25 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
           "subagent requires a configured model default and registry (set [models] default/profile and [models] registry or BOILERPLATE_MODEL/BOILERPLATE_PROFILE and BOILERPLATE_MODELS)"
       else if action = "start" then
         finish_control
-          (Subagent.start_detailed_with_options ?timeout_seconds ?role:agent_name ?role_prompt ~tools
-             ~tool_capability:capability ~profile ~thinking ~session_dir
-             ~parent_id:id ~provider_model ~models_path tasks)
+          (Subagent.start_detailed_with_options ?timeout_seconds ?role:agent_name
+             ?role_prompt ?resume_from ~tools ~tool_capability:capability ~profile ~thinking
+             ~session_dir ~parent_id:id ~provider_model ~models_path tasks)
       else
         finish_control
-          (Subagent.execute_detailed_with_options ?timeout_seconds ?role:agent_name ?role_prompt ~tools
-             ~tool_capability:capability ~profile ~thinking ~session_dir
-             ~parent_id:id ~provider_model ~models_path tasks))
+          (Subagent.execute_detailed_with_options ?timeout_seconds ?role:agent_name
+             ?role_prompt ?resume_from ~tools ~tool_capability:capability ~profile ~thinking
+             ~session_dir ~parent_id:id ~provider_model ~models_path tasks))
     | _ -> Error "subagent action must be run|start|status|steer|cancel|read|wait|roles")
   | name -> Error ("unsupported tool: " ^ name)
 
-and execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~call =
+and execute_with_models_detailed_with_append ~append_todo ~provider_model ~models_path
+    ~session_dir ~id ~call =
   let details_out = ref None in
   let details_items = ref [] in
   let details_fetch_items = ref [] in
   let* output =
     execute_with_models_and_details ~details_out ~details_items ~details_fetch_items
-      ~provider_model ~models_path ~session_dir ~id ~call
+      ~append_todo ~provider_model ~models_path ~session_dir ~id ~call
   in
   let output = offload_large_output ~session_dir ~id ~call output in
   let details_out =
@@ -2956,6 +2969,17 @@ and execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~
   in
   Ok (output, details_out)
 
+and execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~call =
+  execute_with_models_detailed_with_append
+    ~append_todo:(Store.append_todo ~session_dir) ~provider_model ~models_path
+    ~session_dir ~id ~call
+
+and execute_with_models_detailed_with_store ~store ~provider_model ~models_path
+    ~session_dir ~id ~call =
+  execute_with_models_detailed_with_append
+    ~append_todo:store.Store.append_todo_unlocked ~provider_model ~models_path
+    ~session_dir ~id ~call
+
 and subagent_capability ~tools =
   let* () = validate_subagent_tools tools in
   let filtered_schemas =
@@ -2968,7 +2992,7 @@ and subagent_capability ~tools =
         | _ -> None)
       schemas
   in
-  let execute_detailed ~provider_model ~models_path ~session_dir ~id ~call =
+  let execute_detailed ~store ~provider_model ~models_path ~session_dir ~id ~call =
     let persistent_shell =
       call.Model.name = "shell"
       &&
@@ -2979,7 +3003,8 @@ and subagent_capability ~tools =
     if call.Model.name = "process" || persistent_shell then
       Error ("subagent tool is not allowed: " ^ call.Model.name)
     else if List.mem call.Model.name tools then
-      execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~call
+      execute_with_models_detailed_with_store ~store ~provider_model ~models_path
+        ~session_dir ~id ~call
     else Error ("subagent tool is not allowed: " ^ call.Model.name)
   in
   Ok
@@ -2989,7 +3014,8 @@ and subagent_capability ~tools =
 let execute_with_models ~provider_model ~models_path ~session_dir ~id ~call =
   let* output =
     execute_with_models_and_details ~details_out:(ref None) ~details_items:(ref [])
-      ~details_fetch_items:(ref []) ~provider_model ~models_path ~session_dir ~id ~call
+      ~details_fetch_items:(ref []) ~append_todo:(Store.append_todo ~session_dir)
+      ~provider_model ~models_path ~session_dir ~id ~call
   in
   Ok (offload_large_output ~session_dir ~id ~call output)
 
@@ -3016,5 +3042,5 @@ let execute ~session_dir ~id ~call =
 let default_capability : capability =
   { schemas;
     execute;
-    execute_detailed = execute_with_models_detailed;
+    execute_detailed = execute_with_models_detailed_with_store;
     output_text }

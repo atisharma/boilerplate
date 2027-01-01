@@ -80,8 +80,11 @@ call is running, its `> `-prefixed transcript line shows a ` (<elapsed>)`
 suffix, recomputed on every redraw. Completion replaces it with a status such as
 `(ok 2s)` or `(exit 1 2s)` and stores the same final summary in
 `details.replaySummary`. `edit_file` and other tools do not show elapsed time.
-Below 60 seconds, values use the nearest whole second; at 60 seconds or above,
-they use the nearest whole minute, with ties rounded up. Streaming tool-result
+Below 60 seconds, values use the nearest whole second. At 60 seconds or above
+and below one hour, they use minutes plus the remaining seconds (for example,
+`2m23s`); at one hour or above, they use hours, minutes, and seconds (for
+example, `1h2m3s`). Values at or above 60 seconds are rounded to the nearest
+whole second before decomposition, with ties rounded up. Streaming tool-result
 lines retain the Tool tone without italics.
 
 Markdown is parsed with cmarkit and rendered with restrained styling. The

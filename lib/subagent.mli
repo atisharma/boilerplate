@@ -19,7 +19,11 @@
     caller-loaded raw Markdown; omitted means no role prompt. Subagent does
     not resolve roles, merge role defaults, or load prompt files. The [tools],
     [profile], and [thinking] arguments are the effective values supplied by
-    the caller. A child result-write failure is returned as an error with a
+    the caller. [resume_from] optionally names a previous child session owned by
+    [parent_id]; its non-usage entries seed the new child transcript before the
+    new task. Unmatched copied tool calls receive explicit error results before
+    continuing. A blocking timeout error includes [sessionId=<child id>] for use
+    as [resume_from]. A child result-write failure is returned as an error with a
     write diagnostic when the error channel is writable. *)
 val execute_detailed :
   ?tools:string list ->
@@ -27,6 +31,7 @@ val execute_detailed :
   ?timeout_seconds:int ->
   ?role:string ->
   ?role_prompt:string ->
+  ?resume_from:string ->
   session_dir:string -> parent_id:string -> provider_model:string -> models_path:string ->
   string list -> (Tool.output * Yojson.Basic.t, string) result
 
@@ -46,6 +51,7 @@ val execute_detailed_with_options :
   ?timeout_seconds:int ->
   ?role:string ->
   ?role_prompt:string ->
+  ?resume_from:string ->
   profile:string option -> thinking:string option ->
   session_dir:string -> parent_id:string -> provider_model:string -> models_path:string ->
   string list -> (Tool.output * Yojson.Basic.t, string) result
@@ -74,18 +80,21 @@ val execute :
   ?timeout_seconds:int ->
   ?role:string ->
   ?role_prompt:string ->
+  ?resume_from:string ->
   session_dir:string -> parent_id:string -> provider_model:string -> models_path:string ->
   string list -> (Tool.output, string) result
 
 (** Start at most four independent background children without waiting for
-    their replies. The returned details contain bounded child handles and the
-    optional role name at top level and on each child. *)
+    their replies. [resume_from] has the same transcript-seeding meaning as for
+    [execute_detailed]. The returned details contain bounded child handles and
+    the optional role name at top level and on each child. *)
 val start_detailed_with_options :
   ?tools:string list ->
   ?tool_capability:Agent_loop.tool_capability ->
   ?timeout_seconds:int ->
   ?role:string ->
   ?role_prompt:string ->
+  ?resume_from:string ->
   profile:string option -> thinking:string option ->
   session_dir:string -> parent_id:string -> provider_model:string -> models_path:string ->
   string list -> (Tool.output * Yojson.Basic.t, string) result

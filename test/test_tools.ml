@@ -2553,7 +2553,7 @@ let test_persistent_process_validation () =
                  ["action", `String "status"; "id", `String "job";
                   "pid", `Int 1]);
             expect_error "subagent tool is not allowed: shell"
-              (subagent.Agent_loop.execute_detailed ~provider_model:""
+              (subagent.Agent_loop.execute_detailed ~store:(Boilerplate.Store.jsonl ~session_dir:directory) ~provider_model:""
                  ~models_path:"" ~session_dir:directory ~id
                  ~call:
                    (call "shell"
@@ -2561,7 +2561,7 @@ let test_persistent_process_validation () =
                          ["command", `String "true"; "persistent", `Bool true;
                           "id", `String "job"])));
             expect_error "subagent tool is not allowed: process"
-              (subagent.Agent_loop.execute_detailed ~provider_model:""
+              (subagent.Agent_loop.execute_detailed ~store:(Boilerplate.Store.jsonl ~session_dir:directory) ~provider_model:""
                  ~models_path:"" ~session_dir:directory ~id
                  ~call:
                    (call "process"
@@ -3404,8 +3404,10 @@ let test_default_capability () =
           ~call:shell_call
       in
       let injected_detailed =
-        capability_execute_detailed ~provider_model:"injected/provider"
-          ~models_path:"injected-models.json" ~session_dir:directory ~id:"demo"
+        capability_execute_detailed
+          ~store:(Boilerplate.Store.jsonl ~session_dir:directory)
+          ~provider_model:"injected/provider" ~models_path:"injected-models.json"
+          ~session_dir:directory ~id:"demo"
           ~call:shell_call
       in
       assert (injected_detailed = direct_detailed);
@@ -3426,8 +3428,10 @@ let test_default_capability () =
           ~call:unsupported_call
       in
       let injected_detailed_error =
-        capability_execute_detailed ~provider_model:"injected/provider"
-          ~models_path:"injected-models.json" ~session_dir:directory ~id:"demo"
+        capability_execute_detailed
+          ~store:(Boilerplate.Store.jsonl ~session_dir:directory)
+          ~provider_model:"injected/provider" ~models_path:"injected-models.json"
+          ~session_dir:directory ~id:"demo"
           ~call:unsupported_call
       in
       assert (injected_detailed_error = direct_detailed_error);
@@ -3631,11 +3635,11 @@ let test_subagent_schema_allowlist_and_summary () =
             (`Assoc ["command", `String ("printf bad > " ^ marker)])
         in
         expect_error "subagent tool is not allowed: shell"
-          (read_only.Agent_loop.execute_detailed ~provider_model:"p/m"
+          (read_only.Agent_loop.execute_detailed ~store:(Boilerplate.Store.jsonl ~session_dir:directory) ~provider_model:"p/m"
              ~models_path:"unused" ~session_dir:directory ~id:"child"
              ~call:shell_call);
         expect_error "subagent tool is not allowed: subagent"
-          (read_only.Agent_loop.execute_detailed ~provider_model:"p/m"
+          (read_only.Agent_loop.execute_detailed ~store:(Boilerplate.Store.jsonl ~session_dir:directory) ~provider_model:"p/m"
              ~models_path:"unused" ~session_dir:directory ~id:"child"
              ~call:(call "subagent" (`Assoc [])));
         assert (not (Sys.file_exists marker)));

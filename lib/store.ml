@@ -67,6 +67,9 @@ type capability = {
   append_todo :
     id:string -> todo_id:string -> text:string -> status:string -> sequence:int ->
     (string, string) result;
+  append_todo_unlocked :
+    id:string -> todo_id:string -> text:string -> status:string -> sequence:int ->
+    (string, string) result;
   set_session_name : id:string -> name:string -> (string, string) result;
   append_tool_call :
     id:string -> text:string ->
@@ -621,8 +624,8 @@ let append_custom_message_jsonl ~session_dir ~id ~content =
     (fun _ _ new_id parent_id timestamp ->
       Ok (Session.custom_message_json ~id:new_id ~parent_id ~timestamp ~content))
 
-let append_todo_jsonl ~session_dir ~id ~todo_id ~text ~status ~sequence =
-  append_with ~session_dir ~id
+let append_todo_impl ~locked ~session_dir ~id ~todo_id ~text ~status ~sequence =
+  append_with ~locked ~session_dir ~id
     ~validate:(fun _ _ ->
       let* () = Result.map ignore (Todo_core.validate_id todo_id) in
       let* () =
@@ -636,6 +639,12 @@ let append_todo_jsonl ~session_dir ~id ~todo_id ~text ~status ~sequence =
     (fun _ _ new_id parent_id timestamp ->
       Ok (Session.todo_json ~id:new_id ~parent_id ~timestamp ~todo_id ~text ~status
             ~sequence))
+
+let append_todo_jsonl ~session_dir ~id ~todo_id ~text ~status ~sequence =
+  append_todo_impl ~locked:false ~session_dir ~id ~todo_id ~text ~status ~sequence
+
+let append_todo_unlocked_jsonl ~session_dir ~id ~todo_id ~text ~status ~sequence =
+  append_todo_impl ~locked:true ~session_dir ~id ~todo_id ~text ~status ~sequence
 
 let set_session_name_jsonl ~session_dir ~id ~name =
   let name = Session.normalize_name name in
@@ -755,6 +764,61 @@ let check_destination_id new_id entries =
 
 let json_value json =
   { Jsonl.json = json; raw = Jsonl.encode json; line = 1; offset = 0 }
+
+let with_resume_source ~session_dir ~parent_id ~resume_from f =
+  if not (valid_id parent_id) then
+    errorf "invalid subagent parent id %s" parent_id
+  else if not (valid_id resume_from) then
+    errorf "invalid resume session id %s" resume_from
+  else
+    let source_path = session_path session_dir resume_from in
+    with_lock ~blocking:false
+      ~busy:(Printf.sprintf "subagent session %s is active" resume_from)
+      source_path (fun () ->
+        let* source = read_checked ~session_dir ~id:resume_from in
+        let* () = ensure_mutable source in
+        let* () =
+          match Session.subagent source with
+          | Some marker when marker.Session.parent_id = parent_id -> Ok ()
+          | _ -> errorf "unknown subagent child %s" resume_from
+        in
+        f source)
+
+let validate_resume_subagent ~session_dir ~parent_id ~resume_from =
+  with_resume_source ~session_dir ~parent_id ~resume_from (fun _ -> Ok ())
+
+let resume_subagent ~session_dir ~id ~cwd ~parent_id ~depth ~resume_from =
+  if not (valid_id id) then errorf "invalid session id %s" id
+  else if not (valid_id parent_id) then
+    errorf "invalid subagent parent id %s" parent_id
+  else if depth < 1 then errorf "invalid subagent depth %d" depth
+  else if not (valid_id resume_from) then
+    errorf "invalid resume session id %s" resume_from
+  else if id = resume_from then
+    errorf "resume source and destination must differ"
+  else
+    with_resume_source ~session_dir ~parent_id ~resume_from (fun source ->
+        let new_path = session_path session_dir id in
+        let* () = reject_existing_destination new_path in
+        let* () = ensure_dir session_dir in
+        let* () = check_destination_id id source.Session.entries in
+        let subagent : Session.subagent = { parent_id; depth } in
+        let* header =
+          session_header ~id ~cwd ~timestamp:(timestamp ()) ~subagent ()
+        in
+        let entries =
+          List.filter (fun entry -> entry.Session.kind <> "usage")
+            source.Session.entries
+        in
+        let* _ =
+          Session.parse_values
+            (json_value header :: List.map (fun entry -> entry.Session.raw) entries)
+        in
+        let contents =
+          Jsonl.encode header ^ copy_lines (List.map Session.raw_line entries)
+        in
+        write_new_file_with_workspace ~times:None ~session_dir ~id ~path:new_path
+          ~contents)
 
 let fork_jsonl ~session_dir ~source_id ~entry_id ~new_id =
   if not (valid_id source_id) then errorf "invalid source session id %s" source_id
@@ -910,6 +974,7 @@ let jsonl ~session_dir =
     append_branch_summary = append_branch_summary_jsonl ~session_dir;
     append_custom_message = append_custom_message_jsonl ~session_dir;
     append_todo = append_todo_jsonl ~session_dir;
+    append_todo_unlocked = append_todo_unlocked_jsonl ~session_dir;
     set_session_name = set_session_name_jsonl ~session_dir;
     append_tool_call = append_tool_call_jsonl ~session_dir;
     append_tool_call_unlocked = append_tool_call_unlocked_jsonl ~session_dir;
@@ -1008,6 +1073,9 @@ let append_custom_message ~session_dir ~id ~content =
 
 let append_todo ~session_dir ~id ~todo_id ~text ~status ~sequence =
   (jsonl ~session_dir).append_todo ~id ~todo_id ~text ~status ~sequence
+
+let append_todo_unlocked ~session_dir ~id ~todo_id ~text ~status ~sequence =
+  (jsonl ~session_dir).append_todo_unlocked ~id ~todo_id ~text ~status ~sequence
 
 let set_session_name ~session_dir ~id ~name =
   (jsonl ~session_dir).set_session_name ~id ~name

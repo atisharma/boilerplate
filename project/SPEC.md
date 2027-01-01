@@ -1092,6 +1092,19 @@ Requirement R33 [state]:
   rejected explicitly. Tool-enabled child runs use
   `BOILERPLATE_SUBAGENT_MAX_TURNS`, falling back to `BOILERPLATE_MAX_TURNS`,
   with a default of 250 turns when both are absent; invalid values are errors.
+- For `run` and `start`, optional `resume_from` names a previous child session
+  owned by the calling parent. The source is validated under a non-blocking lock
+  before children are spawned and again while creating the new child. The new
+  child receives a fresh id and the normal parent/depth header, and is seeded
+  with every non-usage entry from the source transcript before the new task
+  starts; usage entries are excluded so their metrics are not counted twice. If
+  the copied active transcript has unmatched tool calls, the new child records
+  an error result for each before continuing. The source session remains
+  unchanged; an active, invalid, or unrelated source returns an error.
+  `resume_from` is rejected for other actions. Timeout terminates the old process
+  tree but retains its JSONL transcript so a later invocation can resume it. A
+  blocking `run` timeout error includes `sessionId=<child id>` for use as
+  `resume_from`. The default timeout remains 600 seconds.
 - `status` returns process-scoped children owned by the calling parent session,
   optionally filtered by child id or session id. `steer` requires `id` and a
   non-empty message of at most 4096 bytes and queues at most 32 messages for a
@@ -1597,11 +1610,14 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   `search_files`, and `subagent`; `edit_file` is excluded because its timeout
   applies only to the post-edit lint command. The agent loop measures the final
   duration from just before `on_tool_call` to just before `tool_result_summary`.
-  Below 60 seconds, elapsed values use the nearest whole second; at 60 seconds
-  or above, they use the nearest whole minute. Ties round up. Completed
-  timeout-capable summaries and their persisted `details.replaySummary` include
-  the final duration inside the status token. Other tools retain `(ok)` or
-  `(exit N)` without a duration.
+  Below 60 seconds, elapsed values use the nearest whole second. At 60 seconds
+  or above and below one hour, they use minutes plus the remaining seconds
+  (`2m23s`); at one hour or above, they use hours, minutes, and seconds
+  (`1h2m3s`). Values at or above 60 seconds are rounded to the nearest whole
+  second before decomposition, with ties rounded up. Completed timeout-capable
+  summaries and their persisted `details.replaySummary` include the final
+  duration inside the status token. Other tools retain `(ok)` or `(exit N)`
+  without a duration.
 - Before executing a tool call, the RPC server emits an additive
   `tool_call_start` event with `type`, `toolCallId`, `toolName`, and `summary`.
   For timeout-capable display tools, the event also carries numeric `startedAt`

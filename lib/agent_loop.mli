@@ -5,6 +5,7 @@
 type tool_capability = {
   schemas : Yojson.Basic.t list;
   execute_detailed :
+    store:Store.capability ->
     provider_model:string -> models_path:string -> session_dir:string -> id:string ->
     call:Model.tool_call ->
     (Tool.output * Yojson.Basic.t option, string) result;

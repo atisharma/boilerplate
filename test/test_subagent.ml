@@ -260,10 +260,24 @@ let test_subagent_timeout_kills_child () =
         write_curl directory "slow-curl" "#!/bin/sh\nsleep 5\n"
       in
       Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "1";
-      expect_error "subagent timed out"
-        (Subagent.execute ~session_dir:directory ~parent_id:"parent"
-           ~provider_model:"local/model-name" ~models_path:config
-           [ "slow" ]))
+      match
+        Subagent.execute ~session_dir:directory ~parent_id:"parent"
+          ~provider_model:"local/model-name" ~models_path:config [ "slow" ]
+      with
+      | Error error ->
+        assert (contains error "subagent timed out");
+        let child_ids =
+          Sys.readdir directory |> Array.to_list
+          |> List.filter (fun name -> Filename.check_suffix name ".jsonl")
+          |> List.map Filename.remove_extension
+        in
+        let source_id =
+          match child_ids with
+          | [source_id] -> source_id
+          | _ -> failwith "expected one timed-out child session"
+        in
+        assert (contains error ("sessionId=" ^ source_id))
+      | Ok _ -> failwith "timed-out subagent was accepted")
 
 let test_subagent_signal_kill () =
   (* The script kills its parent: complete_detailed execs curl directly
@@ -1234,7 +1248,7 @@ let test_subagent_custom_capability_preserves_nested_guard () =
           let custom =
             { Agent_loop.schemas = base.Agent_loop.schemas;
               execute_detailed =
-                (fun ~provider_model ~models_path ~session_dir ~id ~call ->
+                (fun ~store:_ ~provider_model ~models_path ~session_dir ~id ~call ->
                   ignore (provider_model, models_path, session_dir, id, call);
                   Error "custom nested guard");
               output_text = base.Agent_loop.output_text }
@@ -1791,6 +1805,199 @@ let test_subagent_background_timeout () =
            | _ -> failwith "timeout error is missing");
           assert (not (process_is_live (read_pid pid_path)))))
 
+let test_subagent_resume_after_timeout () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () -> cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let marker = Filename.concat directory "resume-shell-started" in
+          let responses =
+            [ model_response ""
+                [ "slow-call", "shell",
+                  `Assoc
+                    ["command",
+                     `String
+                       "printf started > \"$RESUME_SHELL_MARKER\"; sleep 5"] ];
+              model_response "resumed reply" [] ]
+          in
+          let sequence_dir = write_sequence_curl directory responses in
+          use_fake_sandbox directory;
+          Unix.putenv "RESUME_SHELL_MARKER" marker;
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let _, details =
+            ok
+              (start_control directory config ["original task"]
+                 ["tools", `List [`String "shell"];
+                  "timeout_seconds", `Int 1])
+          in
+          let source_id = string_json_field "id" (child_from_details details) in
+          wait_for_path marker;
+          let _ = wait_for_status directory config source_id "timed_out" in
+          let source_path = Store.session_path directory source_id in
+          let source_before = read source_path in
+          let source = ok (Store.read ~session_dir:directory ~id:source_id) in
+          assert (source.Session.entries <> []);
+          let output, resumed_details =
+            ok
+              (execute_control directory config
+                 ["action", `String "run";
+                  "tasks", `List [`String "continue"];
+                  "resume_from", `String source_id;
+                  "tools", `List [`String "shell"];
+                  "timeout_seconds", `Int 5])
+          in
+          assert (contains output.Tool.stdout "resumed reply");
+          let resumed_id =
+            string_json_field "id" (child_from_details resumed_details)
+          in
+          assert (resumed_id <> source_id);
+          let resumed_session =
+            read (Store.session_path directory resumed_id)
+          in
+          assert (contains resumed_session "original task");
+          assert (contains resumed_session "slow-call");
+          assert
+            (contains resumed_session
+               "ended before this tool call completed");
+          assert (contains resumed_session "resumed reply");
+          assert (read source_path = source_before);
+          let request =
+            read (Filename.concat sequence_dir "request-2.json")
+          in
+          assert (contains request "original task");
+          assert (contains request "slow-call");
+          assert (contains request "ended before this tool call completed");
+          assert (contains request "continue")))
+
+let test_subagent_start_validates_resume_source_before_spawn () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () -> cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          expect_error "invalid resume session id"
+            (start_control directory config ["invalid"]
+               ["resume_from", `String "bad/id"]);
+          let sessions =
+            Sys.readdir directory |> Array.to_list
+            |> List.filter (fun name -> Filename.check_suffix name ".jsonl")
+          in
+          assert (sessions = ["parent.jsonl"])))
+
+let test_subagent_run_validates_resume_source_before_spawn () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () -> cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          expect_error "invalid resume session id"
+            (execute_control directory config
+               ["action", `String "run";
+                "tasks", `List [`String "invalid"];
+                "resume_from", `String "bad/id"]);
+          let sessions =
+            Sys.readdir directory |> Array.to_list
+            |> List.filter (fun name -> Filename.check_suffix name ".jsonl")
+          in
+          assert (sessions = ["parent.jsonl"])))
+
+let test_subagent_active_resume_source_after_todo () =
+  with_temp_dir (fun directory ->
+      let release = Filename.concat directory "todo-child-release" in
+      Fun.protect
+        ~finally:(fun () ->
+          if not (Sys.file_exists release) then write release "go";
+          cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let marker = Filename.concat directory "todo-child-shell-started" in
+          let responses =
+            [ model_response ""
+                [ "todo-call", "todo",
+                  `Assoc ["action", `String "add"; "text", `String "track task"] ];
+              model_response ""
+                [ "shell-call", "shell",
+                  `Assoc
+                    ["command",
+                     `String
+                       "printf started > \"$TODO_CHILD_MARKER\"; while [ ! -f \"$TODO_CHILD_RELEASE\" ]; do sleep 0.05; done"] ];
+              model_response "child done" [] ]
+          in
+          let _ = write_sequence_curl directory responses in
+          use_fake_sandbox directory;
+          Unix.putenv "TODO_CHILD_MARKER" marker;
+          Unix.putenv "TODO_CHILD_RELEASE" release;
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let _, details =
+            ok
+              (start_control directory config ["work"]
+                 ["tools", `List [`String "todo"; `String "shell"]])
+          in
+          let source_id = string_json_field "id" (child_from_details details) in
+          wait_for_path marker;
+          expect_error "is active"
+            (start_control directory config ["resumed"]
+               ["resume_from", `String source_id; "tools", `List [`String "todo"]]);
+          write release "go";
+          let _ = wait_for_status directory config source_id "completed" in
+          let source = ok (Store.read ~session_dir:directory ~id:source_id) in
+          assert
+            (List.exists (fun entry -> entry.Session.kind = "todo")
+               source.Session.entries)))
+
+let test_subagent_start_rejects_active_resume_source () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () -> cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let _ =
+            ok
+              (Store.create_subagent ~session_dir:directory ~id:"source"
+                 ~cwd:"/tmp" ~parent_id:"parent" ~depth:1)
+          in
+          let ready = Filename.concat directory "source-lock-ready" in
+          let release = Filename.concat directory "source-lock-release" in
+          let pid = Unix.fork () in
+          if pid = 0 then (
+            Store.reset_locks_after_fork ();
+            match
+              Store.with_run_lock ~session_dir:directory ~id:"source" (fun () ->
+                write ready "ready";
+                while not (Sys.file_exists release) do
+                  Unix.sleep 1
+                done;
+                Ok ())
+            with
+            | Ok () -> Unix._exit 0
+            | Error error ->
+              write (Filename.concat directory "source-lock-error") error;
+              Unix._exit 1)
+          else
+            Fun.protect
+              ~finally:(fun () ->
+                if not (Sys.file_exists release) then write release "go";
+                ignore (Unix.waitpid [] pid))
+              (fun () ->
+                wait_for_path ready;
+                expect_error "is active"
+                  (start_control directory config ["invalid"]
+                     ["resume_from", `String "source"]);
+                let sessions =
+                  Sys.readdir directory |> Array.to_list
+                  |> List.filter (fun name -> Filename.check_suffix name ".jsonl")
+                  |> List.sort String.compare
+                in
+                assert (sessions = ["parent.jsonl"; "source.jsonl"]))))
+
 let test_subagent_parent_cancel_cleans_background () =
   with_temp_dir (fun directory ->
       Fun.protect
@@ -2092,9 +2299,13 @@ let test_subagent_control_validation_and_schema () =
       assert (List.mem_assoc "id" properties);
       assert (List.mem_assoc "message" properties);
       assert (List.mem_assoc "agent" properties);
+      assert (List.mem_assoc "resume_from" properties);
       expect_error "only valid for run and start"
         (execute_control directory config
            ["action", `String "status"; "agent", `String "reviewer"]);
+      expect_error "only valid for run and start"
+        (execute_control directory config
+           ["action", `String "status"; "resume_from", `String "child"]);
       let summary_call =
         control_call
           ["action", `String "status"; "id", `String "child"]
@@ -2672,6 +2883,11 @@ let run_standard_tests () =
       test_subagent_steer_reaches_running_child;
       test_subagent_cancel_only_target_child;
       test_subagent_background_timeout;
+      test_subagent_resume_after_timeout;
+      test_subagent_start_validates_resume_source_before_spawn;
+      test_subagent_run_validates_resume_source_before_spawn;
+      test_subagent_active_resume_source_after_todo;
+      test_subagent_start_rejects_active_resume_source;
       test_subagent_read_and_wait_completed_child;
       test_subagent_wait_unknown_and_timeout_expiry;
       test_subagent_read_untracked_session_fallback;
