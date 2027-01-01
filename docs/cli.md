@@ -352,7 +352,9 @@ requested resource content. Skills' `allowed-tools` field accepts either a space
 a scalar sequence of strings. Skills and their scripts are never executed
 automatically. The legacy
 `skills-list` and `skill` CLI commands remain human-facing and are not
-frontmatter-aware catalogue interfaces. `Skills.catalogue_section` supplies the
+frontmatter-aware catalogue interfaces. Both follow skill-directory symlinks;
+the `SKILL.md` file must resolve within the resolved skill directory.
+`Skills.catalogue_section` supplies the
 stable name/description section that `Prompt_runtime` appends to CLI, RPC, and
 subagent system prompts.
 

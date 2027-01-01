@@ -48,10 +48,16 @@ let test_skill_and_memory_reads () =
       Unix.mkdir outside 0o755;
       write (Filename.concat outside "SKILL.md") "outside skill";
       Unix.symlink outside (Filename.concat skills "linked");
-      assert (ok (Inputs.list_skills ~root:skills) = ["demo"]);
-      (match Inputs.read_skill ~root:skills ~name:"linked" with
+      assert (ok (Inputs.list_skills ~root:skills) = ["demo"; "linked"]);
+      assert (ok (Inputs.read_skill ~root:skills ~name:"linked") = "outside skill");
+      let escaping = Filename.concat skills "escaping" in
+      Unix.mkdir escaping 0o755;
+      Unix.symlink (Filename.concat outside "SKILL.md")
+        (Filename.concat escaping "SKILL.md");
+      assert (ok (Inputs.list_skills ~root:skills) = ["demo"; "linked"]);
+      (match Inputs.read_skill ~root:skills ~name:"escaping" with
        | Error _ -> ()
-       | Ok _ -> failwith "skill symlink escaped its root");
+       | Ok _ -> failwith "skill file symlink escaped its resolved directory");
       let outside_file = Filename.concat outside "secret.md" in
       write outside_file "secret";
       Unix.symlink outside_file (Filename.concat memory "link.md");

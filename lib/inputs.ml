@@ -36,13 +36,21 @@ let has_prefix prefix value =
   let length = String.length prefix in
   length <= String.length value && String.sub value 0 length = prefix
 
-let regular_file path =
-  try (Unix.lstat path).Unix.st_kind = Unix.S_REG with Unix.Unix_error _ -> false
+let path_within root path =
+  if root = "/" then has_prefix "/" path
+  else path = root || has_prefix (root ^ "/") path
+
+let resolved_skill_file ~directory =
+  let* resolved = canonical_file (Filename.concat directory "SKILL.md") in
+  if resolved <> directory && path_within directory resolved then Ok resolved
+  else Error "skill path escapes the resolved skill directory"
 
 let skill_file root name =
-  let path = Filename.concat root name in
-  let skill = Filename.concat path "SKILL.md" in
-  (Unix.lstat path).Unix.st_kind = Unix.S_DIR && regular_file skill
+  try
+    let directory = Unix.realpath (Filename.concat root name) in
+    (Unix.lstat directory).Unix.st_kind = Unix.S_DIR
+    && (match resolved_skill_file ~directory with Ok _ -> true | Error _ -> false)
+  with Unix.Unix_error _ | Sys_error _ -> false
 
 let list_skills ~root =
   let* root = canonical_directory root in
@@ -61,10 +69,9 @@ let read_skill ~root ~name =
   if not (valid_name name) then Error "invalid skill name"
   else
     let* root = canonical_directory root in
-    let path = Filename.concat root (Filename.concat name "SKILL.md") in
-    let* resolved = canonical_file path in
-    if has_prefix (root ^ "/") resolved then Util.read_text ~max_bytes:max_file_bytes ~max_message:"file exceeds 16 MiB" resolved
-    else Error "skill path escapes the skills root"
+    let* directory = canonical_directory (Filename.concat root name) in
+    let* resolved = resolved_skill_file ~directory in
+    Util.read_text ~max_bytes:max_file_bytes ~max_message:"file exceeds 16 MiB" resolved
 
 let valid_relative_parts parts =
   let rec check = function
