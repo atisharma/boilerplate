@@ -82,7 +82,7 @@ let help_text =
    Bracketed paste: Enter inserts a newline until the paste ends\n\
    /resume selector: Up/Down or j/k choose, n new session, Right/Left expand/collapse, Enter reconnect, Esc cancel\n\
    Entry selector: Up/Down or j/k choose, PageUp/PageDown scroll, Right expand, Left collapse, Enter select, Esc cancel\n\
-   /state /cost /messages /compact [N] /thinking on|off /wrap [on|off] /theme [light|dark]\n\
+   /state /cost /subagents /messages /compact [N] /thinking on|off /wrap [on|off] /theme [light|dark]\n\
    /image [PATH...|clear] /scratchpad\n\
    /new /resume /fork [ENTRY_ID [NEW_ID]] /rollback [ENTRY_ID] /name [NAME] /help /quit"
 
@@ -206,6 +206,12 @@ let send_cost runtime =
   let id = request_id runtime in
   Hashtbl.replace runtime.state_notices id "get_cost";
   if not (send runtime (Tui_state.get_cost_request ~id)) then
+    Hashtbl.remove runtime.state_notices id
+
+let send_subagents runtime =
+  let id = request_id runtime in
+  Hashtbl.replace runtime.state_notices id "get_subagents";
+  if not (send runtime (Tui_state.get_subagents_request ~id)) then
     Hashtbl.remove runtime.state_notices id
 
 let send_messages runtime =
@@ -450,6 +456,7 @@ let handle_command runtime line =
   (match Tui_state.parse_slash line with
   | State -> send_state ~notify:true runtime
   | Cost -> send_cost runtime
+  | Subagents -> send_subagents runtime
   | Messages -> send_messages runtime
   | Compact keep ->
     ignore
@@ -588,7 +595,8 @@ let handle_rpc_record runtime record =
       with
       | Some (`String "response"), Some (`String command),
         Some (`String id), Some (`Bool true)
-        when command = "get_state" || command = "get_cost" -> (
+        when command = "get_state" || command = "get_cost"
+             || command = "get_subagents" -> (
         match Hashtbl.find_opt runtime.state_notices id with
         | Some notice when notice = command ->
           Hashtbl.remove runtime.state_notices id;
@@ -600,7 +608,8 @@ let handle_rpc_record runtime record =
         | _ -> None)
       | Some (`String "response"), Some (`String command),
         Some (`String id), Some (`Bool false)
-        when command = "get_state" || command = "get_cost" ->
+        when command = "get_state" || command = "get_cost"
+             || command = "get_subagents" ->
         Hashtbl.remove runtime.state_notices id;
         None
       | _ -> None)
@@ -613,6 +622,8 @@ let handle_rpc_record runtime record =
   (match state_notice with
    | Some ("get_cost", data) ->
      Tui_state.add_notice runtime.state (State_report.cost_text data)
+   | Some ("get_subagents", data) ->
+     Tui_state.add_notice runtime.state (State_report.subagents_text data)
    | Some (_, data) -> Tui_state.add_notice runtime.state (State_report.text data)
    | None -> ());
   handle_submission_response runtime record;

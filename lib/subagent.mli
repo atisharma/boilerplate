@@ -105,6 +105,13 @@ val status_detailed :
   session_dir:string -> parent_id:string -> ?id:string -> unit ->
   (Tool.output * Yojson.Basic.t, string) result
 
+(** Return structured snapshots for only the running children owned by
+    [parent_id] in [session_dir]. Each snapshot includes the child id, phase,
+    last tool, and partial text when available. *)
+val active_status :
+  session_dir:string -> parent_id:string -> unit ->
+  (Yojson.Basic.t list, string) result
+
 (** Enqueue a bounded steering message for one running child. The result
     includes [steerQueued] and the 0-based [steerSequence] assigned to the
     message. *)

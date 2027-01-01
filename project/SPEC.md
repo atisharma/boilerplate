@@ -1597,6 +1597,13 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   `unknown` entry; descendant usage follows the same reference-based rollup and
   unknown-cost rules as `get_state`. The TUI and line terminal `/cost` commands
   send `get_cost` and render these sections without changing `/state`.
+- RPC `get_subagents` returns `data:{children:[...]}` for the running child
+  subagents owned by the bound parent session. Each child snapshot includes its
+  id, phase, last tool, and partial text when available. The full-screen TUI and
+  line terminal `/subagents` commands request this snapshot on demand and render
+  one line per running child, showing the current phase and tool or partial text.
+  The existing `subagent_count` event continues to drive the footer count; no
+  continuous per-child event stream is introduced.
 - Session-using CLI commands create the resolved session directory when it is
   missing, including missing parent directories. Commands that do not use
   sessions do not create it. Before the RPC input loop, `Rpc.serve` creates an

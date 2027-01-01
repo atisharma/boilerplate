@@ -184,3 +184,34 @@ let cost_text data =
     String.concat "\n"
       (List.filter (fun section -> section <> "") (sections @ [models] @ other))
   | _ -> text data
+
+let one_line text =
+  String.map
+    (fun character ->
+      if character = '\n' || character = '\r' || character = '\t' then ' '
+      else character)
+    text
+
+let subagent_line child =
+  let id =
+    Option.value (Util.string_field "id" child) ~default:"unknown"
+  in
+  let phase =
+    Option.value (Util.string_field "phase" child) ~default:"running"
+  in
+  let action =
+    match Util.string_field "lastTool" child with
+    | Some tool when tool <> "" -> "tool " ^ tool
+    | _ -> (
+      match Util.string_field "lastText" child with
+      | Some text when text <> "" -> text
+      | _ -> phase)
+  in
+  one_line id ^ ": " ^ one_line phase ^ " (" ^ one_line action ^ ")"
+
+let subagents_text data =
+  match Util.field "children" data with
+  | Some (`List []) -> "No running subagents."
+  | Some (`List children) ->
+    String.concat "\n" (List.map subagent_line children)
+  | _ -> Yojson.Basic.pretty_to_string data

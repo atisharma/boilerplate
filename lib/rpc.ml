@@ -453,6 +453,13 @@ let handle_get_cost ~server command =
   in
   command_response (Util.string_field "id" command) "get_cost" true (`Data data)
 
+let handle_get_subagents ~server command =
+  let* children =
+    Subagent.active_status ~session_dir:server.session_dir ~parent_id:server.id ()
+  in
+  let data = `Assoc ["children", `List children] in
+  command_response (Util.string_field "id" command) "get_subagents" true (`Data data)
+
 let hidden_unicode_fields report =
   let summary = Hidden_unicode.summary report in
   if summary = "" then [] else [ "hiddenUnicode", `String summary ]
@@ -841,6 +848,7 @@ let handle_command ~server command =
   match Util.string_field "type" command with
   | Some "get_state" -> handle_get_state ~server command
   | Some "get_cost" -> handle_get_cost ~server command
+  | Some "get_subagents" -> handle_get_subagents ~server command
   | Some "get_messages" -> handle_get_messages ~server command
   | Some "prompt" -> handle_prompt_request ~server command
   | Some "steer" -> handle_enqueue_command ~server ~kind:Steering ~label:"steer" command

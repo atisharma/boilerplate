@@ -55,6 +55,7 @@ type t = {
 type command =
   | State
   | Cost
+  | Subagents
   | Messages
   | Compact of int option
   | Thinking of bool
@@ -108,6 +109,7 @@ val follow_up_request :
 val clear_queue_request : id:string -> Yojson.Basic.t
 val get_state_request : id:string -> Yojson.Basic.t
 val get_cost_request : id:string -> Yojson.Basic.t
+val get_subagents_request : id:string -> Yojson.Basic.t
 val set_name_request : id:string -> name:string -> Yojson.Basic.t
 val get_messages_request : id:string -> Yojson.Basic.t
 val compact_request : id:string -> keep_user_turns:int option -> Yojson.Basic.t

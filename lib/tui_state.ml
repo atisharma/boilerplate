@@ -53,6 +53,7 @@ type t = {
 type command =
   | State
   | Cost
+  | Subagents
   | Messages
   | Compact of int option
   | Thinking of bool
@@ -702,6 +703,8 @@ let clear_queue_request ~id =
 
 let get_state_request ~id = `Assoc ["id", `String id; "type", `String "get_state"]
 let get_cost_request ~id = `Assoc ["id", `String id; "type", `String "get_cost"]
+let get_subagents_request ~id =
+  `Assoc ["id", `String id; "type", `String "get_subagents"]
 let set_name_request ~id ~name = `Assoc ["id", `String id; "type", `String "set_name"; "name", `String name]
 let get_messages_request ~id = `Assoc ["id", `String id; "type", `String "get_messages"]
 
@@ -741,6 +744,7 @@ let parse_slash line =
   match split_words line with
   | ["/state"] -> State
   | ["/cost"] -> Cost
+  | ["/subagents"] -> Subagents
   | ["/messages"] -> Messages
   | ["/compact"] -> Compact None
   | ["/compact"; value] -> (
@@ -775,7 +779,7 @@ let parse_slash line =
   | ["/help"] -> Help
   | ["/quit"] -> Quit
   | command :: _ when List.mem command
-                        ["/state"; "/cost"; "/messages"; "/compact"; "/thinking"; "/wrap"; "/theme";
+                        ["/state"; "/cost"; "/subagents"; "/messages"; "/compact"; "/thinking"; "/wrap"; "/theme";
                          "/image"; "/scratchpad"; "/new"; "/resume"; "/fork";
                          "/rollback"; "/name"; "/help"; "/quit"] ->
     Invalid ("invalid arguments for " ^ command)

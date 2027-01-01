@@ -1631,6 +1631,17 @@ let test_subagent_start_status_and_partial_progress () =
               wait_for_text (attempts - 1)
           in
           let partial = wait_for_text 40 in
+          let active =
+            ok
+              (Subagent.active_status ~session_dir:directory ~parent_id:"parent" ())
+          in
+          assert (List.length active = 1);
+          let current = List.hd active in
+          assert (json_field "id" current = Some (`String id));
+          assert (json_field "status" current = Some (`String "running"));
+          (match json_field "lastText" current with
+           | Some (`String text) -> assert (contains text "working")
+           | _ -> failwith "active status lost partial text");
           assert (json_field "status" partial = Some (`String "running"));
           (match Boilerplate.Util.write_text release "go" with
            | Ok () -> ()

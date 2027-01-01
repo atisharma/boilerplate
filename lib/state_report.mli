@@ -10,3 +10,6 @@ val text : Yojson.Basic.t -> string
 
 (** [cost_text data] renders the focused get_cost response as readable sections. *)
 val cost_text : Yojson.Basic.t -> string
+
+(** [subagents_text data] renders running child snapshots as one line each. *)
+val subagents_text : Yojson.Basic.t -> string

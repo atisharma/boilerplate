@@ -13,6 +13,7 @@ module Store = Boilerplate.Store
 module Latex = Boilerplate.Tui_latex
 module Style = Boilerplate.Terminal_style
 module Terminal_title = Boilerplate.Terminal_title
+module State_report = Boilerplate.State_report
 
 let ok = function Ok value -> value | Error error -> failwith error
 let contains text fragment =
@@ -983,10 +984,16 @@ let test_request_shapes () =
   assert (contains rollback "\"targetId\":\"entry-1\"");
   let cost = State.get_cost_request ~id:"tui-cost" |> Yojson.Basic.to_string in
   assert (contains cost "\"id\":\"tui-cost\"");
-  assert (contains cost "\"type\":\"get_cost\"")
+  assert (contains cost "\"type\":\"get_cost\"");
+  let subagents =
+    State.get_subagents_request ~id:"tui-subagents" |> Yojson.Basic.to_string
+  in
+  assert (contains subagents "\"id\":\"tui-subagents\"");
+  assert (contains subagents "\"type\":\"get_subagents\"")
 
 let test_slash_dispatch () =
   assert (State.parse_slash "/cost" = State.Cost);
+  assert (State.parse_slash "/subagents" = State.Subagents);
   assert (State.parse_slash "/new" = State.New);
   assert (State.parse_slash "/resume" = State.Resume);
   assert (State.parse_slash "/name" = State.Name None);
@@ -1028,6 +1035,7 @@ let test_slash_dispatch () =
   assert (State.parse_slash "/wrap on extra" = State.Invalid "invalid arguments for /wrap");
   assert (State.parse_slash "/theme light extra" = State.Invalid "invalid arguments for /theme");
   assert (match State.parse_slash "/cost extra" with State.Invalid _ -> true | _ -> false);
+  assert (match State.parse_slash "/subagents extra" with State.Invalid _ -> true | _ -> false);
   assert (match State.parse_slash "/unknown" with State.Invalid _ -> true | _ -> false)
 
 let test_image_staging () =
@@ -2386,6 +2394,43 @@ let test_theme_runtime_commands () =
               assert (Tui.theme runtime = Style.Dark);
               assert ((last_entry ()).State.kind = State.Error);
               assert ((last_entry ()).State.text = "invalid arguments for /theme"))))
+
+let test_subagents_display () =
+  let empty =
+    State_report.subagents_text (`Assoc ["children", `List []])
+  in
+  assert (empty = "No running subagents.");
+  let data =
+    `Assoc
+      ["children", `List
+         [`Assoc ["id", `String "abc123"; "phase", `String "tool";
+                  "lastTool", `String "shell"; "lastText", `String ""];
+          `Assoc ["id", `String "def456"; "phase", `String "model";
+                  "lastTool", `Null; "lastText", `String "working\non task"]]]
+  in
+  let rendered = State_report.subagents_text data in
+  assert (contains rendered "abc123: tool (tool shell)");
+  assert (contains rendered "def456: model (working on task)")
+
+let test_subagents_runtime_command () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let marker = Filename.concat directory "subagents-response" in
+          Unix.putenv "RPC_SUBAGENTS_MARKER" marker;
+          let script =
+            "#!/usr/bin/env python3\nimport json, os, sys\nfor line in sys.stdin:\n  request = json.loads(line)\n  if request.get('type') == 'get_subagents':\n    response = {'id': request.get('id'), 'type': 'response', 'command': 'get_subagents', 'success': True, 'data': {'children': [{'id': 'abc123', 'phase': 'tool', 'lastTool': 'shell', 'lastText': ''}, {'id': 'def456', 'phase': 'model', 'lastTool': None, 'lastText': 'working'}]}}\n    print(json.dumps(response), flush=True)\n    open(os.environ['RPC_SUBAGENTS_MARKER'], 'w').close()\n"
+          in
+          with_runtime directory script (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "/subagents";
+              Tui.submit runtime ~follow_up:false;
+              wait_for_path marker;
+              Tui.read_rpc runtime;
+              let entries = State.entries (Tui.state runtime) in
+              let notice =
+                List.find (fun entry -> entry.State.kind = State.Notice) entries
+              in
+              assert (contains notice.State.text "abc123: tool (tool shell)");
+              assert (contains notice.State.text "def456: model (working)"))))
 
 let test_wrap_runtime_command () =
   Test_support.run_isolated (fun () ->
@@ -4431,6 +4476,8 @@ let () =
       test_messages_preserve_active_transcript;
       test_state_state_and_queue_fields;
       test_state_active_subagents;
+      test_subagents_display;
+      test_subagents_runtime_command;
       test_state_nested_queue_precedes_flat_aliases;
       test_state_clear_queue_and_settlement;
       test_state_queue_response_ordering;

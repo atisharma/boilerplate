@@ -382,3 +382,6 @@ as USD amounts or `unknown`; old usage records without cost remain readable and
 make the cumulative total unknown. RPC `get_cost` and the terminal and TUI
 `/cost` commands provide a focused own, inclusive, and per-model usage and cost
 response without changing `/state`.
+RPC `get_subagents` and the terminal and TUI `/subagents` commands provide
+on-demand snapshots of running children, including their current phase and last
+tool or partial text.

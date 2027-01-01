@@ -1460,7 +1460,7 @@ let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds 
                ~extra_fields:["timeout_seconds", `Int timeout]
                "start" parent_id entries))
 
-let status_detailed ~session_dir ~parent_id ?id () =
+let status_detailed_impl ~running_only ~session_dir ~parent_id ?id () =
   let* session_dir = canonical_session_directory session_dir in
   with_registry (fun () ->
       poll_tracked_children_locked ();
@@ -1469,6 +1469,7 @@ let status_detailed ~session_dir ~parent_id ?id () =
         |> List.filter (fun tracked ->
                tracked.session_dir = session_dir
                && tracked.child.spec.parent_id = parent_id
+               && (not running_only || tracked.progress.status = Running)
                &&
                match id with
                | None -> true
@@ -1479,6 +1480,17 @@ let status_detailed ~session_dir ~parent_id ?id () =
       | _ ->
         let entries = List.map (fun tracked -> tracked_entry tracked) children in
         Ok (control_result ~agent:(control_agent entries) "status" parent_id entries))
+
+let status_detailed ~session_dir ~parent_id ?id () =
+  status_detailed_impl ~running_only:false ~session_dir ~parent_id ?id ()
+
+let active_status ~session_dir ~parent_id () =
+  let* _, details =
+    status_detailed_impl ~running_only:true ~session_dir ~parent_id ()
+  in
+  match Util.field "children" details with
+  | Some (`List children) -> Ok children
+  | _ -> Error "subagent status details are missing children"
 
 let steer_detailed ~session_dir ~parent_id ~id ~message =
   if String.trim message = "" then Error "subagent steer message must be non-empty"

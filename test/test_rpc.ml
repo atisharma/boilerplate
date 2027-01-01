@@ -579,6 +579,19 @@ let write_fake_curl directory response exit_code =
 let ok_reply =
   "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok reply\"}}]}"
 
+let test_rpc_subagents_empty () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let _ = ok (Store.create ~session_dir:directory ~id:"subagents" ~cwd:"/tmp/work") in
+      let output, errors, status =
+        run_rpc_commands ~id:"subagents" ~directory ~config
+          ~commands:[ "{\"id\":\"1\",\"type\":\"get_subagents\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (contains output "\"command\":\"get_subagents\",\"success\":true");
+      assert (contains output "\"children\":[]"))
+
 let shell_true_response id =
   "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\","
   ^ "\"tool_calls\":[{\"id\":\"" ^ id ^ "\",\"function\":{\"name\":\"shell\","
@@ -5140,6 +5153,7 @@ let () =
       test_live_status_events;
       test_context_compacted_event;
       test_rpc_process;
+      test_rpc_subagents_empty;
       test_rpc_system_prompt_reaches_request_only;
       test_rpc_prompt_snapshot_survives_file_changes;
       test_rpc_serve_with_system_prompt_injection;
