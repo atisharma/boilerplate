@@ -30,11 +30,12 @@ type report = {
 
 val max_findings : int
 val empty : report
+
+(** Clean text, replacing invalid UTF-8 bytes with U+FFFD. *)
 val clean : ?coordinate:string -> string -> string * report
 
-(** Invalid UTF-8 bytes are replaced with U+FFFD so the result is valid UTF-8. *)
-
-(** Clean a byte range while retaining original-file offsets. Tag-block
+(** Clean a byte range while retaining original-file offsets. Invalid bytes and
+    partial UTF-8 sequences at range edges are replaced with U+FFFD. Tag-block
     sequences overlapping either range edge are removed as a whole. *)
 val clean_range :
   ?coordinate:string -> string -> offset:int -> limit:int -> string * report

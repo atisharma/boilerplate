@@ -108,6 +108,15 @@ let test_invalid_utf8_is_replaced () =
   let page, _ = Hidden_unicode.clean_range invalid ~offset:1 ~limit:2 in
   assert (page = "\xEF\xBF\xBD\xEF\xBF\xBD")
 
+let test_range_replaces_split_utf8_character () =
+  let input = "\xC2\x80" in
+  let page, _ = Hidden_unicode.clean_range input ~offset:0 ~limit:1 in
+  assert (page = "\xEF\xBF\xBD");
+  let page, _ = Hidden_unicode.clean_range input ~offset:1 ~limit:1 in
+  assert (page = "\xEF\xBF\xBD");
+  let page, _ = Hidden_unicode.clean_range input ~offset:0 ~limit:2 in
+  assert (page = input)
+
 let test_range_handles_split_tag_sequence () =
   let payload = "\xF3\xA0\x81\x8F" in
   let input = "abc" ^ payload ^ "def" in
@@ -180,6 +189,7 @@ let () =
   test_summary_append_is_idempotent ();
   test_json_and_offsets ();
   test_invalid_utf8_is_replaced ();
+  test_range_replaces_split_utf8_character ();
   test_range_handles_split_tag_sequence ();
   test_combined_report_labels_stream_coordinates ();
   test_combined_report_labels_json_field_coordinates ();

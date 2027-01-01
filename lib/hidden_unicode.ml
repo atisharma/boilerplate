@@ -170,7 +170,13 @@ let clean_range ?(coordinate = "text") text ~offset ~limit =
   let add_bytes index next =
     let first = max index start in
     let last = min next finish in
-    if first < last then Buffer.add_substring output text first (last - first)
+    if first < last then
+      if first = index && last = next then
+        Buffer.add_substring output text first (last - first)
+      else
+        for _ = first to last - 1 do
+          Buffer.add_string output replacement_char
+        done
   in
   let replace_invalid index =
     if start <= index && index < finish then
