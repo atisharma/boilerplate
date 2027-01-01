@@ -63,6 +63,11 @@ Memory
   factual questions.
 - Log the outcome, not the question.
 
+Steering
+- Mid-run user messages are course corrections: apply them to the current
+  task and continue. Stop the task only when the user explicitly says to
+  stop or cancel it.
+
 Task discipline
 - Read before editing: inspect the relevant code, tests, and context first.
 - Make the smallest coherent change that addresses the task.

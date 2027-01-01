@@ -192,7 +192,8 @@ let test_base_prompt_contract () =
      "Read before editing"; "smallest coherent change";
      "After two failed attempts"; "subagents";
      "leading and trailing"; "`$...$` and display math";
-     "not rendered as math"];
+     "not rendered as math"; "Steering"; "course corrections";
+     "stop or cancel"];
   assert (not (contains text "do not restate prior reasoning"));
   assert (String.length text <= 3500);
   assert (List.length (String.split_on_char '\n' text) <= 70)
