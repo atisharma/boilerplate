@@ -3329,6 +3329,7 @@ let test_memory_recall_schemas () =
   let session_search_text = Yojson.Basic.to_string Tools.session_search_schema in
   assert (contains session_search_text "\"since\"");
   assert (contains session_search_text "\"until\"");
+  assert (contains session_search_text "\"session_id\"");
   let session_function =
     match json_field "function" Tools.session_search_schema with
     | Some value -> value

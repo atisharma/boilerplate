@@ -1632,10 +1632,23 @@ let candidate_of_row ~bm25 stmt =
 let candidate_columns =
   "doc_id, source_type, session_id, entry_index, entry_id, workspace_id, relative_path, line_number, ts, text"
 
-let query_candidates_full db ~match_expr ~since ~until ~limit =
+let session_filter_sql ~alias session_ids =
+  match session_ids with
+  | None -> "", []
+  | Some ids ->
+    let placeholders = String.concat "," (List.map (fun _ -> "?") ids) in
+    let bindings = List.map (fun id -> Sqlite3.Data.TEXT id) ids in
+    ( Printf.sprintf
+        " AND (%s.session_id IN (%s) OR %s.workspace_id IN (%s))"
+        alias placeholders alias placeholders,
+      bindings @ bindings )
+
+let query_candidates_full db ~match_expr ~since ~until ~session_ids ~limit =
+  let session_filter, session_bindings = session_filter_sql ~alias:"d" session_ids in
   let filters =
     (match since with Some _ -> " AND d.ts >= ?" | None -> "")
     ^ (match until with Some _ -> " AND d.ts < ?" | None -> "")
+    ^ session_filter
   in
   let sql =
     "SELECT d.doc_id, d.source_type, d.session_id, d.entry_index, d.entry_id, d.workspace_id, d.relative_path, d.line_number, d.ts, d.text, bm25(documents_fts) AS bm25 FROM documents_fts JOIN documents d ON d.rowid = documents_fts.rowid WHERE documents_fts MATCH ?"
@@ -1646,6 +1659,7 @@ let query_candidates_full db ~match_expr ~since ~until ~limit =
     [ Sqlite3.Data.TEXT match_expr ]
     @ (match since with Some value -> [ Sqlite3.Data.TEXT value ] | None -> [])
     @ (match until with Some value -> [ Sqlite3.Data.TEXT value ] | None -> [])
+    @ session_bindings
     @ [ Sqlite3.Data.INT (Int64.of_int limit) ]
   in
   let candidates = ref [] in
@@ -1654,11 +1668,11 @@ let query_candidates_full db ~match_expr ~since ~until ~limit =
       candidates := candidate_of_row ~bm25 stmt :: !candidates);
   List.rev !candidates
 
-let query_candidates db ~match_expr ~since ~until ~limit =
-  match since, until with
-  | Some _, _ | _, Some _ ->
-    query_candidates_full db ~match_expr ~since ~until ~limit
-  | None, None -> (
+let query_candidates db ~match_expr ~since ~until ~session_ids ~limit =
+  match since, until, session_ids with
+  | Some _, _, _ | _, Some _, _ | _, _, Some _ ->
+    query_candidates_full db ~match_expr ~since ~until ~session_ids ~limit
+  | None, None, None -> (
     let top = ref [] in
     query_rows db
       "SELECT rowid, bm25(documents_fts) AS bm25 FROM documents_fts WHERE documents_fts MATCH ? ORDER BY bm25(documents_fts) ASC, rowid ASC LIMIT ?"
@@ -1678,7 +1692,8 @@ let query_candidates db ~match_expr ~since ~until ~limit =
         next = cutoff
     in
     if tie_at_cutoff then
-      query_candidates_full db ~match_expr ~since:None ~until:None ~limit
+      query_candidates_full db ~match_expr ~since:None ~until:None
+        ~session_ids:None ~limit
     else
       let rows = Session_source.take limit rows in
       let scores = Hashtbl.create (List.length rows) in
@@ -1709,16 +1724,20 @@ let query_candidates db ~match_expr ~since ~until ~limit =
           else String.compare left.doc_id right.doc_id)
         (List.rev !candidates))
 
-let count_matches db ~match_expr ~since ~until =
+let count_matches db ~match_expr ~since ~until ~session_ids =
   let sql, bindings =
-    match since, until with
-    | None, None ->
+    match since, until, session_ids with
+    | None, None, None ->
       ( "SELECT count(*) FROM documents_fts WHERE documents_fts MATCH ?",
         [ Sqlite3.Data.TEXT match_expr ] )
     | _ ->
+      let session_filter, session_bindings =
+        session_filter_sql ~alias:"d" session_ids
+      in
       let filters =
         (match since with Some _ -> " AND d.ts >= ?" | None -> "")
         ^ (match until with Some _ -> " AND d.ts < ?" | None -> "")
+        ^ session_filter
       in
       let sql =
         "SELECT count(*) FROM documents_fts JOIN documents d ON d.rowid = documents_fts.rowid WHERE documents_fts MATCH ?"
@@ -1728,6 +1747,7 @@ let count_matches db ~match_expr ~since ~until =
         [ Sqlite3.Data.TEXT match_expr ]
         @ (match since with Some value -> [ Sqlite3.Data.TEXT value ] | None -> [])
         @ (match until with Some value -> [ Sqlite3.Data.TEXT value ] | None -> [])
+        @ session_bindings
       in
       sql, bindings
   in
@@ -1795,6 +1815,27 @@ let search ~session_dir arguments =
       Error "since must be before until"
     | _ -> Ok ()
   in
+  let* session_ids =
+    match Util.field "session_id" arguments with
+    | None -> Ok None
+    | Some (`String id) when id <> "" -> Ok (Some [ id ])
+    | Some (`String _) -> Error "session_id must be non-empty"
+    | Some (`List values) ->
+      let rec parse = function
+        | [] -> Ok []
+        | `String id :: rest when id <> "" -> (
+          match parse rest with
+          | Ok ids -> Ok (id :: ids)
+          | Error error -> Error error)
+        | `String _ :: _ -> Error "session_id must contain non-empty strings"
+        | _ :: _ -> Error "session_id must be a string or an array of strings"
+      in
+      (match parse values with
+       | Error error -> Error error
+       | Ok [] -> Error "session_id array must not be empty"
+       | Ok ids -> Ok (Some (List.sort_uniq String.compare ids)))
+    | Some _ -> Error "session_id must be a string or an array of strings"
+  in
   let* candidate_limit = candidate_limit () in
   let* weight = recency_weight () in
   let* half_life = half_life_days () in
@@ -1802,6 +1843,21 @@ let search ~session_dir arguments =
   let* refresh_outcome = refresh ~session_dir in
   let refresh_busy = refresh_outcome.status = Busy in
   let* path = db_path ~session_dir in
+  let* known_session_ids =
+    match session_ids with
+    | None -> Ok []
+    | Some ids ->
+      let* files, _ = Session_source.session_files session_dir in
+      let* workspaces, _ = Session_source.workspace_directories session_dir in
+      Ok
+        (List.filter
+           (fun id ->
+             List.exists (fun file -> file.Session_source.id = id) files
+             || List.exists
+                  (fun (workspace_id, _) -> workspace_id = id)
+                  workspaces)
+           ids)
+  in
   if refresh_busy && not (Sys.file_exists path) then
     Error "session index refresh busy; no index is available"
   else
@@ -1817,12 +1873,24 @@ let search ~session_dir arguments =
           let until_text =
             Option.map format_utc_timestamp until
           in
+          let missing_selector_ids =
+            match session_ids with
+            | None -> []
+            | Some ids ->
+              List.filter (fun id -> not (List.mem id known_session_ids)) ids
+          in
+          let selector_empty =
+            match session_ids with
+            | Some ids -> ids <> [] && List.length missing_selector_ids = List.length ids
+            | None -> false
+          in
           let total_matches =
             count_matches db ~match_expr ~since:since_text ~until:until_text
+              ~session_ids
           in
           let candidates =
             query_candidates db ~match_expr ~since:since_text
-              ~until:until_text ~limit:candidate_limit
+              ~until:until_text ~session_ids ~limit:candidate_limit
           in
           let candidates =
             List.map
@@ -1880,10 +1948,16 @@ let search ~session_dir arguments =
               [ "search candidate cap reached; results may be incomplete" ]
             else []
           in
+          let selector_diagnostics =
+            if missing_selector_ids = [] then []
+            else
+              [ "session selector matched no sessions: "
+                ^ String.concat "," missing_selector_ids ]
+          in
           let unicode_diagnostics = refresh_outcome.unicode_diagnostics in
           let diagnostics =
             source_diagnostics @ busy_diagnostic @ cap_diagnostics
-            @ unicode_diagnostics
+            @ selector_diagnostics @ unicode_diagnostics
           in
           let incomplete =
             bounded || refresh_busy || source_diagnostics <> []
@@ -1905,7 +1979,11 @@ let search ~session_dir arguments =
             else page_slice page limit ranked
           in
           let stdout =
-            if total_matches = 0 && page > 1 then
+            if selector_empty then
+              Printf.sprintf
+                "No sessions matched the requested session selector.\nTotal matches: 0\nPage %d\n"
+                page
+            else if total_matches = 0 && page > 1 then
               let prefix =
                 if incomplete then
                   "No matches in searched sources; search was incomplete; see diagnostics.\n"

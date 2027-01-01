@@ -364,7 +364,16 @@ let session_search_schema =
           string_property;
         "until",
         described "Exclusive upper bound as an ISO 8601 UTC timestamp"
-          string_property])
+          string_property;
+        "session_id",
+        described "Optional session id or non-empty array of session ids; restricts entries and their workspace artifacts"
+          (`Assoc
+             ["oneOf",
+              `List
+                [ string_property;
+                  `Assoc
+                    ["type", `String "array"; "items", string_property;
+                     "minItems", `Int 1] ]])])
     [`String "query"]
 
 let session_read_schema =

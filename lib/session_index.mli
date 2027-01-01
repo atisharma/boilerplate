@@ -65,6 +65,9 @@ val rebuild : session_dir:string -> (string, string) result
 
 (** Search the session index. Supports [query], [mode] ([or] by default,
     [and], or [phrase]), [limit], [page], and optional UTC [since]/[until]
-    bounds. Invalid modes return an error. Returns the normal tool output. *)
+    bounds. Optional [session_id] accepts one id or a non-empty array of ids and
+    restricts session entries and their workspace artifacts before counting and
+    paging. Invalid modes and selector values return an error. Returns the normal
+    tool output. *)
 val search :
   session_dir:string -> Yojson.Basic.t -> (Tool.output, string) result

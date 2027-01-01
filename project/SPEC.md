@@ -567,6 +567,13 @@ paths inside configured read-write mounts are unaffected.
   `index refresh busy; showing current index`. SQLite or libsqlite3 with FTS5
   shall be required; unavailability shall be an error, with no fallback to the
   previous search implementation.
+  Optional `session_id` accepts one session id or a non-empty array of session
+  ids. It restricts both session entries and workspace artifacts belonging to
+  those sessions. The selector is applied before match counting, candidate
+  caps, reranking, and pagination, and combines with `since` and `until`.
+  Selector ids that match no session or workspace produce a diagnostic; an
+  existing session with no matching documents retains the ordinary zero-match
+  result.
 - On the final corpus measured 2026-12-30 (382,684 documents from 2,674 session
   sources), a no-change refresh took 129-215 ms, a query with reranking disabled
   took 151-268 ms, a query with the configured local reranker took 1.12-1.15 s,

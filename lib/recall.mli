@@ -21,6 +21,9 @@ val execute_session_list :
     1-based page number (default 1). Optional
     [since] and [until] are ISO 8601 UTC bounds: inclusive lower and exclusive
     upper; invalid modes, timestamps, or [since >= until] return an error.
+    Optional [session_id] is one id or a non-empty array of ids and restricts
+    session entries and their workspace artifacts before counting, candidate
+    selection, reranking, and paging. Unknown ids produce a diagnostic.
 
     The index covers every rendered entry kind and at most 100 workspace
     artifact sources, with a 1,048,576-byte limit per artifact and a

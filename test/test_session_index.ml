@@ -1100,6 +1100,82 @@ let test_index_lives_in_session_directory () =
       in
       assert (workspaces = []))
 
+let test_session_id_filter () =
+  with_temp_dir (fun directory ->
+      write_session directory "alpha"
+        [ message_line "a1" "user" "shared-needle alpha-one" "2026-01-01T00:00:00Z";
+          message_line "a2" "user" "shared-needle alpha-two" "2026-01-02T00:00:00Z";
+          message_line "d1" "user" "dated-needle alpha-one" "2026-01-01T00:00:00Z";
+          message_line "d2" "user" "dated-needle alpha-two" "2026-01-02T00:00:00Z" ];
+      write_session directory "beta"
+        [ message_line "b1" "user" "shared-needle beta" "2026-01-02T00:00:00Z";
+          message_line "d3" "user" "dated-needle beta" "2026-01-02T00:00:00Z" ];
+      write_session directory "gamma"
+        [ message_line "g1" "user" "shared-needle gamma"
+            "2026-01-02T00:00:00Z" ];
+      write_session directory "empty" [];
+      write (Filename.concat directory "alpha.workspace/notes.txt")
+        "shared-needle artifact";
+      let all = search directory [ "query", string "shared-needle"; "limit", int 20 ] in
+      assert (contains all.Tool.stdout "Total matches: 5");
+      let one =
+        search directory
+          [ "query", string "shared-needle"; "session_id", string "alpha";
+            "limit", int 20 ]
+      in
+      assert (contains one.Tool.stdout "Total matches: 3");
+      assert (contains one.Tool.stdout "session:alpha");
+      assert (contains one.Tool.stdout "workspace:alpha/notes.txt");
+      assert (not (contains one.Tool.stdout "session:beta"));
+      assert (not (contains one.Tool.stdout "session:gamma"));
+      let several =
+        search directory
+          [ "query", string "shared-needle";
+            "session_id", `List [ string "alpha"; string "beta" ];
+            "limit", int 20 ]
+      in
+      assert (contains several.Tool.stdout "Total matches: 4");
+      assert (contains several.Tool.stdout "session:alpha");
+      assert (contains several.Tool.stdout "session:beta");
+      assert (not (contains several.Tool.stdout "session:gamma"));
+      let second_page =
+        search directory
+          [ "query", string "shared-needle"; "session_id", string "alpha";
+            "limit", int 1; "page", int 2 ]
+      in
+      assert (contains second_page.Tool.stdout "Total matches: 3");
+      assert (contains second_page.Tool.stdout "Page 2");
+      assert (contains second_page.Tool.stdout "session:alpha"
+              || contains second_page.Tool.stdout "workspace:alpha/");
+      assert (not (contains second_page.Tool.stdout "session:beta"));
+      assert (not (contains second_page.Tool.stdout "session:gamma"));
+      let bounded =
+        search directory
+          [ "query", string "dated-needle"; "session_id", string "alpha";
+            "since", string "2026-01-02"; "until", string "2026-01-03" ]
+      in
+      assert (contains bounded.Tool.stdout "Total matches: 1");
+      assert (contains bounded.Tool.stdout "entry=d2");
+      assert (not (contains bounded.Tool.stdout "entry=d3"));
+      let empty =
+        search directory
+          [ "query", string "shared-needle"; "session_id", string "empty" ]
+      in
+      assert (contains empty.Tool.stdout "No matches found.");
+      assert (not (contains empty.Tool.stdout "No sessions matched"));
+      let missing =
+        search directory
+          [ "query", string "shared-needle"; "session_id", string "missing" ]
+      in
+      assert (contains missing.Tool.stdout "No sessions matched");
+      assert (contains missing.Tool.stderr "session selector matched no sessions: missing");
+      expect_error "session_id must be a string or an array"
+        (Session_index.search ~session_dir:directory
+           (`Assoc [ "query", string "shared-needle"; "session_id", int 1 ]));
+      expect_error "session_id array must not be empty"
+        (Session_index.search ~session_dir:directory
+           (`Assoc [ "query", string "shared-needle"; "session_id", `List [] ])))
+
 let test_hidden_unicode_session_read_and_index () =
   with_temp_dir (fun directory ->
       let payload = "\xF3\xA0\x81\x8F" in
@@ -1243,6 +1319,7 @@ let () =
       test_recency_ordering_and_weight_override;
       test_initial_creation_race;
       test_candidate_cap_paging;
+      test_session_id_filter;
       test_hidden_unicode_session_read_and_index;
       test_warn_only_unicode_index_count;
       test_warn_only_unicode_session_read_count;
