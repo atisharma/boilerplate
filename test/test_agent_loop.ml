@@ -3554,11 +3554,72 @@ let test_usage_persists_per_call_cost_summary () =
       | Some { calls = [Some _; None] } -> ()
       | _ -> failwith "per-call cost entries were not preserved")
 
+let test_agent_loop_repeat_read_uses_visible_body () =
+  with_temp_dir (fun directory ->
+      with_auto_compact_env "false" "85" "1" (fun () ->
+        let id = "agent-repeat-read" in
+        let store = Store.jsonl ~session_dir:directory in
+        let _ = ok (store.create ~id ~cwd:"/tmp/work") in
+        let workspace = Filename.concat directory (id ^ ".workspace") in
+        write_text (Filename.concat workspace "note.txt") "body\n";
+        let sandbox = Filename.concat directory "sandbox.sh" in
+        write_text sandbox
+          "#!/bin/sh\nsession_dir=$1\nworkspace=$2\nshift 2\ncd \"$workspace\" || exit 1\nexec \"$@\"\n";
+        Unix.chmod sandbox 0o755;
+        with_env "BOILERPLATE_SANDBOX" (Some sandbox) (fun () ->
+          with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+            let read_call id =
+              { Model.argument_error = None; Model.id = id; name = "read_file";
+                arguments = `Assoc ["path", `String "note.txt"] }
+            in
+            let response text tool_calls =
+              { Model.text = text; thinking = None; tool_calls;
+                usage = Model.empty_usage; finish_reason = None }
+            in
+            let responses =
+              ref
+                [ response "" [read_call "read-1"];
+                  response "" [read_call "read-2"]; response "done" [] ]
+            in
+            let completions = ref 0 in
+            let received_schemas = ref [] in
+            let received_messages = ref [] in
+            let model =
+              injected_model_capability ~responses ~completions
+                ~received_schemas ~received_messages
+            in
+            let tools =
+              compact_tools_capability
+                ~execute_detailed:Tools.execute_with_models_detailed
+            in
+            let run =
+              ok
+                (Agent_loop.run_tools_with_system_prompt_and_metadata
+                   ~system_prompt:"" ~metadata:None ~model ~store ~tools
+                   ~provider_model:"" ~models_path:"" ~on_text_delta:(fun _ -> ())
+                   ~on_tool_result:(fun _ -> ()) ~id ~prompt:"go" ~max_turns:5)
+            in
+            assert (run.Agent_loop.error = None);
+            let messages = List.hd !received_messages in
+            let first =
+              List.find
+                (fun message -> message.Context.tool_call_id = Some "read-1")
+                (tool_messages messages)
+            in
+            let second =
+              List.find
+                (fun message -> message.Context.tool_call_id = Some "read-2")
+                (tool_messages messages)
+            in
+            assert (test_message_text first = "body\n");
+            assert (contains (test_message_text second) "already in context")))))
+
 let () =
   test_compact_old_tool_results_preserves_metadata_and_recent_turns ();
   test_compact_old_tool_results_with_short_history ();
   test_compact_old_tool_results_clips_multibyte_summary ();
   test_agent_loop_compacts_old_tool_results_only_for_model ();
+  test_agent_loop_repeat_read_uses_visible_body ();
   test_tool_recovery_env_validation ();
   test_output_limit_retries_discard_tool_call ();
   test_output_limit_feedback_variants ();

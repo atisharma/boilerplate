@@ -1164,6 +1164,9 @@ let serve_with_options_and_system_prompt_and_sources ~system_prompt
       let* _ = Store.create ~session_dir ~id ~cwd:(Sys.getcwd ()) in
       Ok ()
   in
+  (* A new RPC connection is a fresh resume boundary, even when the process
+     inherited tracker state from its parent. *)
+  Read_tracker.reset_all ();
   let state =
     { mutex = Mutex.create (); prompt_active = false;
       queues = Steering.create ~accepting:false; worker = None;

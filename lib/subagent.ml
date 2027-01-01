@@ -633,6 +633,7 @@ let spawn_child session_dir provider_model models_path ~profile ~thinking ~role
       in_child := true;
       Cancel.clear_active ();
       Store.reset_locks_after_fork ();
+      Read_tracker.reset_after_fork ();
       reset_inherited_registry ();
       (try ignore (Unix.setsid ()) with Unix.Unix_error _ -> ());
       (try Sys.set_signal Sys.sigint Sys.Signal_default with _ -> ());

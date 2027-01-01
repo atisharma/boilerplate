@@ -240,6 +240,9 @@ let switch_now runtime target_id =
     runtime.pending_switch <- None;
     runtime.needs_draw <- true
   | Ok (connection, id) ->
+    Read_tracker.reset ~session_dir:runtime.options.session_dir
+      ~id:runtime.state.session_id;
+    Read_tracker.reset ~session_dir:runtime.options.session_dir ~id;
     runtime.connection <- connection;
     Hashtbl.clear runtime.submissions;
     Hashtbl.clear runtime.pending_rollbacks;

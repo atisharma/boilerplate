@@ -131,6 +131,19 @@ let json_string_field name json =
   | Some (`String value) -> value
   | _ -> failwith ("expected JSON string field: " ^ name)
 
+let recovery_payload error =
+  match String.index_opt error '\n' with
+  | None -> failwith "recovery error has no payload"
+  | Some index ->
+    let start = index + 1 in
+    Yojson.Basic.from_string
+      (String.sub error start (String.length error - start))
+
+let json_int_field name json =
+  match json_field name json with
+  | Some (`Int value) -> value
+  | _ -> failwith ("expected JSON integer field: " ^ name)
+
 let output_json output = Yojson.Basic.from_string output.Tool.stdout
 
 let result_urls entry =
@@ -261,7 +274,10 @@ let test_file_tools () =
         |> ok
       in
       assert (write_result.Tool.exit_code = 0);
-      assert (write_result.Tool.stdout = "wrote note.txt: +1/0\n");
+      assert
+        (write_result.Tool.stdout =
+         "write_file note.txt: created; lines=1; characters=11; bytes=11\n"
+         ^ "wrote note.txt: +1/0\n");
       assert (read (Filename.concat workspace "note.txt") = "hello world");
       let read_result =
         Tools.execute ~session_dir:directory ~id:"demo"
@@ -285,7 +301,10 @@ let test_file_tools () =
         |> ok
       in
       assert (overwrite_result.Tool.exit_code = 0);
-      assert (overwrite_result.Tool.stdout = "wrote overwrite.txt: +2/1\n");
+      assert
+        (overwrite_result.Tool.stdout =
+         "write_file overwrite.txt: overwrote; lines=2; characters=9; bytes=9\n"
+         ^ "wrote overwrite.txt: +2/1\n");
       assert (read overwrite_path = "new\nlines");
       match
         Tools.execute ~session_dir:directory ~id:"demo"
@@ -320,11 +339,19 @@ let test_file_tools_absolute_write_line_count () =
               let first = write_absolute "first\n" in
               assert (first.Tool.exit_code = 0);
               assert
-                (first.Tool.stdout = Printf.sprintf "wrote %s: +1/0\n" path);
+                (first.Tool.stdout =
+                 Printf.sprintf
+                   "write_file %s: created; lines=1; characters=6; bytes=6\n"
+                   path
+                 ^ Printf.sprintf "wrote %s: +1/0\n" path);
               let second = write_absolute "second\nthird\n" in
               assert (second.Tool.exit_code = 0);
               assert
-                (second.Tool.stdout = Printf.sprintf "wrote %s: +2/1\n" path);
+                (second.Tool.stdout =
+                 Printf.sprintf
+                   "write_file %s: overwrote; lines=2; characters=13; bytes=13\n"
+                   path
+                 ^ Printf.sprintf "wrote %s: +2/1\n" path);
               assert (read path = "second\nthird\n"))))
 
 let test_file_tools_mounted_roots () =
@@ -683,6 +710,145 @@ let test_read_file_byte_paging () =
           expect_error_exact "byteOffset is too large for byteLimit"
             (read_file "long.txt"
                ["byteOffset", `Int max_int; "byteLimit", `Int 1]))))
+
+let test_read_file_repeat_whole_stub () =
+  with_temp_dir (fun directory ->
+      let id = "repeat-whole" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "zero\none\n";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let read_note () =
+            Tools.execute ~session_dir:directory ~id
+              ~call:(call "read_file" (`Assoc ["path", `String "note.txt"]))
+          in
+          let first = ok (read_note ()) in
+          assert (first.Tool.stdout = "zero\none\n");
+          let second = ok (read_note ()) in
+          assert
+            (second.Tool.stdout =
+             "[file: note.txt ... unchanged since last read (whole file, 9 bytes). The body is already in context; request a different range to read more.]\n");
+          assert (not (contains second.Tool.stdout "zero\none"));
+          write path "changed\n";
+          let third = ok (read_note ()) in
+          assert (third.Tool.stdout = "changed\n"))))
+
+let test_read_file_repeat_line_range_stub () =
+  with_temp_dir (fun directory ->
+      let id = "repeat-line-range" in
+      let workspace = make_workspace directory id in
+      write (Filename.concat workspace "lines.txt") "zero\none\ntwo\n";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let read_range offset limit =
+            Tools.execute ~session_dir:directory ~id
+              ~call:
+                (call "read_file"
+                   (`Assoc
+                      ["path", `String "lines.txt"; "offset", `Int offset;
+                       "limit", `Int limit]))
+          in
+          let read_page offset = read_range offset 1 in
+          let first = ok (read_page 0) in
+          assert (contains first.Tool.stdout "zero\n");
+          let second = ok (read_page 0) in
+          assert
+            (second.Tool.stdout =
+             "[file: lines.txt ... unchanged since last read (lines from 1 (requested limit 1), 13 bytes). The body is already in context; request a different range to read more.]\n");
+          assert (not (contains second.Tool.stdout "zero\n"));
+          let other = ok (read_page 1) in
+          assert (contains other.Tool.stdout "one\n");
+          let wide = ok (read_range 1 10) in
+          assert (wide.Tool.stdout = "one\ntwo\n");
+          let repeated_wide = ok (read_range 1 10) in
+          assert
+            (repeated_wide.Tool.stdout =
+             "[file: lines.txt ... unchanged since last read (lines from 2 (requested limit 10), 13 bytes). The body is already in context; request a different range to read more.]\n"))))
+
+let test_read_file_repeat_byte_range_stub () =
+  with_temp_dir (fun directory ->
+      let id = "repeat-byte-range" in
+      let workspace = make_workspace directory id in
+      write (Filename.concat workspace "bytes.txt") "abcdef";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let read_page offset =
+            Tools.execute ~session_dir:directory ~id
+              ~call:
+                (call "read_file"
+                   (`Assoc
+                      ["path", `String "bytes.txt"; "byteOffset", `Int offset;
+                       "byteLimit", `Int 2]))
+          in
+          let first = ok (read_page 1) in
+          assert
+            (first.Tool.stdout =
+             "bc\n[read_file truncated: total_bytes=6; next_offset=3]\n");
+          let second = ok (read_page 1) in
+          assert (contains second.Tool.stdout "already in context");
+          assert (not (contains second.Tool.stdout "bc"));
+          let other = ok (read_page 3) in
+          assert
+            (other.Tool.stdout =
+             "de\n[read_file truncated: total_bytes=6; next_offset=5]\n"))))
+
+let test_read_file_repeat_symlink_target () =
+  with_temp_dir (fun directory ->
+      let id = "repeat-symlink" in
+      let workspace = make_workspace directory id in
+      let target = Filename.concat workspace "target.txt" in
+      write target "target-body\n";
+      Unix.symlink "target.txt" (Filename.concat workspace "link.txt");
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let read_link () =
+            Tools.execute ~session_dir:directory ~id
+              ~call:(call "read_file" (`Assoc ["path", `String "link.txt"]))
+          in
+          let first = ok (read_link ()) in
+          assert (first.Tool.stdout = "target-body\n");
+          let second = ok (read_link ()) in
+          assert (contains second.Tool.stdout "already in context");
+          write target "changed-target\n";
+          let third = ok (read_link ()) in
+          assert (third.Tool.stdout = "changed-target\n"))))
+
+let test_read_file_compaction_reset () =
+  with_temp_dir (fun directory ->
+      let id = "repeat-compaction-reset" in
+      let workspace = make_workspace directory id in
+      write (Filename.concat workspace "note.txt") "body\n";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let read_note () =
+            Tools.execute ~session_dir:directory ~id
+              ~call:(call "read_file" (`Assoc ["path", `String "note.txt"]))
+          in
+          ignore (ok (read_note ()));
+          assert
+            (contains (ok (read_note ())).Tool.stdout "already in context");
+          (* No visible result remains after compaction or message-cap eviction. *)
+          Boilerplate.Read_tracker.reconcile ~session_dir:directory ~id
+            ~visible_results:[];
+          assert ((ok (read_note ())).Tool.stdout = "body\n"))))
+
+let test_read_file_resume_reset () =
+  with_temp_dir (fun directory ->
+      let id = "repeat-resume-reset" in
+      let workspace = make_workspace directory id in
+      write (Filename.concat workspace "note.txt") "body\n";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+          let read_note () =
+            Tools.execute ~session_dir:directory ~id
+              ~call:(call "read_file" (`Assoc ["path", `String "note.txt"]))
+          in
+          ignore (ok (read_note ()));
+          assert
+            (contains (ok (read_note ())).Tool.stdout "already in context");
+          Boilerplate.Read_tracker.reset ~session_dir:directory ~id;
+          assert ((ok (read_note ())).Tool.stdout = "body\n"))))
 
 let test_read_file_schema_paging () =
   let schema =
@@ -1404,7 +1570,7 @@ let test_edit_file_rejects_missing_old_text () =
       let workspace = make_workspace directory id in
       let path = Filename.concat workspace "note.txt" in
       write path "content";
-      expect_error_exact "oldText was not found in note.txt"
+      expect_error "oldText was not found in note.txt"
         (edit ~session_dir:directory ~id
            (`Assoc
               ["path", `String "note.txt";
@@ -1413,6 +1579,183 @@ let test_edit_file_rejects_missing_old_text () =
         (edit ~session_dir:directory ~id
            (`Assoc ["path", `String "note.txt"; "newText", `String "new"]));
       assert (read path = "content"))
+
+let test_edit_file_recovery_near_match () =
+  with_temp_dir (fun directory ->
+      let id = "edit-recovery-near" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      let original = "zero\n  beta gamma  \r\nlast\n" in
+      write path original;
+      match
+        edit ~session_dir:directory ~id
+          (`Assoc
+             ["path", `String "note.txt"; "oldText", `String "beta gamma\n";
+              "newText", `String "new"])
+      with
+      | Ok _ -> failwith "fuzzy edit was applied"
+      | Error error ->
+        let payload = recovery_payload error in
+        assert (json_string_field "status" payload = "candidate_found");
+        let candidates = json_list_field "candidates" payload in
+        assert (List.length candidates = 1);
+        let candidate = List.hd candidates in
+        assert (json_int_field "startLine" candidate = 2);
+        assert (json_int_field "endLine" candidate = 2);
+        assert (json_string_field "actualText" candidate = "  beta gamma  \r\n");
+        assert (read path = original))
+
+let test_edit_file_recovery_ambiguous () =
+  with_temp_dir (fun directory ->
+      let id = "edit-recovery-ambiguous" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      let original = "  alpha\n  beta\n\n  alpha\n  beta\n" in
+      write path original;
+      match
+        edit ~session_dir:directory ~id
+          (`Assoc
+             ["path", `String "note.txt"; "oldText", `String "alpha\nbeta";
+              "newText", `String "new"])
+      with
+      | Ok _ -> failwith "ambiguous fuzzy edit was applied"
+      | Error error ->
+        let payload = recovery_payload error in
+        assert (json_string_field "status" payload = "ambiguous");
+        let candidates = json_list_field "candidates" payload in
+        assert (List.length candidates = 2);
+        assert (read path = original))
+
+let test_edit_file_recovery_mixed_ambiguous () =
+  with_temp_dir (fun directory ->
+      let id = "edit-recovery-mixed" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      let original = "  alpha\n  beta\n\n  alpha\n  gamma\n" in
+      write path original;
+      match
+        edit ~session_dir:directory ~id
+          (`Assoc
+             ["path", `String "note.txt"; "oldText", `String "alpha\nbeta";
+              "newText", `String "new"])
+      with
+      | Ok _ -> failwith "mixed ambiguous edit was applied"
+      | Error error ->
+        let payload = recovery_payload error in
+        assert (json_string_field "status" payload = "ambiguous");
+        assert (List.length (json_list_field "candidates" payload) = 2);
+        assert (read path = original))
+
+let test_edit_file_recovery_preserves_blank_edges () =
+  with_temp_dir (fun directory ->
+      let id = "edit-recovery-blank-edges" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      let original = "\n  alpha\n\n  beta\n\n" in
+      write path original;
+      match
+        edit ~session_dir:directory ~id
+          (`Assoc
+             ["path", `String "note.txt";
+              "oldText", `String "\nalpha\n\nbeta\n\n";
+              "newText", `String "new"])
+      with
+      | Ok _ -> failwith "blank-edge edit was applied"
+      | Error error ->
+        let payload = recovery_payload error in
+        let candidate = List.hd (json_list_field "candidates" payload) in
+        assert (json_string_field "actualText" candidate = original);
+        assert (read path = original))
+
+let test_edit_file_recovery_leading_blank_edges_respect_window () =
+  with_temp_dir (fun directory ->
+      let id = "edit-recovery-leading-blank-window" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      let blanks count = String.concat "" (List.init count (fun _ -> "\n")) in
+      let original =
+        blanks 38 ^ "alpha beta gamma\n\ndelta epsilon zeta\n"
+      in
+      let old_text =
+        blanks 38 ^ "alpha beta gamma\ndelta epsilon zeta"
+      in
+      write path original;
+      match
+        edit ~session_dir:directory ~id
+          (`Assoc
+             ["path", `String "note.txt"; "oldText", `String old_text;
+              "newText", `String "new"])
+      with
+      | Ok _ -> failwith "over-window blank-edge edit was applied"
+      | Error error ->
+        let payload = recovery_payload error in
+        let candidates = json_list_field "candidates" payload in
+        assert (List.length candidates = 1);
+        let candidate = List.hd candidates in
+        assert (json_int_field "startLine" candidate = 2);
+        assert (json_int_field "endLine" candidate = 41);
+        assert (read path = original))
+
+let test_edit_file_recovery_generic_short_search () =
+  with_temp_dir (fun directory ->
+      let id = "edit-recovery-short" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "content";
+      match
+        edit ~session_dir:directory ~id
+          (`Assoc
+             ["path", `String "note.txt"; "oldText", `String "absent";
+              "newText", `String "new"])
+      with
+      | Ok _ -> failwith "short search edit was applied"
+      | Error error ->
+        let payload = recovery_payload error in
+        assert (json_string_field "status" payload = "no_candidate");
+        assert (json_list_field "candidates" payload = []);
+        assert (read path = "content"))
+
+let test_edit_file_recovery_budget () =
+  with_temp_dir (fun directory ->
+      let id = "edit-recovery-budget" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      write path "content";
+      let old_text =
+        String.concat "\n"
+          (List.init 41 (fun index -> Printf.sprintf "line_%d_value" index))
+      in
+      match
+        edit ~session_dir:directory ~id
+          (`Assoc
+             ["path", `String "note.txt"; "oldText", `String old_text;
+              "newText", `String "new"])
+      with
+      | Ok _ -> failwith "over-budget edit was applied"
+      | Error error ->
+        let payload = recovery_payload error in
+        assert (json_string_field "status" payload = "budget_exceeded");
+        assert (read path = "content"))
+
+let test_edit_file_recovery_payload_cap () =
+  with_temp_dir (fun directory ->
+      let id = "edit-recovery-cap" in
+      let workspace = make_workspace directory id in
+      let path = Filename.concat workspace "note.txt" in
+      let long = String.make 5000 'x' in
+      write path (long ^ "\n");
+      match
+        edit ~session_dir:directory ~id
+          (`Assoc
+             ["path", `String "note.txt"; "oldText", `String (long ^ "\n\n");
+              "newText", `String "new"])
+      with
+      | Ok _ -> failwith "over-budget recovery edit was applied"
+      | Error error ->
+        let payload = recovery_payload error in
+        assert (json_string_field "status" payload = "budget_exceeded");
+        assert (Boilerplate.Util.utf8_length (Yojson.Basic.to_string payload) <= 3600);
+        assert (read path = long ^ "\n"))
 
 let test_edit_file_rejects_empty_old_text () =
   with_temp_dir (fun directory ->
@@ -3766,6 +4109,29 @@ let test_validation_write_warning () =
     )
   )
 
+let test_validation_write_warning_does_not_echo_content () =
+  with_temp_dir (fun directory ->
+    let id = "validation-write-no-echo" in
+    let workspace = make_workspace directory id in
+    with_fake_sandbox directory (fun () ->
+      without_project (fun () ->
+        let validator = Filename.concat directory "validation-echo.sh" in
+        write validator "#!/bin/sh\nprintf 'secret-body\\n' >&2\nexit 9\n";
+        Unix.chmod validator 0o755;
+        let result =
+          validation_tool_env ~block:false validator (fun () ->
+            Tools.execute ~session_dir:directory ~id
+              ~call:
+                (call "write_file"
+                   (`Assoc
+                      ["path", `String "note.txt"; "content", `String "secret-body"])))
+        in
+        let output = ok result in
+        assert (contains output.Tool.stdout "validation warning");
+        assert (not (contains output.Tool.stdout "secret-body"));
+        assert (not (contains output.Tool.stderr "secret-body"));
+        assert (read (Filename.concat workspace "note.txt") = "secret-body"))))
+
 let test_validation_edit_warning_preserves_lint () =
   with_temp_dir (fun directory ->
     let id = "validation-edit-warning" in
@@ -3820,6 +4186,12 @@ let () =
   test_read_file_paging ();
   test_read_file_paging_errors ();
   test_read_file_byte_paging ();
+  test_read_file_repeat_whole_stub ();
+  test_read_file_repeat_line_range_stub ();
+  test_read_file_repeat_byte_range_stub ();
+  test_read_file_repeat_symlink_target ();
+  test_read_file_compaction_reset ();
+  test_read_file_resume_reset ();
   test_large_output_offload ();
   test_large_output_offload_detailed ();
   test_large_output_save_failure ();
@@ -3837,11 +4209,20 @@ let () =
   test_validation_write_blocking ();
   test_validation_edit_blocking ();
   test_validation_write_warning ();
+  test_validation_write_warning_does_not_echo_content ();
   test_validation_edit_warning_preserves_lint ();
   test_edit_file_schema ();
   test_edit_file_unique_replace ();
   test_edit_file_rejects_ambiguous_replacement ();
   test_edit_file_rejects_missing_old_text ();
+  test_edit_file_recovery_near_match ();
+  test_edit_file_recovery_ambiguous ();
+  test_edit_file_recovery_mixed_ambiguous ();
+  test_edit_file_recovery_preserves_blank_edges ();
+  test_edit_file_recovery_leading_blank_edges_respect_window ();
+  test_edit_file_recovery_generic_short_search ();
+  test_edit_file_recovery_budget ();
+  test_edit_file_recovery_payload_cap ();
   test_edit_file_rejects_empty_old_text ();
   test_edit_file_replace_all ();
   test_edit_file_deletes_text ();

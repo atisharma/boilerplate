@@ -1090,11 +1090,6 @@ let append_warning_lines text warnings =
       text ^ separator ^ warning ^ "\n")
     text warnings
 
-let append_output_warnings (output : Tool.output) warnings =
-  if output.exit_code = 0 then
-    { output with stdout = append_warning_lines output.stdout warnings }
-  else output
-
 let regular_file_line_count path =
   let missing_file () =
     try
@@ -1160,40 +1155,70 @@ let resolve_relative_write_path ~root path =
     | Unix.Unix_error (Unix.ENOENT, _, _) -> Ok resolved
     | Unix.Unix_error _ | Sys_error _ -> Error "could not inspect write path"
 
-let existing_write_line_count ~session_dir ~id path =
-  let resolved =
-    if not (Filename.is_relative path) then
-      valid_absolute_mount_path ~writable:true path
-    else
-      let* root =
-        match Project.of_env () with
-        | Ok (Some project) -> Ok project.Project.directory
-        | Ok None -> Result.map snd (canonical_workspace session_dir id)
-        | Error error -> Error error
-      in
-      let* path = resolve_relative_write_path ~root path in
-      match valid_absolute_mount_path ~writable:true path with
-      | Ok resolved -> Ok resolved
-      | Error error
-        when error = "tool path is outside the configured mounts"
-             && path_within root path ->
-        (* The project or workspace is a built-in writable root when no
-           configured mount shadows it. *)
-        Ok path
-      | Error error -> Error error
-  in
-  match resolved with
-  | Ok path -> regular_file_line_count path
-  | Error _ -> None
+type write_target_state = {
+  old_lines : int option;
+  existed : bool;
+}
 
-let append_write_confirmation (output : Tool.output) path content old_lines =
-  match old_lines with
-  | Some removed when output.Tool.exit_code = 0 ->
-    { output with
-      Tool.stdout =
-        append_warning_lines output.Tool.stdout
-          [Printf.sprintf "wrote %s: +%d/%d" path (Util.line_count content) removed] }
-  | _ -> output
+let resolve_write_path ~session_dir ~id path =
+  if not (Filename.is_relative path) then
+    valid_absolute_mount_path ~writable:true path
+  else
+    let* root =
+      match Project.of_env () with
+      | Ok (Some project) -> Ok project.Project.directory
+      | Ok None -> Result.map snd (canonical_workspace session_dir id)
+      | Error error -> Error error
+    in
+    let* path = resolve_relative_write_path ~root path in
+    match valid_absolute_mount_path ~writable:true path with
+    | Ok resolved -> Ok resolved
+    | Error error
+      when error = "tool path is outside the configured mounts"
+           && path_within root path ->
+      (* The project or workspace is a built-in writable root when no
+         configured mount shadows it. *)
+      Ok path
+    | Error error -> Error error
+
+let write_target_state ~session_dir ~id path =
+  match resolve_write_path ~session_dir ~id path with
+  | Error _ ->
+    (* If the pre-write path cannot be inspected, do not claim that an
+       existing file was created. The write itself remains authoritative. *)
+    { old_lines = None; existed = true }
+  | Ok resolved ->
+    let old_lines = regular_file_line_count resolved in
+    let existed =
+      try
+        ignore (Unix.lstat resolved);
+        true
+      with
+      | Unix.Unix_error (Unix.ENOENT, _, _) -> false
+      | Unix.Unix_error _ | Sys_error _ -> true
+    in
+    { old_lines; existed }
+
+let redact_write_content content text =
+  if content = "" then text else replace_occurrences text content "[redacted]"
+
+let write_confirmation path content state warnings =
+  let action = if state.existed then "overwrote" else "created" in
+  let stats =
+    Printf.sprintf
+      "write_file %s: %s; lines=%d; characters=%d; bytes=%d\n" path action
+      (Util.line_count content) (Util.utf8_length content) (String.length content)
+  in
+  let confirmation =
+    match state.old_lines with
+    | Some removed ->
+      stats
+      ^ Printf.sprintf "wrote %s: +%d/%d\n" path (Util.line_count content) removed
+    | None -> stats
+  in
+  let warnings = List.map (redact_write_content content) warnings in
+  { Tool.stdout = append_warning_lines confirmation warnings;
+    stderr = ""; exit_code = 0; truncated = false }
 
 let finish_edit ~session_dir ~id ~timeout_seconds ~lint confirmation =
   match lint with
@@ -1227,6 +1252,270 @@ let finish_edit ~session_dir ~id ~timeout_seconds ~lint confirmation =
           stderr;
           exit_code = output.Tool.exit_code;
           truncated = output.Tool.truncated })
+
+type edit_recovery_line = {
+  start : int;
+  finish : int;
+  normalized : string;
+}
+
+type edit_recovery_candidate = {
+  start_line : int;
+  end_line : int;
+  match_category : string;
+  difference_notes : string;
+  actual_text : string;
+}
+
+exception Edit_recovery_budget_exceeded
+
+let edit_recovery_lines text =
+  let length = String.length text in
+  let make_line start finish =
+    { start; finish;
+      normalized = String.trim (String.sub text start (finish - start)) }
+  in
+  let rec loop start index acc =
+    if index = length then
+      if start < length then List.rev (make_line start length :: acc)
+      else List.rev acc
+    else if text.[index] = '\n' then
+      let finish = index + 1 in
+      let line =
+        { start; finish;
+          normalized = String.trim (String.sub text start (index - start)) }
+      in
+      loop finish finish (line :: acc)
+    else loop start (index + 1) acc
+  in
+  loop 0 0 []
+
+let edit_recovery_significant text =
+  edit_recovery_lines text
+  |> List.filter_map (fun line ->
+       if line.normalized = "" then None else Some line.normalized)
+
+let edit_recovery_word_character = function
+  | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' | '$' -> true
+  | _ -> false
+
+let edit_recovery_word_count text =
+  String.fold_left
+    (fun count character ->
+      count + if edit_recovery_word_character character then 1 else 0)
+    0 text
+
+let edit_recovery_edit_distance_at_most a b maximum =
+  let a_length = String.length a in
+  let b_length = String.length b in
+  if abs (a_length - b_length) > maximum then false
+  else if a_length = 0 then b_length <= maximum
+  else if b_length = 0 then a_length <= maximum
+  else
+    let previous = ref (Array.init (b_length + 1) (fun index -> index)) in
+    let current = ref (Array.make (b_length + 1) 0) in
+    let rec row index =
+      if index > a_length then (!previous).(b_length) <= maximum
+      else (
+        let current_row = !current in
+        let previous_row = !previous in
+        current_row.(0) <- index;
+        for column = 1 to b_length do
+          let cost = if a.[index - 1] = b.[column - 1] then 0 else 1 in
+          current_row.(column) <-
+            min
+              (min (previous_row.(column) + 1) (current_row.(column - 1) + 1))
+              (previous_row.(column - 1) + cost)
+        done;
+        let swap = !previous in
+        previous := !current;
+        current := swap;
+        row (index + 1))
+    in
+    row 1
+
+let edit_recovery_fuzzy_match needle candidate =
+  match needle, candidate with
+  | [ expected ], [ actual ] ->
+    let longest = max (String.length expected) (String.length actual) in
+    if longest > 192 then false
+    else
+      let maximum = if longest > 64 then 1 else 2 in
+      edit_recovery_edit_distance_at_most expected actual maximum
+  | _ when List.length needle = List.length candidate ->
+    let unchanged =
+      List.fold_left2
+        (fun count expected actual -> count + if expected = actual then 1 else 0)
+        0 needle candidate
+    in
+    unchanged >= 1 && List.length needle - unchanged <= 1
+  | _ -> false
+
+let edit_recovery_make_candidate original lines start finish category notes =
+  let first = lines.(start) in
+  let last = lines.(finish) in
+  { start_line = start + 1; end_line = finish + 1; match_category = category;
+    difference_notes = notes;
+    actual_text =
+      String.sub original first.start (last.finish - first.start) }
+
+let edit_recovery_find_candidates original old_text =
+  let lines = Array.of_list (edit_recovery_lines original) in
+  let needle = edit_recovery_significant old_text in
+  let needle_count = List.length needle in
+  let old_lines = edit_recovery_lines old_text in
+  let leading_blank_lines =
+    let rec count = function
+      | line :: rest when line.normalized = "" -> 1 + count rest
+      | _ -> 0
+    in
+    count old_lines
+  in
+  let trailing_blank_lines =
+    let rec count = function
+      | line :: rest when line.normalized = "" -> 1 + count rest
+      | _ -> 0
+    in
+    count (List.rev old_lines)
+  in
+  if needle_count = 0 then `Complete ([], [])
+  else
+    let exact = ref [] in
+    let fuzzy = ref [] in
+    let comparisons = ref 0 in
+    let max_lines = 4096 in
+    let max_comparisons = 1024 in
+    let extend_blank_edges start finish =
+      let rec leading start remaining =
+        if remaining > 0 && start > 0 && finish - start + 1 < 40
+           && lines.(start - 1).normalized = ""
+        then leading (start - 1) (remaining - 1)
+        else start
+      in
+      let start = leading start leading_blank_lines in
+      let rec trailing finish remaining =
+        if remaining > 0 && finish + 1 < Array.length lines
+           && lines.(finish + 1).normalized = "" && finish + 1 - start < 40
+        then trailing (finish + 1) (remaining - 1)
+        else finish
+      in
+      start, trailing finish trailing_blank_lines
+    in
+    let add start finish category =
+      let start, finish = extend_blank_edges start finish in
+      let candidate =
+        edit_recovery_make_candidate original lines start finish category
+          (if category = "whitespace" then
+             "leading/trailing whitespace, blank lines, or line endings differ"
+           else
+             "case-sensitive small difference with unchanged anchors")
+      in
+      if category = "whitespace" then (
+        if List.length !exact < 2 then exact := candidate :: !exact)
+      else if List.length !fuzzy < 2 then fuzzy := candidate :: !fuzzy
+    in
+    let rec scan_start start =
+      if List.length !exact >= 2 || start >= Array.length lines then ()
+      else if start >= max_lines then raise Edit_recovery_budget_exceeded
+      else if lines.(start).normalized = "" then scan_start (start + 1)
+      else scan_end start start 0 []
+    and scan_end start finish count significant =
+      if finish >= Array.length lines || finish >= start + 40 then
+        scan_start (start + 1)
+      else
+        let line = lines.(finish) in
+        let count, significant =
+          if line.normalized = "" then count, significant
+          else count + 1, line.normalized :: significant
+        in
+        if count = needle_count then (
+          if !comparisons >= max_comparisons then
+            raise Edit_recovery_budget_exceeded;
+          incr comparisons;
+          let candidate = List.rev significant in
+          if candidate = needle then add start finish "whitespace"
+          else if edit_recovery_fuzzy_match needle candidate then
+            add start finish "fuzzy";
+          scan_start (start + 1))
+        else if count > needle_count then scan_start (start + 1)
+        else scan_end start (finish + 1) count significant
+    in
+    try
+      scan_start 0;
+      `Complete (List.rev !exact, List.rev !fuzzy)
+    with Edit_recovery_budget_exceeded -> `Budget
+
+let edit_recovery_payload path status candidates =
+  let candidate_json candidate =
+    `Assoc
+      ["startLine", `Int candidate.start_line;
+       "endLine", `Int candidate.end_line;
+       "matchCategory", `String candidate.match_category;
+       "differenceNotes", `String candidate.difference_notes;
+       "actualText", `String candidate.actual_text;
+       "truncated", `Bool false]
+  in
+  let next_action =
+    match status with
+    | "candidate_found" | "ambiguous" ->
+      "retry edit_file with exact actualText; no fuzzy edit was applied"
+    | "budget_exceeded" ->
+      "read the relevant range and retry with a smaller search"
+    | _ -> "read the file and retry with exact current text"
+  in
+  `Assoc
+    ["version", `Int 1; "reason", `String "oldText_not_found";
+     "path", `String (Util.clip_utf8 path 240); "status", `String status;
+     "candidates", `List (List.map candidate_json candidates);
+     "nextAction", `String next_action]
+
+let edit_recovery_error path status candidates =
+  let encode status candidates =
+    Yojson.Basic.to_string (edit_recovery_payload path status candidates)
+  in
+  let payload = encode status candidates in
+  let payload =
+    if Util.utf8_length payload <= 3600 then payload
+    else encode "budget_exceeded" []
+  in
+  Printf.sprintf "oldText was not found in %s\n%s\n" path payload
+
+let edit_recovery_failure path original old_text =
+  if edit_recovery_word_count old_text < 8 then
+    edit_recovery_error path "no_candidate" []
+  else if List.length (edit_recovery_lines old_text) > 40
+          || Util.utf8_length old_text > 8000
+          || Util.utf8_length original > 1000000
+  then edit_recovery_error path "budget_exceeded" []
+  else
+    match edit_recovery_find_candidates original old_text with
+    | `Budget -> edit_recovery_error path "budget_exceeded" []
+    | `Complete (exact, fuzzy) ->
+      let merged =
+        List.fold_left
+          (fun acc candidate ->
+            if List.exists
+                 (fun existing ->
+                   existing.start_line = candidate.start_line
+                   && existing.end_line = candidate.end_line)
+                 acc
+            then acc
+            else acc @ [candidate])
+          [] (exact @ fuzzy)
+      in
+      let status =
+        match merged with
+        | [] -> "no_candidate"
+        | [_] -> "candidate_found"
+        | _ -> "ambiguous"
+      in
+      let candidates =
+        match merged with
+        | [] -> []
+        | [candidate] -> [candidate]
+        | first :: second :: _ -> [first; second]
+      in
+      edit_recovery_error path status candidates
 
 let execute_edit_file ~session_dir ~id arguments =
   let* path = required_string "path" arguments in
@@ -1281,7 +1570,7 @@ let execute_edit_file ~session_dir ~id arguments =
       resolved_path
   in
   let count, first = count_occurrences original old_text in
-  if count = 0 then Error (Printf.sprintf "oldText was not found in %s" path)
+  if count = 0 then Error (edit_recovery_failure path original old_text)
   else if count > 1 && not replace_all then
     Error
       (Printf.sprintf
@@ -1786,22 +2075,27 @@ let exempt_from_offload (call : Model.tool_call) =
           | _ -> false))
 
 let offload_large_output ~session_dir ~id ~call output =
-  if exempt_from_offload call then
-    output
-  else
-    let text = output_text output in
-    if utf8_length text <= inline_output_threshold then output
+  let output =
+    if exempt_from_offload call then output
     else
-      match save_large_result ~session_dir ~id text with
-      | None -> output
-      | Some filename ->
-        let relative_path = results_mount_name ^ "/" ^ filename in
-        let notice =
-          Printf.sprintf
-            "Full output saved to %s (original size: %d characters).\n%s"
-            relative_path (utf8_length text) (large_output_excerpt text)
-        in
-        { output with Tool.stdout = notice; stderr = ""; truncated = true }
+      let text = output_text output in
+      if utf8_length text <= inline_output_threshold then output
+      else
+        match save_large_result ~session_dir ~id text with
+        | None -> output
+        | Some filename ->
+          let relative_path = results_mount_name ^ "/" ^ filename in
+          let notice =
+            Printf.sprintf
+              "Full output saved to %s (original size: %d characters).\n%s"
+              relative_path (utf8_length text) (large_output_excerpt text)
+          in
+          { output with Tool.stdout = notice; stderr = ""; truncated = true }
+  in
+  if call.Model.name = "read_file" then
+    Read_tracker.mark_visible ~session_dir ~id ~call_id:call.Model.id
+      ~result_text:(output_text output);
+  output
 
 let offset_error_prefix = "__boilerplate_read_file_offset__: "
 
@@ -1880,6 +2174,63 @@ let execute_byte_paged_read ~timeout_seconds ~session_dir ~id ~offset ~limit
     path =
   execute_paged_read_with_script ~script:byte_paged_read_script ~timeout_seconds
     ~session_dir ~id ~offset ~limit path
+
+let read_root ~session_dir ~id =
+  match Project.of_env () with
+  | Ok (Some project) -> Ok project.Project.directory
+  | Ok None -> Result.map snd (canonical_workspace session_dir id)
+  | Error error -> Error error
+
+let read_target_metadata ~session_dir ~id path =
+  let relative_root, candidate =
+    if Filename.is_relative path then (
+      match read_root ~session_dir ~id with
+      | Error _ -> None, None
+      | Ok root -> Some root, Some (Filename.concat root path))
+    else None, Some path
+  in
+  match candidate with
+  | None -> None
+  | Some candidate -> (
+    match canonical_path candidate with
+    | Error _ -> None
+    | Ok canonical -> (
+      match relative_root with
+      | Some root when not (path_within root canonical) -> None
+      | _ -> (
+        try
+          let stats = Unix.stat canonical in
+          if stats.Unix.st_kind = Unix.S_REG then
+            Some (canonical, stats.Unix.st_mtime, stats.Unix.st_size)
+          else None
+        with Unix.Unix_error _ | Sys_error _ -> None)))
+
+let read_stub_path path =
+  String.map
+    (fun character ->
+      match character with '\n' | '\r' | '\t' -> ' ' | character -> character)
+    (Util.clip_utf8 path 240)
+
+let read_stub path paging size =
+  let range =
+    match paging with
+    | Read_tracker.Whole -> "whole file"
+    | Read_tracker.Line_range (offset, limit) ->
+      Printf.sprintf "lines from %d (requested limit %d)" (offset + 1) limit
+    | Read_tracker.Byte_range (offset, limit) ->
+      Printf.sprintf "bytes %d-%d" offset (min size (offset + limit))
+  in
+  Printf.sprintf
+    "[file: %s ... unchanged since last read (%s, %d bytes). The body is already in context; request a different range to read more.]\n"
+    (read_stub_path path) range size
+
+let record_read_result ~session_dir ~id ~call ~path ~paging output =
+  if output.Tool.exit_code = 0 then
+    match read_target_metadata ~session_dir ~id path with
+    | None -> ()
+    | Some (canonical, mtime, size) ->
+      Read_tracker.record ~session_dir ~id ~call_id:call.Model.id ~path:canonical
+        ~paging ~mtime ~size ~result_text:(output_text output)
 
 (* technical-debt: this dispatcher and its web_search argument parser are
    large; upgrade path: extract a private parser only with focused tests. *)
@@ -2025,17 +2376,50 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
       else Ok ()
     in
     let* () = valid_tool_path ~writable:false path in
-    let* path = file_tool_path path in
-    if byte_paging then
-      execute_byte_paged_read ~timeout_seconds ~session_dir ~id
-        ~offset:byte_offset ~limit:byte_limit path
-    else if line_paging then
-      execute_paged_read ~timeout_seconds ~session_dir ~id
-        ~offset:(Option.value ~default:0 offset)
-        ~limit:(Option.value ~default:400 limit) path
+    let display_path = path in
+    let track_read = not (is_results_path path) in
+    let* tool_path = file_tool_path path in
+    let line_offset = Option.value ~default:0 offset in
+    let line_limit = Option.value ~default:400 limit in
+    let paging =
+      if byte_paging then Read_tracker.Byte_range (byte_offset, byte_limit)
+      else if line_paging then Read_tracker.Line_range (line_offset, line_limit)
+      else Read_tracker.Whole
+    in
+    let metadata =
+      if track_read then read_target_metadata ~session_dir ~id tool_path else None
+    in
+    let unchanged =
+      match metadata with
+      | Some (canonical, mtime, size) ->
+        Read_tracker.unchanged ~session_dir ~id ~path:canonical ~paging ~mtime ~size
+      | None -> false
+    in
+    if unchanged then
+      let size =
+        match metadata with Some (_, _, size) -> size | None -> assert false
+      in
+      Ok
+        { Tool.stdout = read_stub display_path paging size;
+          stderr = ""; exit_code = 0; truncated = false }
     else
-      execute_tool ~timeout_seconds ~session_dir ~id
-        ~argv:["/bin/cat"; "--"; path])
+      let result =
+        if byte_paging then
+          execute_byte_paged_read ~timeout_seconds ~session_dir ~id
+            ~offset:byte_offset ~limit:byte_limit tool_path
+        else if line_paging then
+          execute_paged_read ~timeout_seconds ~session_dir ~id
+            ~offset:line_offset ~limit:line_limit tool_path
+        else
+          execute_tool ~timeout_seconds ~session_dir ~id
+            ~argv:["/bin/cat"; "--"; tool_path]
+      in
+      match result with
+      | Error error -> Error error
+      | Ok output ->
+        if track_read then
+          record_read_result ~session_dir ~id ~call ~path:tool_path ~paging output;
+        Ok output)
   | "view_image" -> Error "view_image requires agent-loop interception"
   | "write_file" -> (
     let* path = required_string "path" call.Model.arguments in
@@ -2045,15 +2429,19 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
     in
     let* () = valid_tool_path ~writable:true path in
     let* warnings = Validation.validate_content ~path ~content in
-    let old_lines = existing_write_line_count ~session_dir ~id path in
+    let target_state = write_target_state ~session_dir ~id path in
     (match
        execute_tool ~timeout_seconds ~session_dir ~id
          ~argv:["/bin/sh"; "-c"; "printf %s \"$1\" > \"$2\""; "sh"; content; path]
      with
     | Error error -> Error error
+    | Ok output when output.Tool.exit_code = 0 ->
+      Ok (write_confirmation path content target_state warnings)
     | Ok output ->
-      let output = append_write_confirmation output path content old_lines in
-      Ok (append_output_warnings output warnings)))
+      Ok
+        { output with
+          Tool.stdout = redact_write_content content output.Tool.stdout;
+          stderr = redact_write_content content output.Tool.stderr }))
   | "edit_file" -> execute_edit_file ~session_dir ~id call.Model.arguments
   | "search_files" ->
     execute_search_files ~session_dir ~id call.Model.arguments

@@ -988,6 +988,25 @@ let append_turn_content_with_thinking store ~id ~prompt ~reply ~thinking =
 let append_tool_call_with_thinking store ~id ~text ~calls ~thinking =
   store.Store.append_tool_call_with_thinking_unlocked ~id ~text ~calls ~thinking
 
+let visible_tool_results messages =
+  List.filter_map
+    (fun (message : Context.message) ->
+      if message.Context.role <> "toolResult" then None
+      else
+        match message.Context.tool_call_id with
+        | None -> None
+        | Some call_id -> (
+          match
+            Content.text (`Assoc ["content", message.Context.content])
+          with
+          | Ok text -> Some (call_id, text)
+          | Error _ -> None))
+    messages
+
+let reconcile_read_tracker ~session_dir ~id messages =
+  Read_tracker.reconcile ~session_dir ~id
+    ~visible_results:(visible_tool_results messages)
+
 let with_system_prompt system_prompt messages =
   let messages =
     List.filter (fun message -> message.Context.role <> "system") messages
@@ -1630,6 +1649,7 @@ let maybe_auto_compact ~store ~model ~id ~settings ~session ~estimate_messages
           | Ok entry_id ->
             auto_compact_attempted := true;
             last_prompt_tokens := None;
+            Read_tracker.reset ~session_dir:store.Store.session_dir ~id;
             let* after_session = store.Store.read ~id in
             let* after_messages = Context.messages after_session in
             on_context_compacted
@@ -1673,6 +1693,7 @@ let prepare_chat_messages ~on_summary_call ~system_prompt ~model
   let model_messages =
     Context.compact_old_tool_results ~keep_recent_turns:3 durable_messages
   in
+  reconcile_read_tracker ~session_dir:store.Store.session_dir ~id model_messages;
   let messages = with_system_prompt system_prompt (model_messages @ [user_message]) in
   let* () =
     Image.validate_request
@@ -1769,6 +1790,7 @@ let compact_context_result ~store ~model ~id ~on_summary_call ~call =
          | Error error when Compaction.is_nothing_to_compact error -> Ok None
          | Error error -> Error error
          | Ok entry_id ->
+           Read_tracker.reset ~session_dir:store.Store.session_dir ~id;
            let* after_session = store.Store.read ~id in
            let* after_messages = Context.messages after_session in
            Ok
@@ -2066,6 +2088,8 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
           let model_messages =
             Context.compact_old_tool_results ~keep_recent_turns:3 durable_messages
           in
+          reconcile_read_tracker ~session_dir:store.Store.session_dir ~id
+            model_messages;
           let messages =
             if first then model_messages @ [user_message] else model_messages
           in
