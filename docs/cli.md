@@ -74,6 +74,10 @@ the session ID or files. Rollback appends a custom
 navigation marker instead of deleting history.
 `/fork [ENTRY_ID [NEW_ID]]` forks the current session at an entry, defaulting
 to the active leaf and generating a new session id when omitted.
+`import-pi SOURCE_PATH NEW_ID` migrates a pi session JSONL of version 1, 2, or
+3 into a new version-3 boilerplate session. The source is opened read-only;
+see the [migration contract](../project/SPEC.md#pi-migration-and-branchcontext-edit-contract)
+for the full contract.
 Compaction appends a checkpoint and changes
 the model-visible context projection without rewriting earlier entries. An attached project
 is recorded additively as `projectDir` and `projectReadOnly` in the session header; the
@@ -279,6 +283,7 @@ Build the executable with `dune build @all` (see
 ```sh
 ./boilerplate --session-dir ./sessions new demo
 ./boilerplate --session-dir ./sessions append demo user 'hello'
+./boilerplate --session-dir ./sessions import-pi /path/to/pi-session.jsonl imported-id
 ./boilerplate --session-dir ./sessions run demo provider/model 'hello'
 ./boilerplate --session-dir ./sessions run --profile routine demo 'hello'
 ./boilerplate --session-dir ./sessions run-tools demo provider/model 'use the shell tool'
