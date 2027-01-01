@@ -402,19 +402,19 @@ let test_file_tools_mounted_roots () =
                    (`Assoc [ "path", `String ro_file;
                              "oldText", `String "readonly";
                              "newText", `String "no" ]));
-              expect_error "granted mounts"
+              expect_error "configured mounts"
                 (execute "read_file" (`Assoc [ "path", `String secret ]));
-              expect_error "granted mounts"
+              expect_error "configured mounts"
                 (execute "read_file" (`Assoc [ "path", `String escape ]));
               expect_error "symlink escape"
                 (execute "write_file"
                    (`Assoc [ "path", `String dangling; "content", `String "no" ]));
-              expect_error "granted mounts"
+              expect_error "configured mounts"
                 (edit ~session_dir:directory ~id:"demo"
                    (`Assoc [ "path", `String escape;
                              "oldText", `String "secret";
                              "newText", `String "no" ]));
-              expect_error "granted mounts"
+              expect_error "configured mounts"
                 (edit ~session_dir:directory ~id:"demo"
                    (`Assoc [ "path", `String secret;
                              "oldText", `String "secret";
@@ -1481,7 +1481,7 @@ let test_edit_file_rejects_unsafe_paths () =
               "oldText", `String "old"; "newText", `String "new"])
       in
       expect_error "tool path contains traversal" (run "../outside/secret.txt");
-      expect_error "granted mounts" (run outside_file);
+      expect_error "configured mounts" (run outside_file);
       expect_error "tool path must be a non-empty relative path" (run "");
       expect_error "is not a regular file" (run "link.txt");
       expect_error "tool path escapes the workspace" (run "escape/secret.txt");
@@ -1845,7 +1845,7 @@ let test_path_and_array_validation () =
           ~call:(call "read_file" (`Assoc ["path", `String path]))
       in
       expect_error "tool path must be a non-empty relative path" (read_file "");
-      expect_error "granted mounts" (read_file "/abs");
+      expect_error "configured mounts" (read_file "/abs");
       expect_error "tool path contains traversal" (read_file "a/../b");
       expect_error "empty" (read_file "a//b");
       expect_error "backslashes" (read_file "a\\b");

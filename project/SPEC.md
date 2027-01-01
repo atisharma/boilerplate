@@ -192,8 +192,8 @@ They do not provide per-command help.
   `sandbox.sh` binds the directory read-only at `/opt/boilerplate-docs` inside
   the sandbox without modifying the host workspace, and `read_file` and
   `search_files` translate the reserved `.boilerplate-docs/` path prefix to
-  `/opt/boilerplate-docs/`. Documentation can be edited through the writable
-  project path `/workspace` or a writable configured mount at its host path. The
+  `/opt/boilerplate-docs/`. Documentation can be edited through a writable
+  configured mount at its host path. The
   built-in `/opt/boilerplate-docs` bind is a read-only view; a configured mount
   at that destination takes precedence as described below. When resolved, a
   workspace entry named `.boilerplate-docs` is rejected explicitly before sandbox
@@ -277,7 +277,7 @@ They do not provide per-command help.
   `timeout_seconds` overriding `[sandbox] tool_timeout_seconds` /
   `BOILERPLATE_TOOL_TIMEOUT` for one call (schema default 30 seconds); the
   `subagent` tool's optional `timeout_seconds` defaults to 600 seconds. Host-side
-  `edit_file` confinement uses the same canonical project root or a granted
+  `edit_file` confinement uses the same canonical project root or a configured
   read-write mount, rejects traversal and symlink escapes, and returns
   `project is read-only` before
   writing when read-only mode is active. Session-directory paths within the
@@ -295,7 +295,7 @@ They do not provide per-command help.
 
 ### System prompts and early context
 
-- The embedded base prompt states the harness role, workspace/read-only path boundaries, `/workspace` shell isolation, relative file-tool paths and absolute paths inside granted mounts, the built-in read-only documentation mount, schema-driven tool use, skill loading with `skill_read`, read-only skill resources, memory/scratchpad distinction, the daily-log rule (write `daily/YYYY-MM-DD.md`
+- The embedded base prompt states the harness role, workspace/read-only path boundaries, `/workspace` shell isolation, relative file-tool paths and absolute paths inside configured mounts, the built-in read-only documentation mount, schema-driven tool use, skill loading with `skill_read`, read-only skill resources, memory/scratchpad distinction, the daily-log rule (write `daily/YYYY-MM-DD.md`
 through `memory_write(target="daily")` after meaningful interactions with a
 summary and a pointer to the durable record), task discipline (read before
 editing, smallest coherent change, verify with tests/commands and report what
@@ -398,8 +398,8 @@ concise responses with paths. A replacement file replaces this base while the do
   and includes descendant usage without copying records into the parent. A failed tool execution, including an unknown tool, execution error, or nonzero exit, is returned to the model as a failed tool result and the loop continues; only fatal store, model, usage-append, or tool-loop errors abort the run. With `max_identical_tool_failures > 0`, consecutive failures with identical tool name, canonical JSON arguments, and result text stop at the limit with exactly `Stopped this turn because the same tool call failed repeatedly. Send a new message to try a different approach.` Success or any different failure resets the count.
 - The model-facing `shell` tool, CLI `shell` command, and `edit_file` post-edit `lint` command execute commands through non-interactive bash with profiles, rc files, and `BASH_ENV` disabled (`/usr/bin/env -u BASH_ENV /bin/bash --noprofile --norc -c COMMAND`). Fixed internal helpers for `write_file` and paged reads remain POSIX `/bin/sh`; validation commands execute directly without a shell.
 - The `edit_file` tool accepts required string `path`, `oldText`, and `newText`, optional boolean `replaceAll` (default `false`), and optional string `lint`. The aliases `old_string`, `new_string`, and `replace_all` are accepted. It replaces exact, non-overlapping occurrences in a regular file in the attached project or isolated workspace, requires a unique match unless `replaceAll` is true, rejects empty search text and unsafe paths, and writes through a temporary file plus atomic rename while preserving permissions. Files are limited to 16 MiB. A non-empty `lint` command runs after the edit in the same project or session sandbox; lint failure is reported with the edit retained and does not roll back the write. A read-only project rejects the edit with `project is read-only`.
-- The `read_file`, `write_file`, `edit_file`, and `search_files` tools MAY accept `.` components such as `./note.txt` and `a/./b` in relative paths, canonicalised within the attached project or workspace; relative `..`, empty components, backslashes, NUL, and symlink escapes are rejected. They also accept absolute paths canonicalised inside a granted sandbox mount: `read-write` mounts for `write_file` and `edit_file`, and any configured `read-only`, `secrets`, or `read-write` mount for `read_file` and `search_files`. Absolute paths reject `..`, empty components, backslashes, NUL, symlink escapes, dangling final symlinks, and locations outside the granted mounts; the deepest matching canonical mount determines the effective access, with read-write winning at identical paths. A read-only project attachment still rejects relative project edits; absolute
-paths inside granted read-write mounts are unaffected.
+- The `read_file`, `write_file`, `edit_file`, and `search_files` tools MAY accept `.` components such as `./note.txt` and `a/./b` in relative paths, canonicalised within the attached project or workspace; relative `..`, empty components, backslashes, NUL, and symlink escapes are rejected. They also accept absolute paths canonicalised inside a configured sandbox mount: `read-write` mounts for `write_file` and `edit_file`, and any configured `read-only`, `secrets`, or `read-write` mount for `read_file` and `search_files`. Absolute paths reject `..`, empty components, backslashes, NUL, symlink escapes, dangling final symlinks, and locations outside the configured mounts; the deepest matching canonical mount determines the effective access, with read-write winning at identical paths. A read-only project attachment still rejects relative project edits; absolute
+paths inside configured read-write mounts are unaffected.
 - `read_file` accepts optional zero-based non-negative `offset` (default 0) and `limit` (1..2000). Supplying either pages whole lines with default limit 400, no line-number prefixes, and a final `[read_file truncated: total_lines=N; next_offset=M]` trailer plus `truncated=true` when later lines exist. Offset at or beyond EOF is an explicit error (empty files allow offset 0 only); invalid types and bounds are errors. Omitting all paging options retains whole-file reads. For long single lines, `read_file` also accepts optional zero-based non-negative `byteOffset` (default 0) and `byteLimit` (1..1000000, default 8000); supplying either pages raw bytes and cannot be combined with `offset`/`limit`. Byte paging uses the trailer `[read_file truncated: total_bytes=N; next_offset=M]` with `truncated=true` when later bytes exist, rejects an offset at or beyond EOF with `offset N is beyond end of file (total M bytes)`, and may split a UTF-8 code point. Line paging does not split lines, so retrieving the middle of a line longer than the per-stream capture bound requires byte paging.
 - `search_files` accepts optional boolean `regex` (default `false`), `mode`
   (`content`, `files_with_matches`, or `count`; default `content`), `contextLines`

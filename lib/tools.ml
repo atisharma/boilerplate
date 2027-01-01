@@ -77,7 +77,7 @@ let process_schema =
 
 let read_schema =
   function_schema "read_file"
-    "Read a file from the attached project or session workspace, a granted sandbox mount, read-only .boilerplate-docs documentation, or .boilerplate-results; optional offset/limit pages whole lines, and byteOffset/byteLimit pages raw bytes for long lines; cannot combine the two modes"
+    "Read a file from the attached project or session workspace, a configured sandbox mount, read-only .boilerplate-docs documentation, or .boilerplate-results; optional offset/limit pages whole lines, and byteOffset/byteLimit pages raw bytes for long lines; cannot combine the two modes"
     (`Assoc
        ["path", string_property;
         "offset",
@@ -105,7 +105,7 @@ let view_image_schema =
     (`Assoc ["path", string_property]) [`String "path"]
 
 let write_schema =
-  function_schema "write_file" "Write a file in the attached project, session workspace, or a granted read-write sandbox mount"
+  function_schema "write_file" "Write a file in the attached project, session workspace, or a configured read-write sandbox mount"
     (`Assoc
        ["path", string_property; "content", string_property;
         "timeout_seconds", timeout_property])
@@ -113,7 +113,7 @@ let write_schema =
 
 let edit_schema =
   function_schema "edit_file"
-    "Replace exact text in an attached project, workspace, or granted read-write sandbox mount file; optionally run a lint command after editing"
+    "Replace exact text in an attached project, workspace, or configured read-write sandbox mount file; optionally run a lint command after editing"
     (`Assoc
        ["path", string_property;
         "oldText", string_property;
@@ -126,7 +126,7 @@ let edit_schema =
 
 let search_schema =
   function_schema "search_files"
-    "Search files in the attached project or session workspace, a granted sandbox mount, or the read-only .boilerplate-docs documentation path"
+    "Search files in the attached project or session workspace, a configured sandbox mount, or the read-only .boilerplate-docs documentation path"
     (`Assoc
        ["pattern", string_property; "path", string_property;
         "regex",
@@ -658,6 +658,18 @@ let canonical_path path =
       (Printf.sprintf "%s: %s" path (unix_error operation argument error))
   | Sys_error message -> Error message
 
+let rec check_no_symlink_ancestors path =
+  let parent = Filename.dirname path in
+  if parent = path then Ok ()
+  else
+    match Unix.lstat parent with
+    | { Unix.st_kind = Unix.S_LNK; _ } ->
+      Error (parent ^ " is a symlink escape")
+    | _ -> check_no_symlink_ancestors parent
+    | exception Unix.Unix_error (Unix.ENOENT, _, _) ->
+      check_no_symlink_ancestors parent
+    | exception _ -> Ok ()
+
 let valid_absolute_mount_path ~writable path =
   let* () =
     if path = "" || Filename.is_relative path || String.contains path '\000'
@@ -692,8 +704,14 @@ let valid_absolute_mount_path ~writable path =
         | Ok _ -> Ok ()
         | Error error -> Error (path ^ ": " ^ error)
       in
-      let* parent = canonical_path (Filename.dirname path) in
-      Ok (Filename.concat parent (Filename.basename path)))
+      match canonical_path (Filename.dirname path) with
+      | Ok parent -> Ok (Filename.concat parent (Filename.basename path))
+      | Error _ -> (
+        (* Path and parent not resolvable in this namespace. Walk up the
+           directory tree to detect symlinks in existing ancestors before
+           falling back to the raw path. *)
+        let* () = check_no_symlink_ancestors path in
+        Ok path))
   in
   let effective =
     List.fold_left
@@ -718,7 +736,7 @@ let valid_absolute_mount_path ~writable path =
          || (not writable && mount.Sandbox.access <> "read-write") ->
     Ok canonical
   | Some _ -> Error "tool path is not in a read-write mount"
-  | None -> Error "tool path is outside the granted mounts"
+  | None -> Error "tool path is outside the configured mounts"
 
 let valid_tool_path ~writable path =
   if Filename.is_relative path then valid_relative_path path
@@ -1139,7 +1157,7 @@ let existing_write_line_count ~session_dir ~id path =
       match valid_absolute_mount_path ~writable:true path with
       | Ok resolved -> Ok resolved
       | Error error
-        when error = "tool path is outside the granted mounts"
+        when error = "tool path is outside the configured mounts"
              && path_within root path ->
         (* The project or workspace is a built-in writable root when no
            configured mount shadows it. *)
