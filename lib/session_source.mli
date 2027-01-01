@@ -49,3 +49,8 @@ val entry_id_label : Session.entry -> string
 (** Render one raw session entry. The output includes the raw offset, entry id,
     and kind header, followed by message text or a raw JSON fallback. *)
 val render_entry : int -> Session.entry -> (string, string) result
+
+(** Render and clean one entry, returning diagnostics for the decoded JSON
+    fields. Cleaning the rendered text does not count those fields again. *)
+val render_entry_with_report :
+  int -> Session.entry -> (string * Hidden_unicode.report, string) result

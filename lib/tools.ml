@@ -1204,6 +1204,22 @@ let write_target_state ~session_dir ~id path =
     in
     { old_lines; existed }
 
+let finish_tool_result output details =
+  let output, output_report = Hidden_unicode.clean_tool_output_with_report output in
+  let details, details_report =
+    match details with
+    | None -> None, Hidden_unicode.empty
+    | Some json ->
+      let json, report = Hidden_unicode.clean_json json in
+      Some json, report
+  in
+  let report = Hidden_unicode.combine output_report details_report in
+  let output =
+    { output with
+      Tool.stderr = Hidden_unicode.append_summary output.Tool.stderr report }
+  in
+  output, details
+
 let redact_write_content content text =
   if content = "" then text else replace_occurrences text content "[redacted]"
 
@@ -1523,9 +1539,18 @@ let edit_recovery_failure path original old_text =
       edit_recovery_error path status candidates
 
 let execute_edit_file ~session_dir ~id arguments =
+  let hidden_report = ref Hidden_unicode.empty in
+  let fail message = Error (Hidden_unicode.hidden_error !hidden_report message) in
   let* path = required_string "path" arguments in
+  let path, path_report = Hidden_unicode.clean ~coordinate:"path" path in
+  hidden_report := Hidden_unicode.combine !hidden_report path_report;
   let* old_text = required_aliased_string "oldText" "old_string" arguments in
+  let old_text, old_report = Hidden_unicode.clean ~coordinate:"old-text" old_text in
   let* new_text = required_aliased_string "newText" "new_string" arguments in
+  let new_text, new_report = Hidden_unicode.clean ~coordinate:"new-text" new_text in
+  hidden_report :=
+    Hidden_unicode.combine !hidden_report
+      (Hidden_unicode.combine old_report new_report);
   let* replace_all = optional_replace_all arguments in
   let* lint = optional_string "lint" arguments in
   let* timeout_seconds = optional_positive_int "timeout_seconds" arguments in
@@ -1533,7 +1558,7 @@ let execute_edit_file ~session_dir ~id arguments =
     if Filename.is_relative path then valid_relative_path path else Ok ()
   in
   let* () =
-    if old_text = "" then Error "oldText must be a non-empty string" else Ok ()
+    if old_text = "" then fail "oldText must be a non-empty string" else Ok ()
   in
   let* project = Project.of_env () in
   let* resolved_path, mode =
@@ -1541,7 +1566,7 @@ let execute_edit_file ~session_dir ~id arguments =
       let* () =
         match project with
         | Some attachment when attachment.Project.read_only ->
-          Error "project is read-only"
+          fail "project is read-only"
         | _ -> Ok ()
       in
       let* root, root_label =
@@ -1564,20 +1589,26 @@ let execute_edit_file ~session_dir ~id arguments =
             with Unix.Unix_error _ | Sys_error _ -> Error ()
           with
           | Ok Unix.S_REG -> Ok ()
-          | _ -> Error (path ^ " is not a regular file"))
-        | _ -> Error (path ^ " is not a regular file")
+          | _ -> fail (path ^ " is not a regular file"))
+        | _ -> fail (path ^ " is not a regular file")
       in
       check_edit_file path canonical)
   in
   let* original =
-    Util.read_text ~max_bytes:edit_max_bytes
-      ~max_message:(Printf.sprintf "%s exceeds %d bytes" path edit_max_bytes)
-      resolved_path
+    match
+      Util.read_text ~max_bytes:edit_max_bytes
+        ~max_message:(Printf.sprintf "%s exceeds %d bytes" path edit_max_bytes)
+        resolved_path
+    with
+    | Error error -> fail error
+    | Ok original -> Ok original
   in
+  let original, original_report = Hidden_unicode.clean ~coordinate:"file" original in
+  hidden_report := Hidden_unicode.combine !hidden_report original_report;
   let count, first = count_occurrences original old_text in
-  if count = 0 then Error (edit_recovery_failure path original old_text)
+  if count = 0 then fail (edit_recovery_failure path original old_text)
   else if count > 1 && not replace_all then
-    Error
+    fail
       (Printf.sprintf
          "oldText occurs %d times in %s; provide more context or set replaceAll=true"
          count path)
@@ -1590,7 +1621,11 @@ let execute_edit_file ~session_dir ~id arguments =
     let confirmation =
       append_warning_lines (edit_confirmation original path count first) warnings
     in
-    finish_edit ~session_dir ~id ~timeout_seconds ~lint confirmation
+    match
+      finish_edit ~session_dir ~id ~timeout_seconds ~lint confirmation
+    with
+    | Error error -> fail error
+    | Ok output -> Ok (Hidden_unicode.with_hidden_report !hidden_report output)
 
 let bound_tool_output text =
   if String.length text > Web.max_output_bytes then
@@ -1887,20 +1922,32 @@ let execute_retained_content arguments =
     | None, Some _ -> Error "findMode requires findText"
     | _ -> Ok ()
   in
-  let* text =
-    match Search_store.load_retained ~id with
-    | Ok text -> Ok text
+  let* text, report =
+    match Search_store.load_retained_with_report ~id with
+    | Ok (text, report) -> Ok (text, report)
     | Error error -> Error ("cannot resolve responseId: " ^ error)
   in
+  let find_text, needle_report =
+    match find_text with
+    | None -> None, Hidden_unicode.empty
+    | Some needle ->
+      let needle, report = Hidden_unicode.clean ~coordinate:"find-text" needle in
+      Some needle, report
+  in
+  let report = Hidden_unicode.combine report needle_report in
   let offset = match offset with Some value -> value | None -> 0 in
   let output =
     match find_text with
     | Some needle -> Search_store.find ~text ~needle ~case_insensitive ~offset ~limit
     | None -> Search_store.slice ~text ~offset ~limit
   in
-  Ok { Tool.stdout = output; stderr = ""; exit_code = 0; truncated = false }
+  Ok
+    { Tool.stdout = output;
+      stderr = Hidden_unicode.summary report;
+      exit_code = 0; truncated = false }
 
 let output_text output =
+  let output = Hidden_unicode.clean_tool_output output in
   let parts =
     [output.Tool.stdout; output.Tool.stderr]
     |> List.filter (fun part -> part <> "")
@@ -2180,6 +2227,157 @@ let execute_byte_paged_read ~timeout_seconds ~session_dir ~id ~offset ~limit
   execute_paged_read_with_script ~script:byte_paged_read_script ~timeout_seconds
     ~session_dir ~id ~offset ~limit path
 
+let find_substring text pattern =
+  let pattern_length = String.length pattern in
+  let rec loop index =
+    if index + pattern_length > String.length text then None
+    else if String.sub text index pattern_length = pattern then Some index
+    else loop (index + 1)
+  in
+  if pattern_length = 0 then Some 0 else loop 0
+
+let needs_byte_context output =
+  String.contains output.Tool.stdout '\xF3'
+  ||
+  (String.length output.Tool.stdout > 0
+   && Char.code output.Tool.stdout.[0] land 0xC0 = 0x80)
+
+let context_radius = 3
+
+let context_window_argv ~offset ~limit path =
+  [ "/usr/bin/dd"; "if=" ^ path; "bs=1";
+    "skip=" ^ string_of_int offset; "count=" ^ string_of_int limit;
+    "status=none" ]
+
+let context_output_text result =
+  match result with
+  | Error error -> Error error
+  | Ok output when output.Tool.exit_code <> 0 ->
+    Error
+      (if output.Tool.stderr = "" then
+         Printf.sprintf "could not read file context (exit %d)"
+           output.Tool.exit_code
+       else output.Tool.stderr)
+  | Ok output when output.Tool.truncated ->
+    Error "read_file context exceeds the capture bound"
+  | Ok output -> Ok output.Tool.stdout
+
+let contextual_read_failure error =
+  { Tool.stdout = "";
+    Tool.stderr = Hidden_unicode.hidden_error Hidden_unicode.empty error ^ "\n";
+    exit_code = 125; truncated = false }
+
+let finish_contextual_read output report_offset context clean =
+  let stdout, report = clean context in
+  let report =
+    Hidden_unicode.offset_report ~coordinate:"file" report_offset report
+  in
+  let stderr, stderr_report =
+    Hidden_unicode.clean ~coordinate:"stderr" output.Tool.stderr
+  in
+  let report = Hidden_unicode.combine report stderr_report in
+  { output with
+    Tool.stdout = stdout;
+    Tool.stderr = Hidden_unicode.append_summary stderr report }
+
+let contextual_read ~read_context output clean =
+  match read_context () with
+  | Error error -> contextual_read_failure error
+  | Ok (context, report_offset) ->
+    finish_contextual_read output report_offset context clean
+
+let contextual_byte_read ~timeout_seconds ~session_dir ~id ~path ~offset ~limit
+    output =
+  let context_start = max 0 (offset - context_radius) in
+  let context_limit = limit + (2 * context_radius) in
+  contextual_read
+    ~read_context:(fun () ->
+      let* context =
+        context_output_text
+          (execute_tool ~timeout_seconds ~session_dir ~id
+             ~argv:
+               (context_window_argv ~offset:context_start ~limit:context_limit
+                  path))
+      in
+      Ok (context, context_start))
+    output (fun context ->
+      let stdout, report =
+        Hidden_unicode.clean_range context ~offset:(offset - context_start) ~limit
+      in
+      let stdout =
+        let marker = "\n[read_file truncated: total_bytes=" in
+        match find_substring output.Tool.stdout marker with
+        | Some index ->
+          stdout
+          ^ String.sub output.Tool.stdout index
+              (String.length output.Tool.stdout - index)
+        | None -> stdout
+      in
+      stdout, report)
+
+let line_start_offset ~timeout_seconds ~session_dir ~id ~offset path =
+  let path = if Filename.is_relative path then "./" ^ path else path in
+  let result =
+    execute_tool ~timeout_seconds ~session_dir ~id
+      ~argv:
+        [ "/usr/bin/env"; "LC_ALL=C"; "/usr/bin/awk";
+          "-v"; "offset=" ^ string_of_int offset;
+          "BEGIN { bytes = 0 } NR == offset + 1 { print bytes; exit } { bytes += length($0) + 1 }";
+          path ]
+  in
+  match context_output_text result with
+  | Error error -> Error error
+  | Ok text -> (
+    match int_of_string_opt (String.trim text) with
+    | Some value -> Ok value
+    | None -> Error "could not determine read_file context offset")
+
+let line_page_parts output =
+  let marker = "[read_file truncated: total_lines=" in
+  if not output.Tool.truncated then Ok (String.length output.Tool.stdout, "")
+  else
+    match String.rindex_opt output.Tool.stdout '[' with
+    | Some index ->
+      let suffix =
+        String.sub output.Tool.stdout index
+          (String.length output.Tool.stdout - index)
+      in
+      if String.starts_with ~prefix:marker suffix then Ok (index, suffix)
+      else Error "read_file context exceeds the capture bound"
+    | None -> Error "read_file context exceeds the capture bound"
+
+let contextual_line_read ~timeout_seconds ~session_dir ~id ~path ~offset output =
+  match line_page_parts output with
+  | Error error -> contextual_read_failure error
+  | Ok (page_bytes, suffix) ->
+    let read_context () =
+      let* page_start =
+        line_start_offset ~timeout_seconds ~session_dir ~id ~offset path
+      in
+      let context_start = max 0 (page_start - context_radius) in
+      let context_limit = page_bytes + (2 * context_radius) in
+      let* context =
+        context_output_text
+          (execute_tool ~timeout_seconds ~session_dir ~id
+             ~argv:
+               (context_window_argv ~offset:context_start ~limit:context_limit
+                  path))
+      in
+      Ok (context, context_start, page_start)
+    in
+    (* The line offset is needed both for the window and for report offsets. *)
+    match read_context () with
+    | Error error -> contextual_read_failure error
+    | Ok (context, context_start, page_start) ->
+      let clean context =
+        let stdout, report =
+          Hidden_unicode.clean_range context
+            ~offset:(page_start - context_start) ~limit:page_bytes
+        in
+        stdout ^ suffix, report
+      in
+      finish_contextual_read output context_start context clean
+
 let read_root ~session_dir ~id =
   match Project.of_env () with
   | Ok (Some project) -> Ok project.Project.directory
@@ -2420,15 +2618,27 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
             ~argv:["/bin/cat"; "--"; tool_path]
       in
       match result with
-      | Error error -> Error error
+      | Error error -> Error (Hidden_unicode.hidden_error Hidden_unicode.empty error)
       | Ok output ->
+        let output =
+          if needs_byte_context output && byte_paging then
+            contextual_byte_read ~timeout_seconds ~session_dir ~id
+              ~path:tool_path ~offset:byte_offset ~limit:byte_limit output
+          else if needs_byte_context output && line_paging then
+            contextual_line_read ~timeout_seconds ~session_dir ~id
+              ~path:tool_path ~offset:line_offset output
+          else Hidden_unicode.with_hidden_report Hidden_unicode.empty output
+        in
         if track_read then
           record_read_result ~session_dir ~id ~call ~path:tool_path ~paging output;
         Ok output)
   | "view_image" -> Error "view_image requires agent-loop interception"
   | "write_file" -> (
     let* path = required_string "path" call.Model.arguments in
+    let path, path_report = Hidden_unicode.clean ~coordinate:"path" path in
     let* content = required_string "content" call.Model.arguments in
+    let content, content_report = Hidden_unicode.clean ~coordinate:"content" content in
+    let hidden_report = Hidden_unicode.combine path_report content_report in
     let* timeout_seconds =
       optional_positive_int "timeout_seconds" call.Model.arguments
     in
@@ -2439,17 +2649,21 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
        execute_tool ~timeout_seconds ~session_dir ~id
          ~argv:["/bin/sh"; "-c"; "printf %s \"$1\" > \"$2\""; "sh"; content; path]
      with
-    | Error error -> Error error
+    | Error error -> Error (Hidden_unicode.hidden_error hidden_report error)
     | Ok output when output.Tool.exit_code = 0 ->
-      Ok (write_confirmation path content target_state warnings)
+      Ok (Hidden_unicode.with_hidden_report hidden_report (write_confirmation path content target_state warnings))
     | Ok output ->
-      Ok
+      let output =
         { output with
           Tool.stdout = redact_write_content content output.Tool.stdout;
-          stderr = redact_write_content content output.Tool.stderr }))
+          stderr = redact_write_content content output.Tool.stderr }
+      in
+      Ok (Hidden_unicode.with_hidden_report hidden_report output)))
   | "edit_file" -> execute_edit_file ~session_dir ~id call.Model.arguments
-  | "search_files" ->
-    execute_search_files ~session_dir ~id call.Model.arguments
+  | "search_files" -> (
+    match execute_search_files ~session_dir ~id call.Model.arguments with
+    | Error error -> Error (Hidden_unicode.hidden_error Hidden_unicode.empty error)
+    | Ok output -> Ok (Hidden_unicode.with_hidden_report Hidden_unicode.empty output))
   | "web_search" -> (
     let* () =
       if Util.field "query" call.Model.arguments <> None
@@ -2943,31 +3157,36 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
 
 and execute_with_models_detailed_with_append ~append_todo ~provider_model ~models_path
     ~session_dir ~id ~call =
-  let details_out = ref None in
-  let details_items = ref [] in
-  let details_fetch_items = ref [] in
-  let* output =
-    execute_with_models_and_details ~details_out ~details_items ~details_fetch_items
-      ~append_todo ~provider_model ~models_path ~session_dir ~id ~call
+  let result =
+    let details_out = ref None in
+    let details_items = ref [] in
+    let details_fetch_items = ref [] in
+    let* output =
+      execute_with_models_and_details ~details_out ~details_items ~details_fetch_items
+        ~append_todo ~provider_model ~models_path ~session_dir ~id ~call
+    in
+    let output = offload_large_output ~session_dir ~id ~call output in
+    let details_out =
+      match !details_out with
+      | Some _ -> !details_out
+      | None ->
+        if !details_items = [] then None
+        else
+          let items = List.rev !details_items in
+          let query =
+            match items with
+            | (query, _) :: _ -> query
+            | [] -> ""
+          in
+          Some
+            (combined_search_details_by_query ~query items
+               (List.rev !details_fetch_items))
+    in
+    Ok (output, details_out)
   in
-  let output = offload_large_output ~session_dir ~id ~call output in
-  let details_out =
-    match !details_out with
-    | Some _ -> !details_out
-    | None ->
-      if !details_items = [] then None
-      else
-        let items = List.rev !details_items in
-        let query =
-          match items with
-          | (query, _) :: _ -> query
-          | [] -> ""
-        in
-        Some
-          (combined_search_details_by_query ~query items
-             (List.rev !details_fetch_items))
-  in
-  Ok (output, details_out)
+  match result with
+  | Error error -> Error (Hidden_unicode.hidden_error Hidden_unicode.empty error)
+  | Ok (output, details) -> Ok (finish_tool_result output details)
 
 and execute_with_models_detailed ~provider_model ~models_path ~session_dir ~id ~call =
   execute_with_models_detailed_with_append
@@ -3012,12 +3231,17 @@ and subagent_capability ~tools =
        : Agent_loop.tool_capability)
 
 let execute_with_models ~provider_model ~models_path ~session_dir ~id ~call =
-  let* output =
-    execute_with_models_and_details ~details_out:(ref None) ~details_items:(ref [])
-      ~details_fetch_items:(ref []) ~append_todo:(Store.append_todo ~session_dir)
-      ~provider_model ~models_path ~session_dir ~id ~call
+  let result =
+    let* output =
+      execute_with_models_and_details ~details_out:(ref None) ~details_items:(ref [])
+        ~details_fetch_items:(ref []) ~append_todo:(Store.append_todo ~session_dir)
+        ~provider_model ~models_path ~session_dir ~id ~call
+    in
+    Ok (offload_large_output ~session_dir ~id ~call output)
   in
-  Ok (offload_large_output ~session_dir ~id ~call output)
+  match result with
+  | Error error -> Error (Hidden_unicode.hidden_error Hidden_unicode.empty error)
+  | Ok output -> Ok (fst (finish_tool_result output None))
 
 let execute ~session_dir ~id ~call =
   let default_profile =

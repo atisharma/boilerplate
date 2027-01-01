@@ -267,6 +267,43 @@ let test_fetch_url_validation () =
       assert (contains output.Tool.stdout "Hello");
       assert (Sys.file_exists invoked))
 
+let test_hidden_unicode_fetch_and_details () =
+  with_temp_dir (fun directory ->
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
+      let payload = "\xF3\xA0\x81\x8F" in
+      let response = Filename.concat directory "response.html" in
+      write response
+        ("<html><body><p>before" ^ payload ^ "after</p></body></html>");
+      let curl = Filename.concat directory "fake-curl" in
+      write curl
+        "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"$CURL_RESPONSE_FILE\" \"$out\"\n";
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_RESPONSE_FILE" response;
+      let detailed = ok (Fetch.execute_detailed ~url:"https://93.184.216.34") in
+      assert (contains detailed.text "beforeafter");
+      assert (not (contains detailed.text payload));
+      assert (contains detailed.output.Tool.stderr "tag-block count=1");
+      assert (contains detailed.output.Tool.stderr "offsets=");
+      let details = Yojson.Basic.to_string (Fetch.details detailed) in
+      assert (contains details "diagnostics");
+      assert (contains details "tag-block");
+      match detailed.response_id with
+      | None -> failwith "hidden fetch was not retained"
+      | Some id ->
+        let retained =
+          ok
+            (Tools.execute ~session_dir:directory ~id:"demo"
+               ~call:
+                 { Model.argument_error = None; Model.id = "retained";
+                   name = "fetch_content";
+                   arguments = `Assoc [ "responseId", `String id ] })
+        in
+        assert (contains retained.Tool.stdout "beforeafter");
+        assert (not (contains retained.Tool.stdout payload)))
+
 let () =
-  Test_support.run_tests [test_fetch_content; test_fetch_url_validation];
+  Test_support.run_tests
+    [ test_fetch_content; test_fetch_url_validation;
+      test_hidden_unicode_fetch_and_details ];
   print_endline "test_fetch: ok"

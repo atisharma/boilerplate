@@ -4,6 +4,8 @@ module Context = Boilerplate.Context
 module Compaction = Boilerplate.Compaction
 module Content = Boilerplate.Content
 module Util = Boilerplate.Util
+module Session_source = Boilerplate.Session_source
+module Hidden_unicode = Boilerplate.Hidden_unicode
 
 let value json = { Jsonl.json = json; raw = ""; line = 1; offset = 0 }
 
@@ -1252,6 +1254,28 @@ let test_parse_validation_by_version () =
         "duplicate entry id s")
     [2; 3]
 
+let test_context_messages_strip_tag_block () =
+  let payload = "\xF3\xA0\x81\x8F" in
+  let session =
+    parse [header "s"; message_entry "a" None "user" ("before" ^ payload ^ "after")]
+  in
+  match Context.messages session with
+  | Error error -> failwith error
+  | Ok [message] ->
+    assert (message.Context.content = `String "beforeafter")
+  | Ok _ -> failwith "expected one projected message"
+
+let test_render_entry_warn_only_count () =
+  let zero_width = "\xE2\x80\x8B" in
+  let session =
+    parse [header "s"; message_entry "a" None "user" ("before" ^ zero_width ^ "after")]
+  in
+  match Session_source.render_entry_with_report 0 (List.hd session.Session.entries) with
+  | Error error -> failwith error
+  | Ok (text, report) ->
+    assert (contains text zero_width);
+    assert (List.assoc Hidden_unicode.Zero_width report.Hidden_unicode.class_counts = 1)
+
 let () =
   test_reads_one_jsonl_record ();
   test_blank_jsonl_lines_are_ignored ();
@@ -1307,4 +1331,6 @@ let () =
   test_context_projection_shapes ();
   test_context_projection_tool_results ();
   test_parse_validation_by_version ();
+  test_context_messages_strip_tag_block ();
+  test_render_entry_warn_only_count ();
   print_endline "test_session: ok"

@@ -25,6 +25,7 @@ module Terminal_title = Boilerplate.Terminal_title
 module Image = Boilerplate.Image
 module Tui = Boilerplate.Tui
 module Util = Boilerplate.Util
+module Hidden_unicode = Boilerplate.Hidden_unicode
 module Version = Boilerplate.Version
 
 open Cmdliner
@@ -1667,6 +1668,12 @@ type model_command = {
   prompt : string;
 }
 
+let clean_cli_prompt prompt =
+  let prompt, report = Hidden_unicode.clean ~coordinate:"prompt" prompt in
+  let diagnostic = Hidden_unicode.summary report in
+  if diagnostic <> "" then output_string stderr diagnostic;
+  prompt
+
 let resolve_model_command command_name options words =
   let rest =
     match words with
@@ -1723,7 +1730,7 @@ let resolve_model_command command_name options words =
           models_path = options.cli_models_path;
           profile = options.cli_profile;
           thinking = options.cli_thinking;
-          prompt = join_words prompt_words }
+          prompt = clean_cli_prompt (join_words prompt_words) }
 
 let ensure_command_session_dir session_dir = function
   | command :: _ when List.mem command session_commands ->

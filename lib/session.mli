@@ -23,9 +23,11 @@ type entry = {
 type t = {
   header : header;
   entries : entry list;
+  hidden_unicode : Hidden_unicode.report;
 }
 
-val parse_values : Jsonl.value list -> (t, string) result
+val parse_values :
+  ?hidden_unicode:Hidden_unicode.report -> Jsonl.value list -> (t, string) result
 val read_file : string -> (t, string) result
 
 (** Read and validate only the session header, without parsing later entries. *)

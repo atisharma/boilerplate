@@ -13,6 +13,7 @@ type refresh_outcome = {
   status : refresh_status;
   diagnostics : string list;
   bounded : bool;
+  unicode_diagnostics : string list;
 }
 
 val index_dir : session_dir:string -> (string, string) result

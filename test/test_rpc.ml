@@ -2099,6 +2099,105 @@ let test_rpc_get_messages_derives_summary_for_null_and_other_details () =
       assert (contains output "\"replaySummary\":\"shell \\\"printf one\\\"\"");
       assert (contains output "\"replaySummary\":\"shell \\\"printf two\\\"\""))
 
+let test_rpc_prompt_steering_and_follow_up_clean_hidden_unicode () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let id = "hidden-rpc-input" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let request_log = Filename.concat directory "hidden-requests.jsonl" in
+      let curl_started = Filename.concat directory "hidden-curl-started" in
+      let curl_release = Filename.concat directory "hidden-curl-release" in
+      let curl = Filename.concat directory "hidden-curl" in
+      write curl
+        ("#!/bin/sh\n"
+         ^ "out=\nrequest=\n"
+         ^ "while [ $# -gt 0 ]; do\n"
+         ^ "  case \"$1\" in\n"
+         ^ "    --output) out=$2; shift 2 ;;\n"
+         ^ "    --data-binary) request=$2; shift 2 ;;\n"
+         ^ "    *) shift ;;\n"
+         ^ "  esac\ndone\n"
+         ^ "request=${request#@}\n"
+         ^ "cat \"$request\" >> \"$CURL_REQUEST_LOG\"\n"
+         ^ "printf '\\n' >> \"$CURL_REQUEST_LOG\"\n"
+         ^ "printf '%s' started > \"$CURL_STARTED\"\n"
+         ^ "while [ ! -f \"$CURL_RELEASE\" ]; do sleep 0.02; done\n"
+         ^ "printf '%s' '{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok reply\"}}]}' > \"$out\"\n");
+      Unix.chmod curl 0o755;
+      Unix.putenv "CURL" curl;
+      Unix.putenv "CURL_REQUEST_LOG" request_log;
+      Unix.putenv "CURL_STARTED" curl_started;
+      Unix.putenv "CURL_RELEASE" curl_release;
+      let exe = main_exe () in
+      let arguments =
+        [| exe; "rpc"; "--session-dir"; directory; "--id"; id;
+           "--provider-model"; "local/model-name"; "--models-path"; config |]
+      in
+      let server_out, server_in, server_err =
+        Unix.open_process_args_full exe arguments (Unix.environment ())
+      in
+      let send command =
+        output_string server_in command;
+        output_char server_in '\n';
+        flush server_in
+      in
+      let read_record () =
+        read_line_deadline (Unix.descr_of_in_channel server_out)
+          (Unix.gettimeofday () +. 10.)
+      in
+      let payload = "\xF3\xA0\x81\x8F" in
+      let json_string text = Yojson.Basic.to_string (`String text) in
+      send
+        ("{\"id\":\"1\",\"type\":\"prompt\",\"message\":"
+         ^ json_string ("prompt" ^ payload) ^ "}");
+      let started_response = read_record () in
+      let message_start = read_record () in
+      wait_for_file curl_started;
+      send
+        ("{\"id\":\"2\",\"type\":\"steer\",\"message\":"
+         ^ json_string ("steer" ^ payload) ^ "}");
+      let steer_response = read_record () in
+      send
+        ("{\"id\":\"3\",\"type\":\"follow_up\",\"message\":"
+         ^ json_string ("follow" ^ payload) ^ "}");
+      let follow_up_response = read_record () in
+      write curl_release "";
+      let captured = Buffer.create 4096 in
+      List.iter
+        (fun line ->
+          Buffer.add_string captured line;
+          Buffer.add_char captured '\n')
+        [ started_response; message_start; steer_response; follow_up_response ];
+      let rec read_until_settled () =
+        let line = read_record () in
+        Buffer.add_string captured line;
+        Buffer.add_char captured '\n';
+        if not (contains line "\"type\":\"agent_settled\"") then
+          read_until_settled ()
+      in
+      read_until_settled ();
+      close_out server_in;
+      Buffer.add_string captured (read_all server_out);
+      let errors = read_all server_err in
+      let status = Unix.close_process_full (server_out, server_in, server_err) in
+      assert_clean_exit status;
+      assert (errors = "");
+      assert (contains started_response "\"disposition\":\"started\"");
+      assert (contains started_response "\"hiddenUnicode\"");
+      assert (contains steer_response "\"disposition\":\"queued\"");
+      assert (contains steer_response "\"hiddenUnicode\"");
+      assert (contains follow_up_response "\"disposition\":\"queued\"");
+      assert (contains follow_up_response "\"hiddenUnicode\"");
+      let output = Buffer.contents captured in
+      assert (not (contains output payload));
+      let requests = read_file request_log in
+      assert (contains requests "prompt");
+      assert (contains requests "steer");
+      assert (contains requests "follow");
+      assert (not (contains requests payload));
+      let session = read_file (Store.session_path directory id) in
+      assert (not (contains session payload)))
+
 let test_rpc_prompt_empty_message_and_id_handling () =
   (* An empty message is a valid prompt; response id handling echoes string
      ids (including empty), and omits numeric or missing ids. *)
@@ -4428,6 +4527,7 @@ let test_rpc_profile_state_metadata () =
 
 let test_main_cli_profile_prompt_skill_and_usage () =
   with_temp_dir (fun directory ->
+      let payload = "\xF3\xA0\x81\x8F" in
       let config = Filename.concat directory "cli-profile-models.json" in
       write config
         "{\"providers\":{\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"apiKey\":\"local\",\"compat\":{\"supportsReasoningEffort\":true},\"models\":[{\"id\":\"model-name\",\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"low\",\"medium\":\"high\"}}]}}}";
@@ -4457,12 +4557,14 @@ let test_main_cli_profile_prompt_skill_and_usage () =
       let status, output, errors =
         run_main
           [ "--session-dir"; directory; "run"; "--profile"; "routine";
-            "--models-path"; config; "cli-demo"; "hello" ]
+            "--models-path"; config; "cli-demo"; "hello" ^ payload ]
       in
       assert_clean_exit status;
-      assert (errors = "");
       assert (contains output "cli reply");
       let request = read_file request_log in
+      assert (contains request "hello");
+      assert (not (contains request payload));
+      assert (errors = "[hidden-unicode: stripped tag-block count=1 offsets=5 codepoints=U+E004F]\n");
       assert (contains request "cli system marker");
       assert (contains request "- demo: Demo skill");
       assert (occurrences request "\"role\":\"system\"" = 1);
@@ -4961,6 +5063,7 @@ let () =
       test_rpc_get_messages_derives_summary_for_null_and_other_details;
       test_rpc_compact_command;
       test_rpc_automatic_compaction_event;
+      test_rpc_prompt_steering_and_follow_up_clean_hidden_unicode;
       test_rpc_prompt_empty_message_and_id_handling;
       test_rpc_client_without_boilerplate_bin;
       test_rpc_prompt_tool_result_append_failure;

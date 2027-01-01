@@ -992,6 +992,38 @@ let test_memory_delete_requires_confirmation_and_preserves_other_entries () =
            ["target", string "long_term"; "confirm", bool true]);
       assert (not (Sys.file_exists missing_root)))
 
+let test_memory_delete_strips_hidden_path () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      let note_path = Filename.concat root "notes/a.md" in
+      write note_path "note";
+      let payload = "\xF3\xA0\x81\x8F" in
+      let deleted =
+        ok
+          (memory_delete root
+             ["target", string "note"; "path", string ("a" ^ payload ^ ".md");
+              "confirm", bool true])
+      in
+      assert (deleted.Tool.stdout = "deleted notes/a.md\n");
+      assert (contains deleted.Tool.stderr "tag-block count=1");
+      assert (not (Sys.file_exists note_path)))
+
+let test_memory_delete_error_reports_hidden_path () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      make_dirs (Filename.concat root "notes");
+      let payload = "\xF3\xA0\x81\x8F" in
+      match
+        memory_delete root
+          ["target", string "note"; "path", string ("missing" ^ payload ^ ".md");
+           "confirm", bool true]
+      with
+      | Ok _ -> failwith "expected hidden-path deletion to fail"
+      | Error error ->
+        assert (not (contains error payload));
+        assert (contains error "missing.md");
+        assert (contains error "tag-block count=1"))
+
 let test_memory_mutations_reject_unsafe_paths () =
   with_temp_dir (fun directory ->
       let root = Filename.concat directory "memory" in
@@ -1730,7 +1762,50 @@ let test_memory_subject_style_warnings () =
       in
       assert (contains edited.Tool.stderr "warning"))
 
+let test_hidden_unicode_memory_read_write_and_edit () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      let payload = "\xF3\xA0\x81\x8F" in
+      let written =
+        ok
+          (memory_write root
+             ["target", string "long_term";
+              "content", string ("before" ^ payload ^ "after");
+              "mode", string "overwrite"])
+      in
+      assert (read (Filename.concat root "MEMORY.md") = "beforeafter");
+      assert (contains written.Tool.stderr "tag-block count=1 offsets=6");
+      write (Filename.concat root "MEMORY.md") ("old" ^ payload ^ "new");
+      let read_back = ok (memory_read root ["target", string "long_term"]) in
+      assert (read_back.Tool.stdout = "oldnew");
+      assert (contains read_back.Tool.stderr "tag-block count=1 offsets=3");
+      let edited =
+        ok
+          (memory_edit root
+             ["target", string "long_term"; "oldText", string "old";
+              "newText", string "new"])
+      in
+      assert (read (Filename.concat root "MEMORY.md") = "newnew");
+      assert (contains edited.Tool.stderr "tag-block count=1 offsets=3"))
+
+let test_hidden_unicode_scratchpad_read_report () =
+  with_temp_dir (fun directory ->
+      let root = Filename.concat directory "memory" in
+      Unix.mkdir root 0o755;
+      let payload = "\xF3\xA0\x81\x8F" in
+      write (Filename.concat root "SCRATCHPAD.md")
+        ("before" ^ payload ^ "after\n");
+      let listed =
+        ok
+          (Memory_runtime.execute_scratchpad ~root
+             (`Assoc ["action", string "list"]))
+      in
+      assert (contains listed.Tool.stdout "beforeafter");
+      assert (contains listed.Tool.stderr "tag-block count=1 offsets=6"))
+
 let () =
+  test_hidden_unicode_memory_read_write_and_edit ();
+  test_hidden_unicode_scratchpad_read_report ();
   test_scratchpad_display ();
   test_memory_read_write_append_overwrite ();
   test_memory_daily_note_file_and_list ();
@@ -1764,6 +1839,8 @@ let () =
   test_memory_edit_rejects_invalid_matches_without_change ();
   test_memory_forget_removes_text_and_updates_read_search ();
   test_memory_delete_requires_confirmation_and_preserves_other_entries ();
+  test_memory_delete_strips_hidden_path ();
+  test_memory_delete_error_reports_hidden_path ();
   test_memory_mutations_reject_unsafe_paths ();
   test_session_list_search_and_read ();
   test_session_read_output_bound ();

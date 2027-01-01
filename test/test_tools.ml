@@ -711,6 +711,137 @@ let test_read_file_byte_paging () =
             (read_file "long.txt"
                ["byteOffset", `Int max_int; "byteLimit", `Int 1]))))
 
+let test_read_file_hidden_unicode_byte_boundary () =
+  with_temp_dir (fun directory ->
+      let id = "hidden-byte-boundary" in
+      let workspace = make_workspace directory id in
+      let payload = "\xF3\xA0\x81\x8F" in
+      write (Filename.concat workspace "hidden.txt") ("abc" ^ payload ^ "def");
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+            let read fields =
+              Tools.execute ~session_dir:directory ~id
+                ~call:
+                  (call "read_file"
+                     (`Assoc (("path", `String "hidden.txt") :: fields)))
+            in
+            let page = ok (read ["byteOffset", `Int 4; "byteLimit", `Int 2]) in
+            assert (page.Tool.stdout = "\n[read_file truncated: total_bytes=10; next_offset=6]\n");
+            assert page.Tool.truncated;
+            assert (contains page.Tool.stderr "tag-block count=1 offsets=3");
+            assert (not (contains page.Tool.stdout "\xA0\x81"));
+            let whole = ok (read []) in
+            assert (whole.Tool.stdout = "abcdef");
+            assert (contains whole.Tool.stderr "tag-block count=1 offsets=3"))))
+
+let test_read_file_hidden_unicode_line_page_offsets () =
+  with_temp_dir (fun directory ->
+      let id = "hidden-line-boundary" in
+      let workspace = make_workspace directory id in
+      let payload = "\xF3\xA0\x81\x8F" in
+      write (Filename.concat workspace "hidden.txt")
+        ("zero\nbefore" ^ payload ^ "after\nlast\n");
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+            let page =
+              ok
+                (Tools.execute ~session_dir:directory ~id
+                   ~call:
+                     (call "read_file"
+                        (`Assoc
+                           ["path", `String "hidden.txt"; "offset", `Int 1;
+                            "limit", `Int 1])))
+            in
+            assert
+              (page.Tool.stdout
+              = "beforeafter\n[read_file truncated: total_lines=3; next_offset=2]\n");
+            assert (contains page.Tool.stderr "tag-block count=1 offsets=11"))))
+
+let test_read_file_hidden_unicode_large_file_pages () =
+  with_temp_dir (fun directory ->
+      let id = "hidden-large-pages" in
+      let workspace = make_workspace directory id in
+      let payload = "\xF3\xA0\x81\x8F" in
+      let padding = String.make (1024 * 1024 + 17) 'x' in
+      write (Filename.concat workspace "bytes.txt")
+        ("abc" ^ payload ^ "def" ^ padding);
+      write (Filename.concat workspace "lines.txt")
+        ("before" ^ payload ^ "after\nlast\n" ^ padding);
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+            let read name fields =
+              Tools.execute ~session_dir:directory ~id
+                ~call:
+                  (call "read_file"
+                     (`Assoc (("path", `String name) :: fields)))
+            in
+            let byte_page =
+              ok (read "bytes.txt" ["byteOffset", `Int 4; "byteLimit", `Int 2])
+            in
+            assert (byte_page.Tool.exit_code = 0);
+            assert (contains byte_page.Tool.stderr "tag-block count=1 offsets=3");
+            assert (not (contains byte_page.Tool.stdout "\xA0\x81"));
+            let line_page =
+              ok (read "lines.txt" ["offset", `Int 0; "limit", `Int 1])
+            in
+            assert (line_page.Tool.exit_code = 0);
+            assert
+              (line_page.Tool.stdout
+              = "beforeafter\n[read_file truncated: total_lines=3; next_offset=1]\n");
+            assert (contains line_page.Tool.stderr "tag-block count=1 offsets=6"))))
+
+let test_tool_output_formatter_strips_tag_block () =
+  let payload = "\xF3\xA0\x81\x8F" in
+  let output =
+    { Tool.stdout = "before" ^ payload ^ "after"; stderr = "";
+      exit_code = 0; truncated = false }
+  in
+  let text = Tools.output_text output in
+  assert (contains text "beforeafter");
+  assert (not (contains text payload));
+  assert (contains text "tag-block count=1 offsets=6")
+
+let test_tool_error_strips_and_reports_tag_block () =
+  let payload = "\xF3\xA0\x81\x8F" in
+  match
+    Tools.execute ~session_dir:"" ~id:"error"
+      ~call:(call ("unsupported" ^ payload) (`Assoc []))
+  with
+  | Ok _ -> failwith "unsupported tool unexpectedly succeeded"
+  | Error error ->
+    assert (not (contains error payload));
+    assert (contains error "tag-block count=1 offsets=29")
+
+let test_hidden_unicode_write_and_edit () =
+  with_temp_dir (fun directory ->
+      let id = "hidden-file-tools" in
+      let workspace = make_workspace directory id in
+      let payload = "\xF3\xA0\x81\x8F" in
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+            let written =
+              ok
+                (Tools.execute ~session_dir:directory ~id
+                   ~call:
+                     (call "write_file"
+                        (`Assoc
+                           ["path", `String "note.txt";
+                            "content", `String ("before" ^ payload ^ "after")])))
+            in
+            assert (read (Filename.concat workspace "note.txt") = "beforeafter");
+            assert (contains written.Tool.stderr "tag-block count=1 offsets=6");
+            write (Filename.concat workspace "note.txt")
+              ("before" ^ payload ^ "after");
+            let edited =
+              ok
+                (edit ~session_dir:directory ~id
+                   (`Assoc
+                      ["path", `String "note.txt"; "oldText", `String "before";
+                       "newText", `String "start"]))
+            in
+            assert (read (Filename.concat workspace "note.txt") = "startafter");
+            assert (contains edited.Tool.stderr "tag-block count=1 offsets=6"))))
+
 let test_read_file_repeat_whole_stub () =
   with_temp_dir (fun directory ->
       let id = "repeat-whole" in
@@ -4190,6 +4321,12 @@ let () =
   test_read_file_paging ();
   test_read_file_paging_errors ();
   test_read_file_byte_paging ();
+  test_read_file_hidden_unicode_byte_boundary ();
+  test_read_file_hidden_unicode_line_page_offsets ();
+  test_read_file_hidden_unicode_large_file_pages ();
+  test_tool_output_formatter_strips_tag_block ();
+  test_tool_error_strips_and_reports_tag_block ();
+  test_hidden_unicode_write_and_edit ();
   test_read_file_repeat_whole_stub ();
   test_read_file_repeat_line_range_stub ();
   test_read_file_repeat_byte_range_stub ();

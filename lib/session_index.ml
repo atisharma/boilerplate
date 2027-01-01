@@ -11,6 +11,7 @@ type refresh_outcome = {
   status : refresh_status;
   diagnostics : string list;
   bounded : bool;
+  unicode_diagnostics : string list;
 }
 
 type candidate = {
@@ -48,6 +49,7 @@ type discovery = {
   artifacts : artifact_source list;
   diagnostics : string list;
   bounded : bool;
+  unicode_diagnostics : string list ref;
 }
 
 type stored_source = {
@@ -59,6 +61,7 @@ type stored_source = {
   offset_bytes : int64;
   entry_count : int;
   error : string option;
+  unicode_diagnostics : string list;
 }
 
 type statements = {
@@ -69,7 +72,7 @@ type statements = {
   delete_source : Sqlite3.stmt;
 }
 
-let schema_version = "3"
+let schema_version = "4"
 
 let contains_substring text needle =
   let text_length = String.length text in
@@ -213,7 +216,8 @@ CREATE TABLE IF NOT EXISTS sources (
   inode        INTEGER,
   offset_bytes INTEGER NOT NULL DEFAULT 0,
   entry_count  INTEGER NOT NULL DEFAULT 0,
-  error        TEXT
+  error        TEXT,
+  unicode_diagnostics TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
@@ -849,12 +853,30 @@ let discover_sources ~session_dir =
       sessions;
       artifacts;
       diagnostics = List.rev !diagnostics;
-      bounded = !bounded }
+      bounded = !bounded;
+      unicode_diagnostics = ref [] }
+
+let encode_unicode_diagnostics diagnostics =
+  Yojson.Basic.to_string
+    (`List (List.map (fun diagnostic -> `String diagnostic) diagnostics))
+
+let decode_unicode_diagnostics text =
+  try
+    match Yojson.Basic.from_string text with
+    | `List values ->
+      List.map
+        (function
+          | `String diagnostic -> diagnostic
+          | _ -> raise (Db_error "invalid Unicode diagnostic in session index"))
+        values
+    | _ -> raise (Db_error "invalid Unicode diagnostics in session index")
+  with Yojson.Json_error message ->
+    raise (Db_error ("invalid Unicode diagnostics in session index: " ^ message))
 
 let load_sources db =
   let rows = ref [] in
   query_rows db
-    "SELECT path, kind, size_bytes, mtime, inode, offset_bytes, entry_count, error FROM sources ORDER BY path"
+    "SELECT path, kind, size_bytes, mtime, inode, offset_bytes, entry_count, error, unicode_diagnostics FROM sources ORDER BY path"
     []
     (fun stmt ->
       let path = Sqlite3.column_text stmt 0 in
@@ -871,8 +893,13 @@ let load_sources db =
         if Sqlite3.column_is_null stmt 7 then None
         else Some (Sqlite3.column_text stmt 7)
       in
+      let unicode_diagnostics =
+        if Sqlite3.column_is_null stmt 8 then []
+        else decode_unicode_diagnostics (Sqlite3.column_text stmt 8)
+      in
       rows :=
-        { path; kind; size_bytes; mtime; inode; offset_bytes; entry_count; error }
+        { path; kind; size_bytes; mtime; inode; offset_bytes; entry_count; error;
+          unicode_diagnostics }
         :: !rows);
   List.rev !rows
 
@@ -892,7 +919,8 @@ let current_sources discovery =
           inode = source.file.inode;
           offset_bytes = 0L;
           entry_count = 0;
-          error = None })
+          error = None;
+          unicode_diagnostics = [] })
       discovery.sessions
   in
   let artifact_sources =
@@ -905,7 +933,8 @@ let current_sources discovery =
           inode = source.inode;
           offset_bytes = 0L;
           entry_count = 0;
-          error = None })
+          error = None;
+          unicode_diagnostics = [] })
       discovery.artifacts
   in
   session_sources @ artifact_sources
@@ -952,7 +981,7 @@ let prepare_statements db =
         "DELETE FROM documents WHERE workspace_id = ? AND relative_path = ?";
     upsert_source =
       prepare db
-        "INSERT OR REPLACE INTO sources (path, kind, size_bytes, mtime, inode, offset_bytes, entry_count, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+        "INSERT OR REPLACE INTO sources (path, kind, size_bytes, mtime, inode, offset_bytes, entry_count, error, unicode_diagnostics) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
     delete_source = prepare db "DELETE FROM sources WHERE path = ?";
   }
 
@@ -982,7 +1011,8 @@ let upsert_source db statements source =
       (match source.inode with None -> Sqlite3.Data.NULL | Some value -> int64 value);
       int64 source.offset_bytes;
       Sqlite3.Data.INT (Int64.of_int source.entry_count);
-      opt_text source.error ]
+      opt_text source.error;
+      Sqlite3.Data.TEXT (encode_unicode_diagnostics source.unicode_diagnostics) ]
 
 let delete_session_documents db statements session_id =
   exec_stmt db statements.delete_session_docs [ Sqlite3.Data.TEXT session_id ]
@@ -1021,6 +1051,7 @@ let optional_string_field name json =
 let parse_entry_line ~line_number ~offset text =
   try
     let json = Yojson.Basic.from_string (strip_cr text) in
+    let json, report = Hidden_unicode.clean_json json in
     match Util.string_field "type" json with
     | None -> Error (Printf.sprintf "JSONL line %d has no entry type" line_number)
     | Some kind ->
@@ -1029,7 +1060,7 @@ let parse_entry_line ~line_number ~offset text =
       let raw =
         { Jsonl.json = json; raw = text; line = line_number; offset }
       in
-      Ok { Session.raw = raw; id; parent_id; kind }
+      Ok ({ Session.raw = raw; id; parent_id; kind }, report)
   with Yojson.Json_error message -> Error message
 
 let valid_header_line text =
@@ -1084,39 +1115,50 @@ let skippable_empty_message entry =
         | Error _ -> false))
     | Some _ | None -> false
 
-let process_entry_line db statements ~session_id ~index ~line ~offset ~errors =
+let process_entry_line db statements ~session_id ~index ~line ~offset ~errors
+    ~unicode_diagnostics =
+  let byte_offset = Int64.to_int offset in
+  let entry_diagnostic message =
+    Printf.sprintf "session %s entry %d at byte %d: %s"
+      session_id index byte_offset message
+  in
+  let line, raw_report = Hidden_unicode.clean ~coordinate:"jsonl" line in
+  let raw_report =
+    Hidden_unicode.offset_report ~coordinate:"jsonl" byte_offset raw_report
+  in
+  let record_diagnostic report =
+    let diagnostic = Hidden_unicode.summary report in
+    if diagnostic <> "" then
+      unicode_diagnostics :=
+        entry_diagnostic (String.trim diagnostic) :: !unicode_diagnostics
+  in
   match
-    parse_entry_line ~line_number:(index + 1) ~offset:(Int64.to_int offset) line
+    parse_entry_line ~line_number:(index + 1) ~offset:byte_offset line
   with
   | Error error ->
-    errors :=
-      Printf.sprintf "session %s raw offset %d: %s" session_id index error
-      :: !errors
-  | Ok entry -> (
+    record_diagnostic raw_report;
+    errors := entry_diagnostic error :: !errors
+  | Ok (entry, decoded_report) ->
+    let report = Hidden_unicode.combine_json raw_report decoded_report in
     let skip_empty = skippable_empty_message entry in
     let rendered =
-      if skip_empty then Ok "" else Session_source.render_entry index entry
+      if skip_empty then Ok ("", Hidden_unicode.empty)
+      else Session_source.render_entry_with_report index entry
     in
     match rendered with
     | Error error ->
-      errors :=
-        Printf.sprintf "session %s raw offset %d: %s" session_id index error
-        :: !errors
-    | Ok text ->
+      record_diagnostic report;
+      errors := entry_diagnostic error :: !errors
+    | Ok (text, _) ->
+      record_diagnostic report;
       let json = Session.json entry in
       (match Util.string_field "timestamp" json with
        | None ->
-         errors :=
-           Printf.sprintf "session %s raw offset %d: missing timestamp"
-             session_id index
-           :: !errors
+         errors := entry_diagnostic "missing timestamp" :: !errors
        | Some timestamp -> (
          match parse_utc_timestamp timestamp with
          | Error error ->
-           errors :=
-             Printf.sprintf "session %s raw offset %d: %s" session_id index
-               error
-             :: !errors
+           errors := entry_diagnostic error :: !errors
          | Ok parsed_timestamp ->
            let ts = format_utc_timestamp parsed_timestamp in
            let role =
@@ -1129,14 +1171,15 @@ let process_entry_line db statements ~session_id ~index ~line ~offset ~errors =
            let strings_valid =
              Session_source.valid_utf8 text
              && Session_source.valid_utf8 entry.kind
-             && (match entry.id with None -> true | Some value -> Session_source.valid_utf8 value)
-             && (match role with None -> true | Some value -> Session_source.valid_utf8 value)
+             && (match entry.id with
+                | None -> true
+                | Some value -> Session_source.valid_utf8 value)
+             && (match role with
+                | None -> true
+                | Some value -> Session_source.valid_utf8 value)
            in
            if not strings_valid then
-             errors :=
-               Printf.sprintf "session %s raw offset %d: invalid UTF-8"
-                 session_id index
-               :: !errors
+             errors := entry_diagnostic "invalid UTF-8" :: !errors
            else if skip_empty then ()
            else
              insert_document db statements
@@ -1144,7 +1187,7 @@ let process_entry_line db statements ~session_id ~index ~line ~offset ~errors =
                ~source_type:"entry" ~session_id:(Some session_id)
                ~entry_index:(Some index) ~entry_id:entry.id
                ~kind:(Some entry.kind) ~role ~workspace_id:None
-               ~relative_path:None ~line_number:None ~ts ~text)))
+               ~relative_path:None ~line_number:None ~ts ~text))
 
 let header_invalid_error = function
   | Some error ->
@@ -1192,6 +1235,13 @@ let process_session db statements ~session_dir:_ (source : session_source) store
     else match stored with Some stored_source -> stored_source.error | None -> None
   in
   let errors = ref [] in
+  let unicode_diagnostics =
+    ref
+      (match stored with
+       | Some stored_source when not full_reindex ->
+         List.rev stored_source.unicode_diagnostics
+       | _ -> [])
+  in
   let entry_count =
     ref
       (match stored with
@@ -1222,7 +1272,7 @@ let process_session db statements ~session_dir:_ (source : session_source) store
                 let index = !entry_index in
                 incr entry_index;
                 process_entry_line db statements ~session_id:file.id ~index
-                  ~line:text ~offset ~errors))
+                  ~line:text ~offset ~errors ~unicode_diagnostics))
         with
         | Unix.Unix_error (error, operation, argument) ->
           read_failed := true;
@@ -1261,7 +1311,7 @@ let process_session db statements ~session_dir:_ (source : session_source) store
                     let index = !entry_index in
                     incr entry_index;
                     process_entry_line db statements ~session_id:file.id ~index
-                      ~line:text ~offset ~errors))
+                      ~line:text ~offset ~errors ~unicode_diagnostics))
             in
             entry_count := !entry_index;
             next_offset
@@ -1282,6 +1332,7 @@ let process_session db statements ~session_dir:_ (source : session_source) store
   in
   if !read_failed then entry_count := 0;
   let error = combine_errors existing_error !errors in
+  let unicode_diagnostics = List.rev !unicode_diagnostics in
   upsert_source db statements
     { path = file.path;
       kind = "session";
@@ -1290,9 +1341,11 @@ let process_session db statements ~session_dir:_ (source : session_source) store
       inode = file.inode;
       offset_bytes = offset;
       entry_count = !entry_count;
-      error }
+      error;
+      unicode_diagnostics }
 
 let process_artifact db statements (source : artifact_source) stored =
+  let unicode_diagnostics = ref [] in
   let label =
     Printf.sprintf "workspace:%s/%s" source.workspace_id source.relative_path
   in
@@ -1319,7 +1372,7 @@ let process_artifact db statements (source : artifact_source) stored =
   if changed then (
     delete_artifact_documents db statements source.workspace_id
       source.relative_path;
-    let source_row ?(offset_bytes = 0L) error =
+    let source_row ?(offset_bytes = 0L) ?(unicode_diagnostics = []) error =
       { path = source.path;
         kind = "artifact";
         size_bytes = source.size_bytes;
@@ -1327,7 +1380,8 @@ let process_artifact db statements (source : artifact_source) stored =
         inode = source.inode;
         offset_bytes;
         entry_count = 0;
-        error }
+        error;
+        unicode_diagnostics }
     in
     if not source.within_bounds then
       upsert_source db statements (source_row (Some bound_error))
@@ -1339,11 +1393,19 @@ let process_artifact db statements (source : artifact_source) stored =
         upsert_source db statements
           (source_row ~offset_bytes:(-1L) (Some (label ^ ": " ^ message)))
       | Ok text ->
+        let errors = ref [] in
+        let text, report = Hidden_unicode.clean ~coordinate:"file" text in
+        let diagnostic = Hidden_unicode.summary report in
+        if diagnostic <> "" then
+          unicode_diagnostics :=
+            Printf.sprintf "%s: %s" label (String.trim diagnostic)
+            :: !unicode_diagnostics;
         if Session_source.is_binary text then
           upsert_source db statements
-            (source_row (Some (label ^ ": skipped binary artifact")))
+            (source_row
+               ~unicode_diagnostics:(List.rev !unicode_diagnostics)
+               (Some (label ^ ": skipped binary artifact")))
         else
-          let errors = ref [] in
           let lines = artifact_lines text in
           List.iteri
             (fun index line ->
@@ -1365,7 +1427,9 @@ let process_artifact db statements (source : artifact_source) stored =
                   :: !errors)
             lines;
           upsert_source db statements
-            (source_row (combine_errors None !errors)))
+            (source_row
+               ~unicode_diagnostics:(List.rev !unicode_diagnostics)
+               (combine_errors None !errors)))
 
 let artifact_ids_of_path ~root path =
   let prefix = if root = "/" then "/" else root ^ "/" in
@@ -1416,6 +1480,12 @@ let reconcile db statements discovery stored_sources =
 let rebuild_meta db =
   set_meta db "built_at" (format_utc_timestamp (Unix.time ()))
 
+let seed_unicode_diagnostics (discovery : discovery) stored =
+  let diagnostics =
+    List.concat_map (fun source -> source.unicode_diagnostics) stored
+  in
+  discovery.unicode_diagnostics := List.rev diagnostics
+
 let ingest db ~session_dir discovery ~full_rebuild =
   with_statements db (fun statements ->
       if full_rebuild then (
@@ -1438,6 +1508,7 @@ let ingest db ~session_dir discovery ~full_rebuild =
       if not full_rebuild then
         reconcile db statements discovery
           (List.map snd (String_map.bindings stored)));
+  seed_unicode_diagnostics discovery (load_sources db);
   discovery
 
 let refresh_internal ~session_dir ~full_rebuild =
@@ -1447,7 +1518,8 @@ let refresh_internal ~session_dir ~full_rebuild =
   let outcome status discovery =
     { status;
       diagnostics = meta_diagnostics discovery;
-      bounded = discovery.bounded }
+      bounded = discovery.bounded;
+      unicode_diagnostics = List.rev !(discovery.unicode_diagnostics) }
   in
   let needs_write =
     if full_rebuild then true
@@ -1458,6 +1530,7 @@ let refresh_internal ~session_dir ~full_rebuild =
             match get_meta db "schema_version" with
             | Some version when version = schema_version ->
               let stored = load_sources db in
+              seed_unicode_diagnostics discovery stored;
               not (manifest_equal discovery stored)
             | _ -> true)
       with
@@ -1469,6 +1542,7 @@ let refresh_internal ~session_dir ~full_rebuild =
       let status, discovery =
         with_rw_db ~busy_ms path (fun db ->
             let stored = load_sources db in
+            seed_unicode_diagnostics discovery stored;
             if (not full_rebuild) && manifest_equal discovery stored then
               Refreshed, discovery
             else
@@ -1750,6 +1824,15 @@ let search ~session_dir arguments =
             query_candidates db ~match_expr ~since:since_text
               ~until:until_text ~limit:candidate_limit
           in
+          let candidates =
+            List.map
+              (fun candidate ->
+                let text, _ =
+                  Hidden_unicode.clean ~coordinate:"indexed-text" candidate.text
+                in
+                { candidate with text })
+              candidates
+          in
           let now = Unix.time () in
           let reranker_error = ref None in
           let normalized_scores =
@@ -1797,8 +1880,10 @@ let search ~session_dir arguments =
               [ "search candidate cap reached; results may be incomplete" ]
             else []
           in
+          let unicode_diagnostics = refresh_outcome.unicode_diagnostics in
           let diagnostics =
             source_diagnostics @ busy_diagnostic @ cap_diagnostics
+            @ unicode_diagnostics
           in
           let incomplete =
             bounded || refresh_busy || source_diagnostics <> []

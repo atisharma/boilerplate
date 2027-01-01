@@ -26,9 +26,15 @@ val load_search : id:string -> (string, string) result
 (** Load a retained fetch by ID. *)
 val load_fetch : id:string -> (string, string) result
 
+(** Report-returning variants clean retained text and report original byte
+    offsets without exposing the removed payload. *)
+val load_search_with_report : id:string -> (string * Hidden_unicode.report, string) result
+val load_fetch_with_report : id:string -> (string * Hidden_unicode.report, string) result
+
 (** Load either cache kind. Both kinds share one ID namespace; the stored
     kind selects the entry. *)
 val load_retained : id:string -> (string, string) result
+val load_retained_with_report : id:string -> (string * Hidden_unicode.report, string) result
 
 (** Return a UTF-8-safe slice. Negative offsets clamp to zero. [limit] of
     None or Some 0 means all text remaining after the offset. *)

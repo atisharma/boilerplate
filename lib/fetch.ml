@@ -12,8 +12,12 @@ let status_error status path =
     | Ok text -> String.trim text
     | Error _ -> ""
   in
-  if detail = "" then Printf.sprintf "command failed with status %d" status
-  else Printf.sprintf "command failed with status %d: %s" status detail
+  let detail, report = Hidden_unicode.clean ~coordinate:"stderr" detail in
+  let message =
+    if detail = "" then Printf.sprintf "command failed with status %d" status
+    else Printf.sprintf "command failed with status %d: %s" status detail
+  in
+  Hidden_unicode.append_summary message report
 
 let url_parts url =
   try
@@ -110,6 +114,9 @@ let execute_detailed ~url =
             if status <> 0 then Error (status_error status error_path)
             else
               let* content = Util.read_text ~max_bytes:5_242_880 ~max_message:"fetched content exceeds 5 MiB" text_path in
+              let content, hidden_report =
+                Hidden_unicode.clean ~coordinate:"fetched-content" content
+              in
               let content_truncated = String.length content > 30000 in
               let truncated_content = Web.truncate content 30000 in
               let output =
@@ -128,8 +135,9 @@ let execute_detailed ~url =
               in
               Ok
                 { output =
-                    { Tool.stdout = stdout; stderr = ""; exit_code = 0;
-                      truncated = content_truncated };
+                    { Tool.stdout = stdout;
+                      stderr = Hidden_unicode.summary hidden_report;
+                      exit_code = 0; truncated = content_truncated };
                   response_id; text = output; url })
 
 let execute ~url =
@@ -141,9 +149,15 @@ let details_for_results items =
   let url_details item =
     match item.output with
     | Ok detailed ->
-      `Assoc
+      let fields =
         ["url", `String item.url; "title", `String "";
          "content", `String detailed.text; "error", `Null]
+      in
+      let fields =
+        if detailed.output.Tool.stderr = "" then fields
+        else fields @ [ "diagnostics", `String detailed.output.Tool.stderr ]
+      in
+      `Assoc fields
     | Error error ->
       `Assoc
         ["url", `String item.url; "title", `String ""; "content", `String "";
@@ -251,8 +265,16 @@ let execute_many ~urls =
           | Error _ -> false)
         results
     in
+    let diagnostics =
+      List.filter_map
+        (fun (_, result) ->
+          match result with
+          | Ok output when output.Tool.stderr <> "" -> Some output.Tool.stderr
+          | _ -> None)
+        results
+    in
     Ok
       { Tool.stdout = String.concat "\n\n" sections;
-        stderr = String.concat "; " errors;
+        stderr = String.concat "; " (errors @ diagnostics);
         exit_code = if succeeded then 0 else 1;
         truncated }

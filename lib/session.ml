@@ -19,6 +19,7 @@ type entry = {
 type t = {
   header : header;
   entries : entry list;
+  hidden_unicode : Hidden_unicode.report;
 }
 
 let ( let* ) = Result.bind
@@ -215,7 +216,7 @@ let validate_references entries =
   in
   loop entries
 
-let parse_values values =
+let parse_values ?(hidden_unicode = Hidden_unicode.empty) values =
   match values with
   | [] -> Error "session has no header"
   | header_value :: rest -> (
@@ -226,7 +227,7 @@ let parse_values values =
       Hashtbl.add seen header.id ();
       let rec loop acc = function
         | [] ->
-          let session = { header; entries = List.rev acc } in
+          let session = { header; entries = List.rev acc; hidden_unicode } in
           if header.version = 1 then Ok session
           else
             let* () = validate_parent_graph session.entries in
@@ -249,9 +250,9 @@ let parse_values values =
       loop [] rest)
 
 let read_file path =
-  match Jsonl.parse_file path with
+  match Jsonl.parse_file_with_report path with
   | Error error -> Error error
-  | Ok values -> parse_values values
+  | Ok (values, report) -> parse_values ~hidden_unicode:report values
 
 let read_header path =
   match Jsonl.parse_first path with

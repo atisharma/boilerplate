@@ -294,6 +294,7 @@ let write_all fd text =
 (* Atomic replacement preserves the destination mode. No file or directory
    fsync is performed, so a crash can lose the rename. *)
 let write_atomic path mode contents =
+  let contents = Hidden_unicode.strip contents in
   let directory = Filename.dirname path in
   let* temp =
     try Ok (Filename.temp_file ~temp_dir:directory ".memory" ".tmp") with
@@ -384,6 +385,8 @@ let with_memory_target_lock path f =
   with_lock_file ~label:"memory" lock_path f
 
 let write_destination root relative ~append content =
+  let content, content_report = Hidden_unicode.clean ~coordinate:"content" content in
+  let report = ref content_report in
   if String.length content > max_write_bytes then
     Error (Printf.sprintf "content exceeds %d bytes" max_write_bytes)
   else
@@ -405,6 +408,8 @@ let write_destination root relative ~append content =
               Error (relative ^ ": " ^ unix_error operation argument error)
             | Sys_error message -> Error message
           in
+          let original, original_report = Hidden_unicode.clean ~coordinate:"file" original in
+          report := Hidden_unicode.combine !report original_report;
           let separator =
             if original = "" || content = "" then ""
             else if String.ends_with ~suffix:"\n\n" original then ""
@@ -419,7 +424,7 @@ let write_destination root relative ~append content =
           else Ok (original ^ separator ^ content)
       in
       let* () = write_atomic destination.path destination.mode updated in
-      Ok (String.length content, destination.exists))
+      Ok (String.length content, destination.exists, !report))
 
 let valid_date date =
   let length = String.length date in
@@ -601,7 +606,7 @@ let list_output root =
       ~truncated:true
   else success text ~truncated:bounded
 
-let execute_read ~root arguments =
+let execute_read_raw ~root arguments =
   let* target =
     target_enum ["long_term"; "scratchpad"; "daily"; "note"; "subject"; "file"; "list"]
       arguments
@@ -646,10 +651,16 @@ let execute_read ~root arguments =
     success text)
   | _ -> Error ("unsupported read target: " ^ target)
 
+let execute_read ~root arguments =
+  let arguments, report = Hidden_unicode.clean_json arguments in
+  match execute_read_raw ~root arguments with
+  | Error error -> Error (Hidden_unicode.hidden_error report error)
+  | Ok output -> Ok (Hidden_unicode.with_hidden_report report output)
+
 let write_confirmation relative mode bytes =
   Printf.sprintf "wrote %s mode=%s bytes=%d\n" relative mode bytes
 
-let execute_write ~root arguments =
+let execute_write_raw ~root ~hidden_report arguments =
   let* target = target_enum ["long_term"; "daily"; "note"; "subject"] arguments in
   let* content = required_string "content" arguments in
   let* mode =
@@ -661,11 +672,20 @@ let execute_write ~root arguments =
   in
   let* relative = memory_target arguments target in
   let* root = ensure_target_root ~create:true root target in
-  let* bytes, _ =
+  let* bytes, _, write_report =
     write_destination root relative ~append:(mode = "append") content
   in
+  hidden_report := Hidden_unicode.combine !hidden_report write_report;
   let stderr = subject_style_warning target root relative in
   success ~stderr (write_confirmation (display_relative target relative) mode bytes)
+
+let execute_write ~root arguments =
+  let hidden_report = ref Hidden_unicode.empty in
+  let arguments, report = Hidden_unicode.clean_json arguments in
+  hidden_report := report;
+  match execute_write_raw ~root ~hidden_report arguments with
+  | Error error -> Error (Hidden_unicode.hidden_error !hidden_report error)
+  | Ok output -> Ok (Hidden_unicode.with_hidden_report !hidden_report output)
 
 let scratchpad_metadata_prefix = "<!-- scratchpad:"
 let scratchpad_metadata_separator = " --> "
@@ -1021,7 +1041,7 @@ let append_scratchpad_item document item =
   in
   { document with lines }
 
-let execute_scratchpad ~root arguments =
+let execute_scratchpad_raw ~root arguments =
   let* action =
     match Util.field "action" arguments with
     | Some (`String action)
@@ -1150,6 +1170,12 @@ let execute_scratchpad ~root arguments =
           in
           success (Printf.sprintf "removed %d item(s)\n" count)))
   | _ -> Error ("unsupported scratchpad action: " ^ action)
+
+let execute_scratchpad ~root arguments =
+  let arguments, report = Hidden_unicode.clean_json arguments in
+  match execute_scratchpad_raw ~root arguments with
+  | Error error -> Error (Hidden_unicode.hidden_error report error)
+  | Ok output -> Ok (Hidden_unicode.with_hidden_report report output)
 
 let strip_scratchpad_metadata line =
   match parse_scratchpad_item line 1 with
@@ -1341,7 +1367,7 @@ let change_confirmation action replacement relative count first original old_tex
     action relative replacement count line (change_snippet old_text)
     (change_snippet new_text)
 
-let execute_exact_change ~root ~arguments ~forget =
+let execute_exact_change ~root ~arguments ~forget ~hidden_report =
   let* target = target_enum ["long_term"; "daily"; "note"; "subject"] arguments in
   let* old_text = required_string "oldText" arguments in
   let* () =
@@ -1364,6 +1390,8 @@ let execute_exact_change ~root ~arguments ~forget =
           ~max_message:(Printf.sprintf "%s exceeds %d bytes" relative max_file_bytes)
           path
     in
+    let original, original_report = Hidden_unicode.clean ~coordinate:"file" original in
+    hidden_report := Hidden_unicode.combine !hidden_report original_report;
     let count, first = count_occurrences original old_text in
     if count = 0 then Error (Printf.sprintf "oldText was not found in %s" relative)
     else if count > 1 && not replace_all then
@@ -1393,11 +1421,23 @@ let execute_exact_change ~root ~arguments ~forget =
              (display_relative target relative) count first original old_text
              new_text))
 
-let execute_edit ~root arguments = execute_exact_change ~root ~arguments ~forget:false
+let execute_edit ~root arguments =
+  let hidden_report = ref Hidden_unicode.empty in
+  let arguments, report = Hidden_unicode.clean_json arguments in
+  hidden_report := report;
+  match execute_exact_change ~root ~arguments ~forget:false ~hidden_report with
+  | Error error -> Error (Hidden_unicode.hidden_error !hidden_report error)
+  | Ok output -> Ok (Hidden_unicode.with_hidden_report !hidden_report output)
 
-let execute_forget ~root arguments = execute_exact_change ~root ~arguments ~forget:true
+let execute_forget ~root arguments =
+  let hidden_report = ref Hidden_unicode.empty in
+  let arguments, report = Hidden_unicode.clean_json arguments in
+  hidden_report := report;
+  match execute_exact_change ~root ~arguments ~forget:true ~hidden_report with
+  | Error error -> Error (Hidden_unicode.hidden_error !hidden_report error)
+  | Ok output -> Ok (Hidden_unicode.with_hidden_report !hidden_report output)
 
-let execute_delete ~root arguments =
+let execute_delete_raw ~root arguments =
   let* target = target_enum ["long_term"; "daily"; "note"; "subject"] arguments in
   let* () =
     match Util.field "confirm" arguments with
@@ -1421,6 +1461,12 @@ let execute_delete ~root arguments =
     in
     success
       (Printf.sprintf "deleted %s\n" (display_relative target relative)))
+
+let execute_delete ~root arguments =
+  let arguments, report = Hidden_unicode.clean_json arguments in
+  match execute_delete_raw ~root arguments with
+  | Error error -> Error (Hidden_unicode.hidden_error report error)
+  | Ok output -> Ok (Hidden_unicode.with_hidden_report report output)
 
 let matching_lines text query =
   let rec loop number acc = function
@@ -1446,7 +1492,7 @@ let compare_matches left right =
     let by_path = String.compare left.path right.path in
     if by_path <> 0 then by_path else compare left.line right.line
 
-let execute_search ~root arguments =
+let execute_search_raw ~root arguments =
   let* query = required_string "query" arguments in
   let* () =
     if String.trim query = "" then Error "query must be non-empty" else Ok ()
@@ -1546,3 +1592,9 @@ let execute_search ~root arguments =
     | items -> String.concat "\n" items ^ "\n"
   in
   success stdout ~stderr ~truncated:!bounded
+
+let execute_search ~root arguments =
+  let arguments, report = Hidden_unicode.clean_json arguments in
+  match execute_search_raw ~root arguments with
+  | Error error -> Error (Hidden_unicode.hidden_error report error)
+  | Ok output -> Ok (Hidden_unicode.with_hidden_report report output)

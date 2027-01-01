@@ -55,6 +55,8 @@ let valid_id id =
 let path_for directory id = Filename.concat directory (id ^ ".json")
 
 let save (kind : string) (key : string) (value : string) (text : string) =
+  let value = Hidden_unicode.strip value in
+  let text = Hidden_unicode.strip text in
   let* directory = directory () in
   let* () = ensure_directory directory in
   let id = new_id () in
@@ -162,6 +164,7 @@ let save_search ~query ~text =
   Ok id
 
 let save_fetch ~url ~text =
+  let text = Hidden_unicode.strip text in
   let* directory = directory () in
   let* () = ensure_directory directory in
   let* id = save "fetch" "url" url (truncate_text text 500000) in
@@ -175,7 +178,9 @@ let read_entry id =
     let path = path_for directory id in
     let* text = Util.read_text path in
     let* document =
-      try Ok (Yojson.Basic.from_string text) with Yojson.Json_error message -> Error message
+      try Ok (Yojson.Basic.from_string text) with Yojson.Json_error message ->
+        let _, report = Hidden_unicode.clean ~coordinate:"cache-file" text in
+        Error (Hidden_unicode.append_summary (Hidden_unicode.strip message) report)
     in
     match document with
     | `Assoc fields -> Ok fields
@@ -191,27 +196,33 @@ let entry_text ~id fields =
     Ok (actual_kind, content, fields)
   | _ -> Error "cache entry kind, ID, or text is invalid"
 
-let load kind id =
+let load_with_report kind id =
   let* fields = read_entry id in
   let* actual_kind, content, fields = entry_text ~id fields in
   if actual_kind <> kind then Error "cache entry kind, ID, or text is invalid"
   else
+    let content, report = Hidden_unicode.clean ~coordinate:"retained-content" content in
     match kind, List.assoc_opt "query" fields, List.assoc_opt "url" fields with
-    | "search", Some (`String _), _ -> Ok content
-    | "fetch", _, Some (`String _) -> Ok content
+    | "search", Some (`String _), _ -> Ok (content, report)
+    | "fetch", _, Some (`String _) -> Ok (content, report)
     | _ -> Error "cache entry metadata is invalid"
 
-let load_retained ~id =
+let load_retained_with_report ~id =
   let* fields = read_entry id in
   let* kind, content, fields = entry_text ~id fields in
+  let content, report = Hidden_unicode.clean ~coordinate:"retained-content" content in
   match kind, List.assoc_opt "query" fields, List.assoc_opt "url" fields with
-  | "search", Some (`String _), _ -> Ok content
-  | "fetch", _, Some (`String _) -> Ok content
+  | "search", Some (`String _), _ -> Ok (content, report)
+  | "fetch", _, Some (`String _) -> Ok (content, report)
   | ("search" | "fetch"), _, _ -> Error "cache entry metadata is invalid"
   | _ -> Error "cache entry kind, ID, or text is invalid"
 
+let load kind id = Result.map fst (load_with_report kind id)
+let load_retained ~id = Result.map fst (load_retained_with_report ~id)
 let load_search ~id = load "search" id
 let load_fetch ~id = load "fetch" id
+let load_search_with_report ~id = load_with_report "search" id
+let load_fetch_with_report ~id = load_with_report "fetch" id
 
 let rec safe_index text index =
   if index <= 0 then 0
@@ -220,6 +231,7 @@ let rec safe_index text index =
   else index
 
 let slice ~text ~offset ~limit =
+  let text = Hidden_unicode.strip text in
   let start = safe_index text (max 0 offset) in
   let length =
     match limit with
@@ -309,6 +321,8 @@ let format_occurrence ~text ~needle_length ~index (byte_index, character_index) 
 (* Search every occurrence without materialising the full match set. Positions
    are 0-based Unicode scalar offsets; context and output are bounded. *)
 let find ~text ~needle ~case_insensitive ~offset ~limit =
+  let text = Hidden_unicode.strip text in
+  let needle = Hidden_unicode.strip needle in
   assert (offset >= 0);
   assert (match limit with None -> true | Some value -> value >= 0);
   let needle_length = String.length needle in

@@ -109,12 +109,13 @@ let read_session ~tail ~session_dir ~id ~entry_id ~offset ~limit =
   in
   let rendered = ref [] in
   let truncated = ref false in
+  let hidden_report = session.Session.hidden_unicode in
   let rec render = function
     | [] -> Ok ()
     | (index, entry) :: rest -> (
-      match Session_source.render_entry index entry with
+      match Session_source.render_entry_with_report index entry with
       | Error error -> Error error
-      | Ok text ->
+      | Ok (text, _) ->
         let text, entry_truncated = Session_source.truncate text max_message_bytes in
         truncated := !truncated || entry_truncated;
         rendered := text :: !rendered;
@@ -142,10 +143,12 @@ let read_session ~tail ~session_dir ~id ~entry_id ~offset ~limit =
     Printf.sprintf "# Session %s\nRaw entry range: %s (total raw entries %d)\n\n%s"
       id range total body
   in
+  let text, _ = Hidden_unicode.clean ~coordinate:"session-read" text in
+  let stderr = Hidden_unicode.summary hidden_report in
   if String.length text > max_read_output_bytes then (
     let text, _ = Session_source.truncate text max_read_output_bytes in
-    success text ~truncated:true)
-  else success text ~truncated:!truncated
+    success text ~stderr ~truncated:true)
+  else success text ~stderr ~truncated:!truncated
 
 let execute_session_read ~session_dir arguments =
   let* id = required_string "id" arguments in

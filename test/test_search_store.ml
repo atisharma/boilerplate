@@ -506,8 +506,52 @@ let test_directory_defaults () =
             | Error _ -> true
             | Ok _ -> false)))
 
+let read path =
+  let channel = open_in_bin path in
+  Fun.protect
+    ~finally:(fun () -> close_in channel)
+    (fun () -> really_input_string channel (in_channel_length channel))
+
+let test_hidden_unicode_retention () =
+  with_temp_dir (fun directory ->
+      Unix.putenv "BOILERPLATE_SEARCH_CACHE" (Filename.concat directory "cache");
+      let payload = "\xF3\xA0\x81\x8F" in
+      let id =
+        ok
+          (Search_store.save_fetch ~url:"https://example.com"
+             ~text:("before" ^ payload ^ "after"))
+      in
+      let cache_file =
+        Filename.concat (Filename.concat directory "cache") (id ^ ".json")
+      in
+      let raw = read cache_file in
+      let _, raw_report = Boilerplate.Hidden_unicode.clean raw in
+      assert (raw_report.Boilerplate.Hidden_unicode.findings = []);
+      let text, report = ok (Search_store.load_fetch_with_report ~id) in
+      assert (text = "beforeafter");
+      assert (report.Boilerplate.Hidden_unicode.findings = []);
+      (* Simulate a retained entry written before the guard was added. *)
+      let poisoned =
+        Yojson.Basic.to_string
+          (`Assoc
+             [ "id", `String id; "kind", `String "fetch";
+               "url", `String "https://example.com";
+               "text", `String ("before" ^ payload ^ "after") ])
+      in
+      let channel = open_out_bin cache_file in
+      Fun.protect
+        ~finally:(fun () -> close_out channel)
+        (fun () -> output_string channel poisoned);
+      let text, report = ok (Search_store.load_fetch_with_report ~id) in
+      assert (text = "beforeafter");
+      assert (List.length report.Boilerplate.Hidden_unicode.findings = 1);
+      assert
+        ((List.hd report.Boilerplate.Hidden_unicode.findings).Boilerplate.Hidden_unicode.offset
+         = 6))
+
 let () =
   test_directory_defaults ();
+  test_hidden_unicode_retention ();
   test_cache_round_trip_and_views ();
   test_fetch_retention_and_truncation ();
   test_load_validation ();

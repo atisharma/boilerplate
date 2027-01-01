@@ -151,6 +151,7 @@ let rec fsync fd =
   try Unix.fsync fd with Unix.Unix_error (Unix.EINTR, _, _) -> fsync fd
 
 let write_new_file ~times path text =
+  let text = Hidden_unicode.strip text in
   let created = ref false in
   try
     let fd = Unix.openfile path [Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL] 0o600 in
@@ -183,6 +184,7 @@ let write_new_file_with_workspace ~times ~session_dir ~id ~path ~contents =
       Error error)
 
 let append_file path text =
+  let text = Hidden_unicode.strip text in
   try
     let mutex = !session_io_mutex in
     Mutex.lock mutex;

@@ -419,11 +419,19 @@ let handle_get_state ~server command =
   in
   command_response (Util.string_field "id" command) "get_state" true (`Data data)
 
+let hidden_unicode_fields report =
+  let summary = Hidden_unicode.summary report in
+  if summary = "" then [] else [ "hiddenUnicode", `String summary ]
+
 let handle_get_messages ~server command =
   let* session = Store.read ~session_dir:server.session_dir ~id:server.id in
-  let* messages = Context.messages session in
+  let* messages, hidden_report = Context.messages_with_report session in
   let messages = replay_messages messages in
-  let data = `Assoc ["messages", `List (List.map message_json messages)] in
+  let fields =
+    ["messages", `List (List.map message_json messages)]
+    @ hidden_unicode_fields hidden_report
+  in
+  let data = `Assoc fields in
   command_response (Util.string_field "id" command) "get_messages" true (`Data data)
 
 let migrate_first_error =
@@ -458,8 +466,10 @@ let parse_prompt_request ~label request =
     | Some message -> Ok message
     | None -> Error (label ^ " command requires a message string")
   in
+  let message, hidden_report = Hidden_unicode.clean ~coordinate:"message" message in
   let* images = parse_images ~label request in
-  Ok (message, images, Image.make_user_content ~text:message images)
+  Ok
+    (message, images, Image.make_user_content ~text:message images, hidden_report)
 
 let parse_streaming_behavior request =
   match Util.field "streamingBehavior" request with
@@ -491,7 +501,8 @@ let validate_prompt_images ~server ~session ~pending content images =
    tests if RPC latency matters. The lock currently covers session/model I/O,
    response writes, and queue append callbacks to keep validation and
    settlement atomic. *)
-let enqueue_parsed ~server ~kind ~response_command ~request ~message ~images ~content =
+let enqueue_parsed ~server ~kind ~response_command ~request ~message ~images ~content
+    ~hidden_report =
   with_state server.state (fun () ->
       if not server.state.prompt_active then Error "no active prompt"
       else if not (Steering.accepting server.state.queues) then
@@ -511,7 +522,10 @@ let enqueue_parsed ~server ~kind ~response_command ~request ~message ~images ~co
         let queued = { message; content } in
         Steering.enqueue server.state.queues kind queued (fun () ->
             command_response (Util.string_field "id" request) response_command true
-              (`Data (`Assoc ["disposition", `String "queued"]))))
+              (`Data
+                 (`Assoc
+                    (["disposition", `String "queued"]
+                     @ hidden_unicode_fields hidden_report)))))
 
 let handle_enqueue_command ~server ~kind ~label request =
   let response_command =
@@ -522,8 +536,11 @@ let handle_enqueue_command ~server ~kind ~label request =
     command_response (Util.string_field "id" request) response_command false
       (`Error "no active prompt")
   else
-    let* message, images, content = parse_prompt_request ~label request in
+    let* message, images, content, hidden_report =
+      parse_prompt_request ~label request
+    in
     enqueue_parsed ~server ~kind ~response_command ~request ~message ~images ~content
+      ~hidden_report
 
 let handle_clear_queue ~server command =
   let steering, follow_up =
@@ -558,7 +575,7 @@ let join_worker state =
   in
   match worker with Some thread -> Thread.join thread | None -> ()
 
-let run_prompt_worker ~server ~command ~prompt_content =
+let run_prompt_worker ~server ~command ~prompt_content ~hidden_report =
   let settled = ref false in
   let started = ref false in
   let settle aborted error =
@@ -590,7 +607,10 @@ let run_prompt_worker ~server ~command ~prompt_content =
       started := true;
       let* () =
         response (Util.string_field "id" command) "prompt" true
-          (`Data (`Assoc ["disposition", `String "started"]))
+          (`Data
+             (`Assoc
+                (["disposition", `String "started"]
+                 @ hidden_unicode_fields hidden_report)))
       in
       let* () =
         event
@@ -664,7 +684,7 @@ let run_prompt_worker ~server ~command ~prompt_content =
           settle true (Some Cancel.cancellation_message)
         else settle true (Some (Printexc.to_string exn)))
 
-let start_prompt ~server ~command ~prompt_content =
+let start_prompt ~server ~command ~prompt_content ~hidden_report =
   try
     join_worker server.state;
     Cancel.reset_cancel ();
@@ -673,7 +693,8 @@ let start_prompt ~server ~command ~prompt_content =
         ignore (Steering.clear server.state.queues));
     let thread =
       Thread.create
-        (fun () -> ignore (run_prompt_worker ~server ~command ~prompt_content))
+        (fun () ->
+          ignore (run_prompt_worker ~server ~command ~prompt_content ~hidden_report))
         ()
     in
     with_state server.state (fun () -> server.state.worker <- Some thread);
@@ -682,7 +703,7 @@ let start_prompt ~server ~command ~prompt_content =
     set_prompt_active server.state false;
     Cancel.reset_cancel ();
     command_response (Util.string_field "id" command) "prompt" false
-      (`Error (Printexc.to_string exn))
+      (`Error (Hidden_unicode.hidden_error hidden_report (Printexc.to_string exn)))
 
 let handle_prompt_request ~server command =
   let* behavior = parse_streaming_behavior command in
@@ -693,18 +714,22 @@ let handle_prompt_request ~server command =
       command_response (Util.string_field "id" command) "prompt" false
         (`Error "prompt command requires streamingBehavior while a prompt is active")
     | Some kind ->
-      let* message, images, content = parse_prompt_request ~label:"prompt" command in
+      let* message, images, content, hidden_report =
+        parse_prompt_request ~label:"prompt" command
+      in
       enqueue_parsed ~server ~kind ~response_command:"prompt" ~request:command
-        ~message ~images ~content
+        ~message ~images ~content ~hidden_report
   else
-    let* _, images, prompt_content = parse_prompt_request ~label:"prompt" command in
+    let* _, images, prompt_content, hidden_report =
+      parse_prompt_request ~label:"prompt" command
+    in
     let* session = Store.read ~session_dir:server.session_dir ~id:server.id in
     let* () = ensure_mutable session in
     let* () = validate_prompt_images ~server ~session ~pending:[] prompt_content images in
     let* () =
       Store.with_run_lock ~session_dir:server.session_dir ~id:server.id (fun () -> Ok ())
     in
-    start_prompt ~server ~command ~prompt_content
+    start_prompt ~server ~command ~prompt_content ~hidden_report
 
 let handle_rollback ~server command =
   let session_dir = server.session_dir in

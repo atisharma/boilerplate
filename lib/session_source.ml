@@ -221,8 +221,8 @@ let collect_artifacts ~workspace ~max_files =
 let entry_id_label (entry : Session.entry) =
   Option.value ~default:"?" entry.Session.id
 
-let render_entry index (entry : Session.entry) =
-  let json = Session.json entry in
+let render_entry_with_report index (entry : Session.entry) =
+  let json, json_report = Hidden_unicode.clean_json (Session.json entry) in
   let fallback () = Ok (Yojson.Basic.to_string json) in
   let body =
     match entry.Session.kind with
@@ -289,6 +289,13 @@ let render_entry index (entry : Session.entry) =
   in
   Result.map
     (fun body ->
-      Printf.sprintf "## raw offset=%d entry=%s kind=%s\n\n%s\n" index
-        (entry_id_label entry) entry.Session.kind body)
+      let text =
+        Printf.sprintf "## raw offset=%d entry=%s kind=%s\n\n%s\n" index
+          (entry_id_label entry) entry.Session.kind body
+      in
+      let text, _ = Hidden_unicode.clean ~coordinate:"session-entry" text in
+      text, json_report)
     body
+
+let render_entry index entry =
+  Result.map fst (render_entry_with_report index entry)

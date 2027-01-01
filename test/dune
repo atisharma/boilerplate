@@ -11,6 +11,11 @@
  (libraries boilerplate yojson unix test_support))
 
 (test
+ (name test_hidden_unicode)
+ (modules test_hidden_unicode)
+ (libraries boilerplate yojson unix))
+
+(test
  (name test_subagent_role)
  (modules test_subagent_role)
  (libraries boilerplate yojson unix))

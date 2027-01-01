@@ -116,9 +116,45 @@ let rec collect acc = function
     | Ok None -> collect acc rest
     | Ok (Some message) -> collect (message :: acc) rest)
 
-let messages session =
+let clean_message message =
+  let report = ref Hidden_unicode.empty in
+  let clean_string value =
+    let value, current = Hidden_unicode.clean ~coordinate:"message-field" value in
+    report := Hidden_unicode.combine !report current;
+    value
+  in
+  let clean_json_value value =
+    let value, current = Hidden_unicode.clean_json value in
+    report := Hidden_unicode.combine !report current;
+    value
+  in
+  let message =
+    { role = clean_string message.role;
+      content = clean_json_value message.content;
+      tool_call_id = Option.map clean_string message.tool_call_id;
+      tool_name = Option.map clean_string message.tool_name;
+      tool_calls = List.map clean_json_value message.tool_calls;
+      details = Option.map clean_json_value message.details;
+      thinking = Option.map clean_string message.thinking }
+  in
+  message, !report
+
+let messages_with_report session =
   let* entries = Session.context_entries session in
-  collect [] entries
+  let* messages = collect [] entries in
+  let report = ref session.Session.hidden_unicode in
+  let messages =
+    List.map
+      (fun message ->
+        let message, current = clean_message message in
+        if session.Session.hidden_unicode = Hidden_unicode.empty then
+          report := Hidden_unicode.combine !report current;
+        message)
+      messages
+  in
+  Ok (messages, !report)
+
+let messages session = Result.map fst (messages_with_report session)
 
 let max_tool_result_summary_chars = 300
 

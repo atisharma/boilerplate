@@ -21,6 +21,11 @@ type message = {
     projection. *)
 val messages : Session.t -> (message list, string) result
 
+(** As [messages], but also return the session's hidden-Unicode report. When
+    no source report was supplied, include findings from projected fields. *)
+val messages_with_report :
+  Session.t -> (message list * Hidden_unicode.report, string) result
+
 (** Reduce tool-result content before the retained recent user turns while
     leaving all other messages and every metadata field unchanged. The boundary
     is the first of the last [keep_recent_turns] user messages; those turns and

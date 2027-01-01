@@ -49,6 +49,16 @@ let contains text fragment =
   in
   loop 0
 
+let count_occurrences text fragment =
+  let length = String.length fragment in
+  let rec loop index count =
+    if index + length > String.length text then count
+    else if String.sub text index length = fragment then
+      loop (index + length) (count + 1)
+    else loop (index + 1) count
+  in
+  loop 0 0
+
 let index_of text fragment =
   let length = String.length fragment in
   let rec loop index =
@@ -540,9 +550,12 @@ let test_empty_message_content_is_skipped () =
       let output = search directory [ "query", string "indexable-needle" ] in
       assert (contains output.Tool.stdout "Total matches: 1");
       assert (not (contains output.Tool.stderr "message has no content"));
-      assert
-        (contains output.Tool.stderr
-           "session malformed-content raw offset 0: text content block has no text");
+      let expected =
+        Printf.sprintf
+          "session malformed-content entry 0 at byte %d: text content block has no text"
+          (String.length (header "malformed-content"))
+      in
+      assert (contains output.Tool.stderr expected);
       let db = ok (Session_index.db_path ~session_dir:directory) in
       assert
         (query_int db
@@ -560,6 +573,27 @@ let test_empty_message_content_is_skipped () =
               "SELECT count(*) FROM sources WHERE path = %s AND error IS NOT NULL"
               (sql_string (session_path directory "malformed-content")))
          = 1L))
+
+let test_entry_diagnostic_uses_entry_and_byte_units () =
+  with_temp_dir (fun directory ->
+      let timestamp = "2026-01-01T00:00:00Z" in
+      let first = message_line "first" "user" "first entry" timestamp in
+      let malformed =
+        entry_line "malformed" "message" timestamp
+          [ "message",
+            `Assoc
+              [ "role", `String "user";
+                "content",
+                `List [ `Assoc [ "type", `String "text" ] ] ] ]
+      in
+      write_session directory "units" [ first; malformed ];
+      let output = search directory [ "query", string "no-match" ] in
+      let byte_offset = String.length (header "units" ^ first) in
+      let expected =
+        Printf.sprintf "session units entry 1 at byte %d:" byte_offset
+      in
+      assert (contains output.Tool.stderr expected);
+      assert (not (contains output.Tool.stderr "session units raw offset 1:")))
 
 let test_old_schema_cache_is_rebuilt () =
   with_temp_dir (fun directory ->
@@ -596,7 +630,7 @@ let test_old_schema_cache_is_rebuilt () =
       assert
         (query_text db_path
            "SELECT value FROM meta WHERE key = 'schema_version'"
-         = "3");
+         = "4");
       assert
         (query_int db_path
            "SELECT count(*) FROM documents WHERE session_id = 'old-schema'"
@@ -623,7 +657,7 @@ let test_invalid_utf8_session_and_artifact () =
           (Printf.sprintf "SELECT error FROM sources WHERE path = %s"
              (sql_string (session_path directory "utf8")))
       in
-      assert (contains error "session utf8 raw offset 1");
+      assert (contains error "session utf8 entry 1 at byte ");
       write
         (Filename.concat directory "utf8.workspace/note.txt")
         "artifact-good-needle\nartifact-bad\xffneedle\n";
@@ -1066,6 +1100,119 @@ let test_index_lives_in_session_directory () =
       in
       assert (workspaces = []))
 
+let test_hidden_unicode_session_read_and_index () =
+  with_temp_dir (fun directory ->
+      let payload = "\xF3\xA0\x81\x8F" in
+      write_session directory "poison"
+        [ message_line "m1" "user" ("needle" ^ payload ^ "marker")
+            "2026-01-01T00:00:00Z" ];
+      let session_read =
+        ok
+          (Recall.execute_session_read ~session_dir:directory
+             (`Assoc [ "id", string "poison" ]))
+      in
+      assert (contains session_read.Tool.stdout "needlemarker");
+      assert (not (contains session_read.Tool.stdout payload));
+      assert (contains session_read.Tool.stderr "tag-block count=1");
+      assert (contains session_read.Tool.stderr "offsets=");
+      let searched = search directory [ "query", string "needlemarker" ] in
+      assert (contains searched.Tool.stdout "needlemarker");
+      assert (not (contains searched.Tool.stdout payload));
+      assert (contains searched.Tool.stderr "tag-block count=1");
+      assert (contains searched.Tool.stderr "offsets=");
+      let searched_again = search directory [ "query", string "needlemarker" ] in
+      assert (contains searched_again.Tool.stderr "tag-block count=1");
+      assert (contains searched_again.Tool.stderr "offsets=");
+      let path = session_path directory "poison" in
+      write path
+        (read path
+       ^ message_line "m2" "user" "later" "2026-01-01T00:00:01Z");
+      let after_append = search directory [ "query", string "needlemarker" ] in
+      assert (contains after_append.Tool.stderr "tag-block count=1");
+      assert (contains after_append.Tool.stderr "offsets="))
+
+let assert_single_zero_width_warning diagnostic =
+  assert (count_occurrences diagnostic "warn zero-width count=" = 1);
+  assert (contains diagnostic "warn zero-width count=1")
+
+let test_warn_only_unicode_session_read_count () =
+  with_temp_dir (fun directory ->
+      let zero_width = "\xE2\x80\x8B" in
+      write_session directory "warn-read"
+        [ message_line "m1" "user" ("needle" ^ zero_width ^ "marker")
+            "2026-01-01T00:00:00Z" ];
+      let output =
+        ok
+          (Recall.execute_session_read ~session_dir:directory
+             (`Assoc [ "id", string "warn-read" ]))
+      in
+      assert (contains output.Tool.stdout zero_width);
+      assert_single_zero_width_warning output.Tool.stderr)
+
+let test_warn_only_unicode_index_count () =
+  with_temp_dir (fun directory ->
+      let zero_width = "\xE2\x80\x8B" in
+      write_session directory "warn-index"
+        [ message_line "m1" "user" ("needle" ^ zero_width ^ "marker")
+            "2026-01-01T00:00:00Z" ];
+      let output = search directory [ "query", string "needle" ] in
+      assert_single_zero_width_warning output.Tool.stderr;
+      let db = ok (Session_index.db_path ~session_dir:directory) in
+      let path = session_path directory "warn-index" in
+      let diagnostics =
+        query_text db
+          (Printf.sprintf
+             "SELECT unicode_diagnostics FROM sources WHERE path = %s"
+             (sql_string path))
+      in
+      assert_single_zero_width_warning diagnostics)
+
+let test_warn_only_unicode_context_count () =
+  with_temp_dir (fun directory ->
+      let zero_width = "\xE2\x80\x8B" in
+      write_session directory "warn-context"
+        [ message_line "m1" "user" ("needle" ^ zero_width ^ "marker")
+            "2026-01-01T00:00:00Z" ];
+      let session =
+        ok (Boilerplate.Session.read_file (session_path directory "warn-context"))
+      in
+      let _, report = ok (Boilerplate.Context.messages_with_report session) in
+      assert
+        (List.assoc Boilerplate.Hidden_unicode.Zero_width
+           report.Boilerplate.Hidden_unicode.class_counts
+         = 1))
+
+let test_json_escaped_hidden_unicode_session_read_and_index () =
+  with_temp_dir (fun directory ->
+      let escaped_line =
+        Printf.sprintf
+          "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"needle\\uDB40\\uDC4Fmarker\",\"timestamp\":1}}\n"
+      in
+      write_session directory "escaped" [ escaped_line ];
+      let session_read =
+        ok
+          (Recall.execute_session_read ~session_dir:directory
+             (`Assoc [ "id", string "escaped" ]))
+      in
+      assert (contains session_read.Tool.stdout "needlemarker");
+      assert (not (contains session_read.Tool.stdout "\xF3\xA0\x81\x8F"));
+      assert (contains session_read.Tool.stderr "tag-block count=1");
+      assert (not (contains session_read.Tool.stderr "\xF3\xA0\x81\x8F"));
+      let searched = search directory [ "query", string "needlemarker" ] in
+      assert (contains searched.Tool.stdout "needlemarker");
+      assert (contains searched.Tool.stderr "tag-block count=1");
+      let db = ok (Session_index.db_path ~session_dir:directory) in
+      let path = session_path directory "escaped" in
+      let diagnostics =
+        query_text db
+          (Printf.sprintf
+             "SELECT unicode_diagnostics FROM sources WHERE path = %s"
+             (sql_string path))
+      in
+      assert (contains diagnostics "tag-block count=1");
+      let searched_again = search directory [ "query", string "needlemarker" ] in
+      assert (contains searched_again.Tool.stderr "tag-block count=1"))
+
 let () =
   Test_support.run_tests
     [ test_pure_helpers;
@@ -1084,6 +1231,7 @@ let () =
       test_artifact_trailing_newline;
       test_artifact_change_and_deletion_reconciliation;
       test_empty_message_content_is_skipped;
+      test_entry_diagnostic_uses_entry_and_byte_units;
       test_old_schema_cache_is_rebuilt;
       test_invalid_utf8_session_and_artifact;
       test_transient_read_error_retries;
@@ -1094,5 +1242,10 @@ let () =
       test_concurrent_reader_during_writer;
       test_recency_ordering_and_weight_override;
       test_initial_creation_race;
-      test_candidate_cap_paging ];
+      test_candidate_cap_paging;
+      test_hidden_unicode_session_read_and_index;
+      test_warn_only_unicode_index_count;
+      test_warn_only_unicode_session_read_count;
+      test_warn_only_unicode_context_count;
+      test_json_escaped_hidden_unicode_session_read_and_index ];
   print_endline "test_session_index: ok"
