@@ -115,6 +115,14 @@ let test_range_replaces_split_utf8_character () =
   let page, _ = Hidden_unicode.clean_range input ~offset:1 ~limit:1 in
   assert (page = "\xEF\xBF\xBD");
   let page, _ = Hidden_unicode.clean_range input ~offset:0 ~limit:2 in
+  assert (page = input);
+  let input = "\xF0\x9F\x98\x80" in
+  List.iter
+    (fun (offset, limit) ->
+      let page, _ = Hidden_unicode.clean_range input ~offset ~limit in
+      assert (page = "\xEF\xBF\xBD"))
+    [0, 2; 1, 2; 2, 2; 3, 1];
+  let page, _ = Hidden_unicode.clean_range input ~offset:0 ~limit:4 in
   assert (page = input)
 
 let test_range_handles_split_tag_sequence () =

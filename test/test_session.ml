@@ -700,6 +700,19 @@ let test_session_read_file () =
       expect_read_file_error path;
       expect_read_file_error (path ^ ".missing"))
 
+let test_session_read_file_replaces_invalid_utf8 () =
+  let path = Filename.temp_file "boilerplate-session-utf8" ".jsonl" in
+  Fun.protect
+    ~finally:(fun () -> try Sys.remove path with Sys_error _ -> ())
+    (fun () ->
+      let channel = open_out_bin path in
+      output_string channel
+        "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"cwd\":\"/tmp/\xC1\x80\"}\n";
+      close_out channel;
+      let session = ok (Session.read_file path) in
+      assert
+        (Session.cwd session = Some "/tmp/\xEF\xBF\xBD\xEF\xBF\xBD"))
+
 let test_session_read_header_ignores_later_entries () =
   let path = Filename.temp_file "boilerplate-session-header" ".jsonl" in
   Fun.protect
@@ -1303,6 +1316,7 @@ let () =
   test_active_path_rejects_bad_parent_links ();
   test_rollback_selection_edges ();
   test_session_read_file ();
+  test_session_read_file_replaces_invalid_utf8 ();
   test_session_read_header_ignores_later_entries ();
   test_compaction_error_edges ();
   test_compaction_selection_edges ();

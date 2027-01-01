@@ -711,6 +711,25 @@ let test_read_file_byte_paging () =
             (read_file "long.txt"
                ["byteOffset", `Int max_int; "byteLimit", `Int 1]))))
 
+let test_read_file_invalid_utf8_byte_page () =
+  with_temp_dir (fun directory ->
+      let id = "invalid-utf8-byte-page" in
+      let workspace = make_workspace directory id in
+      write (Filename.concat workspace "invalid.txt") "\xC1\x80";
+      with_fake_sandbox directory (fun () ->
+        with_env "BOILERPLATE_PROJECT_DIR" None (fun () ->
+            let page =
+              ok
+                (Tools.execute ~session_dir:directory ~id
+                   ~call:
+                     (call "read_file"
+                        (`Assoc
+                           ["path", `String "invalid.txt"; "byteOffset", `Int 0;
+                            "byteLimit", `Int 2])))
+            in
+            assert (Boilerplate.Session_source.valid_utf8 page.Tool.stdout);
+            assert (page.Tool.stdout = "\xEF\xBF\xBD\xEF\xBF\xBD"))))
+
 let test_read_file_hidden_unicode_byte_boundary () =
   with_temp_dir (fun directory ->
       let id = "hidden-byte-boundary" in
@@ -4322,6 +4341,7 @@ let () =
   test_read_file_paging ();
   test_read_file_paging_errors ();
   test_read_file_byte_paging ();
+  test_read_file_invalid_utf8_byte_page ();
   test_read_file_hidden_unicode_byte_boundary ();
   test_read_file_hidden_unicode_line_page_offsets ();
   test_read_file_hidden_unicode_large_file_pages ();
