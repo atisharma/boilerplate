@@ -265,7 +265,9 @@ let footer_lines ?(separator=false) state ~image_count ~width =
       span "  images:";
       span (string_of_int image_count);
       span "  subagents:";
-      span (string_of_int state.Tui_state.active_subagents) ]
+      span (string_of_int state.Tui_state.active_subagents);
+      span "  todo:";
+      span (string_of_int state.Tui_state.todo_count) ]
   in
   let first, second =
     if width < 40 then
@@ -280,7 +282,9 @@ let footer_lines ?(separator=false) state ~image_count ~width =
              [ span "  a:";
                span (string_of_int state.Tui_state.active_subagents) ]
            else [])
-        @ [ span "  ";
+        @ [ span "  todo:";
+            span (string_of_int state.Tui_state.todo_count);
+            span "  ";
             span (context_text state) ] )
     else if width < 100 then
       ( [ span ~style:{ Tui_markdown.default_style with bold = true } state.session_id;
@@ -303,7 +307,9 @@ let footer_lines ?(separator=false) state ~image_count ~width =
           span "  images:";
           span (string_of_int image_count);
           span "  subagents:";
-          span (string_of_int state.Tui_state.active_subagents) ] )
+          span (string_of_int state.Tui_state.active_subagents);
+          span "  todo:";
+          span (string_of_int state.Tui_state.todo_count) ] )
     else first_full, second_full
   in
   let fit line =

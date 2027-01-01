@@ -352,6 +352,32 @@ let handle_get_state ~server command =
   let cost_total, cost_subtotal = Usage_report.cost_totals inclusive in
   let last_model = last_usage_metadata session.Session.entries in
   let* messages = Context.messages session in
+  let* active = Session.active_path session in
+  let* todo_items = Todo_core.current_items active in
+  let todo_items =
+    todo_items
+    |> List.filter (fun (item : Todo_core.item) ->
+         item.status <> Todo_core.Cancelled)
+    |> List.sort (fun (a : Todo_core.item) (b : Todo_core.item) ->
+         compare a.sequence b.sequence)
+  in
+  let todo_count =
+    List.length
+      (List.filter (fun (item : Todo_core.item) ->
+         item.status = Todo_core.Pending
+         || item.status = Todo_core.In_progress)
+         todo_items)
+  in
+  let todo_items_json =
+    `List
+      (List.map
+         (fun (item : Todo_core.item) ->
+           `Assoc
+             ["todoId", `String item.todo_id; "text", `String item.text;
+              "status", `String (Todo_core.status_to_string item.status);
+              "sequence", `Int item.sequence])
+         todo_items)
+  in
   let context_messages = List.length messages in
   let context_tokens =
     let messages =
@@ -405,6 +431,8 @@ let handle_get_state ~server command =
         | None -> `Null);
        "isStreaming", `Bool prompt_active; "tokenStreaming", `Bool true;
        "activeSubagents", `Int (Subagent.active_count ());
+       "todoCount", `Int todo_count;
+       "todoItems", todo_items_json;
        "pendingQueue",
        `Assoc ["steer", `Int pending_steer; "followUp", `Int pending_follow_up];
        "modelCalls", `Int model_calls;

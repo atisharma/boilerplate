@@ -385,3 +385,8 @@ response without changing `/state`.
 RPC `get_subagents` and the terminal and TUI `/subagents` commands provide
 on-demand snapshots of running children, including their current phase and last
 tool or partial text.
+
+RPC `get_state` also includes `todoCount` and `todoItems`, reconstructed from
+the session's active path with cancelled items omitted. `todoCount` includes
+only pending and in-progress items. The terminal and TUI `/todo` commands use
+that response to list item ids, statuses, and text.

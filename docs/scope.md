@@ -76,8 +76,9 @@ Implemented:
   show compact one-line summaries when available and retain the tool-name
   fallback for legacy events. `/compact [N]` and `context_compacted` notices are
   supported. `/state` renders readable state fields, `/cost` renders focused
-  usage and cost sections, `/subagents` renders running-child activity, and
-  `/messages` renders numbered messages; pretty JSON
+  usage and cost sections, `/subagents` renders running-child activity,
+  `/todo` renders session todo items, and `/messages` renders numbered messages;
+  pretty JSON
   is a defensive fallback for malformed or unexpected data responses. `/state` labels
   the prompt flag
   as `prompt active`, reports `token streaming` as `enabled` or `disabled`, and

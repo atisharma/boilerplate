@@ -873,6 +873,27 @@ let test_state_active_subagents () =
   State.reset_for_session state ~session_id:"next";
   assert (state.active_subagents = 0)
 
+let test_state_todos () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  assert (state.todo_count = 0);
+  let update value =
+    State.handle_record state
+      (`Assoc ["type", `String "response"; "command", `String "get_state";
+               "success", `Bool true; "data", `Assoc ["todoCount", value]])
+  in
+  update (`Int 2);
+  assert (state.todo_count = 2);
+  List.iter
+    (fun value ->
+      update value;
+      assert (state.todo_count = 2))
+    [`Int (-1); `String "3"; `Float 3.0; `Null];
+  update (`Int 0);
+  assert (state.todo_count = 0);
+  update (`Int 2);
+  State.reset_for_session state ~session_id:"next";
+  assert (state.todo_count = 0)
+
 let test_state_nested_queue_precedes_flat_aliases () =
   let state = State.create ~session_id:"s" ~show_thinking:false in
   State.handle_record state
@@ -994,6 +1015,7 @@ let test_request_shapes () =
 let test_slash_dispatch () =
   assert (State.parse_slash "/cost" = State.Cost);
   assert (State.parse_slash "/subagents" = State.Subagents);
+  assert (State.parse_slash "/todo" = State.Todo);
   assert (State.parse_slash "/new" = State.New);
   assert (State.parse_slash "/resume" = State.Resume);
   assert (State.parse_slash "/name" = State.Name None);
@@ -1036,6 +1058,7 @@ let test_slash_dispatch () =
   assert (State.parse_slash "/theme light extra" = State.Invalid "invalid arguments for /theme");
   assert (match State.parse_slash "/cost extra" with State.Invalid _ -> true | _ -> false);
   assert (match State.parse_slash "/subagents extra" with State.Invalid _ -> true | _ -> false);
+  assert (match State.parse_slash "/todo extra" with State.Invalid _ -> true | _ -> false);
   assert (match State.parse_slash "/unknown" with State.Invalid _ -> true | _ -> false)
 
 let test_image_staging () =
@@ -2395,6 +2418,41 @@ let test_theme_runtime_commands () =
               assert ((last_entry ()).State.kind = State.Error);
               assert ((last_entry ()).State.text = "invalid arguments for /theme"))))
 
+let test_todo_display () =
+  let empty = State_report.todo_text (`Assoc ["todoItems", `List []]) in
+  assert (empty = "Todo list is empty.");
+  let data =
+    `Assoc
+      ["todoItems", `List
+         [`Assoc ["todoId", `String "todo-1"; "status", `String "pending";
+                  "text", `String "Open task"; "sequence", `Int 1];
+          `Assoc ["todoId", `String "todo-2"; "status", `String "cancelled";
+                  "text", `String "Hidden"; "sequence", `Int 2]]]
+  in
+  let rendered = State_report.todo_text data in
+  assert (contains rendered "- [pending] todo-1: Open task");
+  assert (not (contains rendered "Hidden"))
+
+let test_todo_footer () =
+  let state = State.create ~session_id:"s" ~show_thinking:false in
+  let footer width = plain (View.footer_lines state ~image_count:0 ~width) in
+  List.iter
+    (fun width -> assert (contains (footer width) "todo:0"))
+    [30; 80; 120];
+  state.todo_count <- 2;
+  List.iter
+    (fun width -> assert (contains (footer width) "todo:2"))
+    [30; 80; 120];
+  List.iter
+    (fun width ->
+      let rendered = footer width in
+      assert (index_of rendered "subagents:0" < index_of rendered "todo:2"))
+    [80; 120];
+  state.active_subagents <- 2;
+  let narrow = footer 30 in
+  assert (contains narrow "a:2");
+  assert (index_of narrow "a:2" < index_of narrow "todo:2")
+
 let test_subagents_display () =
   let empty =
     State_report.subagents_text (`Assoc ["children", `List []])
@@ -2431,6 +2489,29 @@ let test_subagents_runtime_command () =
               in
               assert (contains notice.State.text "abc123: tool (tool shell)");
               assert (contains notice.State.text "def456: model (working)"))))
+
+let test_todo_runtime_command () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let marker = Filename.concat directory "todo-response" in
+          Unix.putenv "RPC_TODO_MARKER" marker;
+          let script =
+            "#!/usr/bin/env python3\nimport json, os, sys\nfor line in sys.stdin:\n  request = json.loads(line)\n  if request.get('type') == 'get_state':\n    items = [{'todoId': 'todo-1', 'status': 'pending', 'text': 'Open task', 'sequence': 1}, {'todoId': 'todo-2', 'status': 'in_progress', 'text': 'Active task', 'sequence': 2}, {'todoId': 'todo-3', 'status': 'completed', 'text': 'Done task', 'sequence': 3}, {'todoId': 'todo-4', 'status': 'cancelled', 'text': 'Hidden task', 'sequence': 4}]\n    response = {'id': request.get('id'), 'type': 'response', 'command': 'get_state', 'success': True, 'data': {'todoCount': 2, 'todoItems': items}}\n    print(json.dumps(response), flush=True)\n    open(os.environ['RPC_TODO_MARKER'], 'w').close()\n"
+          in
+          with_runtime directory script (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "/todo";
+              Tui.submit runtime ~follow_up:false;
+              wait_for_path marker;
+              Tui.read_rpc runtime;
+              assert ((Tui.state runtime).todo_count = 2);
+              let entries = State.entries (Tui.state runtime) in
+              let notice =
+                List.find (fun entry -> entry.State.kind = State.Notice) entries
+              in
+              assert (contains notice.State.text "- [pending] todo-1: Open task");
+              assert (contains notice.State.text "- [in_progress] todo-2: Active task");
+              assert (contains notice.State.text "- [completed] todo-3: Done task");
+              assert (not (contains notice.State.text "Hidden task")))))
 
 let test_wrap_runtime_command () =
   Test_support.run_isolated (fun () ->
@@ -4476,8 +4557,11 @@ let () =
       test_messages_preserve_active_transcript;
       test_state_state_and_queue_fields;
       test_state_active_subagents;
+      test_state_todos;
       test_subagents_display;
+      test_todo_display;
       test_subagents_runtime_command;
+      test_todo_runtime_command;
       test_state_nested_queue_precedes_flat_aliases;
       test_state_clear_queue_and_settlement;
       test_state_queue_response_ordering;
@@ -4547,6 +4631,7 @@ let () =
       test_footer_context_percent;
       test_state_cost_and_footer;
       test_active_subagents_display;
+      test_todo_footer;
       test_tui_theme_ansi;
       test_nonblocking_rpc_and_cli_non_tty;
       test_fake_rpc_cancellation;

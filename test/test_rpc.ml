@@ -1597,6 +1597,8 @@ let test_rpc_get_state_empty_metrics () =
       assert (json_field "contextMessages" data = Some (`Int 0));
       assert (json_field "sessionEntries" data = Some (`Int 0));
       assert (json_field "usageRecords" data = Some (`Int 0));
+      assert (json_field "todoCount" data = Some (`Int 0));
+      assert (json_field "todoItems" data = Some (`List []));
       assert (json_field "credentialsGranted" data = Some (`Bool false));
       assert
         (match json_field "sessionNetwork" data with
@@ -1605,6 +1607,46 @@ let test_rpc_get_state_empty_metrics () =
       assert (json_field "network" data <> None);
       assert (json_field "mounts" data <> None);
       assert (json_field "rerank" data <> None))
+
+let test_rpc_get_state_todos () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let todo id parent todo_id text status sequence =
+        Session.todo_json ~id ~parent_id:parent
+          ~timestamp:"2026-12-22T00:00:00.000Z" ~todo_id ~text ~status ~sequence
+      in
+      write_raw_session directory "todos"
+        [ todo "t1" None "todo-1" "Write tests" "pending" 1;
+          todo "t2" (Some "t1") "todo-2" "Review changes" "in_progress" 2;
+          todo "t3" (Some "t2") "todo-3" "Finished" "completed" 3;
+          todo "t4" (Some "t3") "todo-4" "Hidden" "cancelled" 4 ];
+      let output, errors, status =
+        run_rpc_commands ~id:"todos" ~directory ~config
+          ~commands:[ "{\"id\":\"1\",\"type\":\"get_state\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      let data = get_state_data output in
+      assert (json_field "todoCount" data = Some (`Int 2));
+      match json_field "todoItems" data with
+      | Some (`List items) ->
+        assert (List.length items = 3);
+        let first = List.nth items 0 in
+        let second = List.nth items 1 in
+        let third = List.nth items 2 in
+        assert (json_field "todoId" first = Some (`String "todo-1"));
+        assert (json_field "status" first = Some (`String "pending"));
+        assert (json_field "text" first = Some (`String "Write tests"));
+        assert (json_field "todoId" second = Some (`String "todo-2"));
+        assert (json_field "status" second = Some (`String "in_progress"));
+        assert (json_field "todoId" third = Some (`String "todo-3"));
+        assert (json_field "status" third = Some (`String "completed"));
+        assert (
+          not
+            (List.exists
+               (fun item -> json_field "status" item = Some (`String "cancelled"))
+               items))
+      | _ -> failwith "get_state has no todoItems array")
 
 let test_rpc_get_state_usage_metrics () =
   with_temp_dir (fun directory ->
@@ -4170,6 +4212,27 @@ let test_terminal_repl_commands_and_delta_display () =
           assert (occurrences requests "\"type\":\"context_edit\"" = 2);
           assert (occurrences requests "\"type\":\"get_state\"" = 2)))
 
+let test_terminal_todo_command () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let server =
+        write_fake_server directory
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"todoCount\":2,\"todoItems\":[{\"todoId\":\"todo-1\",\"status\":\"pending\",\"text\":\"Open task\",\"sequence\":1},{\"todoId\":\"todo-2\",\"status\":\"in_progress\",\"text\":\"Active task\",\"sequence\":2},{\"todoId\":\"todo-3\",\"status\":\"completed\",\"text\":\"Done task\",\"sequence\":3},{\"todoId\":\"todo-4\",\"status\":\"cancelled\",\"text\":\"Hidden task\",\"sequence\":4}]}}' ;;\n  esac\ndone\n"
+      in
+      with_fake_server server (fun () ->
+          let status, output, errors =
+            run_main_with_input "/todo extra\n/todo\n/quit\n"
+              ["--session-dir"; directory; "terminal"; "--id"; "terminal-todo";
+               "--provider-model"; "local/model-name";
+               "--models-path"; config]
+          in
+          assert_clean_exit status;
+          assert (contains errors "invalid arguments for /todo");
+          assert (contains output "- [pending] todo-1: Open task");
+          assert (contains output "- [in_progress] todo-2: Active task");
+          assert (contains output "- [completed] todo-3: Done task");
+          assert (not (contains output "Hidden task"))))
+
 let test_terminal_readable_state_and_messages () =
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
@@ -5179,6 +5242,7 @@ let () =
       test_rpc_session_name_command;
       test_rpc_get_state_prompt_sources;
       test_rpc_get_state_empty_metrics;
+      test_rpc_get_state_todos;
       test_rpc_get_state_usage_metrics;
       test_rpc_get_state_derives_total_tokens;
       test_rpc_get_state_cost_aggregation;
@@ -5239,6 +5303,7 @@ let () =
       test_rpc_prompt_rejects_version_one_before_start;
       test_terminal_creates_missing_session;
       test_terminal_repl_commands_and_delta_display;
+      test_terminal_todo_command;
       test_terminal_readable_state_and_messages;
       test_terminal_malformed_data_pretty_fallback;
       test_terminal_streamed_prompt_spacing;

@@ -62,6 +62,8 @@ let label key =
   | "profile" -> "profile"
   | "thinking" -> "thinking"
   | "subagentUsageUnknown" -> "subagent usage unknown"
+  | "todoCount" -> "open todo items"
+  | "todoItems" -> "todo items"
   | _ -> (
     match breakdown_label key with
     | Some label -> label
@@ -113,6 +115,8 @@ let value key json =
   | "tokenStreaming", `Bool enabled -> if enabled then "enabled" else "disabled"
   | "cacheHitRate", `Float rate -> Printf.sprintf "%.1f%%" (rate *. 100.0)
   | "cacheHitRate", `Null -> "n/a"
+  | "todoItems", `List items ->
+    string_of_int (List.length items) ^ " item(s)"
   | key, json when is_cost_field key -> (
     match usd_number json with
     | Some amount -> Printf.sprintf "$%.6f" amount
@@ -214,4 +218,27 @@ let subagents_text data =
   | Some (`List []) -> "No running subagents."
   | Some (`List children) ->
     String.concat "\n" (List.map subagent_line children)
+  | _ -> Yojson.Basic.pretty_to_string data
+
+let rec todo_lines acc = function
+  | [] -> Some (List.rev acc)
+  | item :: rest -> (
+    match
+      Util.string_field "todoId" item,
+      Util.string_field "status" item,
+      Util.string_field "text" item
+    with
+    | Some _, Some "cancelled", Some _ -> todo_lines acc rest
+    | Some id, Some status, Some text ->
+      let line = Printf.sprintf "- [%s] %s: %s" status id text in
+      todo_lines (line :: acc) rest
+    | _ -> None)
+
+let todo_text data =
+  match Util.field "todoItems" data with
+  | Some (`List items) -> (
+    match todo_lines [] items with
+    | Some [] -> "Todo list is empty."
+    | Some lines -> String.concat "\n" lines
+    | None -> Yojson.Basic.pretty_to_string data)
   | _ -> Yojson.Basic.pretty_to_string data

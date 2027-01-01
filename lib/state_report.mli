@@ -13,3 +13,6 @@ val cost_text : Yojson.Basic.t -> string
 
 (** [subagents_text data] renders running child snapshots as one line each. *)
 val subagents_text : Yojson.Basic.t -> string
+
+(** [todo_text data] renders the non-cancelled todoItems array as lines. *)
+val todo_text : Yojson.Basic.t -> string

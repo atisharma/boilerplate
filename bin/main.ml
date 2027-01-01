@@ -817,6 +817,12 @@ let terminal_print_subagents data =
   |> List.iter (fun line -> print_endline (terminal_sanitize_notice line));
   flush stdout
 
+let terminal_print_todo data =
+  State_report.todo_text data
+  |> String.split_on_char '\n'
+  |> List.iter (fun line -> print_endline (terminal_sanitize_notice line));
+  flush stdout
+
 let terminal_content_block block =
   match block with
   | `Assoc fields -> (
@@ -1175,6 +1181,7 @@ let terminal_read_replacement path =
 let terminal_help () =
   print_endline "Multi-line - end a line with \\ to continue";
   print_endline "/state - show session state";
+  print_endline "/todo - show session todo items";
   print_endline "/cost - show usage and cost";
   print_endline "/subagents - show running subagent activity";
   print_endline "/messages - show session messages";
@@ -1303,6 +1310,15 @@ let terminal_fork_command connection ~session_dir ~id args =
     terminal_print_error error;
     Terminal_continue
 
+let terminal_todo_command connection =
+  match terminal_get_state_data connection with
+  | Error error ->
+    terminal_print_error error;
+    Terminal_continue
+  | Ok data ->
+    terminal_print_todo data;
+    Terminal_continue
+
 let terminal_handle_slash connection ~session_dir ~id ~pending line =
   match terminal_words line with
   | ["/image"] -> terminal_image_command ~pending []
@@ -1335,6 +1351,7 @@ let terminal_handle_slash connection ~session_dir ~id ~pending line =
   | ["/subagents"] ->
     terminal_continue_request connection ~entry_id:false
       (`Assoc ["type", `String "get_subagents"])
+  | ["/todo"] -> terminal_todo_command connection
   | ["/messages"] ->
     terminal_continue_request connection ~entry_id:false
       (`Assoc ["type", `String "get_messages"])
@@ -1397,7 +1414,7 @@ let terminal_handle_slash connection ~session_dir ~id ~pending line =
                  "replacement", replacement]))
   | command :: _
     when List.mem command
-           ["/quit"; "/help"; "/state"; "/cost"; "/subagents"; "/messages"; "/thinking"; "/theme";
+           ["/quit"; "/help"; "/state"; "/cost"; "/subagents"; "/todo"; "/messages"; "/thinking"; "/theme";
             "/rollback"; "/fork"; "/context-edit"; "/compact"; "/image";
             "/scratchpad"] ->
     terminal_print_error ("invalid arguments for " ^ command);

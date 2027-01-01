@@ -25,6 +25,7 @@ type t = {
   mutable active : bool;
   mutable streaming : bool;
   mutable active_subagents : int;
+  mutable todo_count : int;
   mutable show_thinking : bool;
   mutable wrap : bool;
   mutable model : string;
@@ -54,6 +55,7 @@ type command =
   | State
   | Cost
   | Subagents
+  | Todo
   | Messages
   | Compact of int option
   | Thinking of bool
@@ -76,7 +78,7 @@ let create ~session_id ~show_thinking =
   { entries_rev = []; active_tool_calls = []; session_id; session_name = None;
     project_dir = None;
     git_branch = None;
-    active = false; streaming = false; active_subagents = 0;
+    active = false; streaming = false; active_subagents = 0; todo_count = 0;
     show_thinking; wrap = true; model = "unknown"; profile = None; thinking = "off";
     total_tokens = None; prompt_tokens = None; completion_tokens = None;
     context_messages = None; context_tokens = None; context_window = None;
@@ -120,6 +122,7 @@ let reset_for_session state ~session_id =
   state.active <- false;
   state.streaming <- false;
   state.active_subagents <- 0;
+  state.todo_count <- 0;
   state.model <- "unknown";
   state.profile <- None;
   state.thinking <- "off";
@@ -422,6 +425,7 @@ let apply_state state data =
   (match bool_field "tokenStreaming" data with Some streaming -> state.streaming <- streaming | None -> ());
   set_pending "activeSubagents"
     (fun value -> state.active_subagents <- value) data;
+  set_pending "todoCount" (fun value -> state.todo_count <- value) data;
   (match int_field "totalTokens" data with Some value -> state.total_tokens <- Some value | None -> ());
   (match int_field "promptTokens" data with Some value -> state.prompt_tokens <- Some value | None -> ());
   (match int_field "completionTokens" data with
@@ -745,6 +749,7 @@ let parse_slash line =
   | ["/state"] -> State
   | ["/cost"] -> Cost
   | ["/subagents"] -> Subagents
+  | ["/todo"] -> Todo
   | ["/messages"] -> Messages
   | ["/compact"] -> Compact None
   | ["/compact"; value] -> (
@@ -779,7 +784,7 @@ let parse_slash line =
   | ["/help"] -> Help
   | ["/quit"] -> Quit
   | command :: _ when List.mem command
-                        ["/state"; "/cost"; "/subagents"; "/messages"; "/compact"; "/thinking"; "/wrap"; "/theme";
+                        ["/state"; "/cost"; "/subagents"; "/todo"; "/messages"; "/compact"; "/thinking"; "/wrap"; "/theme";
                          "/image"; "/scratchpad"; "/new"; "/resume"; "/fork";
                          "/rollback"; "/name"; "/help"; "/quit"] ->
     Invalid ("invalid arguments for " ^ command)

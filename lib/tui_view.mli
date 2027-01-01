@@ -26,7 +26,8 @@ val transcript_lines_cached :
 
 (** [footer_lines] labels the queue total and staged image count, formats token
     counts compactly in K from 1000 upward, and uses a compact status on narrow
-    terminals. The active-subagent count is rendered here, not by the spinner.
+    terminals. The active-subagent and open-todo counts are rendered here, not
+    by the spinner. The narrow tier uses the same explicit todo:N field.
     [separator] adds a U+2500 box-drawing divider row. *)
 val footer_lines :
   ?separator:bool -> Tui_state.t -> image_count:int -> width:int ->

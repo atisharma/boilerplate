@@ -27,6 +27,7 @@ type t = {
   mutable active : bool;
   mutable streaming : bool;
   mutable active_subagents : int;
+  mutable todo_count : int;
   mutable show_thinking : bool;
   mutable wrap : bool;
   mutable model : string;
@@ -56,6 +57,7 @@ type command =
   | State
   | Cost
   | Subagents
+  | Todo
   | Messages
   | Compact of int option
   | Thinking of bool

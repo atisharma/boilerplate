@@ -1597,6 +1597,13 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   `unknown` entry; descendant usage follows the same reference-based rollup and
   unknown-cost rules as `get_state`. The TUI and line terminal `/cost` commands
   send `get_cost` and render these sections without changing `/state`.
+- `get_state` additively includes `todoCount` and `todoItems`. The items are
+  reconstructed from `Session.active_path` by taking the highest-sequence entry
+  per `todoId`, then cancelled items are omitted and the remaining items are
+  ordered by sequence. Each item contains `todoId`, `text`, `status`, and
+  `sequence`. `todoCount` counts only items whose status is `pending` or
+  `in_progress`; completed items remain in `todoItems` but do not contribute to
+  the count.
 - RPC `get_subagents` returns `data:{children:[...]}` for the running child
   subagents owned by the bound parent session. Each child snapshot includes its
   id, phase, last tool, and partial text when available. The full-screen TUI and
@@ -1759,6 +1766,14 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   intermediate message and tool events do not trigger state requests. Typing and
   slash commands request a redraw, and submitting a slash command clears the
   editor.
+- The full-screen TUI and line terminal `/todo` commands request `get_state`
+  and render its non-cancelled `todoItems` as id, status, and text lines, or
+  `Todo list is empty.` when there are none. The footer shows `todo:N` in every
+  width tier, with N equal to `todoCount`: pending and in-progress items only.
+  Wide and medium footers place it immediately after `subagents:N`; narrow
+  footers place it after the optional `a:N` field. The count updates whenever
+  the TUI applies a fresh `get_state` response, including the refreshes after
+  settlement, compaction, and subagent count events.
 - The transcript parses Markdown with cmarkit (`strict:false`) and renders
   CommonMark headings, emphasis, strong text, inline code, fenced/indented code
   blocks, nested/ordered/task lists, blockquotes, links, autolinks,

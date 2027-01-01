@@ -82,7 +82,7 @@ let help_text =
    Bracketed paste: Enter inserts a newline until the paste ends\n\
    /resume selector: Up/Down or j/k choose, n new session, Right/Left expand/collapse, Enter reconnect, Esc cancel\n\
    Entry selector: Up/Down or j/k choose, PageUp/PageDown scroll, Right expand, Left collapse, Enter select, Esc cancel\n\
-   /state /cost /subagents /messages /compact [N] /thinking on|off /wrap [on|off] /theme [light|dark]\n\
+   /state /cost /subagents /todo /messages /compact [N] /thinking on|off /wrap [on|off] /theme [light|dark]\n\
    /image [PATH...|clear] /scratchpad\n\
    /new /resume /fork [ENTRY_ID [NEW_ID]] /rollback [ENTRY_ID] /name [NAME] /help /quit"
 
@@ -212,6 +212,12 @@ let send_subagents runtime =
   let id = request_id runtime in
   Hashtbl.replace runtime.state_notices id "get_subagents";
   if not (send runtime (Tui_state.get_subagents_request ~id)) then
+    Hashtbl.remove runtime.state_notices id
+
+let send_todo runtime =
+  let id = request_id runtime in
+  Hashtbl.replace runtime.state_notices id "get_todo";
+  if not (send runtime (Tui_state.get_state_request ~id)) then
     Hashtbl.remove runtime.state_notices id
 
 let send_messages runtime =
@@ -457,6 +463,7 @@ let handle_command runtime line =
   | State -> send_state ~notify:true runtime
   | Cost -> send_cost runtime
   | Subagents -> send_subagents runtime
+  | Todo -> send_todo runtime
   | Messages -> send_messages runtime
   | Compact keep ->
     ignore
@@ -598,10 +605,12 @@ let handle_rpc_record runtime record =
         when command = "get_state" || command = "get_cost"
              || command = "get_subagents" -> (
         match Hashtbl.find_opt runtime.state_notices id with
-        | Some notice when notice = command ->
+        | Some notice
+          when notice = command
+               || (notice = "get_todo" && command = "get_state") ->
           Hashtbl.remove runtime.state_notices id;
           Some
-            (command,
+            (notice,
              match List.assoc_opt "data" fields with
              | Some data -> data
              | None -> `Null)
@@ -624,6 +633,8 @@ let handle_rpc_record runtime record =
      Tui_state.add_notice runtime.state (State_report.cost_text data)
    | Some ("get_subagents", data) ->
      Tui_state.add_notice runtime.state (State_report.subagents_text data)
+   | Some ("get_todo", data) ->
+     Tui_state.add_notice runtime.state (State_report.todo_text data)
    | Some (_, data) -> Tui_state.add_notice runtime.state (State_report.text data)
    | None -> ());
   handle_submission_response runtime record;

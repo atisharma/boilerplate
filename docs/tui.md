@@ -69,7 +69,10 @@ An empty transcript explains how to send a prompt. Active generation uses one
 ASCII spinner and steering hint in the transcript, with no duplicate footer
 indicator. The spinner does not show the active-subagent count; `footer_lines`
 is the only TUI surface that renders it. Medium and wide footers show
-`subagents:N`, while narrow footers show `a:N` when the count is positive. A
+`subagents:N`, while narrow footers show `a:N` when the count is positive.
+The open-todo count is shown as `todo:N` in every width tier: pending and
+in-progress items only. Wide and medium footers place it immediately after
+`subagents:N`; narrow footers place it after the optional `a:N`. A
 scrolled transcript reserves a row for a `^ more above` indicator. Explicit
 labels, markers, dividers, and status cues remain available without colour, and
 resize redraws the layout within the available rows.
@@ -179,7 +182,7 @@ id, including multiple pending requests. RPC output and stderr are drained throu
 available bursts, and stderr EOF stops further stderr polling while stdout remains
 monitored.
 
-Slash commands are `/state`, `/cost`, `/subagents`, `/messages`,
+Slash commands are `/state`, `/cost`, `/subagents`, `/todo`, `/messages`,
 `/compact [N]`, `/thinking on|off`,
 `/wrap [on|off]`, `/theme [light|dark]`, `/image`, `/image clear`, `/image PATH...`,
 `/scratchpad`, `/new`, `/resume`, `/fork [ENTRY_ID [NEW_ID]]`,
@@ -195,7 +198,9 @@ using the same labels and value formatting as the terminal client. `/cost`
 displays the focused `get_cost` own, inclusive, and per-model usage and cost
 sections. `/subagents` requests `get_subagents` and displays one line per
 running child with its phase and last tool or partial text. It is an on-demand
-snapshot; the footer count remains driven by `subagent_count`. `/new`
+snapshot; the footer count remains driven by `subagent_count`. `/todo` requests
+`get_state` and lists the current session's non-cancelled items with id, status,
+and text, or `Todo list is empty.` when there are none. `/new`
 creates a fresh session and reconnects a new RPC server child.
 `/name` shows the current session name; `/name NAME` stores a normalized
 display name while idle. A session without an explicit name uses its first
