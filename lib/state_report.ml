@@ -131,3 +131,56 @@ let text data =
     String.concat "\n"
       (List.map (fun (label, value) -> label ^ ": " ^ value) entries)
   | None -> Yojson.Basic.pretty_to_string data
+
+let indented_entries ?(indent = "  ") data =
+  match data with
+  | `Assoc fields ->
+    List.map
+      (fun (key, json) -> indent ^ label key ^ ": " ^ value key json)
+      fields
+  | _ -> [indent ^ value_text data]
+
+let cost_section title data =
+  title ^ ":\n" ^ String.concat "\n" (indented_entries data)
+
+let cost_model_text total =
+  match total with
+  | `Assoc fields ->
+    let model =
+      match List.assoc_opt "model" fields with
+      | Some (`Assoc _ as metadata) -> model_text metadata
+      | Some `Null | None -> "unknown"
+      | Some json -> value_text json
+    in
+    let metrics = `Assoc (List.remove_assoc "model" fields) in
+    "  " ^ model ^ ":\n"
+    ^ String.concat "\n" (indented_entries ~indent:"    " metrics)
+  | _ -> "  " ^ value_text total
+
+let cost_text data =
+  match data with
+  | `Assoc fields ->
+    let sections =
+      List.filter_map
+        (fun (title, key) ->
+          match List.assoc_opt key fields with
+          | Some value -> Some (cost_section title value)
+          | None -> None)
+        ["own", "own"; "inclusive", "inclusive"]
+    in
+    let models =
+      match List.assoc_opt "models" fields with
+      | Some (`List []) -> "models: none"
+      | Some (`List totals) ->
+        "models:\n" ^ String.concat "\n" (List.map cost_model_text totals)
+      | _ -> ""
+    in
+    let other =
+      fields
+      |> List.filter (fun (key, _) ->
+             not (List.mem key ["own"; "inclusive"; "models"]))
+      |> List.map (fun (key, json) -> label key ^ ": " ^ value key json)
+    in
+    String.concat "\n"
+      (List.filter (fun section -> section <> "") (sections @ [models] @ other))
+  | _ -> text data

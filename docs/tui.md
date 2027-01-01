@@ -179,7 +179,7 @@ id, including multiple pending requests. RPC output and stderr are drained throu
 available bursts, and stderr EOF stops further stderr polling while stdout remains
 monitored.
 
-Slash commands are `/state`, `/messages`, `/compact [N]`, `/thinking on|off`,
+Slash commands are `/state`, `/cost`, `/messages`, `/compact [N]`, `/thinking on|off`,
 `/wrap [on|off]`, `/theme [light|dark]`, `/image`, `/image clear`, `/image PATH...`,
 `/scratchpad`, `/new`, `/resume`, `/fork [ENTRY_ID [NEW_ID]]`,
 `/rollback [ENTRY_ID]`, `/name [NAME]`, `/help`, and `/quit`.
@@ -190,7 +190,9 @@ metadata comments from valid checkbox item lines, and prints
 `Scratchpad is empty.` for an empty or missing scratchpad. A missing memory
 root is created. The line terminal supports the same command.
 `/state` displays the full readable `get_state` fields
-using the same labels and value formatting as the terminal client. `/new`
+using the same labels and value formatting as the terminal client. `/cost`
+displays the focused `get_cost` own, inclusive, and per-model usage and cost
+sections. `/new`
 creates a fresh session and reconnects a new RPC server child.
 `/name` shows the current session name; `/name NAME` stores a normalized
 display name while idle. A session without an explicit name uses its first

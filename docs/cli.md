@@ -379,4 +379,6 @@ fields expose the own and descendant components for `/state`.
 `subagentUsageUnknown:true` marks a missing or unreadable child; numeric token
 and call sums are partial in that case. Terminal `/state` displays cost values
 as USD amounts or `unknown`; old usage records without cost remain readable and
-make the cumulative total unknown.
+make the cumulative total unknown. RPC `get_cost` and the terminal and TUI
+`/cost` commands provide a focused own, inclusive, and per-model usage and cost
+response without changing `/state`.

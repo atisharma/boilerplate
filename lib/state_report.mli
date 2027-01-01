@@ -7,3 +7,6 @@ val entries : Yojson.Basic.t -> (string * string) list option
 (** [text data] renders [entries data] as newline-separated
     [label: value] lines, or pretty JSON when [entries] is [None]. *)
 val text : Yojson.Basic.t -> string
+
+(** [cost_text data] renders the focused get_cost response as readable sections. *)
+val cost_text : Yojson.Basic.t -> string

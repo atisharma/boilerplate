@@ -5,6 +5,7 @@
     never writes usage into the parent session. *)
 
 type metrics
+type model_total
 type aggregate
 
 val session : aggregate -> Session.t
@@ -12,6 +13,9 @@ val own : aggregate -> metrics
 val subagents : aggregate -> metrics
 val inclusive : aggregate -> metrics
 val subagent_usage_unknown : aggregate -> bool
+val model_breakdown : aggregate -> model_total list
+val model_metadata : model_total -> Model_profile.metadata option
+val model_metrics : model_total -> metrics
 
 val model_calls : metrics -> int
 val prompt_tokens : metrics -> int option

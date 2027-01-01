@@ -52,6 +52,7 @@ type t = {
 
 type command =
   | State
+  | Cost
   | Messages
   | Compact of int option
   | Thinking of bool
@@ -700,6 +701,7 @@ let clear_queue_request ~id =
   `Assoc ["id", `String id; "type", `String "clear_queue"]
 
 let get_state_request ~id = `Assoc ["id", `String id; "type", `String "get_state"]
+let get_cost_request ~id = `Assoc ["id", `String id; "type", `String "get_cost"]
 let set_name_request ~id ~name = `Assoc ["id", `String id; "type", `String "set_name"; "name", `String name]
 let get_messages_request ~id = `Assoc ["id", `String id; "type", `String "get_messages"]
 
@@ -738,6 +740,7 @@ let split_words line =
 let parse_slash line =
   match split_words line with
   | ["/state"] -> State
+  | ["/cost"] -> Cost
   | ["/messages"] -> Messages
   | ["/compact"] -> Compact None
   | ["/compact"; value] -> (
@@ -772,7 +775,7 @@ let parse_slash line =
   | ["/help"] -> Help
   | ["/quit"] -> Quit
   | command :: _ when List.mem command
-                        ["/state"; "/messages"; "/compact"; "/thinking"; "/wrap"; "/theme";
+                        ["/state"; "/cost"; "/messages"; "/compact"; "/thinking"; "/wrap"; "/theme";
                          "/image"; "/scratchpad"; "/new"; "/resume"; "/fork";
                          "/rollback"; "/name"; "/help"; "/quit"] ->
     Invalid ("invalid arguments for " ^ command)

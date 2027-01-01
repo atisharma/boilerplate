@@ -805,6 +805,12 @@ let terminal_print_state data =
     flush stdout
   | None -> terminal_print_json data
 
+let terminal_print_cost data =
+  State_report.cost_text data
+  |> String.split_on_char '\n'
+  |> List.iter (fun line -> print_endline (terminal_sanitize_notice line));
+  flush stdout
+
 let terminal_content_block block =
   match block with
   | `Assoc fields -> (
@@ -863,6 +869,7 @@ let terminal_print_data_response ~command record =
     | Some data -> (
       match command with
       | Some "get_state" -> terminal_print_state data
+      | Some "get_cost" -> terminal_print_cost data
       | Some "get_messages" -> terminal_print_messages data
       | _ -> terminal_print_json data)
     | None -> terminal_print_error "RPC response has no data")
@@ -1161,6 +1168,7 @@ let terminal_read_replacement path =
 let terminal_help () =
   print_endline "Multi-line - end a line with \\ to continue";
   print_endline "/state - show session state";
+  print_endline "/cost - show usage and cost";
   print_endline "/messages - show session messages";
   print_endline "/rollback ENTRY_ID - roll back to an entry";
   print_endline "/fork [ENTRY_ID [NEW_ID]] - fork the current session";
@@ -1313,6 +1321,9 @@ let terminal_handle_slash connection ~session_dir ~id ~pending line =
   | ["/state"] ->
     terminal_continue_request connection ~entry_id:false
       (`Assoc ["type", `String "get_state"])
+  | ["/cost"] ->
+    terminal_continue_request connection ~entry_id:false
+      (`Assoc ["type", `String "get_cost"])
   | ["/messages"] ->
     terminal_continue_request connection ~entry_id:false
       (`Assoc ["type", `String "get_messages"])
@@ -1375,7 +1386,7 @@ let terminal_handle_slash connection ~session_dir ~id ~pending line =
                  "replacement", replacement]))
   | command :: _
     when List.mem command
-           ["/quit"; "/help"; "/state"; "/messages"; "/thinking"; "/theme";
+           ["/quit"; "/help"; "/state"; "/cost"; "/messages"; "/thinking"; "/theme";
             "/rollback"; "/fork"; "/context-edit"; "/compact"; "/image";
             "/scratchpad"] ->
     terminal_print_error ("invalid arguments for " ^ command);

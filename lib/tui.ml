@@ -49,7 +49,7 @@ type runtime = {
   mutable last_submission : string;
   submissions : (string, submission) Hashtbl.t;
   pending_rollbacks : (string, string) Hashtbl.t;
-  state_notices : (string, unit) Hashtbl.t;
+  state_notices : (string, string) Hashtbl.t;
   mutable cancel_requested : bool;
   mutable quit_after_settlement : bool;
   mutable transcript_height : int;
@@ -82,7 +82,7 @@ let help_text =
    Bracketed paste: Enter inserts a newline until the paste ends\n\
    /resume selector: Up/Down or j/k choose, n new session, Right/Left expand/collapse, Enter reconnect, Esc cancel\n\
    Entry selector: Up/Down or j/k choose, PageUp/PageDown scroll, Right expand, Left collapse, Enter select, Esc cancel\n\
-   /state /messages /compact [N] /thinking on|off /wrap [on|off] /theme [light|dark]\n\
+   /state /cost /messages /compact [N] /thinking on|off /wrap [on|off] /theme [light|dark]\n\
    /image [PATH...|clear] /scratchpad\n\
    /new /resume /fork [ENTRY_ID [NEW_ID]] /rollback [ENTRY_ID] /name [NAME] /help /quit"
 
@@ -198,8 +198,14 @@ let handle_submission_response runtime record =
 
 let send_state ?(notify=false) runtime =
   let id = request_id runtime in
-  if notify then Hashtbl.replace runtime.state_notices id ();
+  if notify then Hashtbl.replace runtime.state_notices id "get_state";
   if not (send runtime (Tui_state.get_state_request ~id)) then
+    Hashtbl.remove runtime.state_notices id
+
+let send_cost runtime =
+  let id = request_id runtime in
+  Hashtbl.replace runtime.state_notices id "get_cost";
+  if not (send runtime (Tui_state.get_cost_request ~id)) then
     Hashtbl.remove runtime.state_notices id
 
 let send_messages runtime =
@@ -443,6 +449,7 @@ let stage_images runtime paths =
 let handle_command runtime line =
   (match Tui_state.parse_slash line with
   | State -> send_state ~notify:true runtime
+  | Cost -> send_cost runtime
   | Messages -> send_messages runtime
   | Compact keep ->
     ignore
@@ -579,17 +586,21 @@ let handle_rpc_record runtime record =
         List.assoc_opt "type" fields, List.assoc_opt "command" fields,
         List.assoc_opt "id" fields, List.assoc_opt "success" fields
       with
-      | Some (`String "response"), Some (`String "get_state"),
-        Some (`String id), Some (`Bool true) ->
-        if Hashtbl.mem runtime.state_notices id then (
+      | Some (`String "response"), Some (`String command),
+        Some (`String id), Some (`Bool true)
+        when command = "get_state" || command = "get_cost" -> (
+        match Hashtbl.find_opt runtime.state_notices id with
+        | Some notice when notice = command ->
           Hashtbl.remove runtime.state_notices id;
           Some
-            (match List.assoc_opt "data" fields with
+            (command,
+             match List.assoc_opt "data" fields with
              | Some data -> data
-             | None -> `Null))
-        else None
-      | Some (`String "response"), Some (`String "get_state"),
-        Some (`String id), Some (`Bool false) ->
+             | None -> `Null)
+        | _ -> None)
+      | Some (`String "response"), Some (`String command),
+        Some (`String id), Some (`Bool false)
+        when command = "get_state" || command = "get_cost" ->
         Hashtbl.remove runtime.state_notices id;
         None
       | _ -> None)
@@ -600,8 +611,9 @@ let handle_rpc_record runtime record =
   Terminal_title.set
     (Option.value runtime.state.session_name ~default:runtime.state.session_id);
   (match state_notice with
-   | Some data ->
-     Tui_state.add_notice runtime.state (State_report.text data)
+   | Some ("get_cost", data) ->
+     Tui_state.add_notice runtime.state (State_report.cost_text data)
+   | Some (_, data) -> Tui_state.add_notice runtime.state (State_report.text data)
    | None -> ());
   handle_submission_response runtime record;
   runtime.needs_draw <- true;

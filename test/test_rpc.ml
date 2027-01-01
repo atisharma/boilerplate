@@ -4,6 +4,7 @@ module Runner = Boilerplate.Runner
 module Context = Boilerplate.Context
 module Session = Boilerplate.Session
 module Model = Boilerplate.Model
+module Model_profile = Boilerplate.Model_profile
 module Tool = Boilerplate.Tool
 module Tools = Boilerplate.Tools
 module Search_store = Boilerplate.Search_store
@@ -1337,6 +1338,19 @@ let get_state_data output =
     | None -> failwith "get_state response has no data")
   | _ -> failwith "get_state response is not an object"
 
+let get_cost_data output =
+  let line =
+    List.find
+      (fun line -> contains line "\"command\":\"get_cost\"")
+      (String.split_on_char '\n' output)
+  in
+  match Yojson.Basic.from_string line with
+  | `Assoc fields -> (
+    match List.assoc_opt "data" fields with
+    | Some data -> data
+    | None -> failwith "get_cost response has no data")
+  | _ -> failwith "get_cost response is not an object"
+
 let test_usage prompt completion total cached creation =
   { Model.prompt_tokens = prompt; completion_tokens = completion;
     total_tokens = total; cached_prompt_tokens = cached;
@@ -1358,6 +1372,11 @@ let raw_message id parent_id role text =
 let raw_usage id parent_id model_calls usage =
   Session.usage_json ~id ~parent_id ~timestamp:"2026-12-22T00:00:00.000Z"
     ~model_calls ~usage:(Model.usage_to_json usage)
+
+let raw_usage_with_metadata id parent_id metadata model_calls usage =
+  Session.usage_json_with_metadata ~metadata ~id ~parent_id
+    ~timestamp:"2026-12-22T00:00:00.000Z" ~model_calls
+    ~usage:(Model.usage_to_json usage)
 
 let raw_tool_result id parent_id tool_name details =
   Session.tool_result_json ~id ~parent_id ~timestamp:"2026-12-22T00:00:00.000Z"
@@ -1910,6 +1929,97 @@ let test_rpc_get_state_subagent_unknown_usage () =
          assert (abs_float (total -. 0.25) < 0.0000001);
          assert (abs_float (subtotal -. 0.25) < 0.0000001)
        | _ -> failwith "readable empty child made the parent cost unknown"))
+
+let test_rpc_get_cost_breakdown () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let priced total prompt completion cached creation =
+        let cost : Model.cost =
+          { input = total; output = 0.; cache_read = 0.; cache_write = 0.; total }
+        in
+        { (test_usage (Some prompt) (Some completion)
+             (Some (prompt + completion)) (Some cached) (Some creation)) with
+          Model.cost = Some { calls = [Some cost] } }
+      in
+      let metadata model_id =
+        { Model_profile.provider = "local"; model_id; profile = None; thinking = "off" }
+      in
+      let id_ref id = `Assoc ["id", `String id] in
+      let details refs = `Assoc ["children", `List refs] in
+      let raw_subagent parent_id depth : Session.subagent = { parent_id; depth } in
+      write_raw_session directory "root"
+        [ raw_message "root-user" None "user" "root";
+          raw_tool_result "root-child-result" (Some "root-user") "subagent"
+            (details [id_ref "child"]);
+          raw_message "root-assistant" (Some "root-child-result") "assistant" "done";
+          raw_usage_with_metadata "root-usage" (Some "root-assistant")
+            (metadata "a") 1 (priced 0.1 10 2 1 1) ];
+      write_raw_session ~subagent:(raw_subagent "root" 1) directory "child"
+        [ raw_message "child-user" None "user" "child";
+          raw_usage_with_metadata "child-a" (Some "child-user") (metadata "a") 1
+            (priced 0.2 20 3 20 2);
+          raw_usage_with_metadata "child-b" (Some "child-user") (metadata "b") 1
+            (priced 0.4 30 4 30 3) ];
+      let output, errors, status =
+        run_rpc_commands ~id:"root" ~directory ~config
+          ~commands:[ "{\"id\":\"1\",\"type\":\"get_cost\"}" ]
+      in
+      assert_clean_exit status;
+      assert (errors = "");
+      let data = get_cost_data output in
+      let own =
+        match json_field "own" data with Some value -> value | None -> failwith "missing own cost data"
+      in
+      let inclusive =
+        match json_field "inclusive" data with
+        | Some value -> value
+        | None -> failwith "missing inclusive cost data"
+      in
+      let assert_int name expected json =
+        assert (json_field name json = Some (`Int expected))
+      in
+      let assert_float name expected json =
+        match json_field name json with
+        | Some (`Float value) -> assert (abs_float (value -. expected) < 0.0000001)
+        | _ -> failwith ("missing numeric field " ^ name)
+      in
+      assert_int "modelCalls" 1 own;
+      assert_int "modelCalls" 3 inclusive;
+      assert_float "cost" 0.1 own;
+      assert_float "cost" 0.7 inclusive;
+      assert_float "costSubtotal" 0.7 inclusive;
+      assert_float "cacheHitRate" 0.1 own;
+      assert_float "cacheHitRate" 0.85 inclusive;
+      let models =
+        match json_field "models" data with
+        | Some (`List models) -> models
+        | _ -> failwith "missing per-model cost data"
+      in
+      assert (List.length models = 2);
+      let model model_id =
+        List.find
+          (fun candidate ->
+            match json_field "model" candidate with
+            | Some (`Assoc fields) -> List.assoc_opt "modelId" fields = Some (`String model_id)
+            | _ -> false)
+          models
+      in
+      let model_a = model "a" in
+      let model_b = model "b" in
+      assert_int "modelCalls" 2 model_a;
+      assert_int "totalTokens" 35 model_a;
+      assert_float "cost" 0.3 model_a;
+      assert_float "cacheHitRate" 0.7 model_a;
+      assert_int "modelCalls" 1 model_b;
+      assert_int "totalTokens" 34 model_b;
+      assert_float "cost" 0.4 model_b;
+      assert_float "cacheHitRate" 1.0 model_b;
+      let text = Boilerplate.State_report.cost_text data in
+      assert (contains text "own:");
+      assert (contains text "inclusive:");
+      assert (contains text "local/a");
+      assert (contains text "cost (USD): $0.300000")
+  )
 
 let test_rpc_prompt_multiple_tool_failures_allow_recovery () =
   (* Two unknown tools in one turn both produce failed results; the model can
@@ -4052,11 +4162,11 @@ let test_terminal_readable_state_and_messages () =
       let config = write_models_config directory in
       let server =
         write_fake_server directory
-          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"demo\",\"sessionFile\":\"/tmp/demo.jsonl\",\"systemPromptSource\":\"replacement=/tmp/system.md\",\"systemPromptDetails\":[{\"kind\":\"replacement\",\"path\":\"/tmp/system.md\"}],\"model\":{\"provider\":\"local\",\"modelId\":\"model\",\"profile\":\"routine\",\"thinking\":\"medium\"},\"profile\":\"routine\",\"thinking\":\"medium\",\"lastModel\":{\"provider\":\"local\",\"modelId\":\"model\",\"profile\":\"routine\",\"thinking\":\"high\"},\"isStreaming\":false,\"tokenStreaming\":true,\"promptTokens\":10,\"completionTokens\":4,\"totalTokens\":14,\"cachedPromptTokens\":2,\"cacheCreationTokens\":1,\"cacheHitRate\":0.2,\"modelCalls\":3,\"contextMessages\":2,\"sessionEntries\":5,\"usageRecords\":1,\"count\":2,\"extra\":{\"nested\":true}}}'\n      ;;\n    *get_messages*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_messages\",\"success\":true,\"data\":{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"},{\"type\":\"toolCall\",\"id\":\"call-1\",\"name\":\"shell\",\"arguments\":{\"command\":\"true\"}},{\"type\":\"toolResult\",\"toolCallId\":\"call-1\",\"content\":\"done\"},{\"type\":\"unknown\",\"value\":1}]}]}}'\n      ;;\n  esac\ndone\n"
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"demo\",\"sessionFile\":\"/tmp/demo.jsonl\",\"systemPromptSource\":\"replacement=/tmp/system.md\",\"systemPromptDetails\":[{\"kind\":\"replacement\",\"path\":\"/tmp/system.md\"}],\"model\":{\"provider\":\"local\",\"modelId\":\"model\",\"profile\":\"routine\",\"thinking\":\"medium\"},\"profile\":\"routine\",\"thinking\":\"medium\",\"lastModel\":{\"provider\":\"local\",\"modelId\":\"model\",\"profile\":\"routine\",\"thinking\":\"high\"},\"isStreaming\":false,\"tokenStreaming\":true,\"promptTokens\":10,\"completionTokens\":4,\"totalTokens\":14,\"cachedPromptTokens\":2,\"cacheCreationTokens\":1,\"cacheHitRate\":0.2,\"modelCalls\":3,\"contextMessages\":2,\"sessionEntries\":5,\"usageRecords\":1,\"count\":2,\"extra\":{\"nested\":true}}}'\n      ;;\n    *get_cost*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_cost\",\"success\":true,\"data\":{\"own\":{\"modelCalls\":1,\"cost\":0.1,\"costSubtotal\":0.1,\"cacheHitRate\":0.2},\"inclusive\":{\"modelCalls\":2,\"cost\":0.3,\"costSubtotal\":0.3,\"cacheHitRate\":0.25},\"models\":[{\"model\":{\"provider\":\"local\",\"modelId\":\"model\",\"profile\":null,\"thinking\":\"off\"},\"modelCalls\":2,\"cost\":0.3,\"costSubtotal\":0.3,\"cacheHitRate\":0.25}]}}'\n      ;;\n    *get_messages*)\n      printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_messages\",\"success\":true,\"data\":{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"},{\"type\":\"toolCall\",\"id\":\"call-1\",\"name\":\"shell\",\"arguments\":{\"command\":\"true\"}},{\"type\":\"toolResult\",\"toolCallId\":\"call-1\",\"content\":\"done\"},{\"type\":\"unknown\",\"value\":1}]}]}}'\n      ;;\n  esac\ndone\n"
       in
       with_fake_server server (fun () ->
           let status, output, errors =
-            run_main_with_input "/state\n/messages\n/quit\n"
+            run_main_with_input "/state\n/cost\n/messages\n/quit\n"
               ["--session-dir"; directory; "terminal"; "--id"; "terminal";
                "--provider-model"; "local/model-name";
                "--models-path"; config]
@@ -4085,6 +4195,10 @@ let test_terminal_readable_state_and_messages () =
           assert (contains output "usage records: 1");
           assert (contains output "count: 2");
           assert (contains output "extra: {\"nested\":true}");
+          assert (contains output "own:");
+          assert (contains output "inclusive:");
+          assert (contains output "local/model");
+          assert (contains output "cost (USD): $0.300000");
           assert (contains output "[1] user\nhello\n");
           assert (contains output "[2] assistant\nHi\n");
           assert (contains output "\"type\":\"toolCall\"");
@@ -5055,6 +5169,7 @@ let () =
       test_rpc_get_state_derives_total_tokens;
       test_rpc_get_state_cost_aggregation;
       test_rpc_get_state_subagent_usage;
+      test_rpc_get_cost_breakdown;
       test_rpc_get_state_subagent_unknown_usage;
       test_rpc_prompt_multiple_tool_failures_allow_recovery;
       test_rpc_prompt_tool_failure_then_recovery;

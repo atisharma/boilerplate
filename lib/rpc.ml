@@ -243,6 +243,23 @@ let breakdown_fields suffix (metrics : Usage_report.metrics) =
    "costSubtotal" ^ suffix, optional_float_json cost_subtotal;
    "usageRecords" ^ suffix, `Int (Usage_report.usage_records metrics)]
 
+let cost_metrics_fields metrics =
+  breakdown_fields "" metrics
+  @ ["cacheHitRate",
+     (match Usage_report.cache_hit_rate metrics with
+      | Some rate -> `Float rate
+      | None -> `Null)]
+
+let cost_metrics_json metrics = `Assoc (cost_metrics_fields metrics)
+
+let cost_model_json total =
+  let model =
+    match Usage_report.model_metadata total with
+    | Some metadata -> Model_profile.metadata_to_json metadata
+    | None -> `Null
+  in
+  `Assoc (("model", model) :: cost_metrics_fields (Usage_report.model_metrics total))
+
 let legacy_metadata provider_model profile thinking =
   match String.index_opt provider_model '/' with
   | Some index ->
@@ -418,6 +435,23 @@ let handle_get_state ~server command =
       @ Runtime_visibility.fields runtime)
   in
   command_response (Util.string_field "id" command) "get_state" true (`Data data)
+
+let handle_get_cost ~server command =
+  let* aggregate =
+    Usage_report.aggregate_session ~session_dir:server.session_dir ~id:server.id
+  in
+  let models =
+    `List (List.map cost_model_json (Usage_report.model_breakdown aggregate))
+  in
+  let data =
+    `Assoc
+      ["own", cost_metrics_json (Usage_report.own aggregate);
+       "inclusive", cost_metrics_json (Usage_report.inclusive aggregate);
+       "models", models;
+       "subagentUsageUnknown",
+       `Bool (Usage_report.subagent_usage_unknown aggregate)]
+  in
+  command_response (Util.string_field "id" command) "get_cost" true (`Data data)
 
 let hidden_unicode_fields report =
   let summary = Hidden_unicode.summary report in
@@ -806,6 +840,7 @@ let handle_compact ~server command =
 let handle_command ~server command =
   match Util.string_field "type" command with
   | Some "get_state" -> handle_get_state ~server command
+  | Some "get_cost" -> handle_get_cost ~server command
   | Some "get_messages" -> handle_get_messages ~server command
   | Some "prompt" -> handle_prompt_request ~server command
   | Some "steer" -> handle_enqueue_command ~server ~kind:Steering ~label:"steer" command

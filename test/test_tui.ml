@@ -980,9 +980,13 @@ let test_request_shapes () =
   in
   assert (contains rollback "\"id\":\"tui-5\"");
   assert (contains rollback "\"type\":\"rollback\"");
-  assert (contains rollback "\"targetId\":\"entry-1\"")
+  assert (contains rollback "\"targetId\":\"entry-1\"");
+  let cost = State.get_cost_request ~id:"tui-cost" |> Yojson.Basic.to_string in
+  assert (contains cost "\"id\":\"tui-cost\"");
+  assert (contains cost "\"type\":\"get_cost\"")
 
 let test_slash_dispatch () =
+  assert (State.parse_slash "/cost" = State.Cost);
   assert (State.parse_slash "/new" = State.New);
   assert (State.parse_slash "/resume" = State.Resume);
   assert (State.parse_slash "/name" = State.Name None);
@@ -1023,6 +1027,7 @@ let test_slash_dispatch () =
   assert (State.parse_slash "/wrap perhaps" = State.Invalid "invalid arguments for /wrap");
   assert (State.parse_slash "/wrap on extra" = State.Invalid "invalid arguments for /wrap");
   assert (State.parse_slash "/theme light extra" = State.Invalid "invalid arguments for /theme");
+  assert (match State.parse_slash "/cost extra" with State.Invalid _ -> true | _ -> false);
   assert (match State.parse_slash "/unknown" with State.Invalid _ -> true | _ -> false)
 
 let test_image_staging () =
@@ -1093,6 +1098,7 @@ let test_editor_and_keys () =
   assert (contains Tui.help_text "Ctrl-P/Ctrl-N: previous/next user message");
   assert (contains Tui.help_text "/wrap [on|off]");
   assert (contains Tui.help_text "/theme [light|dark]");
+  assert (contains Tui.help_text "/cost");
   assert (contains Tui.help_text "/scratchpad");
   assert (contains Tui.help_text "/fork [ENTRY_ID [NEW_ID]]");
   assert (contains Tui.help_text "/rollback [ENTRY_ID]")
