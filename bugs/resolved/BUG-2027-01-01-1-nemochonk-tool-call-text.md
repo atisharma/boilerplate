@@ -2,7 +2,7 @@
 **Severity**: High -- tool calls can be missed and malformed markup can be persisted as assistant content
 **Component**: `lib/agent_loop.ml`, `lib/model.ml`
 **Discovered**: 2027-01-01 -- grep of `/srv/boilerplate/sessions/nereus/*.jsonl`
-**Status**: OPEN
+**Status**: RESOLVED 2027-01-01
 
 **Symptom**
 Session records contain native `[TOOL_CALLS]...[ARGS]` markup in assistant text alongside structured

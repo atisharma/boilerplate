@@ -1140,6 +1140,16 @@ let string_contains_from text fragment start =
 
 let string_contains text fragment = string_contains_from text fragment 0
 
+let string_index_from text fragment start =
+  let length = String.length text in
+  let fragment_length = String.length fragment in
+  let rec loop index =
+    if index + fragment_length > length then None
+    else if String.sub text index fragment_length = fragment then Some index
+    else loop (index + 1)
+  in
+  if fragment_length = 0 then Some start else loop start
+
 let textual_tool_syntax prose =
   List.exists
     (fun marker -> string_contains prose marker)
@@ -1239,6 +1249,323 @@ let known_tool_name_followed_by_json prose schemas =
         occurrences 0 || any_name rest
   in
   any_name names
+
+(* Remove tool-call markup from prose while keeping legitimate text intact.
+   Fenced code blocks and inline code spans are copied verbatim, so markup shown
+   inside them survives. When a response carries structured tool calls as well
+   as raw markup in its text, the structured calls are the sole disposition and
+   the markup must not be persisted as assistant content. *)
+let strip_tool_call_markup ~(tools : tool_capability) text =
+  let names = List.filter_map offered_tool_name tools.schemas in
+  (* Strip markup from one prose region, which contains no fenced code. *)
+  let strip_region region =
+    let length = String.length region in
+    let buffer = Buffer.create length in
+    let has_prefix_at index prefix =
+      let prefix_length = String.length prefix in
+      index + prefix_length <= length
+      && String.sub region index prefix_length = prefix
+    in
+    let line_end_from start =
+      match string_index_from region "\n" start with
+      | Some newline -> newline
+      | None -> length
+    in
+    (* Search for a fragment within the current line only. *)
+    let line_index_from fragment start =
+      let line_end = line_end_from start in
+      let rec loop index =
+        if index + String.length fragment > line_end then None
+        else if String.sub region index (String.length fragment) = fragment then
+          Some index
+        else loop (index + 1)
+      in
+      if start >= line_end then None else loop start
+    in
+    let skip_space index =
+      let rec loop index =
+        if index < length && (region.[index] = ' ' || region.[index] = '\t'
+                              || region.[index] = '\r')
+        then loop (index + 1)
+        else index
+      in
+      loop index
+    in
+    (* End of a bracket-balanced JSON object or array at or after [start].
+       Skips whitespace including newlines so a payload on the following line
+       is consumed. *)
+    let json_end_from start =
+      let rec skip_all_ws idx =
+        if idx < length && (region.[idx] = ' ' || region.[idx] = '\t'
+                            || region.[idx] = '\r' || region.[idx] = '\n')
+        then skip_all_ws (idx + 1)
+        else idx
+      in
+      let start = skip_all_ws start in
+      if start < length && (region.[start] = '{' || region.[start] = '[') then
+        json_container_end region start
+      else None
+    in
+    (* End of a JSON object or array that Yojson accepts at or after [start]. *)
+    let valid_json_end_from start =
+      let start = skip_space start in
+      if start < length && (region.[start] = '{' || region.[start] = '[') then
+        match json_container_end region start with
+        | Some json_end when json_object_or_array_at region start -> Some json_end
+        | _ -> None
+      else None
+    in
+    (* After a JSON payload, consume optional closing tags in order. Only
+       skips whitespace when a closing tag is actually found. *)
+    let consume_closing_tags index closers =
+      let rec skip_all_ws idx =
+        if idx < length && (region.[idx] = ' ' || region.[idx] = '\t'
+                            || region.[idx] = '\r' || region.[idx] = '\n')
+        then skip_all_ws (idx + 1)
+        else idx
+      in
+      let rec loop pos = function
+        | [] -> pos
+        | closer :: rest -> (
+          let ws_end = skip_all_ws pos in
+          if has_prefix_at ws_end closer then
+            loop (ws_end + String.length closer) rest
+          else pos)
+      in
+      loop index closers
+    in
+    (* `[TOOL_CALLS]name[ARGS]payload` with optional closing tags.
+       Closing tags and [ARGS] are searched within the current line only. *)
+    let bracket_call_span index =
+      let payload_start = index + String.length "[TOOL_CALLS]" in
+      match line_index_from "[/TOOL_CALLS]" payload_start with
+      | Some close -> Some (close + String.length "[/TOOL_CALLS]")
+      | None -> (
+        match line_index_from "[ARGS]" payload_start with
+        | Some args ->
+          let json_start = args + String.length "[ARGS]" in
+          (match json_end_from json_start with
+           | Some json_end ->
+             let finish =
+               consume_closing_tags json_end ["[/ARGS]"; "[/TOOL_CALLS]"]
+             in
+             Some finish
+           | None ->
+             (* Malformed payload: drop the rest of the line. *)
+             Some (line_end_from json_start))
+        | None -> Some payload_start)
+    in
+    (* Shared logic for tag-wrapped payloads like <tool_call>...</tool_call>
+       and <function=name>...</function>. The closing tag is searched within
+       the current line; if absent, a balanced JSON payload is consumed. *)
+    let payload_span index open_len close_tag =
+      let payload_start = index + open_len in
+      match line_index_from close_tag payload_start with
+      | Some close -> Some (close + String.length close_tag)
+      | None -> (
+        match json_end_from payload_start with
+        | Some json_end -> Some (consume_closing_tags json_end [close_tag])
+        | None -> Some payload_start)
+    in
+    let tool_call_span index =
+      payload_span index (String.length "<tool_call>") "</tool_call>"
+    in
+    (* `<function=name>payload</function>`. Without a `>` on the line,
+       consume through the end of the line. *)
+    let function_call_span index =
+      let name_start = index + String.length "<function=" in
+      match line_index_from ">" name_start with
+      | None -> Some (line_end_from name_start)
+      | Some bracket ->
+        let open_len = bracket + 1 - index in
+        payload_span index open_len "</function>"
+    in
+    (* `<function_calls>...</function_calls>`. *)
+    let function_calls_span index =
+      payload_span index (String.length "<function_calls>") "</function_calls>"
+    in
+    (* `<invoke name="...">...</invoke>`. Without a `>` on the line,
+       consume through the end of the line. *)
+    let invoke_span index =
+      let name_start = index + String.length "<invoke name=" in
+      match line_index_from ">" name_start with
+      | None -> Some (line_end_from name_start)
+      | Some bracket ->
+        let open_len = bracket + 1 - index in
+        payload_span index open_len "</invoke>"
+    in
+    (* `<|tool_call...>` token through its `>`, optional JSON payload,
+       optional `<|end...>` token. *)
+    let pipe_call_span index =
+      let token_start = index + String.length "<|tool_call" in
+      match line_index_from ">" token_start with
+      | None -> Some token_start
+      | Some bracket ->
+        let payload_start = bracket + 1 in
+        let after_json =
+          match json_end_from payload_start with
+          | Some json_end -> json_end
+          | None -> payload_start
+        in
+        Some (consume_closing_tags after_json ["<|end|>"])
+    in
+    (* A `<...>` tag on the line that contains a fullwidth tool_call marker
+       (e.g. `<|DSML|tool_calls>`). Removes the whole tag. *)
+    let fullwidth_tag_span index =
+      if region.[index] <> '<' then None
+      else
+        let line_end = line_end_from index in
+        let rec find_close i =
+          if i >= line_end then None
+          else if region.[i] = '>' then Some i
+          else find_close (i + 1)
+        in
+        match find_close (index + 1) with
+        | None -> None
+        | Some close ->
+          let tag = String.sub region index (close + 1 - index) in
+          if string_contains tag "｜tool_call" || string_contains tag "tool_call｜"
+          then Some (close + 1)
+          else None
+    in
+    (* A bare fullwidth marker (not inside a tag). *)
+    let bare_fullwidth_span index =
+      if has_prefix_at index "｜tool_call｜" then
+        Some (index + String.length "｜tool_call｜")
+      else if has_prefix_at index "｜tool_call" then
+        Some (index + String.length "｜tool_call")
+      else if has_prefix_at index "tool_call｜" then
+        Some (index + String.length "tool_call｜")
+      else None
+    in
+    (* An offered tool name followed by a JSON object or array. *)
+    let known_name_span index =
+      if index > 0 && tool_name_character region.[index - 1] then None
+      else
+        let rec try_names = function
+          | [] -> None
+          | name :: rest ->
+            let name_length = String.length name in
+            if name = "" || index + name_length > length
+               || String.sub region index name_length <> name
+            then try_names rest
+            else
+              let finish = index + name_length in
+              let right_ok =
+                finish = length || not (tool_name_character region.[finish])
+              in
+              if not right_ok then try_names rest
+              else
+                let json_start = skip_json_separator region finish in
+                (match valid_json_end_from json_start with
+                 | Some json_end -> Some json_end
+                 | None -> try_names rest)
+        in
+        try_names names
+    in
+    (* Exclusive end of the markup construct starting at [index], if any. *)
+    let markup_span_at index =
+      if has_prefix_at index "[TOOL_CALLS]" then bracket_call_span index
+      else if has_prefix_at index "<tool_call>" then tool_call_span index
+      else if has_prefix_at index "</tool_call>" then
+        Some (index + String.length "</tool_call>")
+      else if has_prefix_at index "[/TOOL_CALLS]" then
+        Some (index + String.length "[/TOOL_CALLS]")
+      else if has_prefix_at index "[/ARGS]" then
+        Some (index + String.length "[/ARGS]")
+      else if has_prefix_at index "<function=" then function_call_span index
+      else if has_prefix_at index "</function>" then
+        Some (index + String.length "</function>")
+      else if has_prefix_at index "<function_calls>" then function_calls_span index
+      else if has_prefix_at index "</function_calls>" then
+        Some (index + String.length "</function_calls>")
+      else if has_prefix_at index "<invoke name=" then invoke_span index
+      else if has_prefix_at index "</invoke>" then
+        Some (index + String.length "</invoke>")
+      else if has_prefix_at index "<|tool_call" then pipe_call_span index
+      else (
+        match fullwidth_tag_span index with
+        | Some finish -> Some finish
+        | None -> (
+          match bare_fullwidth_span index with
+          | Some finish -> Some finish
+          | None -> known_name_span index))
+    in
+    let rec copy_inline_code index =
+      let rec run_end index =
+        if index < length && region.[index] = '`' then run_end (index + 1)
+        else index
+      in
+      let finish = run_end index in
+      let delimiter = finish - index in
+      (* Bound the closing-run search to the current line. *)
+      let line_end = line_end_from index in
+      let find_closing start =
+        let rec search index =
+          if index >= line_end then None
+          else if region.[index] <> '`' then search (index + 1)
+          else
+            let run_finish = run_end index in
+            if run_finish - index = delimiter then Some index
+            else search run_finish
+        in
+        search start
+      in
+      match find_closing finish with
+      | Some closing ->
+        Buffer.add_substring buffer region index (closing + delimiter - index);
+        scan (closing + delimiter)
+      | None ->
+        Buffer.add_substring buffer region index delimiter;
+        scan finish
+    and scan index =
+      if index >= length then ()
+      else if region.[index] = '`' then copy_inline_code index
+      else
+        match markup_span_at index with
+        | Some finish when finish > index -> scan finish
+        | _ ->
+          Buffer.add_char buffer region.[index];
+          scan (index + 1)
+    in
+    scan 0;
+    Buffer.contents buffer
+  in
+  (* Split into prose regions and verbatim fenced code lines, strip the prose
+     regions, and join the chunks with their original line breaks. *)
+  let chunks = ref [] in
+  let prose_lines = ref [] in
+  let flush_prose () =
+    match List.rev !prose_lines with
+    | [] -> ()
+    | lines ->
+      prose_lines := [];
+      chunks := strip_region (String.concat "\n" lines) :: !chunks
+  in
+  let add_verbatim line = chunks := line :: !chunks in
+  let rec loop fence = function
+    | [] -> flush_prose ()
+    | line :: rest -> (
+      match fence with
+      | Some marker when closing_fence line marker ->
+        flush_prose ();
+        add_verbatim line;
+        loop None rest
+      | Some _ ->
+        add_verbatim line;
+        loop fence rest
+      | None -> (
+        match fence_run line with
+        | Some marker ->
+          flush_prose ();
+          add_verbatim line;
+          loop (Some marker) rest
+        | None ->
+          prose_lines := line :: !prose_lines;
+          loop None rest))
+  in
+  loop None (String.split_on_char '\n' text);
+  String.concat "\n" (List.rev !chunks)
 
 let response_has_text_tool_call ~tools (response : Model.response) =
   response.Model.tool_calls = []
@@ -1836,9 +2163,10 @@ let run_tools_with_system_prompt_and_metadata_impl ~use_thinking_callback
                     call.Model.id, call.Model.name, call.Model.arguments)
                   response.Model.tool_calls
               in
+              let text = strip_tool_call_markup ~tools response.Model.text in
               let* _ =
-                append_tool_call_with_thinking store ~id
-                  ~text:response.Model.text ~calls ~thinking:response.Model.thinking
+                append_tool_call_with_thinking store ~id ~text ~calls
+                  ~thinking:response.Model.thinking
               in
               let* () = run_calls response.Model.tool_calls in
               let* _ = drain_queues ~final_turn:false false in

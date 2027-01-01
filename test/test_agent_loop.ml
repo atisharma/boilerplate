@@ -234,6 +234,21 @@ let test_message_text message =
   | Ok text -> text
   | Error error -> failwith error
 
+let text_blocks message =
+  match message.Context.content with
+  | `List blocks ->
+    List.filter_map
+      (fun block ->
+        match block with
+        | `Assoc fields -> (
+          match List.assoc_opt "type" fields, List.assoc_opt "text" fields with
+          | Some (`String "text"), Some (`String text) -> Some text
+          | _ -> None)
+        | _ -> None)
+      blocks
+  | `String text -> [text]
+  | _ -> []
+
 let test_replay_summary_does_not_change_token_estimate () =
   let base = test_message "toolResult" (test_text_content "raw") in
   let with_details =
@@ -3240,6 +3255,144 @@ let test_text_tool_call_retries_are_bounded () =
       assert (run.Agent_loop.reply = Some "text-3 <tool_call>");
       assert (run.Agent_loop.model_calls = 4))
 
+let test_mixed_response_strips_text_markup () =
+  let raw_json = "{\"query\":\"raw\"}" in
+  let cases =
+    [ ("bracket markup",
+       "I will read the file now.[TOOL_CALLS]injected[ARGS]" ^ raw_json,
+       "I will read the file now.");
+      ("closed bracket markup",
+       "I will read the file now.[TOOL_CALLS]injected[ARGS]" ^ raw_json
+       ^ "[/ARGS][/TOOL_CALLS]",
+       "I will read the file now.");
+      ("tool_call tag",
+       "I will read the file now.<tool_call>" ^ raw_json ^ "</tool_call>",
+       "I will read the file now.");
+      ("function tag",
+       "I will read the file now.<function=injected>" ^ raw_json
+       ^ "</function>",
+       "I will read the file now.");
+      ("malformed payload",
+       "I will read the file now.[TOOL_CALLS]injected[ARGS]{\"query\" \"raw\"}",
+       "I will read the file now.");
+      ("truncated payload",
+       "I will read the file now.[TOOL_CALLS]injected[ARGS]{\"query\":\"raw\"",
+       "I will read the file now.");
+      ("known name and json", "Line one.\ninjected " ^ raw_json ^ "\nLine two.",
+       "Line one.\n\nLine two.");
+      ("prose mention only", "Use the injected tool with care.",
+       "Use the injected tool with care.");
+      ("markup inside code",
+       "```text\n[TOOL_CALLS]injected[ARGS]" ^ raw_json
+       ^ "\n```\nUse `injected {\"query\":\"x\"}` as syntax.",
+       "```text\n[TOOL_CALLS]injected[ARGS]" ^ raw_json
+       ^ "\n```\nUse `injected {\"query\":\"x\"}` as syntax.");
+      (* New cases for additional markers *)
+      ("pipe token",
+       "I will read the file now.<|tool_call|>" ^ raw_json ^ "<|end|>",
+       "I will read the file now.");
+      ("function_calls",
+       "I will read the file now.<function_calls>[{\"name\":\"injected\",\"arguments\":{\"query\":\"raw\"}}]</function_calls>",
+       "I will read the file now.");
+      ("invoke",
+       "I will read the file now.<invoke name=\"injected\">" ^ raw_json ^ "</invoke>",
+       "I will read the file now.");
+      ("fullwidth tag",
+       "I will read the file now.<｜DCML｜tool_calls>",
+       "I will read the file now.");
+      ("bare fullwidth",
+       "I will read the file now.｜tool_call",
+       "I will read the file now.");
+      ("unclosed tool_call",
+       "I will read the file now.<tool_call>" ^ raw_json,
+       "I will read the file now.");
+      ("unclosed function",
+       "I will read the file now.<function=injected>" ^ raw_json,
+       "I will read the file now.");
+      ("function marker no bracket",
+       "I will read the file now.<function=injected",
+       "I will read the file now.");
+      ("multiple spans",
+       "First.<tool_call>{}</tool_call> Second.<function=injected>{}</function> Third.",
+       "First. Second. Third.");
+      ("bracket in inline code",
+       "Use `[TOOL_CALLS]injected[ARGS]" ^ raw_json ^ "` as syntax.",
+       "Use `[TOOL_CALLS]injected[ARGS]" ^ raw_json ^ "` as syntax.");
+      ("inline code across lines",
+       "Line ` one.\n[TOOL_CALLS]injected[ARGS]" ^ raw_json ^ "\nLine ` two.",
+       "Line ` one.\n\nLine ` two.");
+      ("closer on later line",
+       "Note [TOOL_CALLS] mention.\nMore prose [/TOOL_CALLS] here.",
+       "Note  mention.\nMore prose  here.");
+      ("multi-line payload",
+       "[TOOL_CALLS]injected[ARGS]{\n  \"query\": \"raw\"\n}[/ARGS][/TOOL_CALLS]\nDone.",
+       "\nDone.");
+      ("payload on next line",
+       "I will read the file now.<tool_call>\n" ^ raw_json ^ "\n</tool_call>",
+       "I will read the file now.");
+      ("standalone closing tag",
+       "I will read the file now.</tool_call>",
+       "I will read the file now.");
+      ("invoke with parameters",
+       "I will read the file now.<invoke name=\"injected\">\n<parameter name=\"query\">raw</parameter>\n</invoke>",
+       "I will read the file now.\n<parameter name=\"query\">raw</parameter>\n");
+      ("both-bars fullwidth",
+       "I will read the file now.｜tool_call｜",
+       "I will read the file now.");
+      ("multi-line pipe with end",
+       "I will read the file now.<|tool_call|>\n" ^ raw_json ^ "\n<|end|>",
+       "I will read the file now.");
+      ("standalone function close",
+       "I will read the file now.</function>",
+       "I will read the file now.");
+      ("standalone function_calls close",
+       "I will read the file now.</function_calls>",
+       "I will read the file now.");
+      ("standalone invoke close",
+       "I will read the file now.</invoke>",
+       "I will read the file now.") ]
+  in
+  List.iter
+    (fun (_label, text, expected) ->
+      with_temp_dir (fun directory ->
+          let executed_args_list = ref [] in
+          let call =
+            recovery_call "mixed-call" (`Assoc ["query", `String "structured"])
+          in
+          let responses =
+            [ recovery_response ~text ~calls:[call] ();
+              recovery_response ~text:"done" () ]
+          in
+          let run, _, completions =
+            run_recovery_case directory ~responses
+              ~execute_detailed:
+                (fun ~provider_model:_ ~models_path:_ ~session_dir:_ ~id:_ ~call:c ->
+                  executed_args_list := c.Model.arguments :: !executed_args_list;
+                  Ok
+                    ({ Tool.stdout = "ok"; stderr = ""; exit_code = 0;
+                       truncated = false },
+                     None))
+          in
+          assert (completions = 2);
+          assert (run.Agent_loop.reply = Some "done");
+          (* Assert exactly one execution with structured arguments *)
+          assert (List.length !executed_args_list = 1);
+          (match List.hd !executed_args_list with
+           | `Assoc fields ->
+             let query = List.assoc_opt "query" fields in
+             assert (query = Some (`String "structured"))
+           | _ -> failwith "expected structured call arguments");
+          let session = ok (Store.read ~session_dir:directory ~id:"recovery") in
+          let messages = ok (Context.messages session) in
+          assert (roles messages = ["user"; "assistant"; "toolResult"; "assistant"]);
+          let assistants =
+            List.filter (fun (message : Context.message) -> message.role = "assistant")
+              messages
+          in
+          assert (List.map text_blocks assistants = [[expected]; ["done"]])))
+    cases
+
+
 let test_repeated_identical_tool_failures_stop () =
   with_temp_dir (fun directory ->
       let executions = ref 0 in
@@ -3413,6 +3566,7 @@ let () =
   test_text_tool_call_recovery ();
   test_text_tool_call_code_blocks_do_not_retry ();
   test_text_tool_call_retries_are_bounded ();
+  test_mixed_response_strips_text_markup ();
   test_repeated_identical_tool_failures_stop ();
   test_different_tool_failures_and_success_reset_guard ();
   test_state_tool_uses_effective_metadata ();

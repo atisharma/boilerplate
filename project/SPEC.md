@@ -391,6 +391,21 @@ concise responses with paths. A replacement file replaces this base while the do
 - Model responses expose `finish_reason : string option`. Non-streaming choices accept a non-empty string, null/absent/empty values produce `None`, and other types are errors. Streaming choices retain the last non-empty string; null, absent, and empty values leave the previous value unchanged, including usage-only events, and other types are errors.
 - In tool runs, a `length` or `max_tokens` finish reason (case-insensitive) discards the response without persisting its text/tool calls or executing them when the per-run output-limit retry budget remains and more than one loop turn remains. Usage and model-call counts still include the discarded response. The next request gets tailored ephemeral user feedback (never persisted), and accepted responses clear it. Exhausted budgets and the last turn retain the existing acceptance behavior.
 - A response with no structured tool calls whose visible prose outside fenced/inline code contains textual tool-call syntax, or an offered tool name followed by a JSON object/array, is discarded and retried with ephemeral feedback requiring one valid JSON object matching the tool input schema, or a code block for displayed syntax. At most three consecutive text recoveries are allowed; accepted responses reset the count. Code examples and ordinary prose do not trigger it.
+- When a response carries structured tool calls and its visible prose outside
+  fenced/inline code also contains tool-call markup (`[TOOL_CALLS]...[ARGS]...[/ARGS]...[/TOOL_CALLS]`,
+  `<tool_call>...</tool_call>`, `<function=name>...</function>`,
+  `<function_calls>...</function_calls>`, `<invoke name="...">...</invoke>`,
+  `<|tool_call...>`, fullwidth `｜tool_call` / `tool_call｜` markers, or an
+  offered tool name followed by a JSON object/array), the structured calls are
+  the sole disposition: the markup is stripped from the persisted assistant text
+  and is never executed. Fenced code blocks, inline code spans, and surrounding
+  prose are preserved unchanged, and markup inside them is left untouched.
+  Closing tags and `[ARGS]` are recognised within the current line only; a JSON
+  payload may span lines while its brackets balance. A `[TOOL_CALLS]` block
+  without a closing `[/TOOL_CALLS]` is stripped through its bracket-balanced JSON
+  payload after `[ARGS]`, or to the end of its line when no balanced payload
+  follows. Multi-line non-JSON payloads (e.g. `<invoke>` with `<parameter>`
+  children) degrade to per-line marker removal.
 - Each tool run with at least one model call appends one durable `type:"usage"` entry after its model turns, containing the aggregate `modelCalls` and a `usage` object with `promptTokens`, `completionTokens`, `totalTokens`, `cachedPromptTokens`, and `cacheCreationTokens` when reported, plus a `cost` summary for every new call; legacy records may omit it. Usage entries are excluded from the model-visible active path but remain in raw
   session history. Each model call's usage is recorded only in the session that
   made it; no child usage record is copied into the parent. `get_state` follows
