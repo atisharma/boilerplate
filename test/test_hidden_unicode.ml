@@ -1,4 +1,5 @@
 module Hidden_unicode = Boilerplate.Hidden_unicode
+module Jsonl = Boilerplate.Jsonl
 module Tool = Boilerplate.Tool
 
 let contains text fragment =
@@ -96,10 +97,16 @@ let test_json_and_offsets () =
   assert (List.length report.Hidden_unicode.findings = 1);
   let shifted = Hidden_unicode.offset_report 20 report in
   assert
-    ((List.hd shifted.Hidden_unicode.findings).Hidden_unicode.offset = 21);
-  let invalid = "a\xFFb" in
+    ((List.hd shifted.Hidden_unicode.findings).Hidden_unicode.offset = 21)
+
+let test_invalid_utf8_is_replaced () =
+  let invalid = "a\xC1\x80b" in
   let output, _ = Hidden_unicode.clean invalid in
-  assert (output = invalid)
+  assert (output = "a\xEF\xBF\xBD\xEF\xBF\xBDb");
+  let encoded = Jsonl.encode (`String invalid) in
+  assert (encoded = "\"a\xEF\xBF\xBD\xEF\xBF\xBDb\"\n");
+  let page, _ = Hidden_unicode.clean_range invalid ~offset:1 ~limit:2 in
+  assert (page = "\xEF\xBF\xBD\xEF\xBF\xBD")
 
 let test_range_handles_split_tag_sequence () =
   let payload = "\xF3\xA0\x81\x8F" in
@@ -172,6 +179,7 @@ let () =
   test_bidi_and_clean_unicode ();
   test_summary_append_is_idempotent ();
   test_json_and_offsets ();
+  test_invalid_utf8_is_replaced ();
   test_range_handles_split_tag_sequence ();
   test_combined_report_labels_stream_coordinates ();
   test_combined_report_labels_json_field_coordinates ();

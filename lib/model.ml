@@ -1850,6 +1850,7 @@ let complete_detailed_with_config ?on_thinking_delta ?(request_fields = [])
         request_json ~request_fields ~replay_thinking ~empty_reasoning_content
           ~developer_role ~stream_usage config messages tools
       in
+      let request, _ = Hidden_unicode.clean_json request in
       let* () = Util.write_text ~chmod:0o600 request_path (Yojson.Basic.to_string request) in
       let* api_key = resolve_api_key config.api_key in
       let escape value =

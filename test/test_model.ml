@@ -872,6 +872,11 @@ let test_complete_detailed_serializes_requests () =
         (fun request ->
           assert (contains request "\"role\":\"tool\"");
           assert (not (contains request "\"name\":")));
+      expect_request
+        [ message "user" (`String "a\xC1\x80b") None None [] ]
+        (fun request ->
+          assert (contains request "a\xEF\xBF\xBD\xEF\xBF\xBDb");
+          assert (not (contains request "\xC1")));
       (* A message with both a tool result id and tool calls is rejected. *)
       expect_error
         [ message "assistant" (`String "") (Some "c1") None [tool_block "c1" "t" (`Assoc [])] ]

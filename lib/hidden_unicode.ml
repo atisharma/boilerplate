@@ -117,11 +117,18 @@ let tag_block_only (report : report) =
       List.filter (fun (_, class_, _) -> class_ = Tag_block)
         report.coordinate_counts }
 
+let replacement_char = "\xEF\xBF\xBD"
+
 let clean ?(coordinate = "text") text =
   let length = String.length text in
   let output = Buffer.create length in
   let builder = new_report_builder () in
   let copy_from = ref 0 in
+  let replace_invalid index =
+    Buffer.add_substring output text !copy_from (index - !copy_from);
+    Buffer.add_string output replacement_char;
+    copy_from := index + 1
+  in
   let record class_ code_point index =
     add_finding builder
       { class_; code_point; offset = index; coordinate }
@@ -129,7 +136,9 @@ let clean ?(coordinate = "text") text =
   let rec scan index =
     if index < length then
       let decoded = String.get_utf_8_uchar text index in
-      if not (Uchar.utf_decode_is_valid decoded) then scan (index + 1)
+      if not (Uchar.utf_decode_is_valid decoded) then (
+        replace_invalid index;
+        scan (index + 1))
       else
         let code_point = Uchar.to_int (Uchar.utf_decode_uchar decoded) in
         let next = index + Uchar.utf_decode_length decoded in
@@ -163,6 +172,10 @@ let clean_range ?(coordinate = "text") text ~offset ~limit =
     let last = min next finish in
     if first < last then Buffer.add_substring output text first (last - first)
   in
+  let replace_invalid index =
+    if start <= index && index < finish then
+      Buffer.add_string output replacement_char
+  in
   let record class_ code_point index next =
     if start < finish && index < finish && next > start then
       add_finding builder
@@ -172,7 +185,7 @@ let clean_range ?(coordinate = "text") text ~offset ~limit =
     if index < length then
       let decoded = String.get_utf_8_uchar text index in
       if not (Uchar.utf_decode_is_valid decoded) then (
-        add_bytes index (index + 1);
+        replace_invalid index;
         scan (index + 1))
       else
         let code_point = Uchar.to_int (Uchar.utf_decode_uchar decoded) in

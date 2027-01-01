@@ -1122,6 +1122,7 @@ let process_entry_line db statements ~session_id ~index ~line ~offset ~errors
     Printf.sprintf "session %s entry %d at byte %d: %s"
       session_id index byte_offset message
   in
+  let raw_valid_utf8 = Session_source.valid_utf8 line in
   let line, raw_report = Hidden_unicode.clean ~coordinate:"jsonl" line in
   let raw_report =
     Hidden_unicode.offset_report ~coordinate:"jsonl" byte_offset raw_report
@@ -1169,7 +1170,7 @@ let process_entry_line db statements ~session_id ~index ~line ~offset ~errors
              else None
            in
            let strings_valid =
-             Session_source.valid_utf8 text
+             raw_valid_utf8 && Session_source.valid_utf8 text
              && Session_source.valid_utf8 entry.kind
              && (match entry.id with
                 | None -> true
@@ -1394,7 +1395,10 @@ let process_artifact db statements (source : artifact_source) stored =
           (source_row ~offset_bytes:(-1L) (Some (label ^ ": " ^ message)))
       | Ok text ->
         let errors = ref [] in
+        let raw_lines = artifact_lines text in
         let text, report = Hidden_unicode.clean ~coordinate:"file" text in
+        let lines = artifact_lines text in
+        let lines = List.map2 (fun raw_line line -> raw_line, line) raw_lines lines in
         let diagnostic = Hidden_unicode.summary report in
         if diagnostic <> "" then
           unicode_diagnostics :=
@@ -1406,11 +1410,11 @@ let process_artifact db statements (source : artifact_source) stored =
                ~unicode_diagnostics:(List.rev !unicode_diagnostics)
                (Some (label ^ ": skipped binary artifact")))
         else
-          let lines = artifact_lines text in
           List.iteri
-            (fun index line ->
+            (fun index (raw_line, line) ->
               let line_number = index + 1 in
-              if Session_source.valid_utf8 line then
+              if Session_source.valid_utf8 raw_line
+                 && Session_source.valid_utf8 line then
                 insert_document db statements
                   ~doc_id:
                     (Printf.sprintf "w:%s:%s:%d" source.workspace_id
