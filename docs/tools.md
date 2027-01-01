@@ -266,7 +266,7 @@ try a different approach.` Success or any different failure resets the count.
 
 ## Automatic context compaction
 
-Design inspiration: vcc (pi-vcc) for extractive compaction and raw-entry recall.
+Design inspiration: [pi-vcc](https://github.com/sting8k/pi-vcc) for extractive compaction and raw-entry recall.
 
 A model registry entry may declare `contextWindow` as a positive integer. It is
 the model's context limit used by automatic compaction; a missing or null value
@@ -334,7 +334,7 @@ the previous summary before merging and append it once.
 
 ## Memory and session recall
 
-Design inspiration: pi-mem for the memory file layout and tool vocabulary.
+Design inspiration: [pi-mem](https://github.com/skyfallsin/pi-mem) for the memory file layout and tool vocabulary.
 
 The model-facing `memory_read`, `memory_write`, `memory_edit`, `memory_forget`,
 `memory_delete`, `memory_search`, and `scratchpad` tools use `[inputs] memory` /
@@ -477,7 +477,7 @@ message/tool-call/tool-result content (thinking excluded), with per-entry
 
 ## Subagent control
 
-Design inspiration: pi-subagents for the subagent lifecycle and named role model.
+Design inspiration: [pi-subagents](https://github.com/nicobailon/pi-subagents) for the subagent lifecycle and named role model.
 
 The model-facing `subagent` tool accepts optional `action` values `run`, `start`,
 `status`, `steer`, `cancel`, `read`, `wait`, and `roles`; the default is `run`.

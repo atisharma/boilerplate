@@ -6,11 +6,11 @@ A file-backed OCaml agent CLI with inherited memory, local models, and Unix tool
 
 ### Context
 
-The workspace needs an OCaml agent that inherits pi-style skills, pi-mem, and searchable sessions without cloning pi or writing to pi's stores.
+DeepSeek Harness, pi, and Mistral Vibe collectively show how a compact agent runtime can combine model access, tool execution, session persistence, and confined memory. This project builds the same capabilities in OCaml as a file-backed CLI: JSONL sessions with derived context projections, confined memory and scratchpad tools, read-only skill catalogues, bounded nested subagents, per-session sandboxes, an RPC surface, and a full-screen TUI client.
 
 ### Impact
 
-A custom runtime and storage format would lose existing memory and make context management and sandbox behavior harder to verify.
+A custom runtime and storage format that fails to preserve session history and memory across restarts would break the derived projections and recall tools that depend on that continuity, leaving context management and sandbox behaviour unverifiable.
 
 ## Solution
 
@@ -33,6 +33,8 @@ Agents may choose among these design features while preserving the invariants an
 - https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/architecture.md
 - https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/cordis-primer.md
 - https://github.com/deepseek-ai/deepseek-harness/blob/master/SAFETY.md
+- https://github.com/earendil-works/pi
+- https://github.com/mistralai/mistral-vibe
 
 ### Key Concepts
 
@@ -142,7 +144,7 @@ with `-`.
 - Non-empty environment variables override the corresponding TOML value; config values apply to the process environment only when that variable is absent or empty. `--config` takes precedence over `BOILERPLATE_CONFIG` and the standard user path. Configuration is loaded once at startup; hot reload and reconciliation remain gated.
 - Path-valued configuration entries (agent session/project/prompt/context/docs paths, model registry, sandbox wrapper/env_file/mounts/path_prepend, search cache/stats and command executable, inputs roots, RPC binary, and runtime curl) expand a leading `~` or `~/` using `HOME`; missing `HOME` with a matching path is an explicit error. TOML values and existing environment overrides receive the same expansion. Relative paths remain relative to the process working directory, including prompt-file paths (not the configuration file directory).
 - `[rerank] endpoint` maps to `BOILERPLATE_RERANK_URL`; `[rerank] endpoint_model` maps to `BOILERPLATE_RERANK_MODEL`; `[rerank] endpoint_api_key` maps to `BOILERPLATE_RERANK_API_KEY`; `[rerank] format` maps to `BOILERPLATE_RERANK_FORMAT` and accepts `auto` (default), `cohere`, or `deepinfra`. CURL is validated with `Util.validate_executable` as an absolute existing executable before use. Cohere/vLLM requests contain `query`, `documents` (title plus newline plus content), `top_n`, and optional `model`, and responses contain a `results` or `data` array with finite `relevance_score` or `score` per deduplicated document and unique in-range `index` values. DeepInfra requests contain `queries` (one-element array) and `documents`, and responses contain a `scores` array in document order; `auto` selects DeepInfra for `deepinfra` hosts or `/v1/inference/` paths. The API key is sent only as an Authorization bearer token in a temporary mode-0600 curl config file, never in command arguments or logs. Endpoint URLs must use HTTP or HTTPS, reject query/fragment components, and resolve to IPv4 addresses pinned with curl `--ipv4 --resolve`; HTTPS may use public or loopback/private addresses, while HTTP is limited to loopback/private addresses. Connection and total timeouts use `[rerank] timeout_seconds` / `BOILERPLATE_RERANK_TIMEOUT` (default 30 seconds), and responses are bounded to 1 MiB. When the endpoint is unset or empty, ranking preserves deduplicated provider order without reranking; no local Python runtime or weights path exists.
-- There is no built-in `/pi` path, LLM provider, model, registry, or `baseUrl`
+- There is no built-in LLM provider, model, registry, or `baseUrl`
   default. Fixed public web-search provider endpoints for mwmbl, Mojeek, and
   Kagi are explicit exceptions. The optional command provider uses only the
   operator-configured executable. SearXNG uses
@@ -2333,20 +2335,20 @@ No partial result is presented as complete.
 
 ### Named subagent role acceptance checklist
 
-- [ ] Given valid named role tables, when mappings and environment JSON are normalized, then all fields round-trip and prompt paths expand correctly.
-- [ ] Given malformed role tables or environment JSON, when configuration is applied or a role is selected, then the operation fails without partial environment mutation or child execution.
-- [ ] Given explicit call fields and an explicit empty tool list, when a role is selected, then call fields override role defaults and omitted fields inherit them.
-- [ ] Given foreground and background role calls, when requests and result details are produced, then prompts, tools, model metadata, agent details, and summaries match the contract.
+- [x] Given valid named role tables, when mappings and environment JSON are normalized, then all fields round-trip and prompt paths expand correctly.
+- [x] Given malformed role tables or environment JSON, when configuration is applied or a role is selected, then the operation fails without partial environment mutation or child execution.
+- [x] Given explicit call fields and an explicit empty tool list, when a role is selected, then call fields override role defaults and omitted fields inherit them.
+- [x] Given foreground and background role calls, when requests and result details are produced, then prompts, tools, model metadata, agent details, and summaries match the contract.
 
-### Target architecture acceptance criteria (planned)
+### Target architecture acceptance criteria
 
 - [ ] Given component lifecycle states, when mount, activation, deactivation, and unmount are exercised, then legal transitions, invalid-transition rejection, and non-failing deactivation are covered by tests.
 - [ ] Given component ownership and disposers, when unmount or failed-mount or failed-activation rollback occurs, then reverse-order disposal, exactly-once disposal across subsequent unmount, ownership boundaries, and disposer-failure reporting with primary-error precedence are covered by tests.
 - [ ] Given declared dependencies, when a dependency is missing, failed, or not `active`, then mount or activation fails before partial activation, leaves dependencies untouched, and rolls back only the failing component's registrations; active dependents are torn down before dependencies.
 - [ ] Given a failed file creation or fork or import, when the new resource was created by that call, then only that newly created resource is removed and pre-existing session files are untouched.
-- [ ] Given active runs and competing processes, when run locking or RPC prompt settlement is exercised, then the runner holds `ID.jsonl.lock` through reads, model calls, tool execution, and unlocked appends, busy run-lock acquisition fails fast with the new-session error and no callback, RPC prompt pre-check rejects a held lock before `started`, `*_unlocked` is rejected or invalid outside the lock, and settlement occurs exactly once.
+- [x] Given active runs and competing processes, when run locking or RPC prompt settlement is exercised, then the runner holds `ID.jsonl.lock` through reads, model calls, tool execution, and unlocked appends, busy run-lock acquisition fails fast with the new-session error and no callback, RPC prompt pre-check rejects a held lock before `started`, `*_unlocked` is rejected or invalid outside the lock, and settlement occurs exactly once.
 - [ ] Given a corrupt or torn session log, when a component reads or appends, then it fails closed, no partial context is activated, and explicit recovery preserves original bytes, reports the failing line and offset, and rebuilds only a re-validated prefix into a new file.
-- [ ] Given durable and live events, when model context is projected, then the session log remains append-only and context is derived from it, while live event envelopes are not persisted or replayed.
+- [x] Given durable and live events, when model context is projected, then the session log remains append-only and context is derived from it, while live event envelopes are not persisted or replayed.
 - [ ] Given profiles and bundles, when definitions are registered or resolved, then invalid or duplicate names and keys, duplicate defines, intra-profile differing duplicate assignments, missing references, and cycles fail explicitly without changing the input registry or echoing values.
 - [ ] Given profiles and bundles, when resolution succeeds, then base duplicates deduplicate or conflict on differing values, patches override base, sorted entries keep first-source provenance, empty selection or patch or bundle returns the sorted deduplicated base, and diamonds and repeated identical selections are idempotent.
 - [ ] Given conflicting assignments across definitions, when resolution detects differing values, then the error names keys and definitions without echoing assignment values, and patches override base entries as specified.
@@ -2364,9 +2366,7 @@ No partial result is presented as complete.
 
 The early-context prompt directory and memory tools are implemented. The
 built-in system prompt instructs the model to append to `daily/YYYY-MM-DD.md`
-through `memory_write(target="daily")` after meaningful interactions. Automatic
-pi-mem daily-log/`contextMode` injection is intentionally not part of the target;
-no folder auto-scan parity with Pi core is claimed.
+through `memory_write(target="daily")` after meaningful interactions.
 
 ### Planned roadmap (not implemented)
 
@@ -2376,8 +2376,6 @@ session recall are not repeated here.
 
 #### Clients
 
-- [ ] Line-terminal Markdown rendering remains deferred; the separate full-screen
-  TUI renders Markdown.
 - [ ] Native Readline is not built in, and external `rlwrap` remains optional.
 - [ ] Add a web client only after an individual requirement is recorded in this
   specification.
@@ -2394,12 +2392,10 @@ session recall are not repeated here.
 
 #### Deferred and optional work
 
-- [ ] Port the pi judgement-based memory-maintenance prompt/skill and its
-  trigger later. Automated TTL or expiry-driven pruning and dedicated audit
-  records are not part of the design. Forgetting deletes memory entries
-  directly, with recovery from filesystem snapshots and Git history; optional
-  frontmatter expiry or review dates remain advisory if adopted, and the
-  scratchpad remains flat.
+- Automated TTL or expiry-driven pruning and dedicated audit records are not
+  part of the design. Forgetting deletes memory entries directly, with recovery
+  from filesystem snapshots and Git history; optional frontmatter expiry or
+  review dates remain advisory if adopted, and the scratchpad remains flat.
 - [ ] Skill resource restoration remains deferred; current skill reads are
   read-only and report missing companion resources.
 - [ ] Session tools remain separate; optional consolidation is not implemented.
@@ -2433,4 +2429,4 @@ when an `ears-lint.py` script is available locally, run it as
 
 In scope: config-driven OpenAI-compatible endpoints, read-only skills and pi JSONL inputs, confined memory read/write/edit/forget/delete and scratchpad CRUD, JSONL sessions, local models and configured HTTP endpoint reranking, Unix tools, and per-session sandboxes.
 
-Out of scope: MCP, interactive approval flows, cloud model providers, a complete pi clone, DeepSeek Harness or TypeScript Cordis runtime dependencies without a separate runtime decision, line-terminal Markdown rendering (deferred), native Readline, image resizing and OCR, a writable skill overlay or skill-write tools, `@file` expansion and prompt templates (skipped), and untrusted plugins or hot reload without the required provenance, isolation, approval, and active-run coordination. Kagi support is available only when `KAGI_API_KEY` is explicitly configured.
+Out of scope: MCP, interactive approval flows, cloud model providers, a complete pi clone, DeepSeek Harness or TypeScript Cordis runtime dependencies without a separate runtime decision, native Readline, image resizing and OCR, a writable skill overlay or skill-write tools, `@file` expansion and prompt templates (skipped), and untrusted plugins or hot reload without the required provenance, isolation, approval, and active-run coordination. Kagi support is available only when `KAGI_API_KEY` is explicitly configured.
