@@ -311,6 +311,24 @@ let scratchpad_schema =
         `Assoc ["type", `String "integer"; "minimum", `Int 0]])
     [`String "action"]
 
+let todo_schema =
+  function_schema "todo"
+    "Manage a session-scoped todo list stored as durable session entries with list, add, update, and remove"
+    (`Assoc
+       ["action", enum_property ["list"; "add"; "update"; "remove"];
+        "text", string_property; "id", string_property;
+        "status",
+        `Assoc
+          ["type", `String "string";
+           "enum", `List [`String "pending"; `String "in_progress";
+                          `String "completed"; `String "cancelled"]];
+        "done", `Assoc ["type", `String "boolean"];
+        "ids",
+        `Assoc
+          ["type", `String "array"; "items", string_property;
+           "minItems", `Int 1]])
+    [`String "action"]
+
 let memory_search_schema =
   function_schema "memory_search"
     "Search bounded Markdown memory files using case-insensitive whole words with simple s/es stemming"
@@ -455,7 +473,7 @@ let schemas =
   [shell_schema; process_schema; read_schema; view_image_schema; write_schema; edit_schema; search_schema;
    web_search_schema; fetch_content_schema; subagent_schema; skill_list_schema; skill_read_schema;
    memory_read_schema; memory_write_schema; memory_edit_schema; memory_forget_schema;
-   memory_delete_schema; scratchpad_schema; memory_search_schema;
+   memory_delete_schema; scratchpad_schema; todo_schema; memory_search_schema;
    session_list_schema; session_search_schema; session_read_schema; state_schema;
    compact_context_schema]
 
@@ -1880,6 +1898,7 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
     Memory_runtime.execute_delete ~root:(Memory_runtime.root ()) call.Model.arguments
   | "scratchpad" ->
     Memory_runtime.execute_scratchpad ~root:(Memory_runtime.root ()) call.Model.arguments
+  | "todo" -> Todo.execute ~session_dir ~id call.Model.arguments
   | "memory_search" ->
     Memory_runtime.execute_search ~root:(Memory_runtime.root ()) call.Model.arguments
   | "session_list" -> Recall.execute_session_list ~session_dir call.Model.arguments

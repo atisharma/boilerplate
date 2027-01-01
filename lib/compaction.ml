@@ -72,7 +72,9 @@ let handoff_prompt =
    ## Tried and Rejected (Do Not Retry)\n\
    ## Findings\n\
    ## Files and State\n\
-   ## Next Step"
+   ## Open Todo Items\n\
+   ## Next Step\n\
+   If the draft contains an ## Open Todo Items section, copy it verbatim into the brief."
 
 type plan = {
   first_kept_entry_id : string;
@@ -206,6 +208,48 @@ let summarize messages previous =
 let compact_all messages previous =
   Ok { first_kept_entry_id = ""; summary = summarize messages previous }
 
+let strip_open_todos_section text =
+  let marker = "## Open Todo Items" in
+  let lines = String.split_on_char '\n' text in
+  let normalize line =
+    let len = String.length line in
+    let rec trim_end i =
+      if i <= 0 then 0
+      else
+        match line.[i - 1] with
+        | '\r' | ' ' | '\t' -> trim_end (i - 1)
+        | _ -> i
+    in
+    let end_idx = trim_end len in
+    String.sub line 0 end_idx
+  in
+  let rec process in_section acc = function
+    | [] -> List.rev acc
+    | line :: rest ->
+      let nline = normalize line in
+      let is_marker = nline = marker in
+      let is_heading =
+        String.length nline >= 3 && String.sub nline 0 3 = "## "
+      in
+      if is_marker then process true acc rest
+      else if in_section && is_heading then process false (line :: acc) rest
+      else if in_section then process true acc rest
+      else process false (line :: acc) rest
+  in
+  let kept = process false [] lines in
+  String.concat "\n" kept
+
+let with_open_todos session summary =
+  let* active = Session.active_path session in
+  let* items = Todo_core.current_items active in
+  let section = Todo_core.render_open items in
+  let body = strip_trailing_recovery_note summary in
+  let body = scrub_recovery_note body in
+  let body = strip_open_todos_section body in
+  let body = String.trim body in
+  let combined = if section = "" then body else body ^ section in
+  Ok (finalize_summary combined)
+
 let plan session ~keep_user_turns =
   let* context = Session.context_entries session in
   let* messages = message_infos [] context in
@@ -220,7 +264,10 @@ let plan session ~keep_user_turns =
     else
       let keep = max 0 keep_user_turns in
       let target = List.length user_indices - keep in
-      if keep = 0 then compact_all messages previous
+      if keep = 0 then
+        let* plan = compact_all messages previous in
+        let* summary = with_open_todos session plan.summary in
+        Ok { plan with summary }
       else if target <= 0 then Error nothing_to_compact
       else
         let cut = List.nth user_indices target in
@@ -232,12 +279,10 @@ let plan session ~keep_user_turns =
             | value :: rest -> value :: take (count - 1) rest
         in
         let before = take cut messages in
-        if before = [] then compact_all messages previous
-        else
-          let kept_entry, _, _ = List.nth messages cut in
-          (match kept_entry.Session.id with
-           | None -> Error "kept entry has no id"
-           | Some first_kept_entry_id ->
-             Ok
-               { first_kept_entry_id;
-                 summary = summarize before previous })
+        let kept_entry, _, _ = List.nth messages cut in
+        (match kept_entry.Session.id with
+         | None -> Error "kept entry has no id"
+         | Some first_kept_entry_id ->
+           let summary = summarize before previous in
+           let* summary = with_open_todos session summary in
+           Ok { first_kept_entry_id; summary })

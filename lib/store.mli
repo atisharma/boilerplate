@@ -68,6 +68,9 @@ type capability = {
     id:string -> target_id:string -> replacement:Yojson.Basic.t -> (string, string) result;
   append_branch_summary : id:string -> summary:string -> (string, string) result;
   append_custom_message : id:string -> content:Yojson.Basic.t -> (string, string) result;
+  append_todo :
+    id:string -> todo_id:string -> text:string -> status:string -> sequence:int ->
+    (string, string) result;
   set_session_name : id:string -> name:string -> (string, string) result;
   append_tool_call :
     id:string -> text:string ->
@@ -234,6 +237,11 @@ val append_branch_summary :
 (** Append arbitrary non-image JSON for a custom message. *)
 val append_custom_message :
   session_dir:string -> id:string -> content:Yojson.Basic.t -> (string, string) result
+
+(** Append a todo entry for session-scoped task tracking. *)
+val append_todo :
+  session_dir:string -> id:string -> todo_id:string -> text:string ->
+  status:string -> sequence:int -> (string, string) result
 
 (** Append a session-info record; the name is whitespace-normalized and bounded. *)
 val set_session_name :

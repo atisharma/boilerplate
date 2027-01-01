@@ -3457,7 +3457,7 @@ let test_skill_schemas () =
        ["shell"; "process"; "read_file"; "view_image"; "write_file"; "edit_file"; "search_files";
         "web_search"; "fetch_content"; "subagent"; "skill_list"; "skill_read";
         "memory_read"; "memory_write"; "memory_edit"; "memory_forget";
-        "memory_delete"; "scratchpad"; "memory_search";
+        "memory_delete"; "scratchpad"; "todo"; "memory_search";
         "session_list"; "session_search"; "session_read"; "state";
         "compact_context"]);
   let parameters schema =

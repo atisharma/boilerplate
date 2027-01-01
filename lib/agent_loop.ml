@@ -874,6 +874,87 @@ let tool_summary ?output ?details ?elapsed_seconds (call : Model.tool_call) =
       in
       with_summary fields
     | Some _ -> None)
+  | "todo" -> (
+    match string_field "action" with
+    | Some "list" ->
+      with_summary
+        (with_output ["action=\"list\""] (fun output ->
+           [Printf.sprintf "items=%d" (output_line_count output)]))
+    | Some "add" -> (
+      let text = string_field "text" in
+      let id =
+        match string_field "id" with
+        | Some id -> Some id
+        | None -> (
+          match output with
+          | Some output ->
+            let stdout = output.Tool.stdout in
+            let prefix = "added " in
+            let plen = String.length prefix in
+            if String.length stdout > plen
+               && String.sub stdout 0 plen = prefix
+            then
+              let rest = String.sub stdout plen (String.length stdout - plen) in
+              let id_len =
+                match String.index_opt rest '\n' with
+                | Some idx -> idx
+                | None -> String.length rest
+              in
+              Some (String.sub rest 0 id_len)
+            else None
+          | None -> None)
+      in
+      let fields =
+        match text with
+        | Some t -> ["action=\"add\""; "text=" ^ summary_argument t]
+        | None -> ["action=\"add\""]
+      in
+      let fields =
+        match id with
+        | Some id -> fields @ ["id=" ^ summary_argument id]
+        | None -> fields
+      in
+      with_summary fields)
+    | Some "update" -> (
+      match string_field "id" with
+      | Some id ->
+        let fields =
+          ["action=\"update\""; "id=" ^ summary_argument id]
+        in
+        let fields =
+          match string_field "status" with
+          | Some s -> fields @ ["status=" ^ summary_argument s]
+          | None -> fields
+        in
+        let fields =
+          match Util.field "done" arguments with
+          | Some (`Bool true) -> fields @ ["done=true"]
+          | Some (`Bool false) -> fields @ ["done=false"]
+          | _ -> fields
+        in
+        with_summary fields
+      | None -> None)
+    | Some "remove" -> (
+      match Util.field "ids" arguments with
+      | Some (`List values) -> (
+        match string_list values with
+        | Some ids ->
+          let id_fields =
+            match ids with
+            | [] -> []
+            | id :: _ -> ["id=" ^ summary_argument id]
+          in
+          with_summary
+            (["action=\"remove\""] @ id_fields
+             @ [Printf.sprintf "ids=%d" (List.length ids)])
+        | None -> None)
+      | Some _ -> None
+      | None -> (
+        match string_field "id" with
+        | Some id ->
+          with_summary ["action=\"remove\""; "id=" ^ summary_argument id]
+        | None -> None))
+    | Some _ | None -> None)
   | _ -> None
 
 let details_with_replay_summary details summary =

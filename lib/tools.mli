@@ -19,6 +19,7 @@ val memory_edit_schema : Yojson.Basic.t
 val memory_forget_schema : Yojson.Basic.t
 val memory_delete_schema : Yojson.Basic.t
 val scratchpad_schema : Yojson.Basic.t
+val todo_schema : Yojson.Basic.t
 val memory_search_schema : Yojson.Basic.t
 val session_list_schema : Yojson.Basic.t
 val session_search_schema : Yojson.Basic.t

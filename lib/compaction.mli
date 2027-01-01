@@ -36,3 +36,4 @@ val handoff_request : plan -> string
     messages, no user message, or the requested retained user turns leave
     nothing to remove. Negative keep counts behave as zero. *)
 val plan : Session.t -> keep_user_turns:int -> (plan, string) result
+val with_open_todos : Session.t -> string -> (string, string) result

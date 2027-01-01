@@ -691,6 +691,14 @@ let custom_message_json ~id ~parent_id ~timestamp ~content =
      "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
      "timestamp", `String timestamp; "content", content]
 
+let todo_json ~id ~parent_id ~timestamp ~todo_id ~text ~status ~sequence =
+  `Assoc
+    ["type", `String "todo"; "id", `String id;
+     "parentId", (match parent_id with Some parent -> `String parent | None -> `Null);
+     "timestamp", `String timestamp; "todoId", `String todo_id;
+     "text", `String text; "status", `String status;
+     "sequence", `Int sequence]
+
 let usage_json ~id ~parent_id ~timestamp ~model_calls ~usage =
   `Assoc
     ["type", `String "usage"; "id", `String id;

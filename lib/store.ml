@@ -64,6 +64,9 @@ type capability = {
     id:string -> target_id:string -> replacement:Yojson.Basic.t -> (string, string) result;
   append_branch_summary : id:string -> summary:string -> (string, string) result;
   append_custom_message : id:string -> content:Yojson.Basic.t -> (string, string) result;
+  append_todo :
+    id:string -> todo_id:string -> text:string -> status:string -> sequence:int ->
+    (string, string) result;
   set_session_name : id:string -> name:string -> (string, string) result;
   append_tool_call :
     id:string -> text:string ->
@@ -519,10 +522,10 @@ let compact_auto_impl ~summary_override ~locked ~session_dir ~id ~keep_user_turn
         | _ -> Ok ())
     (fun session _active new_id parent_id timestamp ->
       let* plan = Compaction.plan session ~keep_user_turns in
-      let summary =
+      let* summary =
         match summary_override with
-        | None -> plan.Compaction.summary
-        | Some summary -> Compaction.finalize_summary summary
+        | None -> Ok plan.Compaction.summary
+        | Some summary -> Compaction.with_open_todos session summary
       in
       if summary = "" then Error "compaction summary is empty"
       else
@@ -617,6 +620,22 @@ let append_custom_message_jsonl ~session_dir ~id ~content =
       Result.map ignore (Image.validate_custom_content content))
     (fun _ _ new_id parent_id timestamp ->
       Ok (Session.custom_message_json ~id:new_id ~parent_id ~timestamp ~content))
+
+let append_todo_jsonl ~session_dir ~id ~todo_id ~text ~status ~sequence =
+  append_with ~session_dir ~id
+    ~validate:(fun _ _ ->
+      let* () = Result.map ignore (Todo_core.validate_id todo_id) in
+      let* () =
+        match Todo_core.status_of_string status with
+        | Error e -> Error e
+        | Ok _ ->
+          let* () = Result.map ignore (Todo_core.validate_text text) in
+          Ok ()
+      in
+      if sequence < 0 then Error "sequence must be non-negative" else Ok ())
+    (fun _ _ new_id parent_id timestamp ->
+      Ok (Session.todo_json ~id:new_id ~parent_id ~timestamp ~todo_id ~text ~status
+            ~sequence))
 
 let set_session_name_jsonl ~session_dir ~id ~name =
   let name = Session.normalize_name name in
@@ -890,6 +909,7 @@ let jsonl ~session_dir =
     append_context_edit = append_context_edit_jsonl ~session_dir;
     append_branch_summary = append_branch_summary_jsonl ~session_dir;
     append_custom_message = append_custom_message_jsonl ~session_dir;
+    append_todo = append_todo_jsonl ~session_dir;
     set_session_name = set_session_name_jsonl ~session_dir;
     append_tool_call = append_tool_call_jsonl ~session_dir;
     append_tool_call_unlocked = append_tool_call_unlocked_jsonl ~session_dir;
@@ -985,6 +1005,9 @@ let append_branch_summary ~session_dir ~id ~summary =
 
 let append_custom_message ~session_dir ~id ~content =
   (jsonl ~session_dir).append_custom_message ~id ~content
+
+let append_todo ~session_dir ~id ~todo_id ~text ~status ~sequence =
+  (jsonl ~session_dir).append_todo ~id ~todo_id ~text ~status ~sequence
 
 let set_session_name ~session_dir ~id ~name =
   (jsonl ~session_dir).set_session_name ~id ~name

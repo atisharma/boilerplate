@@ -882,6 +882,54 @@ Requirement R33 [state]:
   creates an empty `SCRATCHPAD.md`; other missing memory files retain their
   documented `not found` behaviour. All paths remain confined to the memory root.
 
+### Session-scoped todo tool
+
+- The model-facing `todo` tool MUST accept exactly the action values `list`,
+  `add`, `update`, and `remove`. It stores a per-session todo list as durable
+  session JSONL entries of kind `todo`, so the list survives compaction and
+  remains retrievable through `session_read` raw-entry reads and
+  `session_search`.
+- `list` requires only `action`. It returns each active item's stable ID,
+  status, and text. Cancelled items are hidden from `list`.
+- `add` requires non-empty, single-line string `text` (max 4096 bytes, not
+  whitespace-only) and accepts an optional unique string `id` (max 256 bytes,
+  single-line, not whitespace-only). It does NOT accept `status` or `done`;
+  items always start as `pending`. Generated IDs are stable after persistence.
+  The maximum active (non-cancelled) item count is 200.
+- `update` requires string `id` and accepts optional non-empty, single-line
+  `text`, optional status, and optional Boolean `done` (a convenience alias for
+  setting status to `completed` or `pending`). `status` and `done` are
+  mutually exclusive. An update that changes nothing is rejected.
+  Valid statuses are `pending`, `in_progress`, `completed`, and `cancelled`.
+- `remove` accepts exactly one of string `id` or a non-empty array `ids` of
+  unique strings (each validated as an id). It marks items as `cancelled`
+  rather than deleting them; already-cancelled items are skipped. The original
+  text is preserved in the cancelled entry.
+- Each todo item is stored as a `todo` session entry with fields: `id`,
+  `parentId`, `timestamp`, `todoId` (the stable item ID), `text`, `status`, and
+  `sequence` (a monotonically increasing integer for ordering). Updates append
+  a new `todo` entry with the same `todoId` and a higher `sequence`; readers
+  reconstruct the current state by taking the highest-sequence entry per
+  `todoId`. The todo tool reads items from `Session.active_path`, which keeps
+  pre-compaction entries and excludes abandoned branches.
+- The todo list is session-scoped: it belongs to one session JSONL file and is
+  not shared across sessions. The memory-root scratchpad (`SCRATCHPAD.md`) is
+  cross-session and confined to the memory root. The two are independent: the
+  todo tool does not read or write `SCRATCHPAD.md`, and scratchpad items do not
+  appear in the todo list.
+- When compaction runs, open todo items (status `pending` or `in_progress`)
+  MUST be included in the compaction handoff brief as an `## Open Todo Items`
+  section. The section is capped at 4000 bytes; items beyond the cap are
+  omitted with a truncation note. Completed and cancelled items are omitted
+  from the brief but remain in the raw session entries. The todo section is
+  derived from the active session path (latest entry per `todoId`), not from
+  raw entries on abandoned branches. Any existing `## Open Todo Items` section
+  in the previous summary is stripped before re-rendering, preventing
+  duplication across successive compactions.
+- The `todo` tool schema MUST be included in the default schema list and
+  dispatchable through the standard tool capability. Subagent capabilities may
+  restrict it by name.
+
 ### Skills and read-only tools (restricted YAML subset)
 
 - The catalogue follows agentskills.io conventions only for the restricted YAML

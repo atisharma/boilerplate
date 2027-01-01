@@ -108,6 +108,9 @@ val branch_summary_json :
 val custom_message_json :
   id:string -> parent_id:string option -> timestamp:string -> content:Yojson.Basic.t ->
   Yojson.Basic.t
+val todo_json :
+  id:string -> parent_id:string option -> timestamp:string -> todo_id:string ->
+  text:string -> status:string -> sequence:int -> Yojson.Basic.t
 val usage_json :
   id:string -> parent_id:string option -> timestamp:string -> model_calls:int ->
   usage:Yojson.Basic.t -> Yojson.Basic.t

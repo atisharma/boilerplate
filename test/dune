@@ -196,3 +196,8 @@
  (name test_tui_entries)
  (modules test_tui_entries)
  (libraries boilerplate yojson unix test_support))
+
+(test
+ (name test_todo)
+ (modules test_todo)
+ (libraries boilerplate yojson unix))
