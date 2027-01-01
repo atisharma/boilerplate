@@ -1351,7 +1351,7 @@ let test_runtime_visibility_cli () =
       let cli_secret_two = Test_support.project_file "dune-project" in
       let wrapper = Filename.concat directory "fake-sandbox" in
       write wrapper
-        "#!/bin/sh\nprintf '%s\\n' \"$BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS\" > \"$VISIBILITY_LOG_DIR/ro.log\"\nprintf '%s\\n' \"$BOILERPLATE_SANDBOX_SECRETS_MOUNTS\" > \"$VISIBILITY_LOG_DIR/secrets.log\"\nprintf '%s\\n' \"$BOILERPLATE_SANDBOX_NETWORK\" > \"$VISIBILITY_LOG_DIR/network.log\"\nexit 0\n";
+        "#!/bin/sh\nprintf '%s\\n' \"$BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS\" > \"$VISIBILITY_LOG_DIR/ro.log\"\nprintf '%s\\n' \"${BOILERPLATE_SANDBOX_SECRETS_MOUNTS-unset}\" > \"$VISIBILITY_LOG_DIR/secrets.log\"\nprintf '%s\\n' \"$BOILERPLATE_SANDBOX_NETWORK\" > \"$VISIBILITY_LOG_DIR/network.log\"\nexit 0\n";
       Unix.chmod wrapper 0o755;
       let config = Filename.concat directory "visibility.toml" in
       write config
@@ -1396,9 +1396,7 @@ let test_runtime_visibility_cli () =
       assert (contains ro_log (Unix.realpath cli_secret_two));
       assert (not (contains ro_log (Unix.realpath config_secret)));
       let secrets_log = read_log "secrets.log" in
-      assert (contains secrets_log (Unix.realpath cli_secret_one));
-      assert (contains secrets_log (Unix.realpath cli_secret_two));
-      assert (not (contains secrets_log (Unix.realpath config_secret)));
+      assert (secrets_log = "unset\n");
       assert (read_log "network.log" = "loopback\n"))
 
 let test_network_cli_validation_precedes_session () =

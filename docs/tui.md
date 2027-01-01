@@ -98,12 +98,13 @@ alignment. Control characters and malformed UTF-8 are escaped or clipped
 rather than emitted to the terminal.
 
 The full-screen transcript renders inline math `$...$` and display math
-`$$...$$` or fenced `math` code blocks. The offline fallback covers common
-Greek letters, operators, relations, arrows, sets, logic, fractions, roots,
-Unicode superscripts and subscripts where safe, accents, delimiters, spacing
-commands, and simple matrix/array rows. Display math is indented and its
-delimiters are removed. Unknown commands remain visible, and malformed or
-mismatched math is returned as source text. Single-dollar bodies without a
+`$$...$$` or fenced `math` code blocks. The offline fallback covers plain
+groups and scripts, common Greek letters, operators, relations, arrows, sets,
+logic, fractions, square roots, Unicode superscripts and subscripts where safe,
+text-style groups, spacing commands, and display row separators. Environments,
+delimiter pairs, accents, optional root arguments, and unknown commands remain
+source text. Display math is indented and its delimiters are removed. Malformed
+or mismatched math is returned as source text. Single-dollar bodies without a
 letter, command, or operator, such as `$5$`, remain source text. Fenced code,
 inline code, and escaped `\$` are not interpreted as math. The pure LaTeX API
 also accepts

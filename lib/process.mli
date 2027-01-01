@@ -15,11 +15,12 @@
 
 (** [env] overrides named environment entries for the child. When it overrides
     [PATH], a bare executable name in [argv] is resolved against that [PATH]
-    before exec. *)
+    before exec. [exclude_env] removes named entries from the inherited
+    environment before [env] overrides are applied. *)
 val run :
   ?stdin:string -> ?stdout:string -> ?stderr:string ->
   ?on_stdout:(string -> unit) -> ?env:(string * string) list ->
-  string list -> (int, string) result
+  ?exclude_env:string list -> string list -> (int, string) result
 
 (** A detached child with nonblocking captured output descriptors. Stdin
     defaults to /dev/null. The child leads an isolated process group and is not
@@ -28,7 +29,7 @@ val run :
 type child
 
 val start_captured :
-  ?stdin:string -> ?env:(string * string) list ->
+  ?stdin:string -> ?env:(string * string) list -> ?exclude_env:string list ->
   string list -> (child, string) result
 
 val child_pid : child -> int

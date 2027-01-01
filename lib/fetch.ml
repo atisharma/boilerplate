@@ -92,7 +92,7 @@ let execute_detailed ~url =
         in
         let curl_arguments =
           [curl; "--silent"; "--show-error"; "--fail"; "--location";
-           "--max-redirs"; "0"; "--proto-redir"; "=http,https"; "--max-time"; "30";
+           "--max-redirs"; "0"; "--max-time"; "30";
            "--max-filesize"; "5242880"; "--output"; html_path]
           @ resolve_arguments @ [url]
         in

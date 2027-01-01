@@ -20,6 +20,7 @@ type capability = {
 }
 
 let max_output_bytes = 1_048_576
+let wrapper_env_exclusions = ["BOILERPLATE_SANDBOX_SECRETS_MOUNTS"]
 let output_truncated_marker = "\n[output truncated]"
 
 type bounded_accumulator = {
@@ -291,9 +292,6 @@ let prepare_sandbox ~session_dir ~id ~argv =
          String.concat "\n" (read_only_mounts @ secrets_mounts));
         ("BOILERPLATE_SANDBOX_READ_WRITE_MOUNTS",
          String.concat "\n" read_write_mounts);
-        ("BOILERPLATE_SANDBOX_SECRETS_MOUNTS",
-         Yojson.Basic.to_string
-           (`List (List.map (fun path -> `String path) secrets_mounts)));
         ("BOILERPLATE_SANDBOX_NETWORK", Network_policy.to_string network);
         ("BOILERPLATE_SANDBOX_PATH_PREPEND", String.concat "\n" path_prepend);
         ("BOILERPLATE_RESULTS_DIR",
@@ -331,6 +329,7 @@ let run ~timeout_seconds ~session_dir ~id ~argv =
         let stdout_accumulator = make_bounded_accumulator () in
         let* status =
           Process.run ~env:prepared.sandbox_env
+            ~exclude_env:wrapper_env_exclusions
             ~on_stdout:(add_bounded stdout_accumulator)
             ~stderr:stderr_path command_args
         in
@@ -627,7 +626,8 @@ let start_persistent ~session_dir ~id ~process_id ~timeout_seconds ~argv =
           | Ok () -> (
             match
               Process.start_captured ~stdin:"/dev/null"
-                ~env:prepared.sandbox_env prepared.command_args
+                ~env:prepared.sandbox_env ~exclude_env:wrapper_env_exclusions
+                prepared.command_args
             with
             | Error error -> Error error
             | Ok child ->

@@ -63,8 +63,8 @@ let close_stderr child =
     close_noerr fd;
     child.stderr_fd <- None
 
-let environment_with overrides =
-  let names = List.map fst overrides in
+let environment_with ?(exclude_env = []) overrides =
+  let names = List.map fst overrides @ exclude_env in
   let inherited =
     Array.to_list (Unix.environment ())
     |> List.filter (fun entry ->
@@ -92,8 +92,13 @@ let resolve_executable path executable =
     in
     search (String.split_on_char ':' path)
 
-let prepare_command env argv =
-  let child_environment = Option.map environment_with env in
+let prepare_command ?exclude_env env argv =
+  let child_environment =
+    if env = None && exclude_env = None then None
+    else
+      Some
+        (environment_with ?exclude_env (Option.value ~default:[] env))
+  in
   let argv =
     match env, argv with
     | Some overrides, executable :: rest -> (
@@ -110,13 +115,13 @@ let exec_command child_environment argv =
     Unix.execvpe (List.hd argv) (Array.of_list argv) environment
   | None -> Unix.execvp (List.hd argv) (Array.of_list argv)
 
-let run ?stdin ?stdout ?stderr ?on_stdout ?env argv =
+let run ?stdin ?stdout ?stderr ?on_stdout ?env ?exclude_env argv =
   if Cancel.cancel_requested () then Error Cancel.cancellation_message
   else if argv = [] then Error "no command supplied"
   else if stdout <> None && on_stdout <> None then
     Error "stdout file and on_stdout cannot be combined"
   else
-    let child_environment, argv = prepare_command env argv in
+    let child_environment, argv = prepare_command ?exclude_env env argv in
     try
       let pipe =
         match on_stdout with
@@ -221,11 +226,11 @@ let wait child =
 (* Start a detached child with EOF-capable stdin and bounded-capture pipes.
    The caller owns reaping and explicit termination. In particular, this child
    is not registered with prompt-wide cancellation. *)
-let start_captured ?stdin ?env argv =
+let start_captured ?stdin ?env ?exclude_env argv =
   if argv = [] then Error "no command supplied"
   else
     let stdin = Option.value ~default:"/dev/null" stdin in
-    let child_environment, argv = prepare_command env argv in
+    let child_environment, argv = prepare_command ?exclude_env env argv in
     try
       let stdout_read, stdout_write = Unix.pipe () in
       let stderr_read, stderr_write =

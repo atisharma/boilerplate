@@ -3931,7 +3931,9 @@ let test_latex_symbols_fractions_and_scripts () =
      unicode 0x03B1 ^ "+" ^ unicode 0x03B2 ^ unicode 0x2264
      ^ unicode 0x03B3 ^ unicode 0x2192 ^ unicode 0x221E);
   assert (Latex.render_inline "\\frac{a}{b}" = "(a)/(b)");
+  assert (Latex.render_inline "\\binom{n}{k}" = "\\binom{n}{k}");
   assert (Latex.render_inline "\\sqrt{x}" = "sqrt(x)");
+  assert (Latex.render_inline "\\sqrt[3]{x}" = "\\sqrt[3]{x}");
   assert
     (Latex.render_inline "x^{10}_i"
      = "x" ^ unicode 0x00B9 ^ unicode 0x2070 ^ unicode 0x1D62);
@@ -3941,12 +3943,12 @@ let test_latex_symbols_fractions_and_scripts () =
   assert (Latex.render_inline "\\frac{{a+b}}{c}" = "(a+b)/(c)");
   assert (Latex.render_inline "x^{a+b}" = "x^{a+b}");
   assert (Latex.render_inline "\\unknown{x}" = "\\unknown{x}");
-  assert (Latex.render_inline "\\left[x\\right]" = "[x]");
+  assert (Latex.render_inline "\\unknown{x}{y}" = "\\unknown{x}{y}");
+  assert (Latex.render_inline "\\left[x\\right]" = "\\left[x\\right]");
   assert (Latex.render_inline "x[0]" = "x[0]");
   assert
     (Latex.render_inline "\\hat{x}+\\bar{y}+\\vec{z}+\\tilde{w}"
-     = "x" ^ unicode 0x0302 ^ "+y" ^ unicode 0x0304 ^ "+z"
-       ^ unicode 0x20D7 ^ "+w" ^ unicode 0x0303);
+     = "\\hat{x}+\\bar{y}+\\vec{z}+\\tilde{w}");
   assert (Latex.render_inline "\\text{hello world}" = "hello world")
 
 let test_latex_operator_table () =
@@ -3995,20 +3997,19 @@ let test_latex_currency_and_code_boundaries () =
   assert (not (contains rendered "$z$"));
   assert (contains rendered "and z")
 
-let test_latex_display_and_matrices () =
+let test_latex_display_and_unsupported_environments () =
   let source =
     "before\n$$\\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}$$\nafter"
   in
-  let rendered = Latex.render source in
-  assert (contains rendered "[ a  b ; c  d ]");
-  assert (not (contains rendered "$$"));
-  assert (not (contains rendered "\\begin"));
+  assert (Latex.render source = source);
   assert (Latex.render "\\[x\\]" = "x");
   assert (Latex.render "\\(x+1\\)" = "x+1");
   assert (Latex.render_display "a\\\\b" = "a\nb");
-  assert
-    (Latex.render_inline "\\begin{array}{cc}a&b\\\\c&d\\end{array}"
-     = "[ a  b ; c  d ]")
+  let array = "\\begin{array}{cc}a&b\\\\c&d\\end{array}" in
+  assert (Latex.render_inline array = array);
+  let spaced = "\\begin{pmatrix}a&b\\\\[3pt]c&d\\end{pmatrix}" in
+  assert (Latex.render_inline spaced = spaced);
+  assert (Latex.render_inline "\\left|x\\right|" = "\\left|x\\right|")
 
 let test_markdown_math_styles_and_wrapping () =
   let inline = Markdown.render "E=$\\alpha$ and `$x$`" in
@@ -4525,7 +4526,7 @@ let () =
       test_latex_nesting_depth_fallback;
       test_latex_malformed_input_is_preserved;
       test_latex_currency_and_code_boundaries;
-      test_latex_display_and_matrices;
+      test_latex_display_and_unsupported_environments;
       test_markdown_math_styles_and_wrapping;
       test_transcript_streaming_survives_narrow_widths;
       test_spinner_step_active_frames;

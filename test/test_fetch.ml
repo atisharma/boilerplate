@@ -59,6 +59,7 @@ let test_fetch_content () =
       let args = read args_log in
       assert (contains args "--resolve");
       assert (contains args "--max-redirs");
+      assert (not (contains args "--proto-redir"));
       assert (not (contains output.Tool.stdout "<html>"));
       let detailed = ok (Fetch.execute_detailed ~url:"https://93.184.216.34") in
       assert (contains detailed.output.Tool.stdout "Response ID:");

@@ -210,7 +210,7 @@ let test_secrets_mounts_are_read_only_and_visible () =
         [session_dir; workspace; read_only; read_write; secrets];
       let sandbox = Filename.concat root "fake-sandbox" in
       write_text sandbox
-        "#!/bin/sh\nprintf '%s\\n' \"$BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS\" > \"$SANDBOX_TEST_ROOT/ro.log\"\nprintf '%s\\n' \"$BOILERPLATE_SANDBOX_SECRETS_MOUNTS\" > \"$SANDBOX_TEST_ROOT/secrets.log\"\nprintf '%s\\n' \"$BOILERPLATE_SANDBOX_NETWORK\" > \"$SANDBOX_TEST_ROOT/network.log\"\nexit 0\n";
+        "#!/bin/sh\nprintf '%s\\n' \"$BOILERPLATE_SANDBOX_READ_ONLY_MOUNTS\" > \"$SANDBOX_TEST_ROOT/ro.log\"\nprintf '%s\\n' \"${BOILERPLATE_SANDBOX_SECRETS_MOUNTS-unset}\" > \"$SANDBOX_TEST_ROOT/secrets.log\"\nprintf '%s\\n' \"$BOILERPLATE_SANDBOX_NETWORK\" > \"$SANDBOX_TEST_ROOT/network.log\"\nexit 0\n";
       Unix.chmod sandbox 0o755;
       let names =
         [ "BOILERPLATE_SANDBOX"; "BOILERPLATE_PROJECT_DIR";
@@ -252,8 +252,7 @@ let test_secrets_mounts_are_read_only_and_visible () =
           assert (contains ro_log (Unix.realpath read_only));
           assert (contains ro_log (Unix.realpath secrets));
           let secrets_log = read_text (Filename.concat root "secrets.log") in
-          assert (contains secrets_log (Unix.realpath secrets));
-          assert (not (contains secrets_log (Unix.realpath read_only)));
+          assert (secrets_log = "unset\n");
           assert (read_text (Filename.concat root "network.log") = "lan\n");
           let mounts =
             match Sandbox.visible_mounts ~session_dir () with

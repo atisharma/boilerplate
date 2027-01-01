@@ -74,6 +74,27 @@ let test_on_stdout_delivers_and_conflict () =
         assert (error = "stdout file and on_stdout cannot be combined")
       | Ok _ -> failwith "stdout file and on_stdout were accepted together")
 
+let test_exclude_env_without_overrides () =
+  let name = "BOILERPLATE_TEST_EXCLUDE_ENV" in
+  let previous = Sys.getenv_opt name in
+  Fun.protect
+    ~finally:(fun () ->
+      Unix.putenv name (match previous with Some value -> value | None -> ""))
+    (fun () ->
+      Unix.putenv name "inherited";
+      with_temp_file ".out" (fun output ->
+          let status =
+            match
+              Process.run ~exclude_env:[name] ~stdout:output
+                ["/bin/sh"; "-c";
+                 "printf '%s' \"${BOILERPLATE_TEST_EXCLUDE_ENV-unset}\""]
+            with
+            | Ok status -> status
+            | Error error -> failwith error
+          in
+          assert (status = 0);
+          assert (Util.read_text output = Ok "unset")))
+
 let test_missing_executable () =
   (* A failed exec exits the child with status 127, as Sys.command does. *)
   match Process.run ["/nonexistent/boilerplate-no-such-program"] with
@@ -202,6 +223,7 @@ let () =
   test_stdin_file_is_not_truncated ();
   test_signal_status_matches_sys_command ();
   test_on_stdout_delivers_and_conflict ();
+  test_exclude_env_without_overrides ();
   test_missing_executable ();
   test_cancel_kills_child_tree ();
   test_cancel_kills_late_descendant ();

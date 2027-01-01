@@ -24,7 +24,7 @@ let read_file_impl ?(first_nonblank = false) path =
       let records = ref [] in
       let line = ref 1 in
       let offset = ref 0 in
-      let record_offset = ref 0 in
+      let record_offset () = !offset - Buffer.length current in
       let rec read_chunk () =
         let count = Unix.read fd buffer 0 (Bytes.length buffer) in
         if count = 0 then
@@ -32,27 +32,26 @@ let read_file_impl ?(first_nonblank = false) path =
           else
             Error
               (Printf.sprintf "%s:%d: unterminated final line at byte %d"
-                 path !line !record_offset)
+                 path !line (record_offset ()))
         else
           let rec scan index =
             if index = count then read_chunk ()
             else if Bytes.get buffer index = '\n' then (
               let text = Buffer.contents current in
+              let record = { text; line = !line; offset = record_offset () } in
               Buffer.clear current;
-              let record = { text; line = !line; offset = !record_offset } in
               incr line;
-              offset := !offset + 1;
-              record_offset := !offset;
+              incr offset;
               if first_nonblank && String.trim text = "" then scan (index + 1)
               else (
                 records := record :: !records;
-                if first_nonblank then Ok (List.rev !records)
+                if first_nonblank then Ok [record]
                 else scan (index + 1)))
             else (
               if Buffer.length current >= max_line_bytes then
-                raise (Line_too_long !record_offset);
+                raise (Line_too_long (record_offset ()));
               Buffer.add_char current (Bytes.get buffer index);
-              offset := !offset + 1;
+              incr offset;
               scan (index + 1))
           in
           scan 0

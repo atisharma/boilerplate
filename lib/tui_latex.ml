@@ -100,13 +100,11 @@ let apply_script marker base argument =
 type termination =
   | End_of_input
   | Closing_brace
-  | Closing_bracket
 
 type parser = {
   text : string;
   mutable pos : int;
   display : bool;
-  mutable delimiters : string list;
   mutable depth : int;
 }
 
@@ -132,11 +130,11 @@ let rec parse_sequence parser termination =
     if parser.pos >= String.length parser.text then
       match termination with
       | End_of_input -> Some (Buffer.contents buffer)
-      | Closing_brace | Closing_bracket -> None
+      | Closing_brace -> None
     else
       let character = parser.text.[parser.pos] in
       match termination, character with
-      | Closing_brace, '}' | Closing_bracket, ']' ->
+      | Closing_brace, '}' ->
         parser.pos <- parser.pos + 1;
         Some (Buffer.contents buffer)
       | _, '}' -> None
@@ -200,44 +198,6 @@ and parse_atom parser =
       parser.pos <- parser.pos + 1;
       Some (String.make 1 character)
 
-and parse_delimiter parser kind =
-  skip_spaces parser;
-  if parser.pos >= String.length parser.text then None
-  else
-    let rendered =
-      match parser.text.[parser.pos] with
-      | '.' ->
-        parser.pos <- parser.pos + 1;
-        Some ""
-      | '\\' -> parse_command parser
-      | character ->
-        parser.pos <- parser.pos + 1;
-        Some (String.make 1 character)
-    in
-    match rendered with
-    | None -> None
-    | Some rendered -> (
-      match kind with
-      | `Left ->
-        let expected =
-          match rendered with
-          | "(" -> ")"
-          | "[" -> "]"
-          | "{" -> "}"
-          | "|" -> "|"
-          | value when value = unicode 0x27E8 -> unicode 0x27E9
-          | value when value = unicode 0x27E6 -> unicode 0x27E7
-          | _ -> rendered
-        in
-        parser.delimiters <- expected :: parser.delimiters;
-        Some rendered
-      | `Right -> (
-        match parser.delimiters with
-        | expected :: rest when expected = rendered ->
-          parser.delimiters <- rest;
-          Some rendered
-        | _ -> None))
-
 and parse_fraction parser =
   match parse_required_group parser with
   | None -> None
@@ -247,121 +207,9 @@ and parse_fraction parser =
     | Some denominator -> Some ("(" ^ numerator ^ ")/(" ^ denominator ^ ")"))
 
 and parse_root parser =
-  skip_spaces parser;
-  let root =
-    if parser.pos < String.length parser.text && parser.text.[parser.pos] = '['
-    then (
-      parser.pos <- parser.pos + 1;
-      with_group_depth parser (fun () -> parse_sequence parser Closing_bracket))
-    else Some ""
-  in
-  match root with
+  match parse_required_group parser with
   | None -> None
-  | Some root -> (
-    match parse_required_group parser with
-    | None -> None
-    | Some body ->
-      if root = "" then Some ("sqrt(" ^ body ^ ")")
-      else Some ("root[" ^ root ^ "](" ^ body ^ ")"))
-
-and parse_accent parser command =
-  match parse_argument parser with
-  | None -> None
-  | Some argument ->
-    let mark =
-      match command with
-      | "hat" -> Some 0x0302
-      | "bar" -> Some 0x0304
-      | "vec" -> Some 0x20D7
-      | "tilde" -> Some 0x0303
-      | _ -> None
-    in
-    (match mark with
-     | None -> None
-     | Some code ->
-       let single_character =
-         try
-           let glyphs = Zed_string.explode (Zed_string.of_utf8 argument) in
-           List.length glyphs = 1
-         with _ -> false
-       in
-       if single_character then Some (argument ^ unicode code)
-       else Some (command ^ "(" ^ argument ^ ")"))
-
-and parse_unknown parser name =
-  let rendered = "\\" ^ name in
-  if parser.pos < String.length parser.text && parser.text.[parser.pos] = '{'
-  then (
-    match parse_group parser with
-    | None -> None
-    | Some argument -> Some (rendered ^ "{" ^ argument ^ "}"))
-  else Some rendered
-
-and parse_environment parser =
-  skip_spaces parser;
-  match parse_group parser with
-  | None -> None
-  | Some environment ->
-    if environment = "array" then (
-      skip_spaces parser;
-      if parser.pos >= String.length parser.text
-         || parser.text.[parser.pos] <> '{'
-      then None
-      else
-        match parse_group parser with
-        | None -> None
-        | Some _ -> parse_environment_body parser environment)
-    else parse_environment_body parser environment
-
-and parse_environment_body parser environment =
-  match find_environment_end parser.text parser.pos environment with
-  | None -> None
-  | Some (body_end, after) ->
-    let body =
-      String.sub parser.text parser.pos (body_end - parser.pos)
-    in
-    parser.pos <- after;
-    render_environment environment body
-
-and render_environment environment body =
-  match split_rows body with
-  | None -> None
-  | Some rows -> (
-    let rec render_rows = function
-      | [] -> Some []
-      | row :: rest -> (
-        match split_cells row with
-        | None -> None
-        | Some cells -> (
-          let rec render_cells = function
-            | [] -> Some []
-            | cell :: remaining -> (
-              match parse_expression ~display:false cell with
-              | None -> None
-              | Some rendered -> (
-                match render_cells remaining with
-                | None -> None
-                | Some rest -> Some (rendered :: rest)))
-          in
-          match render_cells cells with
-          | None -> None
-          | Some rendered -> (
-            match render_rows rest with
-            | None -> None
-            | Some rest -> Some (String.concat "  " rendered :: rest))))
-    in
-    match render_rows rows with
-    | None -> None
-    | Some rows ->
-      let contents = String.concat " ; " rows in
-      (match environment with
-       | "matrix" -> Some contents
-       | "pmatrix" | "bmatrix" -> Some ("[ " ^ contents ^ " ]")
-       | "Bmatrix" -> Some ("{ " ^ contents ^ " }")
-       | "vmatrix" -> Some ("| " ^ contents ^ " |")
-       | "Vmatrix" -> Some ("|| " ^ contents ^ " ||")
-       | "array" -> Some ("[ " ^ contents ^ " ]")
-       | _ -> None))
+  | Some body -> Some ("sqrt(" ^ body ^ ")")
 
 and parse_command parser =
   parser.pos <- parser.pos + 1;
@@ -381,15 +229,10 @@ and parse_command parser =
         String.make 1 character)
     in
     match name with
-    | "begin" -> parse_environment parser
-    | "end" -> None
-    | "frac" | "binom" -> parse_fraction parser
+    | "frac" -> parse_fraction parser
     | "sqrt" -> parse_root parser
     | "text" | "mathrm" | "mathbf" | "mathbb" | "operatorname" ->
       parse_required_group parser
-    | "hat" | "bar" | "vec" | "tilde" -> parse_accent parser name
-    | "left" -> parse_delimiter parser `Left
-    | "right" -> parse_delimiter parser `Right
     | "quad" -> Some "  "
     | "qquad" -> Some "    "
     | " " | "," | ";" | ":" -> Some " "
@@ -407,100 +250,12 @@ and parse_command parser =
         | "#" -> Some "#"
         | "&" -> Some "&"
         | "_" -> Some "_"
-        | _ -> parse_unknown parser name))
-
-and find_environment_end text start environment =
-  let token_at index =
-    let kind, prefix =
-      if starts_at text index "\\begin{" then `Begin, "\\begin{"
-      else if starts_at text index "\\end{" then `End, "\\end{"
-      else `None, ""
-    in
-    if kind = `None then None
-    else
-      let name_start = index + String.length prefix in
-      let rec ending position =
-        if position >= String.length text then None
-        else if text.[position] = '}' then Some position
-        else ending (position + 1)
-      in
-      match ending name_start with
-      | None -> None
-      | Some ending ->
-        Some (kind,
-              String.sub text name_start (ending - name_start), ending + 1)
-  in
-  let rec scan index stack =
-    if index >= String.length text then None
-    else
-      match token_at index with
-      | Some (`Begin, name, next) -> scan next (name :: stack)
-      | Some (`End, name, next) -> (
-        match stack with
-        | [] when name = environment -> Some (index, next)
-        | top :: rest when top = name -> scan next rest
-        | _ -> None)
-      | Some (`None, _, _) -> scan (index + 1) stack
-      | None when starts_at text index "\\\\" -> scan (index + 2) stack
-      | None -> scan (index + 1) stack
-  in
-  scan start []
-
-and split_rows text =
-  let rows = ref [] in
-  let start = ref 0 in
-  let depth = ref 0 in
-  let valid = ref true in
-  let index = ref 0 in
-  while !index < String.length text && !valid do
-    if text.[!index] = '\\' && !index + 1 < String.length text then (
-      if text.[!index + 1] = '\\' && !depth = 0 then (
-        rows := String.sub text !start (!index - !start) :: !rows;
-        index := !index + 2;
-        start := !index)
-      else index := !index + 2)
-    else (
-      (match text.[!index] with
-       | '{' -> incr depth
-       | '}' ->
-         if !depth = 0 then valid := false else depth := !depth - 1
-       | _ -> ());
-      incr index)
-  done;
-  if not !valid || !depth <> 0 then None
-  else (
-    rows := String.sub text !start (String.length text - !start) :: !rows;
-    Some (List.rev !rows))
-
-and split_cells text =
-  let cells = ref [] in
-  let start = ref 0 in
-  let depth = ref 0 in
-  let valid = ref true in
-  let index = ref 0 in
-  while !index < String.length text && !valid do
-    if text.[!index] = '\\' && !index + 1 < String.length text then
-      index := !index + 2
-    else (
-      (match text.[!index] with
-       | '{' -> incr depth
-       | '}' ->
-         if !depth = 0 then valid := false else depth := !depth - 1
-       | '&' when !depth = 0 ->
-         cells := String.sub text !start (!index - !start) :: !cells;
-         start := !index + 1
-       | _ -> ());
-      incr index)
-  done;
-  if not !valid || !depth <> 0 then None
-  else (
-    cells := String.sub text !start (String.length text - !start) :: !cells;
-    Some (List.rev !cells))
+        | _ -> None))
 
 and parse_expression ~display text =
-  let parser = { text; pos = 0; display; delimiters = []; depth = 0 } in
+  let parser = { text; pos = 0; display; depth = 0 } in
   match parse_sequence parser End_of_input with
-  | Some rendered when parser.pos = String.length text && parser.delimiters = [] ->
+  | Some rendered when parser.pos = String.length text ->
     Some rendered
   | _ -> None
 

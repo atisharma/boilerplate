@@ -1,7 +1,10 @@
 (** Offline LaTeX-to-Unicode fallback for the full-screen client.
 
-    The module performs no I/O and does not invoke a TeX engine.  It accepts a
-    small, readable subset of LaTeX and leaves unknown commands visible.
+    The module performs no I/O and does not invoke a TeX engine. It supports
+    plain groups and scripts, common symbols, fractions, square roots,
+    text-style groups, spacing commands, and display row separators.
+    Environments, delimiter pairs, accents, optional root arguments, and unknown
+    commands are outside the subset; their math source is preserved verbatim.
 
     Callers MUST sanitise terminal control characters and malformed UTF-8
     before calling any function in this module. Input bytes are otherwise
@@ -29,19 +32,22 @@ val segment_at : string -> int -> (segment * int) option
 val segments : string -> segment list
 
 (** [render_inline_opt body] translates a math body without its delimiters,
-    or returns [None] when the input is malformed or has unbalanced groups. *)
+    or returns [None] when the input is malformed, has unbalanced groups, or
+    uses a construct outside the supported subset. *)
 val render_inline_opt : string -> string option
 
 (** [render_inline body] translates a math body without its delimiters.
-    Malformed input is returned unchanged. *)
+    Malformed or unsupported input is returned unchanged. *)
 val render_inline : string -> string
 
 (** [render_display_opt body] translates a display-math body, returning [None]
-    when the input is malformed or has unbalanced groups. *)
+    when the input is malformed, has unbalanced groups, or uses a construct
+    outside the supported subset. *)
 val render_display_opt : string -> string option
 
 (** [render_display body] translates a display-math body without its
-    delimiters.  Row separators may produce newlines. *)
+    delimiters. Row separators may produce newlines. Malformed or unsupported
+    input is returned unchanged. *)
 val render_display : string -> string
 
 (** [render text] replaces recognised math delimiters in [text] and leaves

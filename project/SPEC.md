@@ -294,8 +294,10 @@ with `-`.
   unavailable, and are IPv4-only. No mode grants credentials, SSH keys, or
   forwarded agents.
 - `[sandbox] secrets_mounts` maps to the JSON-array environment variable
-  `BOILERPLATE_SANDBOX_SECRETS_MOUNTS` and defaults to an empty list. The
-  repeatable global `--secrets-mount DIR` option collects multiple directories
+  `BOILERPLATE_SANDBOX_SECRETS_MOUNTS` and defaults to an empty list. This is a
+  config-only variable: it is excluded from sandbox wrapper environments, and
+  secrets are included in the wrapper's read-only mount list. The repeatable
+  global `--secrets-mount DIR` option collects multiple directories
   and replaces the configured list when supplied. Secrets paths use the same
   expansion, canonicalization, and structural validation as other mounts and are
   passed to the sandbox wrapper as additional read-only mounts. They participate
@@ -1745,12 +1747,14 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   clipped, or replaced before display. This Markdown behavior is specific to
   `tui`; it is not added to the line `terminal` command.
 - Inline math uses `$...$`; display math uses `$$...$$` or fenced `math`
-  blocks. The pure offline renderer translates common Greek letters,
-  operators, relations, arrows, sets, logic, fractions, roots, safe Unicode
-  scripts, accents, delimiters, spacing commands, and simple matrix/array rows.
-  Display math is indented and its delimiters are removed. Unknown commands
-  remain visible; malformed or mismatched input remains source text. Single-dollar
-  math without a letter, command, or operator, such as `$5$`, remains source
+  blocks. The pure offline renderer translates plain groups and scripts, common
+  Greek letters, operators, relations, arrows, sets, logic, fractions, square
+  roots, safe Unicode scripts, text-style groups, spacing commands, and display
+  row separators. Environments, delimiter pairs, accents, optional root
+  arguments, and unknown commands remain source text. Display math is indented
+  and its delimiters are removed. Malformed or mismatched input remains source
+  text. Single-dollar math without a letter, command, or operator, such as
+  `$5$`, remains source
   text. Fenced code, inline code, and escaped `\$` are excluded from math
   recognition. The pure LaTeX API also accepts `\(...\)` and `\[...\]`; the TUI Markdown
   parser treats those forms as ordinary text because cmarkit recognises dollar
@@ -1960,11 +1964,15 @@ Requirement R113 [ubiquitous]:
   Because transcripts need offline math without a TeX engine.
 
   Verify tui-math-translation:
-    Given inline and display math containing common commands and a matrix.
+    Given inline and display math containing common commands.
     When the TUI renderer processes the text.
     Expect readable symbols.
     Expect fraction notation.
-    Expect matrix rows.
+
+  Verify tui-math-unsupported-subset:
+    Given a matrix environment.
+    When the TUI renderer processes the text.
+    Expect the original matrix source to remain unchanged.
 
 Requirement R114 [unwanted]:
   If math input is malformed or mismatched, then the TUI renderer shall preserve the original source text.

@@ -1087,6 +1087,37 @@ let test_jsonl_read_file_errors () =
       | Error error -> failwith ("CRLF record was rejected: " ^ error)
       | Ok values -> assert (List.length values = 1))
 
+let test_jsonl_source_locations () =
+  with_temp_dir (fun directory ->
+      let path = Filename.concat directory "records.jsonl" in
+      let write text =
+        let channel = open_out_bin path in
+        output_string channel text;
+        close_out channel
+      in
+      let locations records =
+        List.map
+          (fun record ->
+            (record.Jsonl.text, record.Jsonl.line, record.Jsonl.offset))
+          records
+      in
+      write "first\n\nsecond\n";
+      (match Jsonl.read_file path with
+       | Error error -> failwith error
+       | Ok records ->
+         assert
+           (locations records =
+            [("first", 1, 0); ("", 2, 6); ("second", 3, 7)]));
+      write (String.make 65536 'x' ^ "\nnext\n");
+      (match Jsonl.read_file path with
+       | Error error -> failwith error
+       | Ok [first; second] ->
+         assert (String.length first.Jsonl.text = 65536);
+         assert (first.Jsonl.line = 1 && first.Jsonl.offset = 0);
+         assert (second.Jsonl.text = "next");
+         assert (second.Jsonl.line = 2 && second.Jsonl.offset = 65537)
+       | Ok _ -> failwith "chunk-boundary input returned the wrong record count"))
+
 let test_context_projection_shapes () =
   (* Compaction and branch summaries become wrapped user messages;
      custom messages keep their content; missing content defaults. *)
@@ -1272,6 +1303,7 @@ let () =
   test_session_accessors ();
   test_version_one_session_behaviour ();
   test_jsonl_read_file_errors ();
+  test_jsonl_source_locations ();
   test_context_projection_shapes ();
   test_context_projection_tool_results ();
   test_parse_validation_by_version ();
