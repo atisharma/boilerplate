@@ -32,9 +32,10 @@ val send_request : connection -> Yojson.Basic.t -> (unit, string) result
 val read_line : connection -> (string option, string) result
 
 (** Descriptor and single-read operations for event loops. The nonblocking
-    functions temporarily set and then restore the descriptor's blocking mode,
-    perform at most one operating-system read, and return [Would_block] when no
-    data is ready. Use one reading style per connection: do not mix them with
+    functions use [Unix.select] with a zero timeout and perform at most one
+    operating-system read without changing the descriptor's blocking mode.
+    They return [Would_block] when no data is ready. Use one reading style per
+    connection: do not mix them with
     [read_line], [read_all], or direct [input_line] calls. In particular,
     [read_line_nonblocking] can buffer later lines in [read_pending], which
     blocking channel reads cannot see. *)

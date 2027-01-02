@@ -1057,10 +1057,9 @@ let output_fd connection = Unix.descr_of_in_channel connection.server_out
 let error_fd connection = Unix.descr_of_in_channel connection.server_err
 
 let read_nonblocking fd bytes =
-  Unix.set_nonblock fd;
-  Fun.protect
-    ~finally:(fun () -> Unix.clear_nonblock fd)
-    (fun () -> Unix.read fd bytes 0 (Bytes.length bytes))
+  let ready, _, _ = Unix.select [ fd ] [] [] 0. in
+  if ready = [] then None
+  else Some (Unix.read fd bytes 0 (Bytes.length bytes))
 
 let take_buffered_line connection =
   let pending = connection.read_pending in
@@ -1090,15 +1089,17 @@ let read_line_nonblocking connection =
       if connection.read_eof then Ok `Eof
       else
         try
-          let count = read_nonblocking (output_fd connection) connection.read_chunk in
-          if count = 0 then (
-            connection.read_eof <- true;
-            Ok (take_buffered_line connection))
-          else (
-            connection.read_pending <-
-              connection.read_pending
-              ^ Bytes.sub_string connection.read_chunk 0 count;
-            Ok (take_buffered_line connection))
+          match read_nonblocking (output_fd connection) connection.read_chunk with
+          | None -> Ok `Would_block
+          | Some count ->
+            if count = 0 then (
+              connection.read_eof <- true;
+              Ok (take_buffered_line connection))
+            else (
+              connection.read_pending <-
+                connection.read_pending
+                ^ Bytes.sub_string connection.read_chunk 0 count;
+              Ok (take_buffered_line connection))
         with
         | Unix.Unix_error (Unix.EAGAIN, _, _) | Unix.Unix_error (Unix.EWOULDBLOCK, _, _) ->
           Ok `Would_block
@@ -1109,9 +1110,11 @@ let read_error_nonblocking connection =
   if connection.closed then Error "RPC connection is closed"
   else
     try
-      let count = read_nonblocking (error_fd connection) connection.read_chunk in
-      if count = 0 then Ok `Eof
-      else Ok (`Data (Bytes.sub_string connection.read_chunk 0 count))
+      match read_nonblocking (error_fd connection) connection.read_chunk with
+      | None -> Ok `Would_block
+      | Some count ->
+        if count = 0 then Ok `Eof
+        else Ok (`Data (Bytes.sub_string connection.read_chunk 0 count))
     with
     | Unix.Unix_error (Unix.EAGAIN, _, _) | Unix.Unix_error (Unix.EWOULDBLOCK, _, _) ->
       Ok `Would_block

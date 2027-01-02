@@ -3925,6 +3925,55 @@ let run_main_with_input ?(env=Unix.environment ()) input arguments =
   let status = Unix.close_process_full (server_out, server_in, server_err) in
   status, output, errors
 
+let test_rpc_nonblocking_read_preserves_descriptor_mode () =
+  with_temp_dir (fun directory ->
+      let server =
+        write_fake_server directory
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *release*) printf x ;;\n  esac\ndone\n"
+      in
+      with_fake_server server (fun () ->
+          let connection =
+            ok
+              (Rpc.open_connection ~session_dir:directory ~id:"descriptor-mode"
+                 ~provider_model:"local/model-name" ~models_path:"unused")
+          in
+          let fd = Rpc.output_fd connection in
+          Unix.set_nonblock fd;
+          Fun.protect
+            ~finally:(fun () ->
+              Unix.clear_nonblock fd;
+              ignore (Rpc.close_connection connection))
+            (fun () ->
+              assert (ok (Rpc.read_line_nonblocking connection) = `Would_block);
+              let result = ref `Pending in
+              let started = ref false in
+              let thread =
+                Thread.create
+                  (fun () ->
+                    started := true;
+                    result :=
+                      try `Read (Unix.read fd (Bytes.create 1) 0 1) with
+                      | Unix.Unix_error (error, _, _) -> `Error error)
+                  ()
+              in
+              while not !started do Thread.yield () done;
+              let deadline = Unix.gettimeofday () +. 1. in
+              let rec wait_for_result () =
+                match !result with
+                | `Pending when Unix.gettimeofday () < deadline ->
+                  Thread.delay 0.01;
+                  wait_for_result ()
+                | _ -> ()
+              in
+              wait_for_result ();
+              let completed_before_release = !result <> `Pending in
+              ok
+                (Rpc.send_request connection
+                   (`Assoc ["type", `String "release"]));
+              Thread.join thread;
+              assert completed_before_release;
+              assert (match !result with `Error Unix.EAGAIN -> true | _ -> false))))
+
 let test_rpc_persistent_connection_api () =
   with_temp_dir (fun directory ->
       let script =
@@ -5322,6 +5371,7 @@ let () =
       test_rpc_provider_model_slashes;
       test_main_cli_context_edit_mutations;
       test_main_cli_branch_summary_and_custom_message;
+      test_rpc_nonblocking_read_preserves_descriptor_mode;
       test_rpc_persistent_connection_api;
       test_rpc_rollback_and_context_edit_commands;
       test_rpc_prompt_rejects_version_one_before_start;

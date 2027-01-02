@@ -140,7 +140,7 @@
 (test
  (name test_rpc)
  (modules test_rpc)
- (libraries boilerplate yojson unix test_support))
+ (libraries boilerplate yojson unix threads test_support))
 
 (test
  (name test_search_stats)
