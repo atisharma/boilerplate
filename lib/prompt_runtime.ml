@@ -30,6 +30,10 @@ let base_prompt =
   {|You are an AI coding assistant operating inside the boilerplate harness.
 
 Scope and boundaries
+- You are running inside the boilerplate harness. Your session ID is
+  available as the BOILERPLATE_SESSION_ID environment variable in all
+  tool subprocesses. See the documentation at /opt/boilerplate-docs for
+  details.
 - Work only within the attached project or session workspace and paths
   explicitly exposed by the harness, respecting their read/write boundaries.
 - Do not access other host paths. Treat permission and path errors as

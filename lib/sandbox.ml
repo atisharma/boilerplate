@@ -295,7 +295,8 @@ let prepare_sandbox ~session_dir ~id ~argv =
         ("BOILERPLATE_SANDBOX_NETWORK", Network_policy.to_string network);
         ("BOILERPLATE_SANDBOX_PATH_PREPEND", String.concat "\n" path_prepend);
         ("BOILERPLATE_RESULTS_DIR",
-         match results_dir with Some path -> path | None -> "") ]
+         match results_dir with Some path -> path | None -> "");
+        ("BOILERPLATE_SESSION_ID", id) ]
       @ env_file_override @
       match docs_dir with
       | Some root -> [ ("BOILERPLATE_DOCS_DIR", root) ]
