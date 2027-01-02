@@ -658,7 +658,10 @@ let rec wait_child ~session_id pid deadline =
     if Unix.gettimeofday () >= deadline then (
       terminate_process_tree pid;
       reap_child pid;
-      Error (Printf.sprintf "subagent timed out: sessionId=%s" session_id))
+      Error
+        (Printf.sprintf
+           "subagent timed out: sessionId=%s. Resume with action \"resume\" and id \"%s\" to continue from this session's transcript, or retry with a longer timeout_seconds."
+           session_id session_id))
     else
       let waited, status = Unix.waitpid [Unix.WNOHANG] pid in
       if waited = 0 then (
@@ -865,7 +868,13 @@ let finalize_background_locked tracked ended_by =
         Cancelled, Some "subagent cancelled", None
       else
         match ended_by with
-        | Background_timeout -> Timed_out, Some "subagent timed out", None
+        | Background_timeout ->
+          Timed_out,
+          Some
+            (Printf.sprintf
+               "subagent timed out. Use subagent status id=%s to check progress, or action \"resume\" id=%s to continue."
+               tracked.child.spec.id tracked.child.spec.id),
+          None
         | Background_exited wait_status -> (
           match wait_status with
           | Some (Unix.WEXITED 0) -> (

@@ -276,7 +276,9 @@ let test_subagent_timeout_kills_child () =
           | [source_id] -> source_id
           | _ -> failwith "expected one timed-out child session"
         in
-        assert (contains error ("sessionId=" ^ source_id))
+        assert (contains error ("sessionId=" ^ source_id));
+        assert (contains error "Resume with action");
+        assert (contains error "retry with a longer timeout_seconds");
       | Ok _ -> failwith "timed-out subagent was accepted")
 
 let test_subagent_signal_kill () =
@@ -1812,7 +1814,10 @@ let test_subagent_background_timeout () =
           wait_for_path pid_path;
           let timed_out = wait_for_status directory config id "timed_out" in
           (match json_field "error" timed_out with
-           | Some (`String error) -> assert (contains error "subagent timed out")
+           | Some (`String error) ->
+             assert (contains error "subagent timed out");
+             assert (contains error ("Use subagent status id=" ^ id));
+             assert (contains error ("action \"resume\" id=" ^ id))
            | _ -> failwith "timeout error is missing");
           assert (not (process_is_live (read_pid pid_path)))))
 

@@ -2,7 +2,7 @@
 **Severity**: Medium -- agent may retry with a longer timeout instead of using the resume action
 **Component**: `lib/subagent.ml`, `lib/tools.ml`
 **Discovered**: 2027-01-02 -- Observed in session `tui-1798799783-11207-0` when a subagent call timed out and the model retried with a longer `timeout_seconds` instead of using `action: "resume"`
-**Status**: OPEN
+**Status**: FIXED-CODE
 
 ## Summary
 
