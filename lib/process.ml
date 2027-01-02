@@ -1,7 +1,8 @@
 (* Run a command without a shell.
 
-   Stdout, stderr, and stdin are redirected to files when requested and
-   inherited otherwise. The return value is the child exit code, or 255
+   Stdout and stderr are redirected to files when requested and inherited
+   otherwise. Stdin defaults to /dev/null; callers provide it explicitly when
+   needed. The return value is the child exit code, or 255
    when it is signaled, matching Sys.command. Callers that need a timeout
    pass GNU timeout as the first argv entries; this module does not impose
    its own kill policy. Descriptors are not forced close-on-exec, so
@@ -121,6 +122,7 @@ let run ?stdin ?stdout ?stderr ?on_stdout ?env ?exclude_env argv =
   else if stdout <> None && on_stdout <> None then
     Error "stdout file and on_stdout cannot be combined"
   else
+    let stdin = Option.value ~default:"/dev/null" stdin in
     let child_environment, argv = prepare_command ?exclude_env env argv in
     try
       let pipe =
@@ -142,9 +144,7 @@ let run ?stdin ?stdout ?stderr ?on_stdout ?env ?exclude_env argv =
         let attempt : unit -> unit =
           fun () ->
             try
-              (match stdin with
-               | Some path -> redirect_to_file Unix.stdin path 0o644
-               | None -> ());
+              redirect_to_file Unix.stdin stdin 0o644;
               (match pipe with
                | Some (read_fd, write_fd) ->
                  Unix.close read_fd;

@@ -1285,9 +1285,19 @@ let serve_with_options_and_system_prompt_and_sources ~system_prompt
       (Sys.Signal_handle (fun _ ->
          if Atomic.get state.active_signal then Cancel.request_cancel ()))
   in
+  let rec clear_stdin_nonblocking () =
+    try Unix.clear_nonblock Unix.stdin
+    with Unix.Unix_error (Unix.EINTR, _, _) -> clear_stdin_nonblocking ()
+  in
   let rec read_input () =
-    try input_line stdin
-    with Unix.Unix_error (Unix.EINTR, _, _) -> read_input ()
+    try
+      clear_stdin_nonblocking ();
+      input_line stdin
+    with
+    | Unix.Unix_error (Unix.EINTR, _, _) -> read_input ()
+    | Sys_blocked_io ->
+      clear_stdin_nonblocking ();
+      read_input ()
   in
   let rec loop () =
     try

@@ -39,6 +39,31 @@ let test_stdin_file_is_not_truncated () =
       assert (status = 0);
       assert (Util.read_text input_path = Ok "payload"))
 
+let test_default_stdin_is_dev_null () =
+  with_temp_file ".out" (fun output_path ->
+      let input_read, input_write = Unix.pipe () in
+      match Unix.fork () with
+      | 0 ->
+        (try
+           Unix.close input_write;
+           Unix.dup2 input_read Unix.stdin;
+           Unix.close input_read;
+           let status =
+             match Process.run ~stdout:output_path ["/bin/cat"] with
+             | Ok status -> status
+             | Error _ -> 127
+           in
+           let output_is_empty = Util.read_text output_path = Ok "" in
+           Unix._exit (if status = 0 && output_is_empty then 0 else 1)
+         with _ -> Unix._exit 2)
+      | pid ->
+        Unix.close input_read;
+        let payload = Bytes.of_string "payload" in
+        ignore (Unix.write input_write payload 0 (Bytes.length payload));
+        Unix.close input_write;
+        let _, status = Unix.waitpid [] pid in
+        assert (status = Unix.WEXITED 0))
+
 let test_signal_status_matches_sys_command () =
   let command = "kill -TERM $$" in
   let expected = Sys.command command in
@@ -221,6 +246,7 @@ let () =
   test_empty_argv ();
   test_exit_status_and_redirects ();
   test_stdin_file_is_not_truncated ();
+  test_default_stdin_is_dev_null ();
   test_signal_status_matches_sys_command ();
   test_on_stdout_delivers_and_conflict ();
   test_exclude_env_without_overrides ();

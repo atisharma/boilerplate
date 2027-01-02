@@ -5282,9 +5282,159 @@ let test_terminal_compact_and_context_event () =
           assert (occurrences requests "\"type\":\"compact\"" = 1);
           assert (contains requests "\"keepUserTurns\":2")))
 
+
+
+let test_rpc_serve_recovers_inherited_nonblocking_stdin () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let id = "rpc-inherited-nonblocking-stdin" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let input_read, input_write = Unix.pipe () in
+      let output_read, output_write = Unix.pipe () in
+      let error_read, error_write = Unix.pipe () in
+      match Unix.fork () with
+      | 0 ->
+        (try
+           Unix.close input_write;
+           Unix.close output_read;
+           Unix.close error_read;
+           Unix.dup2 input_read Unix.stdin;
+           Unix.dup2 output_write Unix.stdout;
+           Unix.dup2 error_write Unix.stderr;
+           Unix.close input_read;
+           Unix.close output_write;
+           Unix.close error_write;
+           Unix.set_nonblock Unix.stdin;
+           (match
+              Rpc.serve ~session_dir:directory ~id
+                ~provider_model:"local/model-name" ~models_path:config
+            with
+            | Ok () -> Unix._exit 0
+            | Error error ->
+              let channel = Unix.out_channel_of_descr Unix.stderr in
+              output_string channel (error ^ "\n");
+              flush channel;
+              Unix._exit 1)
+         with _ -> Unix._exit 2)
+      | pid ->
+        Unix.close input_read;
+        Unix.close output_write;
+        Unix.close error_write;
+        let input = Unix.out_channel_of_descr input_write in
+        let output = Unix.in_channel_of_descr output_read in
+        let errors = Unix.in_channel_of_descr error_read in
+        let finished = ref false in
+        Fun.protect
+          ~finally:(fun () ->
+            if not !finished then (
+              (try Unix.kill pid Sys.sigkill with _ -> ());
+              (try close_out input with _ -> ());
+              (try close_in output with _ -> ());
+              (try close_in errors with _ -> ());
+              (try ignore (Unix.waitpid [] pid) with _ -> ())))
+          (fun () ->
+            output_string input "{\"id\":\"1\",\"type\":\"get_state\"}\n";
+            flush input;
+            let first =
+              read_line_deadline output_read (Unix.gettimeofday () +. 10.)
+            in
+            assert (contains first "\"command\":\"get_state\",\"success\":true");
+            close_out input;
+            let remainder = read_all output in
+            let error_text = read_all errors in
+            let _, status = Unix.waitpid [] pid in
+            finished := true;
+            assert_clean_exit status;
+            assert (error_text = "");
+            assert (remainder = "")))
+
+let test_rpc_tool_cannot_change_rpc_stdin_mode () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let id = "rpc-tool-stdin" in
+      let _ = ok (Store.create ~session_dir:directory ~id ~cwd:"/tmp/work") in
+      let counter = Filename.concat directory "curl-count" in
+      let curl = write_sequence_curl directory [shell_true_response "call-1"; ok_reply] in
+      let release = Filename.concat directory "tool-stdin-release" in
+      let marker = Filename.concat directory "tool-stdin-changed" in
+      let sandbox = Filename.concat directory "fake-sandbox" in
+      write sandbox
+        ("#!/bin/sh\nworkspace=$2\nshift 2\ncd \"$workspace\"\n"
+         ^ "exec 9<&0\n"
+         ^ "(\n"
+         ^ "  while [ ! -f \"$TOOL_STDIN_RELEASE\" ]; do sleep 0.01; done\n"
+         ^ "  python3 -c 'import fcntl, os; fcntl.fcntl(0, fcntl.F_SETFL, fcntl.fcntl(0, fcntl.F_GETFL) | os.O_NONBLOCK)' <&9\n"
+         ^ "  printf changed > \"$TOOL_STDIN_MARKER\"\n"
+         ^ ") >/dev/null 2>&1 &\n"
+         ^ "exec 9<&-\n"
+         ^ "exec \"$@\"\n");
+      Unix.chmod sandbox 0o755;
+      let env =
+        environment_with
+          [ ("CURL", Some curl); ("CURL_CALL_COUNT", Some counter);
+            ("BOILERPLATE_SANDBOX", Some sandbox);
+            ("TOOL_STDIN_RELEASE", Some release);
+            ("TOOL_STDIN_MARKER", Some marker) ]
+      in
+      let exe = main_exe () in
+      let arguments =
+        [| exe; "rpc"; "--session-dir"; directory; "--id"; id;
+           "--provider-model"; "local/model-name"; "--models-path"; config |]
+      in
+      let server_out, server_in, server_err =
+        Unix.open_process_args_full exe arguments env
+      in
+      let server_pid = Unix.process_full_pid (server_out, server_in, server_err) in
+      let finished = ref false in
+      Fun.protect
+        ~finally:(fun () ->
+          if not !finished then (
+            (try write release "cleanup" with _ -> ());
+            (try Unix.kill server_pid Sys.sigkill with _ -> ());
+            (try close_out server_in with _ -> ());
+            (try close_in server_out with _ -> ());
+            (try close_in server_err with _ -> ());
+            (try ignore (Unix.waitpid [] server_pid) with _ -> ())))
+        (fun () ->
+          let transcript = Buffer.create 4096 in
+          let read_event () =
+            let line =
+              read_line_deadline (Unix.descr_of_in_channel server_out)
+                (Unix.gettimeofday () +. 10.)
+            in
+            Buffer.add_string transcript line;
+            Buffer.add_char transcript '\n';
+            line
+          in
+          let rec until fragment =
+            let line = read_event () in
+            if not (contains line fragment) then until fragment
+          in
+          output_string server_in
+            "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"run tool\"}\n";
+          flush server_in;
+          until "\"type\":\"agent_settled\"";
+          write release "release";
+          wait_for_file marker;
+          output_string server_in "{\"id\":\"2\",\"type\":\"get_state\"}\n";
+          flush server_in;
+          until "\"command\":\"get_state\"";
+          close_out server_in;
+          Buffer.add_string transcript (read_all server_out);
+          let errors = read_all server_err in
+          let status = Unix.close_process_full (server_out, server_in, server_err) in
+          finished := true;
+          assert_clean_exit status;
+          assert (errors = "");
+          assert
+            (contains (Buffer.contents transcript)
+               "\"command\":\"get_state\",\"success\":true")))
+
 let () =
   Test_support.run_tests
-    [ test_read_all_bounds_output;
+    [ test_rpc_serve_recovers_inherited_nonblocking_stdin;
+      test_rpc_tool_cannot_change_rpc_stdin_mode;
+      test_read_all_bounds_output;
       test_tool_result_event;
       test_live_status_events;
       test_context_compacted_event;

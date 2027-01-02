@@ -721,6 +721,12 @@ let spawn_child session_dir provider_model models_path ~profile ~thinking ~role
     let pid = Unix.fork () in
     if pid = 0 then (
       in_child := true;
+      List.iter
+        (fun fd ->
+          let null_fd = Unix.openfile "/dev/null" [Unix.O_RDWR] 0 in
+          Unix.dup2 null_fd fd;
+          if null_fd <> fd then Unix.close null_fd)
+        [Unix.stdin; Unix.stdout; Unix.stderr];
       Cancel.clear_active ();
       Store.reset_locks_after_fork ();
       Read_tracker.reset_after_fork ();

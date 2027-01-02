@@ -1,5 +1,6 @@
-(** Run a command without a shell. Stdout, stderr, and stdin are
-    redirected to files when requested and inherited otherwise. With
+(** Run a command without a shell. Stdout and stderr are redirected to files
+    when requested and inherited otherwise. Stdin defaults to /dev/null; pass
+    [stdin] to provide input explicitly. With
     [on_stdout], stdout is connected to a pipe and each chunk is passed to
     the callback while the command runs; a stdout file and [on_stdout]
     cannot be combined. The result is the child exit code, or 255 when it

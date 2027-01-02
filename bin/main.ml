@@ -1642,7 +1642,9 @@ let page_markdown markdown =
       | Error error -> Error error
       | Ok [] -> Error "PAGER is empty"
       | Ok pager_words ->
-        let* status = Boilerplate.Process.run (pager_words @ [path]) in
+        let* status =
+          Boilerplate.Process.run ~stdin:"/dev/stdin" (pager_words @ [path])
+        in
         if status = 0 then Ok ()
         else Error (Printf.sprintf "pager exited with status %d" status))
 
