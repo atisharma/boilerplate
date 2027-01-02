@@ -841,7 +841,7 @@ let tool_summary ?output ?details ?elapsed_seconds (call : Model.tool_call) =
     | None -> legacy []
     | Some "run" -> legacy ["action=\"run\""]
     | Some action
-      when List.mem action ["start"; "status"; "steer"; "cancel"] ->
+      when List.mem action ["start"; "resume"; "status"; "steer"; "cancel"] ->
       let fields = ["action=" ^ summary_argument action] in
       let fields =
         match string_field "id" with
@@ -869,7 +869,7 @@ let tool_summary ?output ?details ?elapsed_seconds (call : Model.tool_call) =
         | _ -> fields
       in
       let fields =
-        if action = "start" then
+        if action = "start" || action = "resume" then
           fields @ subagent_tools_summary arguments
           @ subagent_timeout_summary arguments
           @ Subagent_depth.summary_fields ()

@@ -480,8 +480,8 @@ message/tool-call/tool-result content (thinking excluded), with per-entry
 Design inspiration: [pi-subagents](https://github.com/nicobailon/pi-subagents) for the subagent lifecycle and named role model.
 
 The model-facing `subagent` tool accepts optional `action` values `run`, `start`,
-`status`, `steer`, `cancel`, `read`, `wait`, and `roles`; the default is `run`.
-`tasks` is required only for `run` and `start`. The existing `tools`,
+`resume`, `status`, `steer`, `cancel`, `read`, `wait`, and `roles`; the default is `run`.
+`tasks` is required only for `run`, `start`, and `resume`. The existing `tools`,
 `profile`, `thinking`, and `timeout_seconds` arguments apply to those
 execution actions (`timeout_seconds` also sets the `wait` deadline). The optional
 `agent` string selects a named role from `BOILERPLATE_SUBAGENTS` for `run` and
@@ -508,7 +508,10 @@ non-usage entry from the source transcript, so old usage records are not copied
 and counted again. If copied tool calls are unmatched, the new child records an
 error result for each before continuing. A blocking `run` timeout error includes
 `sessionId=<child id>`; use that ID as `resume_from` in a later invocation. The
-source session remains unchanged.
+source session remains unchanged. The `resume` action provides a background
+resumption shortcut: it requires `id` and a continuation `tasks` array, uses `id`
+as the transcript source, and starts a new child with a fresh `timeout_seconds`.
+It rejects `resume_from`; use `id` instead.
 
 The child system prompt is the normal `Prompt_runtime.load` result followed by
 `\n\n## Subagent role: <name>\n\n<role prompt>`. Prompt files are raw Markdown,

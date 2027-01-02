@@ -1090,10 +1090,10 @@ Requirement R33 [state]:
 
 ### Subagent tool capabilities
 
-- The `subagent` tool accepts optional `action` values `run`, `start`, `status`,
-  `steer`, `cancel`, `read`, `wait`, and `roles`, defaulting to `run`. `tasks` is required only for `run`
-  and `start`; `run` retains blocking batches while `start` accepts one through
-  four tasks and returns handles without waiting. The existing `tools`,
+- The `subagent` tool accepts optional `action` values `run`, `start`, `resume`, `status`,
+  `steer`, `cancel`, `read`, `wait`, and `roles`, defaulting to `run`. `tasks` is required only for `run`,
+  `start`, and `resume`; `run` retains blocking batches while `start` and `resume` accept one through
+  four tasks and return handles without waiting. The existing `tools`,
   `profile`, `thinking`, and `timeout_seconds` fields apply to execution actions
   (`timeout_seconds` also sets the `wait` deadline).
   The optional `agent` string selects a named role for `run` and `start` and is
@@ -1121,10 +1121,12 @@ Requirement R33 [state]:
   the copied active transcript has unmatched tool calls, the new child records
   an error result for each before continuing. The source session remains
   unchanged; an active, invalid, or unrelated source returns an error.
-  `resume_from` is rejected for other actions. Timeout terminates the old process
-  tree but retains its JSONL transcript so a later invocation can resume it. A
-  blocking `run` timeout error includes `sessionId=<child id>` for use as
-  `resume_from`. The default timeout remains 600 seconds.
+  `resume_from` is rejected for other actions. The `resume` action instead requires
+  `id` and a continuation `tasks` array; it starts a background child from that
+  session with a fresh deadline. Timeout terminates the old process tree but
+  retains its JSONL transcript so a later invocation can resume it. A blocking
+  `run` timeout error includes `sessionId=<child id>` for use as `resume_from`.
+  The default timeout remains 600 seconds.
 - `status` returns process-scoped children owned by the calling parent session,
   optionally filtered by child id or session id. `steer` requires `id` and a
   non-empty message of at most 4096 bytes and queues at most 32 messages for a

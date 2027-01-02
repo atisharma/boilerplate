@@ -1175,6 +1175,11 @@ let test_tool_result_summary_arguments () =
      "tools", `List [`String "read_file"]; "timeout_seconds", `Int 5;
      "profile", `String "routine"; "thinking", `String "high"] (output ())
     "subagent action=\"start\" tasks=1 task=\"one\" tools=read_file timeout=5s depth=0 max_depth=1 profile=routine thinking=high (ok)";
+  check "subagent"
+    ["action", `String "resume"; "id", `String "child";
+     "tasks", `List [`String "one"]; "tools", `List [`String "read_file"];
+     "timeout_seconds", `Int 5] (output ())
+    "subagent action=\"resume\" id=\"child\" tasks=1 task=\"one\" tools=read_file timeout=5s depth=0 max_depth=1 (ok)";
   check "skill_list" []
     (output ~stdout:"## Skills\n- one: First\n- two: Second\nDiagnostics:\nbad: invalid\n" ())
     "skill_list count=2 (ok)";

@@ -410,29 +410,29 @@ let compact_context_schema =
 
 let subagent_schema =
   function_schema "subagent"
-    "Run blocking tasks or start, inspect, steer, cancel, read, wait, and list roles for process-scoped child subagents"
+    "Run blocking tasks or start, resume, inspect, steer, cancel, read, wait, and list roles for process-scoped child subagents"
     (`Assoc
        ["action",
         `Assoc
           ["type", `String "string";
            "enum", `List (List.map (fun action -> `String action)
-                              ["run"; "start"; "status"; "steer"; "cancel";
+                              ["run"; "start"; "resume"; "status"; "steer"; "cancel";
                                "read"; "wait"; "roles"]);
            "default", `String "run";
            "description",
-           `String "run blocks and returns replies (default); start returns running handles without waiting; status inspects tracked children; steer queues a message for one running child; cancel terminates one child; read returns a bounded page of a child's transcript; wait blocks until a tracked child finishes or the wait deadline passes; roles lists configured subagent roles"];
+           `String "run blocks and returns replies (default); start returns running handles without waiting; resume starts a new child from id's transcript; status inspects tracked children; steer queues a message for one running child; cancel terminates one child; read returns a bounded page of a child's transcript; wait blocks until a tracked child finishes or the wait deadline passes; roles lists configured subagent roles"];
         "tasks",
         `Assoc
           ["type", `String "array"; "items", string_property; "minItems", `Int 1;
            "description",
-           `String "Required for run and start; run accepts batches of four, start accepts at most four tasks"];
+           `String "Required for run, start, and resume; run accepts batches of four, start and resume accept at most four tasks"];
         "resume_from",
         described
           "Optional previous child session id for run/start; copies its non-usage transcript entries into the new child"
           string_property;
         "id",
         described
-          "Optional filter for status; required for steer, cancel, read, and wait; identifies a child id or sessionId"
+          "Optional filter for status; required for resume, steer, cancel, read, and wait; identifies a child id or sessionId"
           string_property;
         "entry_id",
         described "For read: select exactly one raw entry; cannot be combined with offset, limit, or tail"
@@ -2979,11 +2979,11 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
       | None -> Ok "run"
       | Some (`String action)
         when List.mem action
-               ["run"; "start"; "status"; "steer"; "cancel"; "read"; "wait";
+               ["run"; "start"; "resume"; "status"; "steer"; "cancel"; "read"; "wait";
                 "roles"] ->
         Ok action
       | Some (`String _) ->
-        Error "subagent action must be run|start|status|steer|cancel|read|wait|roles"
+        Error "subagent action must be run|start|resume|status|steer|cancel|read|wait|roles"
       | Some _ -> Error "subagent action must be a string"
     in
     let* agent_name = optional_string "agent" call.Model.arguments in
@@ -2997,8 +2997,16 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
     let* () =
       match action, resume_from with
       | ("run" | "start"), _ -> Ok ()
+      | "resume", None -> Ok ()
+      | "resume", Some _ ->
+        Error "subagent resume_from is only valid for run and start; use id for resume"
       | _, Some _ -> Error "subagent resume_from is only valid for run and start"
       | _, None -> Ok ()
+    in
+    let* resume_from =
+      match action with
+      | "resume" -> Result.map Option.some (required_string "id" call.Model.arguments)
+      | _ -> Ok resume_from
     in
     let finish_control result =
       let* output, details = result in
@@ -3076,7 +3084,7 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
              ["action", `String "roles";
               "roles", `List (List.map Subagent_role.to_json roles)]);
       Ok { Tool.stdout; stderr = ""; exit_code = 0; truncated = false })
-    | "run" | "start" -> (
+    | "run" | "start" | "resume" -> (
       let* depth = Subagent_depth.current_depth () in
       let* max_depth = Subagent_depth.max_depth () in
       let* () = Subagent_depth.validate_invocation ~depth ~max_depth in
@@ -3151,7 +3159,7 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
       then
         Error
           "subagent requires a configured model default and registry (set [models] default/profile and [models] registry or BOILERPLATE_MODEL/BOILERPLATE_PROFILE and BOILERPLATE_MODELS)"
-      else if action = "start" then
+      else if action = "start" || action = "resume" then
         finish_control
           (Subagent.start_detailed_with_options ?timeout_seconds ?role:agent_name
              ?role_prompt ?resume_from ~tools ~tool_capability:capability ~profile ~thinking
@@ -3161,7 +3169,7 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
           (Subagent.execute_detailed_with_options ?timeout_seconds ?role:agent_name
              ?role_prompt ?resume_from ~tools ~tool_capability:capability ~profile ~thinking
              ~session_dir ~parent_id:id ~provider_model ~models_path tasks))
-    | _ -> Error "subagent action must be run|start|status|steer|cancel|read|wait|roles")
+    | _ -> Error "subagent action must be run|start|resume|status|steer|cancel|read|wait|roles")
   | name -> Error ("unsupported tool: " ^ name)
 
 and execute_with_models_detailed_with_append ~append_todo ~provider_model ~models_path

@@ -1883,6 +1883,62 @@ let test_subagent_resume_after_timeout () =
           assert (contains request "ended before this tool call completed");
           assert (contains request "continue")))
 
+let test_subagent_resume_action_after_timeout () =
+  with_temp_dir (fun directory ->
+      Fun.protect
+        ~finally:(fun () -> cleanup_control_children directory)
+        (fun () ->
+          let config = write_config directory in
+          let marker = Filename.concat directory "resume-action-shell-started" in
+          let responses =
+            [ model_response ""
+                [ "slow-call", "shell",
+                  `Assoc
+                    ["command",
+                     `String
+                       "printf started > \"$RESUME_ACTION_SHELL_MARKER\"; sleep 5"] ];
+              model_response "resumed reply" [] ]
+          in
+          let sequence_dir = write_sequence_curl directory responses in
+          use_fake_sandbox directory;
+          Unix.putenv "RESUME_ACTION_SHELL_MARKER" marker;
+          Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+          Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+          let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+          let _, details =
+            ok
+              (start_control directory config ["original task"]
+                 ["tools", `List [`String "shell"];
+                  "timeout_seconds", `Int 1])
+          in
+          let source_id = string_json_field "id" (child_from_details details) in
+          wait_for_path marker;
+          let _ = wait_for_status directory config source_id "timed_out" in
+          let read_output, _ =
+            ok
+              (execute_control directory config
+                 ["action", `String "read"; "id", `String source_id])
+          in
+          assert (contains read_output.Tool.stdout "original task");
+          let _, resumed_details =
+            ok
+              (execute_control directory config
+                 ["action", `String "resume"; "id", `String source_id;
+                  "tasks", `List [`String "continue"];
+                  "tools", `List [`String "shell"];
+                  "timeout_seconds", `Int 5])
+          in
+          let resumed_id =
+            string_json_field "id" (child_from_details resumed_details)
+          in
+          assert (resumed_id <> source_id);
+          let _ = wait_for_status directory config resumed_id "completed" in
+          let request =
+            read (Filename.concat sequence_dir "request-2.json")
+          in
+          assert (contains request "original task");
+          assert (contains request "continue")))
+
 let test_subagent_start_validates_resume_source_before_spawn () =
   with_temp_dir (fun directory ->
       Fun.protect
@@ -2288,7 +2344,7 @@ let test_subagent_control_validation_and_schema () =
            assert
              (List.for_all
                 (fun action -> List.mem (`String action) values)
-                ["run"; "start"; "status"; "steer"; "cancel"; "read"; "wait";
+                ["run"; "start"; "resume"; "status"; "steer"; "cancel"; "read"; "wait";
                  "roles"]);
            assert (List.mem_assoc "entry_id" properties);
            assert (List.mem_assoc "offset" properties);
@@ -2311,6 +2367,15 @@ let test_subagent_control_validation_and_schema () =
       assert (List.mem_assoc "message" properties);
       assert (List.mem_assoc "agent" properties);
       assert (List.mem_assoc "resume_from" properties);
+      expect_error "id must be a string"
+        (execute_control directory config
+           ["action", `String "resume";
+            "tasks", `List [`String "continue"]]);
+      expect_error "use id for resume"
+        (execute_control directory config
+           ["action", `String "resume"; "id", `String "child";
+            "resume_from", `String "child";
+            "tasks", `List [`String "continue"]]);
       expect_error "only valid for run and start"
         (execute_control directory config
            ["action", `String "status"; "agent", `String "reviewer"]);
@@ -2895,6 +2960,7 @@ let run_standard_tests () =
       test_subagent_cancel_only_target_child;
       test_subagent_background_timeout;
       test_subagent_resume_after_timeout;
+      test_subagent_resume_action_after_timeout;
       test_subagent_start_validates_resume_source_before_spawn;
       test_subagent_run_validates_resume_source_before_spawn;
       test_subagent_active_resume_source_after_todo;
