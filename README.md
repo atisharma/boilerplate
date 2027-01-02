@@ -53,8 +53,8 @@ the `providers` entry and model `id` in `models.json` (the example uses a
 `apiKey` to your server). Then run one command:
 
 ```sh
-./boilerplate --session-dir ./sessions new demo
-./boilerplate --session-dir ./sessions run demo local/model-name 'hello'
+boilerplate --session-dir ./sessions new demo
+boilerplate --session-dir ./sessions run demo local/model-name 'hello'
 ```
 
 The default config path is `$XDG_CONFIG_HOME/boilerplate/config.toml`
@@ -72,7 +72,8 @@ used by the library and executable, then build and test inside it:
 opam switch create boilerplate 5.3.0
 opam install --switch=boilerplate base64 yojson uri cmdliner zed uucp notty-community cmarkit yaml otoml ctypes bos fmt logs fpath rresult dune sqlite3
 opam exec --switch=boilerplate -- dune build @all
-cp _build/default/bin/main.exe ./boilerplate
+# Install with: ./install.sh [PREFIX]
+# Or run directly: opam exec --switch=boilerplate -- dune exec bin/main.exe -- <args>
 opam exec --switch=boilerplate -- dune runtest --force
 ./test/sandbox_test.sh
 python3 -m unittest discover -s scripts -p 'test_*.py'
@@ -99,7 +100,8 @@ install the OCaml dependencies from opam rather than nixpkgs:
 opam switch create boilerplate ocaml-system
 opam install --switch=boilerplate base64 yojson uri cmdliner zed uucp notty-community cmarkit yaml otoml ctypes bos fmt logs fpath rresult dune sqlite3
 opam exec --switch=boilerplate -- dune build @all
-cp _build/default/bin/main.exe ./boilerplate
+# Install with: ./install.sh [PREFIX]
+# Or run directly: opam exec --switch=boilerplate -- dune exec bin/main.exe -- <args>
 ```
 
 `notty-community` declares `ocaml >= 4.08.0` with no upper bound, so no older

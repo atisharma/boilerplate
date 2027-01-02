@@ -10,7 +10,7 @@ followed by `RPC stderr: Sys_blocked_io`.
 Ati saw it on 2027-01-02 and again after restarting the TUI.
 No crash stderr was captured in `/srv/boilerplate/logs/clawdia`, so the report
 comes from Ati's observation, the session record, and source inspection.
-The deployed `/src/llms/boilerplate/boilerplate` binary was rebuilt at 09:36 UTC
+The deployed `/usr/local/bin/boilerplate` binary was rebuilt at 09:36 UTC
 and includes commit `b6b0d5d`, which removed the parent-side nonblocking toggles.
 
 **Root cause**

@@ -278,27 +278,27 @@ rejected. See [Configuration](configuration.md#sandbox-mounts).
 
 Build the executable with `dune build @all` (see
 [Build and test](../README.md#build-and-test)); it is produced at
-`_build/default/bin/main.exe`. Create or refresh the testing copy at
-`./boilerplate` with `cp _build/default/bin/main.exe ./boilerplate`:
+`_build/default/bin/main.exe`. Install it with `./install.sh` or run it
+directly with `dune exec bin/main.exe --`:
 
 ```sh
-./boilerplate --session-dir ./sessions new demo
-./boilerplate --session-dir ./sessions append demo user 'hello'
-./boilerplate --session-dir ./sessions import-pi /path/to/pi-session.jsonl imported-id
-./boilerplate --session-dir ./sessions run demo provider/model 'hello'
-./boilerplate --session-dir ./sessions run --profile routine demo 'hello'
-./boilerplate --session-dir ./sessions run-tools demo provider/model 'use the shell tool'
-./boilerplate --session-dir ./sessions compact-auto demo 1
-./boilerplate --session-dir ./sessions show demo
-./boilerplate --session-dir ./sessions show --context demo
-./boilerplate --session-dir ./sessions show demo | less
-./boilerplate --session-dir ./sessions shell demo 'printf hello > result.txt'
-./boilerplate --session-dir ./sessions --project ./project new project-demo
-./boilerplate --session-dir ./sessions --project-read-only ./project shell project-demo 'dune build'
-./boilerplate web-search 'OCaml JSONL'
-./boilerplate session-index rebuild
-./boilerplate get-search-results SEARCH_ID
-./boilerplate get-search-content RESPONSE_ID [OFFSET] [LIMIT] [FIND_TEXT] [FIND_MODE]
+boilerplate --session-dir ./sessions new demo
+boilerplate --session-dir ./sessions append demo user 'hello'
+boilerplate --session-dir ./sessions import-pi /path/to/pi-session.jsonl imported-id
+boilerplate --session-dir ./sessions run demo provider/model 'hello'
+boilerplate --session-dir ./sessions run --profile routine demo 'hello'
+boilerplate --session-dir ./sessions run-tools demo provider/model 'use the shell tool'
+boilerplate --session-dir ./sessions compact-auto demo 1
+boilerplate --session-dir ./sessions show demo
+boilerplate --session-dir ./sessions show --context demo
+boilerplate --session-dir ./sessions show demo | less
+boilerplate --session-dir ./sessions shell demo 'printf hello > result.txt'
+boilerplate --session-dir ./sessions --project ./project new project-demo
+boilerplate --session-dir ./sessions --project-read-only ./project shell project-demo 'dune build'
+boilerplate web-search 'OCaml JSONL'
+boilerplate session-index rebuild
+boilerplate get-search-results SEARCH_ID
+boilerplate get-search-content RESPONSE_ID [OFFSET] [LIMIT] [FIND_TEXT] [FIND_MODE]
 ```
 
 Use `boilerplate session-index rebuild` to delete and rebuild the SQLite FTS5

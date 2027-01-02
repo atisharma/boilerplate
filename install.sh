@@ -18,6 +18,7 @@ REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 
 BINARY="$REPO_ROOT/_build/default/bin/main.exe"
 WRAPPER="$REPO_ROOT/sandbox.sh"
+NETWORK_WRAPPER="$REPO_ROOT/sandbox-network.sh"
 
 if [ ! -f "$BINARY" ]; then
     echo "Error: binary not found at $BINARY" >&2
@@ -30,14 +31,20 @@ if [ ! -f "$WRAPPER" ]; then
     exit 1
 fi
 
+if [ ! -f "$NETWORK_WRAPPER" ]; then
+    echo "Error: network wrapper not found at $NETWORK_WRAPPER" >&2
+    exit 1
+fi
+
 echo "Installing to $PREFIX"
 
 # Create directories
 install -d "$BIN_DIR" "$SHARE_DIR/docs" "$CONFIG_DIR"
 
-# Install binary and wrapper
+# Install binary and wrappers
 install -m 0755 "$BINARY" "$BIN_DIR/boilerplate"
 install -m 0755 "$WRAPPER" "$BIN_DIR/sandbox.sh"
+install -m 0755 "$NETWORK_WRAPPER" "$BIN_DIR/sandbox-network.sh"
 
 # Install documentation
 cp -a "$REPO_ROOT/docs/." "$SHARE_DIR/docs/"
@@ -52,9 +59,10 @@ wrapper = "$BIN_DIR/sandbox.sh"
 EOF
 
 echo "Installed:"
-echo "  Binary:    $BIN_DIR/boilerplate"
-echo "  Wrapper:   $BIN_DIR/sandbox.sh"
-echo "  Docs:      $SHARE_DIR/docs"
-echo "  Config:    $CONFIG_DIR/config.toml"
+echo "  Binary:      $BIN_DIR/boilerplate"
+echo "  Wrapper:     $BIN_DIR/sandbox.sh"
+echo "  Net wrapper: $BIN_DIR/sandbox-network.sh"
+echo "  Docs:        $SHARE_DIR/docs"
+echo "  Config:      $CONFIG_DIR/config.toml"
 echo ""
 echo "Add $BIN_DIR to your PATH and set BOILERPLATE_CONFIG=$CONFIG_DIR/config.toml"

@@ -263,7 +263,7 @@ timeout_seconds = 600
 # system_prompt_file = "./prompts/reviewer.md"
 
 [rpc]
-# binary = "./boilerplate"
+# binary = "/usr/local/bin/boilerplate" (or $HOME/.local/bin/boilerplate)
 
 [terminal]
 # ANSI colour mode: auto, always, or never (BOILERPLATE_COLOR).

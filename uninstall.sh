@@ -11,9 +11,10 @@ CONFIG_DIR="$PREFIX/etc/boilerplate"
 
 echo "Uninstalling from $PREFIX"
 
-# Remove binary and wrapper
+# Remove binary and wrappers
 rm -f "$BIN_DIR/boilerplate"
 rm -f "$BIN_DIR/sandbox.sh"
+rm -f "$BIN_DIR/sandbox-network.sh"
 
 # Remove documentation
 rm -rf "$SHARE_DIR"
