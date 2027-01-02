@@ -8,6 +8,8 @@ Run `boilerplate tui` with the same global configuration, `--session-dir`,
 TTY on stdin and stdout and an ANSI `TERM`; a non-TTY invocation exits with a
 clear error. The separate `terminal` command remains the simple line REPL and
 does not gain Markdown rendering or full-screen behavior.
+`--resume` (or `-r`) starts the TUI directly in the session resume selector,
+equivalent to invoking `/resume` after startup.
 
 Both interactive clients set the terminal window title to the session's display
 name (or its id when unnamed) using OSC 2 when stdout is a TTY and `TERM` is

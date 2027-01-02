@@ -67,6 +67,7 @@ let usage_text =
       "  --profile NAME                select a named profile";
       "  --thinking LEVEL              off|minimal|low|medium|high|xhigh|max";
       "  --show-thinking / --hide-thinking";
+      "  --resume, -r                  open the resume screen (tui only)";
       "  --stream                      stream run-tools output";
       "  --context                     show context for the show command";
       "  --delete                      delete a context-edit target";
@@ -116,6 +117,7 @@ type cli_options = {
   cli_stream : bool;
   cli_show_thinking : bool;
   cli_hide_thinking : bool;
+  cli_resume : bool;
   cli_context : bool;
   cli_delete : bool;
   cli_version : bool;
@@ -168,6 +170,14 @@ let flag_option ~aliases ~name ~scope ~commands ~apply =
   in
   { names = name :: aliases; kind = Flag; scope; commands; term }
 
+let flag_option_with_aliases ~aliases ~name ~scope ~commands ~apply =
+  let argument_info = Arg.info (List.map option_arg_name (name :: aliases)) in
+  let term =
+    Arg.(value & flag & argument_info)
+    |> Term.map (fun present options -> apply present options)
+  in
+  { names = name :: aliases; kind = Flag; scope; commands; term }
+
 let rpc_command_names = [ "rpc"; "rpc-client"; "terminal"; "tui" ]
 let model_command_names = [ "run"; "run-tools" ]
 
@@ -207,6 +217,9 @@ let option_specs =
     flag_option ~aliases:[] ~name:"--hide-thinking" ~scope:Command
       ~commands:[ "terminal"; "tui" ]
       ~apply:(fun present options -> { options with cli_hide_thinking = present });
+    flag_option_with_aliases ~aliases:[ "-r" ] ~name:"--resume"
+      ~scope:Command ~commands:[ "tui" ]
+      ~apply:(fun present options -> { options with cli_resume = present });
     flag_option ~aliases:[] ~name:"--context" ~scope:Command ~commands:[ "show" ]
       ~apply:(fun present options -> { options with cli_context = present });
     flag_option ~aliases:[] ~name:"--delete" ~scope:Command ~commands:[ "context-edit" ]
@@ -590,6 +603,7 @@ let empty_cli_options =
     cli_stream = false;
     cli_show_thinking = false;
     cli_hide_thinking = false;
+    cli_resume = false;
     cli_context = false;
     cli_delete = false;
     cli_version = false;
@@ -1863,7 +1877,7 @@ let execute session_dir options = function
       in
       Tui.run
         { Tui.session_dir; id; provider_model; models_path; profile; thinking;
-          show_thinking }
+          show_thinking; resume = options.cli_resume }
 
   | "terminal" :: arguments ->
     if arguments <> [] then Error "invalid RPC options"

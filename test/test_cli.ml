@@ -225,6 +225,24 @@ let read_text path =
   | Ok text -> text
   | Error error -> failwith error
 
+let test_tui_resume_flags directory =
+  let config = Filename.concat directory "resume-empty.toml" in
+  write_text config "";
+  List.iter
+    (fun flag ->
+      let code, _, stderr =
+        run directory [ "--config"; config; "tui"; flag ]
+      in
+      if code <> 1 || not (contains stderr "tui requires a TTY") then
+        failwith
+          (Printf.sprintf "expected %s to reach the TTY check; exit=%d stderr=%S"
+             flag code stderr))
+    [ "--resume"; "-r" ]
+
+let test_resume_flag_is_tui_only directory =
+  assert_usage_error directory [ "terminal"; "--resume" ]
+    "invalid option --resume for terminal"
+
 let test_help_does_not_invoke_pager directory =
   let pager = Filename.concat directory "fake-pager" in
   let pager_log = Filename.concat directory "pager.log" in
@@ -389,7 +407,9 @@ let () =
       test_bare_dash_is_a_value directory;
       test_bare_dash_session_id_for_model_options directory;
       test_duplicate_command_options directory;
-      test_option_errors_have_usage_exit_code directory);
+      test_option_errors_have_usage_exit_code directory;
+      test_tui_resume_flags directory;
+      test_resume_flag_is_tui_only directory);
   test_session_dir_value_is_observed ();
   test_context_edit_payloads ();
   test_delete_rejects_replacement_file ();

@@ -6,6 +6,7 @@ type options = {
   profile : string option;
   thinking : string option;
   show_thinking : bool;
+  resume : bool;
 }
 
 type submission_kind = Prompt | Steer | Follow_up
@@ -1199,6 +1200,7 @@ let run options =
         let stop_requested = ref false in
         let handlers = install_signals stop_requested in
         let runtime = create_runtime options connection in
+        if options.resume then open_resume runtime;
         let term =
           try Some (Notty_unix.Term.create ~dispose:false ~nosig:true ~mouse:false ~bpaste:true ())
           with _ -> None

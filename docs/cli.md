@@ -50,6 +50,7 @@ first payload word.
 | `--thinking LEVEL` | `rpc`, `rpc-client`, `terminal`, `tui`, `run`, `run-tools` | Set `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. |
 | `--stream` | `run-tools` | Stream tool-run output. |
 | `--show-thinking`, `--hide-thinking` | `terminal`, `tui` | Show or hide thinking output. |
+| `--resume`, `-r` | `tui` | Open the session resume screen at startup. |
 | `--context` | `show` | Show the rendered session context. |
 | `--delete` | `context-edit` | Delete the targeted context entry. |
 

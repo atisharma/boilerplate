@@ -8,6 +8,7 @@ type options = {
   profile : string option;
   thinking : string option;
   show_thinking : bool;
+  resume : bool;
 }
 
 type runtime

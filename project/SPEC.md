@@ -1709,6 +1709,9 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   attachment, session directory, and RPC model/profile/thinking options as
   `terminal`. It requires a TTY on stdin and stdout and an ANSI `TERM`; the
   existing line `terminal` command keeps its simple input and output behavior.
+- The `tui` command accepts `--resume` and `-r` to open the session resume
+  selector immediately after startup; without either flag it starts in the main
+  chat view.
 - Both the full-screen TUI and the line `terminal` client set the terminal
   window title with OSC 2 to the active session's display name, falling back
   to the session id when unnamed. ASCII C0 controls, DEL, and UTF-8-encoded

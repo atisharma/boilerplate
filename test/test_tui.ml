@@ -2270,7 +2270,8 @@ let test_fake_rpc_cancellation () =
 
 let runtime_options directory id =
   { Tui.session_dir = directory; id; provider_model = "provider/model";
-    models_path = "unused"; profile = None; thinking = None; show_thinking = false }
+    models_path = "unused"; profile = None; thinking = None; show_thinking = false;
+    resume = false }
 
 let read_file path =
   let channel = open_in_bin path in
@@ -3144,7 +3145,7 @@ let with_real_runtime ?(profile=None) ?(thinking=None)
   Unix.putenv "CURL" (Filename.concat directory "fake-curl");
   let options =
     { Tui.session_dir = directory; id; provider_model;
-      models_path = config; profile; thinking; show_thinking = false }
+      models_path = config; profile; thinking; show_thinking = false; resume = false }
   in
   let connection =
     ok
