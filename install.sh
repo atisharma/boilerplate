@@ -5,8 +5,8 @@
 #
 # Build the binary first as your own user:
 #   dune build @all
-# Then install (with sudo if installing to a root-owned prefix):
-#   sudo ./install.sh /opt/boilerplate
+# Then install (with su for a root-owned prefix):
+#   su -c './install.sh /usr/local'
 set -euo pipefail
 
 PREFIX="${1:-$HOME/.local}"
