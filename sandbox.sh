@@ -301,6 +301,9 @@ args+=(--chdir /workspace)
 args+=(--setenv HOME "$home")
 args+=(--setenv PATH "$sandbox_path")
 args+=(--setenv LANG C.UTF-8)
+if [ -n "${BOILERPLATE_SESSION_ID:-}" ]; then
+    args+=(--setenv BOILERPLATE_SESSION_ID "$BOILERPLATE_SESSION_ID")
+fi
 if [ -n "$env_file" ]; then
     args+=(-- /bin/sh -c 'set -a; . /opt/boilerplate-env || exit 1; set +a; exec "$@"' sh "$@")
 else
