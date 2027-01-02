@@ -2,6 +2,11 @@
 # Install boilerplate binary, sandbox wrapper, and documentation.
 # Usage: ./install.sh [PREFIX]
 # Default PREFIX is ~/.local
+#
+# Build the binary first as your own user:
+#   dune build @all
+# Then install (with sudo if installing to a root-owned prefix):
+#   sudo ./install.sh /opt/boilerplate
 set -euo pipefail
 
 PREFIX="${1:-$HOME/.local}"
@@ -11,17 +16,12 @@ CONFIG_DIR="$PREFIX/etc/boilerplate"
 
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 
-# Build if needed
-if [ ! -f "$REPO_ROOT/_build/default/bin/main.exe" ]; then
-    echo "Building boilerplate..."
-    (cd "$REPO_ROOT" && dune build @all)
-fi
-
 BINARY="$REPO_ROOT/_build/default/bin/main.exe"
 WRAPPER="$REPO_ROOT/sandbox.sh"
 
 if [ ! -f "$BINARY" ]; then
     echo "Error: binary not found at $BINARY" >&2
+    echo "Build it first: dune build @all" >&2
     exit 1
 fi
 
