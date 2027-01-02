@@ -493,6 +493,25 @@ let subagent_output_status output =
   in
   find words
 
+let process_output_summary output =
+  try
+    let json = Yojson.Basic.from_string output.Tool.stdout in
+    let status =
+      match Util.field "status" json with
+      | Some (`String value)
+        when List.mem value ["running"; "exited"; "timed_out"; "stopped"] ->
+        ["status=" ^ value]
+      | _ -> []
+    in
+    let stdout_bytes =
+      match Util.field "stdout_bytes" json with
+      | Some (`Int count) when count >= 0 ->
+        [Printf.sprintf "stdout_bytes=%d" count]
+      | _ -> []
+    in
+    status @ stdout_bytes
+  with Yojson.Json_error _ -> []
+
 let tool_summary ?output ?details ?elapsed_seconds (call : Model.tool_call) =
   let arguments = call.Model.arguments in
   let elapsed_seconds =
@@ -700,6 +719,16 @@ let tool_summary ?output ?details ?elapsed_seconds (call : Model.tool_call) =
       | _ -> "invalid"
     in
     with_summary ["keep_user_turns=" ^ keep_user_turns])
+  | "process" -> (
+    match string_field "action", string_field "id" with
+    | Some action, Some id
+      when List.mem action ["status"; "output"; "stop"] && id <> "" ->
+      with_summary
+        (with_output
+           ["action=" ^ summary_argument action; "id=" ^ summary_argument id]
+           process_output_summary)
+    | _ -> None)
+  | "state" -> with_summary []
   | "shell" -> (
     match string_field "command" with
     | Some command -> with_summary ["command=" ^ summary_argument command]

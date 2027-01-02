@@ -1180,6 +1180,19 @@ let test_tool_result_summary_arguments () =
      "tasks", `List [`String "one"]; "tools", `List [`String "read_file"];
      "timeout_seconds", `Int 5] (output ())
     "subagent action=\"resume\" id=\"child\" tasks=1 task=\"one\" tools=read_file timeout=5s depth=0 max_depth=1 (ok)";
+  check "process"
+    ["action", `String "status"; "id", `String "job"]
+    (output ~stdout:"{\"status\":\"running\"}" ())
+    "process action=\"status\" id=\"job\" status=running (ok)";
+  check "process"
+    ["action", `String "output"; "id", `String "job"]
+    (output ~stdout:"{\"status\":\"running\",\"stdout_bytes\":5}" ())
+    "process action=\"output\" id=\"job\" status=running stdout_bytes=5 (ok)";
+  check "process"
+    ["action", `String "stop"; "id", `String "job"]
+    (output ~stdout:"not json" ())
+    "process action=\"stop\" id=\"job\" (ok)";
+  check "state" [] (output ()) "state (ok)";
   check "skill_list" []
     (output ~stdout:"## Skills\n- one: First\n- two: Second\nDiagnostics:\nbad: invalid\n" ())
     "skill_list count=2 (ok)";
@@ -1457,7 +1470,14 @@ let test_tool_call_summary () =
   assert
     (Agent_loop.tool_call_summary
        (call "read_file" ["path", `String "note.txt"])
-     = Some "read_file \"note.txt\"")
+     = Some "read_file \"note.txt\"");
+  assert
+    (Agent_loop.tool_call_summary
+       (call "process"
+          ["action", `String "status"; "id", `String "job"])
+     = Some "process action=\"status\" id=\"job\"");
+  assert
+    (Agent_loop.tool_call_summary (call "state" []) = Some "state")
 
 let test_tool_call_start_callback () =
   with_temp_dir (fun directory ->
