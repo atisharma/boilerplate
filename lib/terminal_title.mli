@@ -18,5 +18,6 @@ val compose : prefix:string -> string -> string
 val set : string -> unit
 
 (** Emit an empty OSC 2 title on stdout under the same TTY and TERM guard as
-    [set], clear the cached title, and ignore write failures. *)
+    [set], but only when [set] has recorded a non-empty title. Clear the cached
+    title and ignore write failures. *)
 val reset : unit -> unit

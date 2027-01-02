@@ -132,6 +132,12 @@ val create_subagent :
   session_dir:string -> id:string -> cwd:string -> parent_id:string -> depth:int ->
   (string, string) result
 
+(** As [create_subagent], additionally persisting the effective child execution
+    configuration in the session header. *)
+val create_subagent_with_config :
+  session_dir:string -> id:string -> cwd:string -> parent_id:string -> depth:int ->
+  subagent_config:Session.subagent_config -> (string, string) result
+
 (** Validate a resume source without creating a destination. The source must
     be a mutable child session owned by [parent_id], and its non-blocking lock
     must be available. The lock is released before this function returns. *)
@@ -147,6 +153,19 @@ val validate_resume_subagent :
 val resume_subagent :
   session_dir:string -> id:string -> cwd:string -> parent_id:string -> depth:int ->
   resume_from:string -> (string, string) result
+
+(** As [resume_subagent], with an explicit replacement for the source's persisted
+    execution configuration. *)
+val resume_subagent_with_config :
+  session_dir:string -> id:string -> cwd:string -> parent_id:string -> depth:int ->
+  resume_from:string -> subagent_config:Session.subagent_config ->
+  (string, string) result
+
+(** Return the validated source child's persisted execution configuration. The
+    outer option is absent for legacy headers without that configuration. *)
+val resume_subagent_config :
+  session_dir:string -> parent_id:string -> resume_from:string ->
+  (Session.subagent_config option, string) result
 
 (** Hold the cross-process run lock for [f]. Unlocked mutations must execute
     inside this callback. The lock is non-blocking: if another process holds

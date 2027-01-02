@@ -268,36 +268,47 @@ let fresh_entry_id session =
   in
   fresh_entry_id_against used
 
-let session_header ~id ~cwd ~timestamp ?parent_session ?subagent () =
+let session_header ~id ~cwd ~timestamp ?parent_session ?subagent ?subagent_config () =
   let* project = Project.of_env () in
   let* network = Network_policy.of_env () in
   let network = Network_policy.to_string network in
   match project with
   | None ->
-    Ok (Session.header_json ~id ~cwd ~timestamp ?parent_session ~network ?subagent ())
+    Ok
+      (Session.header_json ~id ~cwd ~timestamp ?parent_session ~network ?subagent
+         ?subagent_config ())
   | Some attachment ->
     Ok
       (Session.header_json ~id ~cwd ~timestamp ?parent_session ?subagent
-         ~project_dir:attachment.Project.directory
+         ?subagent_config ~project_dir:attachment.Project.directory
          ~project_read_only:attachment.Project.read_only ~network ())
 
-let create_jsonl ~session_dir ~id ~cwd ?subagent () =
+let create_jsonl ~session_dir ~id ~cwd ?subagent ?subagent_config () =
   if not (valid_id id) then errorf "invalid session id %s" id
   else
-    let* header = session_header ~id ~cwd ~timestamp:(timestamp ()) ?subagent () in
+    let* header =
+      session_header ~id ~cwd ~timestamp:(timestamp ()) ?subagent ?subagent_config ()
+    in
     let* () = ensure_dir session_dir in
     let path = session_path session_dir id in
     write_new_file_with_workspace ~times:None ~session_dir ~id ~path
       ~contents:(Jsonl.encode header)
 
-let create_subagent ~session_dir ~id ~cwd ~parent_id ~depth =
+let create_subagent_impl ~session_dir ~id ~cwd ~parent_id ~depth ?subagent_config () =
   if not (valid_id id) then errorf "invalid session id %s" id
   else if not (valid_id parent_id) then
     errorf "invalid subagent parent id %s" parent_id
   else if depth < 1 then errorf "invalid subagent depth %d" depth
   else
     let subagent : Session.subagent = { parent_id; depth } in
-    create_jsonl ~session_dir ~id ~cwd ~subagent ()
+    create_jsonl ~session_dir ~id ~cwd ~subagent ?subagent_config ()
+
+let create_subagent ~session_dir ~id ~cwd ~parent_id ~depth =
+  create_subagent_impl ~session_dir ~id ~cwd ~parent_id ~depth ()
+
+let create_subagent_with_config ~session_dir ~id ~cwd ~parent_id ~depth
+    ~subagent_config =
+  create_subagent_impl ~session_dir ~id ~cwd ~parent_id ~depth ~subagent_config ()
 
 let with_run_lock_jsonl ~session_dir ~id f =
   if not (valid_id id) then errorf "invalid session id %s" id
@@ -789,7 +800,8 @@ let with_resume_source ~session_dir ~parent_id ~resume_from f =
 let validate_resume_subagent ~session_dir ~parent_id ~resume_from =
   with_resume_source ~session_dir ~parent_id ~resume_from (fun _ -> Ok ())
 
-let resume_subagent ~session_dir ~id ~cwd ~parent_id ~depth ~resume_from =
+let resume_subagent_impl ~session_dir ~id ~cwd ~parent_id ~depth ~resume_from
+    ?subagent_config () =
   if not (valid_id id) then errorf "invalid session id %s" id
   else if not (valid_id parent_id) then
     errorf "invalid subagent parent id %s" parent_id
@@ -805,8 +817,13 @@ let resume_subagent ~session_dir ~id ~cwd ~parent_id ~depth ~resume_from =
         let* () = ensure_dir session_dir in
         let* () = check_destination_id id source.Session.entries in
         let subagent : Session.subagent = { parent_id; depth } in
+        let subagent_config =
+          match subagent_config with
+          | Some config -> Some config
+          | None -> Session.subagent_config source
+        in
         let* header =
-          session_header ~id ~cwd ~timestamp:(timestamp ()) ~subagent ()
+          session_header ~id ~cwd ~timestamp:(timestamp ()) ~subagent ?subagent_config ()
         in
         let entries =
           List.filter (fun entry -> entry.Session.kind <> "usage")
@@ -821,6 +838,18 @@ let resume_subagent ~session_dir ~id ~cwd ~parent_id ~depth ~resume_from =
         in
         write_new_file_with_workspace ~times:None ~session_dir ~id ~path:new_path
           ~contents)
+
+let resume_subagent ~session_dir ~id ~cwd ~parent_id ~depth ~resume_from =
+  resume_subagent_impl ~session_dir ~id ~cwd ~parent_id ~depth ~resume_from ()
+
+let resume_subagent_with_config ~session_dir ~id ~cwd ~parent_id ~depth ~resume_from
+    ~subagent_config =
+  resume_subagent_impl ~session_dir ~id ~cwd ~parent_id ~depth ~resume_from
+    ~subagent_config ()
+
+let resume_subagent_config ~session_dir ~parent_id ~resume_from =
+  with_resume_source ~session_dir ~parent_id ~resume_from (fun source ->
+      Ok (Session.subagent_config source))
 
 let fork_jsonl ~session_dir ~source_id ~entry_id ~new_id =
   if not (valid_id source_id) then errorf "invalid source session id %s" source_id

@@ -81,9 +81,12 @@ let set title =
     with _ -> ())
 
 let reset () =
-  last_title := None;
-  try
-    if Unix.isatty Unix.stdout && Sys.getenv_opt "TERM" <> Some "dumb" then (
-      output_string stdout "\027]2;\007";
-      flush stdout)
-  with _ -> ()
+  match !last_title with
+  | None -> ()
+  | Some _ ->
+    last_title := None;
+    try
+      if Unix.isatty Unix.stdout && Sys.getenv_opt "TERM" <> Some "dumb" then (
+        output_string stdout "\027]2;\007";
+        flush stdout)
+    with _ -> ()

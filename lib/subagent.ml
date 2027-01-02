@@ -417,14 +417,19 @@ let validate_resume_source ~session_dir ~parent_id = function
   | Some resume_from ->
     Store.validate_resume_subagent ~session_dir ~parent_id ~resume_from
 
-let create_child_session ~session_dir ~id ~parent_id ~depth ~resume_from =
+let create_child_session ~session_dir ~id ~parent_id ~depth ~role ~tools ~profile
+    ~thinking ~resume_from =
+  let subagent_config : Session.subagent_config =
+    { agent = role; allowed_tools = Some tools; profile; thinking }
+  in
   match resume_from with
   | None ->
-    Store.create_subagent ~session_dir ~id ~cwd:(Sys.getcwd ()) ~parent_id ~depth
+    Store.create_subagent_with_config ~session_dir ~id ~cwd:(Sys.getcwd ())
+      ~parent_id ~depth ~subagent_config
   | Some resume_from ->
     let* path =
-      Store.resume_subagent ~session_dir ~id ~cwd:(Sys.getcwd ()) ~parent_id ~depth
-        ~resume_from
+      Store.resume_subagent_with_config ~session_dir ~id ~cwd:(Sys.getcwd ())
+        ~parent_id ~depth ~resume_from ~subagent_config
     in
     Result.map (fun () -> path)
       (complete_interrupted_tool_calls ~session_dir ~id)
@@ -440,12 +445,16 @@ let with_child_run_lock ~session_dir ~id ~on_error f =
   | Ok () when !invoked -> ()
   | Ok () -> on_error "child run lock did not invoke callback"
 
-let run_child_with_lock ~session_dir ~id ~parent_id ~depth ~resume_from ~on_error f =
+let run_child_with_lock ~session_dir ~id ~parent_id ~depth ~role ~tools ~profile
+    ~thinking ~resume_from ~on_error f =
   match Store.ensure_session_dir ~session_dir with
   | Error error -> on_error error
   | Ok () ->
     with_child_run_lock ~session_dir ~id ~on_error (fun () ->
-        match create_child_session ~session_dir ~id ~parent_id ~depth ~resume_from with
+        match
+          create_child_session ~session_dir ~id ~parent_id ~depth ~role ~tools ~profile
+            ~thinking ~resume_from
+        with
         | Error error -> on_error error
         | Ok _ -> f ())
 
@@ -455,7 +464,7 @@ let child_store_with_run_lock_held ~session_dir =
   { store with Store.with_run_lock = fun ~id:_ f -> f () }
 
 let background_child_main session_dir id provider_model models_path ~profile
-    ~thinking ~role ~role_prompt prompt result_path error_path ~tool_capability
+    ~thinking ~role ~role_prompt prompt result_path error_path ~tools ~tool_capability
     ~max_turns ~parent_id ~child_depth ~child_lineage ~resume_from ~control_dir =
   let progress = new_progress () in
   let text = ref "" in
@@ -527,8 +536,9 @@ let background_child_main session_dir id provider_model models_path ~profile
     Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" (string_of_int child_depth);
     Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE"
       (String.concat "," child_lineage);
-    run_child_with_lock ~session_dir ~id ~parent_id ~depth:child_depth
-      ~resume_from ~on_error:(fun error -> finish (Error error)) (fun () ->
+    run_child_with_lock ~session_dir ~id ~parent_id ~depth:child_depth ~role ~tools
+      ~profile ~thinking ~resume_from ~on_error:(fun error -> finish (Error error))
+      (fun () ->
       match Model.load_selected_capability ?profile ?thinking ~path:models_path
               ~provider_model ()
       with
@@ -592,8 +602,9 @@ let child_main session_dir id provider_model models_path ~profile ~thinking ~rol
     Unix.putenv "BOILERPLATE_SUBAGENT_DEPTH" (string_of_int child_depth);
     Unix.putenv "BOILERPLATE_SUBAGENT_LINEAGE"
       (String.concat "," child_lineage);
-    run_child_with_lock ~session_dir ~id ~parent_id ~depth:child_depth
-      ~resume_from ~on_error:(fun error -> finish (Error error)) (fun () ->
+    run_child_with_lock ~session_dir ~id ~parent_id ~depth:child_depth ~role ~tools
+      ~profile ~thinking ~resume_from ~on_error:(fun error -> finish (Error error))
+      (fun () ->
       match Model.load_selected_capability ?profile ?thinking ~path:models_path
               ~provider_model ()
       with
@@ -720,7 +731,7 @@ let spawn_child session_dir provider_model models_path ~profile ~thinking ~role
       | Some directory ->
         background_child_main session_dir spec.id provider_model models_path
           ~profile ~thinking ~role ~role_prompt prompt (Option.get !result_path)
-          (Option.get !error_path) ~tool_capability
+          (Option.get !error_path) ~tools ~tool_capability
           ~max_turns:(Option.get max_turns) ~parent_id:spec.parent_id
           ~child_depth:spec.depth
           ~child_lineage:spec.lineage ~resume_from:spec.resume_from ~control_dir:directory
@@ -1113,6 +1124,22 @@ let subagent_max_turns () =
   in
   Util.timeout_seconds ~env ~default:default_max_turns
 
+let effective_model_options ~profile ~thinking selected_metadata =
+  match selected_metadata with
+  | Some (metadata : Model_profile.metadata) ->
+    let profile =
+      match profile with
+      | Some _ -> profile
+      | None -> metadata.Model_profile.profile
+    in
+    let thinking =
+      match thinking with
+      | Some _ -> thinking
+      | None -> Some metadata.Model_profile.thinking
+    in
+    profile, thinking
+  | None -> profile, thinking
+
 let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds ?role
     ?role_prompt ?resume_from ~profile ~thinking ~session_dir ~parent_id ~provider_model
     ~models_path tasks =
@@ -1146,6 +1173,9 @@ let execute_detailed_with_options ?(tools = []) ?tool_capability ?timeout_second
         if provider_model = "" || profile <> None || thinking <> None || configured_default then
           Error error
         else Ok None
+    in
+    let profile, thinking =
+      effective_model_options ~profile ~thinking selected_metadata
     in
     let* tool_capability =
       match tools, tool_capability with
@@ -1342,12 +1372,12 @@ let find_tracked ~session_dir ~parent_id ?id () =
       | Some id -> tracked.child.spec.id = id)
     !tracked_children
 
-let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds ?role
-    ?role_prompt ?resume_from ~profile ~thinking ~session_dir ~parent_id ~provider_model
-    ~models_path tasks =
+let start_detailed_with_options ?(action = "start") ?(tools = []) ?tool_capability
+    ?timeout_seconds ?role ?role_prompt ?resume_from ~profile ~thinking ~session_dir
+    ~parent_id ~provider_model ~models_path tasks =
   if tasks = [] then Error "subagent requires at least one task"
   else if List.length tasks > 4 then
-    Error "subagent start accepts at most 4 tasks"
+    Error (Printf.sprintf "subagent %s accepts at most 4 tasks" action)
   else if role = None && role_prompt <> None then
     Error "subagent role prompt requires a role name"
   else
@@ -1370,14 +1400,17 @@ let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds 
     let selected =
       Model.load_selected ?profile ?thinking ~path:models_path ~provider_model ()
     in
-    let* () =
+    let* selected_metadata =
       match selected with
-      | Ok _ -> Ok ()
+      | Ok selected -> Ok (Some selected.Model.effective.metadata)
       | Error error ->
         if provider_model = "" || profile <> None || thinking <> None
            || configured_default
         then Error error
-        else Ok ()
+        else Ok None
+    in
+    let profile, thinking =
+      effective_model_options ~profile ~thinking selected_metadata
     in
     let* tool_capability =
       match tools, tool_capability with
@@ -1458,7 +1491,7 @@ let start_detailed_with_options ?(tools = []) ?tool_capability ?timeout_seconds 
           Ok
             (control_result ~agent:role
                ~extra_fields:["timeout_seconds", `Int timeout]
-               "start" parent_id entries))
+               action parent_id entries))
 
 let status_detailed_impl ~running_only ~session_dir ~parent_id ?id () =
   let* session_dir = canonical_session_directory session_dir in

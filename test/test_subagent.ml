@@ -1504,10 +1504,10 @@ let test_subagent_inherits_project_attachment () =
 let control_call fields =
   { Model.argument_error = None; Model.id = "control-call"; name = "subagent"; arguments = `Assoc fields }
 
-let execute_control directory config fields =
+let execute_control ?(provider_model="local/model-name") directory config fields =
   match
     Tools.execute_with_models_detailed
-      ~provider_model:"local/model-name" ~models_path:config
+      ~provider_model ~models_path:config
       ~session_dir:directory ~id:"parent" ~call:(control_call fields)
   with
   | Error error -> Error error
@@ -1928,6 +1928,7 @@ let test_subagent_resume_action_after_timeout () =
                   "tools", `List [`String "shell"];
                   "timeout_seconds", `Int 5])
           in
+          assert (json_field "action" resumed_details = Some (`String "resume"));
           let resumed_id =
             string_json_field "id" (child_from_details resumed_details)
           in
@@ -2376,6 +2377,13 @@ let test_subagent_control_validation_and_schema () =
            ["action", `String "resume"; "id", `String "child";
             "resume_from", `String "child";
             "tasks", `List [`String "continue"]]);
+      expect_error "subagent resume accepts at most 4 tasks"
+        (execute_control directory config
+           ["action", `String "resume"; "id", `String "child";
+            "tasks",
+            `List
+              [ `String "one"; `String "two"; `String "three"; `String "four";
+                `String "five" ]]);
       expect_error "only valid for run and start"
         (execute_control directory config
            ["action", `String "status"; "agent", `String "reviewer"]);
@@ -2871,6 +2879,134 @@ let test_subagent_role_background_details () =
             assert (contains session "\"profile\":\"routine\"");
             assert (contains session "\"thinking\":\"medium\""))))
 
+
+let test_subagent_resume_inherits_source_configuration () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+        Fun.protect
+          ~finally:(fun () -> cleanup_control_children directory)
+          (fun () ->
+            let config = write_role_model_config directory in
+            let base_prompt = Filename.concat directory "base.md" in
+            let role_prompt = Filename.concat directory "role.md" in
+            write base_prompt "resume base marker";
+            write role_prompt "resume role marker";
+            Unix.putenv "BOILERPLATE_PROFILES" role_profiles;
+            Unix.putenv "BOILERPLATE_SUBAGENTS" (role_environment role_prompt);
+            Unix.putenv "BOILERPLATE_PROFILE" "";
+            Unix.putenv "BOILERPLATE_SYSTEM_PROMPT_FILE" base_prompt;
+            Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+            Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+            let sequence_dir =
+              write_sequence_curl directory
+                [model_response "source reply" []; model_response "resumed reply" []]
+            in
+            use_fake_sandbox directory;
+            let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+            let _, source_details =
+              ok
+                (execute_control ~provider_model:"" directory config
+                   ["action", `String "start"; "agent", `String "reviewer";
+                    "tasks", `List [`String "work"]])
+            in
+            let source_id =
+              string_json_field "id" (child_from_details source_details)
+            in
+            let _ = wait_for_status directory config source_id "completed" in
+            let _, resumed_details =
+              ok
+                (execute_control ~provider_model:"" directory config
+                   ["action", `String "resume"; "id", `String source_id;
+                    "tasks", `List [`String "continue"]])
+            in
+            assert (json_field "action" resumed_details = Some (`String "resume"));
+            let resumed_id =
+              string_json_field "id" (child_from_details resumed_details)
+            in
+            let _ = wait_for_status directory config resumed_id "completed" in
+            let header_config id =
+              let header =
+                ok (Store.read_header ~session_dir:directory ~id)
+              in
+              match json_field "subagent" header.Session.raw.json with
+              | Some (`Assoc fields) -> `Assoc fields
+              | _ -> failwith "subagent header configuration is missing"
+            in
+            let source_config = header_config source_id in
+            let resumed_config = header_config resumed_id in
+            List.iter
+              (fun config ->
+                assert (json_field "agent" config = Some (`String "reviewer"));
+                assert
+                  (json_field "allowed_tools" config
+                   = Some (`List [`String "read_file"]));
+                assert (json_field "profile" config = Some (`String "routine"));
+                assert (json_field "thinking" config = Some (`String "medium")))
+              [source_config; resumed_config];
+            let request =
+              Yojson.Basic.from_string
+                (read (Filename.concat sequence_dir "request-2.json"))
+            in
+            assert (request_tool_names request = ["read_file"]);
+            assert (contains (system_prompt_text request) "resume role marker"))))
+
+
+let test_subagent_resume_inherits_environment_profile () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+        Fun.protect
+          ~finally:(fun () -> cleanup_control_children directory)
+          (fun () ->
+            let config = write_role_model_config directory in
+            Unix.putenv "BOILERPLATE_PROFILES" role_profiles;
+            Unix.putenv "BOILERPLATE_PROFILE" "routine";
+            Unix.putenv "BOILERPLATE_SUBAGENTS" "";
+            Unix.putenv "BOILERPLATE_SYSTEM_PROMPT_FILE" "";
+            Unix.putenv "BOILERPLATE_SUBAGENT_TIMEOUT" "10";
+            Unix.putenv "BOILERPLATE_SUBAGENT_MAX_TURNS" "5";
+            let sequence_dir =
+              write_sequence_curl directory
+                [model_response "environment source" []; model_response "environment resumed" []]
+            in
+            use_fake_sandbox directory;
+            let _ = ok (Store.create ~session_dir:directory ~id:"parent" ~cwd:"/tmp") in
+            let _, source_details =
+              ok
+                (execute_control ~provider_model:"" directory config
+                   ["action", `String "start"; "tools", `List [`String "read_file"];
+                    "tasks", `List [`String "work"]])
+            in
+            let source_id =
+              string_json_field "id" (child_from_details source_details)
+            in
+            let _ = wait_for_status directory config source_id "completed" in
+            Unix.putenv "BOILERPLATE_PROFILE" "";
+            let _, resumed_details =
+              ok
+                (execute_control ~provider_model:"" directory config
+                   ["action", `String "resume"; "id", `String source_id;
+                    "tasks", `List [`String "continue"]])
+            in
+            let resumed_id =
+              string_json_field "id" (child_from_details resumed_details)
+            in
+            let _ = wait_for_status directory config resumed_id "completed" in
+            let header =
+              ok (Store.read_header ~session_dir:directory ~id:resumed_id)
+            in
+            let config_json =
+              match json_field "subagent" header.Session.raw.json with
+              | Some (`Assoc fields) -> `Assoc fields
+              | _ -> failwith "resumed subagent configuration is missing"
+            in
+            assert (json_field "profile" config_json = Some (`String "routine"));
+            assert (json_field "thinking" config_json = Some (`String "low"));
+            let request =
+              Yojson.Basic.from_string
+                (read (Filename.concat sequence_dir "request-2.json"))
+            in
+            assert (contains (Yojson.Basic.to_string request) "\"reasoning_effort\":\"low\""))))
+
 let read_fd fd =
   let buffer = Buffer.create 64 in
   let chunk = Bytes.create 256 in
@@ -2959,6 +3095,8 @@ let run_standard_tests () =
       test_subagent_steer_reaches_running_child;
       test_subagent_cancel_only_target_child;
       test_subagent_background_timeout;
+      test_subagent_resume_inherits_environment_profile;
+      test_subagent_resume_inherits_source_configuration;
       test_subagent_resume_after_timeout;
       test_subagent_resume_action_after_timeout;
       test_subagent_start_validates_resume_source_before_spawn;

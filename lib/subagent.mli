@@ -85,10 +85,13 @@ val execute :
   string list -> (Tool.output, string) result
 
 (** Start at most four independent background children without waiting for
-    their replies. [resume_from] has the same transcript-seeding meaning as for
+    their replies. [action] is [start] by default and is also used for [resume]
+    result details and task-limit errors. [resume_from] has the same
+    transcript-seeding meaning as for
     [execute_detailed]. The returned details contain bounded child handles and
     the optional role name at top level and on each child. *)
 val start_detailed_with_options :
+  ?action:string ->
   ?tools:string list ->
   ?tool_capability:Agent_loop.tool_capability ->
   ?timeout_seconds:int ->

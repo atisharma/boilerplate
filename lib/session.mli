@@ -4,6 +4,13 @@
 
 type subagent = { parent_id : string; depth : int }
 
+type subagent_config = {
+  agent : string option;
+  allowed_tools : string list option;
+  profile : string option;
+  thinking : string option;
+}
+
 type header = {
   raw : Jsonl.value;
   id : string;
@@ -11,6 +18,7 @@ type header = {
   cwd : string option;
   network : string option;
   subagent : subagent option;
+  subagent_config : subagent_config option;
 }
 
 type entry = {
@@ -69,10 +77,14 @@ val header_version : t -> int
 
 (** Optional subagent marker recorded in a session header for child sessions. *)
 val subagent : t -> subagent option
+
+(** Effective execution configuration persisted for a child session. [None]
+    means that the header predates configuration persistence. *)
+val subagent_config : t -> subagent_config option
 val header_json :
   id:string -> cwd:string -> timestamp:string -> ?parent_session:string ->
   ?project_dir:string -> ?project_read_only:bool -> ?network:string ->
-  ?subagent:subagent -> unit -> Yojson.Basic.t
+  ?subagent:subagent -> ?subagent_config:subagent_config -> unit -> Yojson.Basic.t
 val message_json :
   id:string -> parent_id:string option -> timestamp:string -> role:string -> text:string ->
   message_timestamp:int -> Yojson.Basic.t

@@ -3111,13 +3111,24 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
         | _ -> Error "subagent requires a tasks array"
       in
       let* () =
-        if action = "start" && List.length tasks > 4 then
-          Error "subagent start accepts at most 4 tasks"
+        if (action = "start" || action = "resume") && List.length tasks > 4 then
+          Error (Printf.sprintf "subagent %s accepts at most 4 tasks" action)
         else Ok ()
       in
       let* call_tools = parse_subagent_tools_option call.Model.arguments in
+      let* inherited_config =
+        match action, resume_from with
+        | "resume", Some resume_from ->
+          Store.resume_subagent_config ~session_dir ~parent_id:id ~resume_from
+        | _ -> Ok None
+      in
+      let effective_agent_name =
+        match action, agent_name, inherited_config with
+        | "resume", None, Some config -> config.Session.agent
+        | _ -> agent_name
+      in
       let* role_config =
-        match agent_name with
+        match effective_agent_name with
         | None -> Ok None
         | Some name -> Result.map Option.some (Subagent_role.find ~name)
       in
@@ -3126,26 +3137,46 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
         | None -> Ok None
         | Some role -> Subagent_role.load_prompt role
       in
+      let role_profile =
+        match role_config with
+        | Some role -> role.Subagent_role.profile
+        | None -> None
+      in
+      let role_thinking =
+        match role_config with
+        | Some role -> role.Subagent_role.thinking
+        | None -> None
+      in
       let profile =
-        match call_profile, role_config with
-        | Some _, _ -> call_profile
-        | None, Some role -> role.Subagent_role.profile
-        | None, None -> None
+        match call_profile with
+        | Some _ -> call_profile
+        | None -> (
+          match action, inherited_config with
+          | "resume", Some config -> config.Session.profile
+          | _ -> role_profile)
       in
       let thinking =
-        match call_thinking, role_config with
-        | Some _, _ -> call_thinking
-        | None, Some role -> role.Subagent_role.thinking
-        | None, None -> None
+        match call_thinking with
+        | Some _ -> call_thinking
+        | None -> (
+          match action, inherited_config with
+          | "resume", Some config -> config.Session.thinking
+          | _ -> role_thinking)
+      in
+      let default_tools =
+        match role_config with
+        | Some role ->
+          Option.value ~default:subagent_tool_names role.Subagent_role.tools
+        | None -> subagent_tool_names
       in
       let tools =
         match call_tools with
         | Some tools -> tools
         | None -> (
-          match role_config with
-          | Some role ->
-            Option.value ~default:subagent_tool_names role.Subagent_role.tools
-          | None -> subagent_tool_names)
+          match action, inherited_config with
+          | "resume", Some config ->
+            Option.value ~default:default_tools config.Session.allowed_tools
+          | _ -> default_tools)
       in
       let* capability = subagent_capability ~tools in
       let configured_default =
@@ -3161,14 +3192,16 @@ let rec execute_with_models_and_details ~details_out ~details_items ~details_fet
           "subagent requires a configured model default and registry (set [models] default/profile and [models] registry or BOILERPLATE_MODEL/BOILERPLATE_PROFILE and BOILERPLATE_MODELS)"
       else if action = "start" || action = "resume" then
         finish_control
-          (Subagent.start_detailed_with_options ?timeout_seconds ?role:agent_name
-             ?role_prompt ?resume_from ~tools ~tool_capability:capability ~profile ~thinking
-             ~session_dir ~parent_id:id ~provider_model ~models_path tasks)
+          (Subagent.start_detailed_with_options ~action ?timeout_seconds
+             ?role:effective_agent_name ?role_prompt ?resume_from ~tools
+             ~tool_capability:capability ~profile ~thinking ~session_dir ~parent_id:id
+             ~provider_model ~models_path tasks)
       else
         finish_control
-          (Subagent.execute_detailed_with_options ?timeout_seconds ?role:agent_name
-             ?role_prompt ?resume_from ~tools ~tool_capability:capability ~profile ~thinking
-             ~session_dir ~parent_id:id ~provider_model ~models_path tasks))
+          (Subagent.execute_detailed_with_options ?timeout_seconds
+             ?role:effective_agent_name ?role_prompt ?resume_from ~tools
+             ~tool_capability:capability ~profile ~thinking ~session_dir ~parent_id:id
+             ~provider_model ~models_path tasks))
     | _ -> Error "subagent action must be run|start|resume|status|steer|cancel|read|wait|roles")
   | name -> Error ("unsupported tool: " ^ name)
 

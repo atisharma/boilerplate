@@ -485,8 +485,10 @@ The model-facing `subagent` tool accepts optional `action` values `run`, `start`
 `profile`, `thinking`, and `timeout_seconds` arguments apply to those
 execution actions (`timeout_seconds` also sets the `wait` deadline). The optional
 `agent` string selects a named role from `BOILERPLATE_SUBAGENTS` for `run` and
-`start`; supplying it for another action is an error. A child allowlist may
-include `subagent` only when `current_depth + 1 < max_depth`.
+`start`; supplying it for another action is an error. For `resume`, omitted
+`agent`, `tools`, `profile`, and `thinking` fields inherit the source child's
+persisted configuration, while explicit call fields override it field by field.
+A child allowlist may include `subagent` only when `current_depth + 1 < max_depth`.
 
 A role supplies defaults for `tools`, `profile`, `thinking`, and an optional
 raw Markdown prompt file. Explicit call fields override those defaults field
@@ -511,7 +513,11 @@ error result for each before continuing. A blocking `run` timeout error includes
 source session remains unchanged. The `resume` action provides a background
 resumption shortcut: it requires `id` and a continuation `tasks` array, uses `id`
 as the transcript source, and starts a new child with a fresh `timeout_seconds`.
-It rejects `resume_from`; use `id` instead.
+Each child header stores its effective `agent`, `allowed_tools`, `profile`, and
+`thinking` in the `subagent` object; legacy headers without those fields keep the
+existing default behaviour. Resume reads the validated source configuration
+before applying role defaults and explicit overrides. It rejects `resume_from`;
+use `id` instead.
 
 The child system prompt is the normal `Prompt_runtime.load` result followed by
 `\n\n## Subagent role: <name>\n\n<role prompt>`. Prompt files are raw Markdown,

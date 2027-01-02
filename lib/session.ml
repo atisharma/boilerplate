@@ -1,5 +1,12 @@
 type subagent = { parent_id : string; depth : int }
 
+type subagent_config = {
+  agent : string option;
+  allowed_tools : string list option;
+  profile : string option;
+  thinking : string option;
+}
+
 type header = {
   raw : Jsonl.value;
   id : string;
@@ -7,6 +14,7 @@ type header = {
   cwd : string option;
   network : string option;
   subagent : subagent option;
+  subagent_config : subagent_config option;
 }
 
 type entry = {
@@ -52,6 +60,43 @@ let parse_subagent json =
   | Some _ ->
     Error "invalid session header subagent: expected an object"
 
+let optional_subagent_string fields name =
+  match List.assoc_opt name fields with
+  | None | Some `Null -> Ok None
+  | Some (`String value) -> Ok (Some value)
+  | _ ->
+    Error
+      (Printf.sprintf
+         "invalid session header subagent: %s must be a string or null" name)
+
+let parse_subagent_tools fields =
+  match List.assoc_opt "allowed_tools" fields with
+  | None | Some `Null -> Ok None
+  | Some (`List values) ->
+    let rec parse acc = function
+      | [] -> Ok (Some (List.rev acc))
+      | `String name :: rest -> parse (name :: acc) rest
+      | _ ->
+        Error "invalid session header subagent: allowed_tools must be an array of strings or null"
+    in
+    parse [] values
+  | _ ->
+    Error "invalid session header subagent: allowed_tools must be an array of strings or null"
+
+let parse_subagent_config json =
+  match Util.field "subagent" json with
+  | None -> Ok None
+  | Some (`Assoc fields) ->
+    let keys = ["agent"; "allowed_tools"; "profile"; "thinking"] in
+    if not (List.exists (fun key -> List.mem_assoc key fields) keys) then Ok None
+    else
+      let* agent = optional_subagent_string fields "agent" in
+      let* allowed_tools = parse_subagent_tools fields in
+      let* profile = optional_subagent_string fields "profile" in
+      let* thinking = optional_subagent_string fields "thinking" in
+      Ok (Some { agent; allowed_tools; profile; thinking })
+  | Some _ -> Ok None
+
 let parse_header (value : Jsonl.value) =
   match Util.string_field "type" value.json with
   | Some "session" -> (
@@ -76,7 +121,8 @@ let parse_header (value : Jsonl.value) =
         | None -> Ok ()
       in
       let* subagent = parse_subagent value.json in
-      Ok { raw = value; id; version; cwd; network; subagent })
+      let* subagent_config = parse_subagent_config value.json in
+      Ok { raw = value; id; version; cwd; network; subagent; subagent_config })
     | Some _, Some _ -> Error "unsupported session header version"
     | _ -> Error "session header requires string id and integer version")
   | _ -> Error "first JSONL record must be a session header"
@@ -589,9 +635,10 @@ let cwd session = session.header.cwd
 let network session = session.header.network
 let header_version session = session.header.version
 let subagent session = session.header.subagent
+let subagent_config session = session.header.subagent_config
 
 let header_json ~id ~cwd ~timestamp ?parent_session ?project_dir
-    ?project_read_only ?network ?subagent () =
+    ?project_read_only ?network ?subagent ?subagent_config () =
   let parent =
     match parent_session with
     | None -> []
@@ -610,10 +657,30 @@ let header_json ~id ~cwd ~timestamp ?parent_session ?project_dir
     | Some mode -> ["network", `String mode]
   in
   let subagent =
-    match subagent with
-    | None -> []
-    | Some { parent_id; depth } ->
-      ["subagent", `Assoc ["parentId", `String parent_id; "depth", `Int depth]]
+    match subagent, subagent_config with
+    | None, None -> []
+    | None, Some _ ->
+      invalid_arg "Session.header_json: subagent configuration requires a marker"
+    | Some { parent_id; depth }, config ->
+      let config_fields =
+        match config with
+        | None -> []
+        | Some { agent; allowed_tools; profile; thinking } ->
+          let string_or_null = function
+            | Some value -> `String value
+            | None -> `Null
+          in
+          ["agent", string_or_null agent;
+           "allowed_tools",
+           (match allowed_tools with
+            | Some tools -> `List (List.map (fun name -> `String name) tools)
+            | None -> `Null);
+           "profile", string_or_null profile;
+           "thinking", string_or_null thinking]
+      in
+      ["subagent",
+       `Assoc
+         (["parentId", `String parent_id; "depth", `Int depth] @ config_fields)]
   in
   `Assoc
     (["type", `String "session"; "version", `Int 3; "id", `String id;

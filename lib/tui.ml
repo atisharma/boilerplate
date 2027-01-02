@@ -678,7 +678,7 @@ let handle_rpc_line runtime line =
     runtime.needs_draw <- true
   | record -> handle_rpc_record runtime record
 
-let read_rpc runtime =
+let rec read_rpc runtime =
   let connection = runtime.connection in
   let rec drain () =
     if runtime.connection != connection || runtime.quit then ()
@@ -691,6 +691,7 @@ let read_rpc runtime =
       | Ok `Eof ->
         if not runtime.server_eof then (
           runtime.server_eof <- true;
+          read_errors runtime;
           if not runtime.quit then
             runtime.fatal_error <- Some
               ("RPC server closed the connection"
@@ -703,10 +704,10 @@ let read_rpc runtime =
   in
   drain ()
 
-let read_errors runtime =
+and read_errors runtime =
   let connection = runtime.connection in
   let rec drain () =
-    if runtime.connection != connection || runtime.error_eof || runtime.quit then ()
+    if runtime.connection != connection || runtime.error_eof then ()
     else
       match Rpc.read_error_nonblocking connection with
       | Error error ->

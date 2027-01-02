@@ -3657,6 +3657,30 @@ let test_stderr_drains_and_eof_is_quiescent () =
               assert (Tui.error_eof runtime);
               assert (String.length (Tui.server_errors runtime) >= 5000))))
 
+
+let test_stderr_drains_on_fatal_stdout_eof () =
+  Test_support.run_isolated (fun () ->
+    with_temp_dir (fun directory ->
+        with_runtime directory
+          "#!/bin/sh\nprintf 'fatal-child-diagnostic' >&2\nexit 0\n"
+          (fun runtime ->
+            let connection = Tui.connection runtime in
+            let deadline = Unix.gettimeofday () +. 5. in
+            let rec await_stdout_eof () =
+              match Rpc.read_line_nonblocking connection with
+              | Ok `Eof -> ()
+              | Ok (`Line _) -> await_stdout_eof ()
+              | Ok `Would_block when Unix.gettimeofday () < deadline ->
+                ignore (Unix.select [] [] [] 0.01);
+                await_stdout_eof ()
+              | Ok `Would_block -> failwith "timed out waiting for RPC stdout EOF"
+              | Error error -> failwith error
+            in
+            await_stdout_eof ();
+            Tui.read_rpc runtime;
+            Tui.read_errors runtime;
+            assert (contains (Tui.server_errors runtime) "fatal-child-diagnostic"))))
+
 let test_resume_selector_switches_session () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
@@ -4479,34 +4503,54 @@ let test_terminal_title_sanitization () =
     = "bad]2;evil session")
 
 let terminal_title_sequence_helper () =
+  Terminal_title.reset ();
   Terminal_title.set "demo";
   Terminal_title.reset ();
   Terminal_title.set "demo";
   Terminal_title.reset ()
 
+let with_env name value f =
+  let previous = Sys.getenv_opt name in
+  Fun.protect
+    ~finally:(fun () ->
+      match previous with
+      | Some previous -> Unix.putenv name previous
+      | None -> Unix.putenv name "")
+    (fun () ->
+      Unix.putenv name value;
+      f ())
+
+let rec count_occurrences text fragment index count =
+  let length = String.length fragment in
+  if index + length > String.length text then count
+  else if String.sub text index length = fragment then
+    count_occurrences text fragment (index + length) (count + 1)
+  else count_occurrences text fragment (index + 1) count
+
 let test_terminal_title_reset_sequence () =
-  Unix.putenv "TERM" "xterm";
-  Unix.putenv "BOILERPLATE_TITLE_PREFIX" "";
-  let script = "/usr/bin/script" in
-  let command =
-    Printf.sprintf "%s --terminal-title-sequence"
-      (Filename.quote Sys.executable_name)
-  in
-  let server_out, server_in, server_err =
-    Unix.open_process_args_full script
-      [| script; "-qec"; command; "/dev/null" |]
-      (Unix.environment ())
-  in
-  close_out server_in;
-  let output = read_all server_out in
-  let errors = read_all server_err in
-  let status = Unix.close_process_full (server_out, server_in, server_err) in
-  assert (match status with Unix.WEXITED 0 -> true | _ -> false);
-  assert (errors = "");
-  let expected =
-    "\027]2;demo\007\027]2;\007\027]2;demo\007\027]2;\007"
-  in
-  assert (contains output expected)
+  with_env "TERM" "xterm" (fun () ->
+      with_env "BOILERPLATE_TITLE_PREFIX" "" (fun () ->
+          let script = Test_support.find_on_path "script" in
+          let command =
+            Printf.sprintf "%s --terminal-title-sequence"
+              (Filename.quote Sys.executable_name)
+          in
+          let server_out, server_in, server_err =
+            Unix.open_process_args_full script
+              [| script; "-qec"; command; "/dev/null" |]
+              (Unix.environment ())
+          in
+          close_out server_in;
+          let output = read_all server_out in
+          let errors = read_all server_err in
+          let status = Unix.close_process_full (server_out, server_in, server_err) in
+          assert (match status with Unix.WEXITED 0 -> true | _ -> false);
+          assert (errors = "");
+          let expected =
+            "\027]2;demo\007\027]2;\007\027]2;demo\007\027]2;\007"
+          in
+          assert (contains output expected);
+          assert (count_occurrences output "\027]2;\007" 0 0 = 2)))
 
 let test_terminal_title_prefix_from_env () =
   let previous = Sys.getenv_opt "BOILERPLATE_TITLE_PREFIX" in
@@ -4701,6 +4745,7 @@ let run_tests () =
       test_ctrl_l_refreshes_footer;
       test_subagent_count_refreshes_footer;
       test_stderr_drains_and_eof_is_quiescent;
+      test_stderr_drains_on_fatal_stdout_eof;
       test_resume_selector_switches_session;
       test_session_switch_clears_history_browsing;
       test_resume_switch_reports_sandbox_mismatch;

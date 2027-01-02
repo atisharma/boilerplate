@@ -1097,10 +1097,12 @@ Requirement R33 [state]:
   `profile`, `thinking`, and `timeout_seconds` fields apply to execution actions
   (`timeout_seconds` also sets the `wait` deadline).
   The optional `agent` string selects a named role for `run` and `start` and is
-  rejected for other actions. Explicit call `tools`, `profile`, and `thinking`
-  fields override role defaults field by field; an omitted field inherits the
-  role value when present, and an explicit `tools=[]` overrides the role
-  allowlist to empty. When no effective allowlist exists, the `subagent` tool
+  rejected for other actions. For `resume`, omitted `agent`, `tools`, `profile`,
+  and `thinking` fields inherit the source child's persisted values; explicit
+  call fields override those values field by field. For other execution actions,
+  explicit call fields override role defaults field by field; an omitted field
+  inherits the role value when present, and an explicit `tools=[]` overrides the
+  role allowlist to empty. When no effective allowlist exists, the `subagent` tool
   defaults to every standard model-facing tool except `subagent` and `process`;
   persistent shell calls are rejected as well. With no role, omitted `tools`
   gets that default. The public `Subagent.execute` compatibility path retains
@@ -1123,7 +1125,12 @@ Requirement R33 [state]:
   unchanged; an active, invalid, or unrelated source returns an error.
   `resume_from` is rejected for other actions. The `resume` action instead requires
   `id` and a continuation `tasks` array; it starts a background child from that
-  session with a fresh deadline. Timeout terminates the old process tree but
+  session with a fresh deadline. Each child header records its effective `agent`,
+  `allowed_tools`, `profile`, and `thinking` in the `subagent` object. Legacy
+  headers without those fields retain the existing default-resolution behaviour.
+  The `resume` action reads the validated source header before resolving role
+  defaults, and the new child persists the effective values including overrides.
+  Timeout terminates the old process tree but
   retains its JSONL transcript so a later invocation can resume it. A blocking
   `run` timeout error includes `sessionId=<child id>` for use as `resume_from`.
   The default timeout remains 600 seconds.
