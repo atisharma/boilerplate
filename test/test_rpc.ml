@@ -1619,7 +1619,8 @@ let test_rpc_get_state_todos () =
         [ todo "t1" None "todo-1" "Write tests" "pending" 1;
           todo "t2" (Some "t1") "todo-2" "Review changes" "in_progress" 2;
           todo "t3" (Some "t2") "todo-3" "Finished" "completed" 3;
-          todo "t4" (Some "t3") "todo-4" "Hidden" "cancelled" 4 ];
+          todo "t4" (Some "t3") "todo-4" "Hidden" "cancelled" 4;
+          todo "t5" (Some "t4") "todo-5" "Malformed" "not-a-status" 5 ];
       let output, errors, status =
         run_rpc_commands ~id:"todos" ~directory ~config
           ~commands:[ "{\"id\":\"1\",\"type\":\"get_state\"}" ]
@@ -4233,6 +4234,29 @@ let test_terminal_todo_command () =
           assert (contains output "- [completed] todo-3: Done task");
           assert (not (contains output "Hidden task"))))
 
+let test_terminal_subagents_command () =
+  with_temp_dir (fun directory ->
+      let config = write_models_config directory in
+      let server =
+        write_fake_server directory
+          "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *get_state*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionName\":\"demo\"}}' ;;\n    *get_subagents*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_subagents\",\"success\":true,\"data\":{\"children\":[{\"id\":\"abc123\",\"phase\":\"tool\",\"lastTool\":\"shell\",\"lastText\":\"\"}]}}' ;;\n  esac\ndone\n"
+      in
+      with_fake_server server (fun () ->
+          let status, output, errors =
+            run_main_with_input "/subagents\n/quit\n"
+              ["--session-dir"; directory; "terminal"; "--id"; "terminal-subagents";
+               "--provider-model"; "local/model-name";
+               "--models-path"; config]
+          in
+          assert_clean_exit status;
+          assert (errors = "");
+          let child_lines =
+            output |> String.split_on_char '\n'
+            |> List.filter (fun line -> contains line "abc123:")
+          in
+          assert (List.length child_lines = 1);
+          assert (contains (List.hd child_lines) "abc123: tool (tool shell)")))
+
 let test_terminal_readable_state_and_messages () =
   with_temp_dir (fun directory ->
       let config = write_models_config directory in
@@ -5304,6 +5328,7 @@ let () =
       test_terminal_creates_missing_session;
       test_terminal_repl_commands_and_delta_display;
       test_terminal_todo_command;
+      test_terminal_subagents_command;
       test_terminal_readable_state_and_messages;
       test_terminal_malformed_data_pretty_fallback;
       test_terminal_streamed_prompt_spacing;

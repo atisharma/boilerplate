@@ -63,24 +63,27 @@ let item_of_json json =
   in
   Ok { todo_id; text; status; sequence }
 
-let current_items entries =
+let current_items ?(skip_invalid = false) entries =
   let rec loop acc = function
     | [] -> Ok acc
     | entry :: rest ->
       if entry.Session.kind <> "todo" then loop acc rest
       else (
-        let* item = item_of_json (Session.json entry) in
-        let existing =
-          List.find_opt (fun (i : item) -> i.todo_id = item.todo_id) acc
-        in
-        match existing with
-        | Some current when current.sequence >= item.sequence -> loop acc rest
-        | _ ->
-          let acc =
-            List.filter (fun (i : item) -> i.todo_id <> item.todo_id) acc
-            @ [ item ]
+        match item_of_json (Session.json entry) with
+        | Error _ when skip_invalid -> loop acc rest
+        | Error error -> Error error
+        | Ok item ->
+          let existing =
+            List.find_opt (fun (i : item) -> i.todo_id = item.todo_id) acc
           in
-          loop acc rest)
+          (match existing with
+           | Some current when current.sequence >= item.sequence -> loop acc rest
+           | _ ->
+             let acc =
+               List.filter (fun (i : item) -> i.todo_id <> item.todo_id) acc
+               @ [ item ]
+             in
+             loop acc rest))
   in
   loop [] entries
 

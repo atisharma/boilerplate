@@ -353,7 +353,8 @@ let handle_get_state ~server command =
   let last_model = last_usage_metadata session.Session.entries in
   let* messages = Context.messages session in
   let* active = Session.active_path session in
-  let* todo_items = Todo_core.current_items active in
+  (* A malformed todo record is absent from state without hiding valid items. *)
+  let* todo_items = Todo_core.current_items ~skip_invalid:true active in
   let todo_items =
     todo_items
     |> List.filter (fun (item : Todo_core.item) ->

@@ -2490,6 +2490,28 @@ let test_subagents_runtime_command () =
               assert (contains notice.State.text "abc123: tool (tool shell)");
               assert (contains notice.State.text "def456: model (working)"))))
 
+let test_cost_runtime_command () =
+  Test_support.run_isolated (fun () ->
+      with_temp_dir (fun directory ->
+          let marker = Filename.concat directory "cost-response" in
+          Unix.putenv "RPC_COST_MARKER" marker;
+          let script =
+            "#!/usr/bin/env python3\nimport json, os, sys\nfor line in sys.stdin:\n  request = json.loads(line)\n  if request.get('type') == 'get_cost':\n    response = {'id': request.get('id'), 'type': 'response', 'command': 'get_cost', 'success': True, 'data': {'own': {'modelCalls': 1, 'cost': 0.1, 'costSubtotal': 0.1, 'cacheHitRate': 0.2}, 'inclusive': {'modelCalls': 2, 'cost': 0.3, 'costSubtotal': 0.3, 'cacheHitRate': 0.25}, 'models': [{'model': {'provider': 'local', 'modelId': 'model-name', 'profile': None, 'thinking': 'off'}, 'modelCalls': 2, 'cost': 0.3, 'costSubtotal': 0.3, 'cacheHitRate': 0.25}]}}\n    print(json.dumps(response), flush=True)\n    open(os.environ['RPC_COST_MARKER'], 'w').close()\n"
+          in
+          with_runtime directory script (fun runtime ->
+              Editor.set_text (Tui.editor runtime) "/cost";
+              Tui.submit runtime ~follow_up:false;
+              wait_for_path marker;
+              Tui.read_rpc runtime;
+              let entries = State.entries (Tui.state runtime) in
+              let notice =
+                List.find (fun entry -> entry.State.kind = State.Notice) entries
+              in
+              assert (contains notice.State.text "own:");
+              assert (contains notice.State.text "inclusive:");
+              assert (contains notice.State.text "local/model-name");
+              assert (contains notice.State.text "cost (USD): $0.300000"))))
+
 let test_todo_runtime_command () =
   Test_support.run_isolated (fun () ->
       with_temp_dir (fun directory ->
@@ -4561,6 +4583,7 @@ let () =
       test_subagents_display;
       test_todo_display;
       test_subagents_runtime_command;
+      test_cost_runtime_command;
       test_todo_runtime_command;
       test_state_nested_queue_precedes_flat_aliases;
       test_state_clear_queue_and_settlement;
