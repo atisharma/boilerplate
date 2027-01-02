@@ -1220,6 +1220,7 @@ let run options =
              with exn -> Error (Printexc.to_string exn)
            in
            (try Notty_unix.Term.release term with _ -> ());
+           Terminal_title.reset ();
            if runtime.state.active then ignore (Rpc.interrupt_connection runtime.connection);
            let close_result =
              try Rpc.close_connection runtime.connection with

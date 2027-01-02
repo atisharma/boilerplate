@@ -14,6 +14,8 @@ name (or its id when unnamed) using OSC 2 when stdout is a TTY and `TERM` is
 not `dumb`. The TUI updates the title when `/name` changes it or `/new` and
 `/resume` switch sessions; the line terminal sets the session id at startup
 and updates it to the session name from its initial `get_state` response.
+Both clients emit an empty OSC 2 title during cleanup so the title does not
+linger after exit.
 
 The TUI uses notty-community for full-screen display and zed for the undoable
 multiline editor. Its transcript includes user and assistant messages, tool-result

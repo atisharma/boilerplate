@@ -16,3 +16,7 @@ val compose : prefix:string -> string -> string
     [dumb], the sanitised title is non-empty, and it differs from the last
     title set in this process. Write failures are ignored. *)
 val set : string -> unit
+
+(** Emit an empty OSC 2 title on stdout under the same TTY and TERM guard as
+    [set], clear the cached title, and ignore write failures. *)
+val reset : unit -> unit

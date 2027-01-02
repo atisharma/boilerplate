@@ -1712,7 +1712,8 @@ alphanumeric/hyphen characters with no leading, trailing, or consecutive hyphens
   the last title set in that process. The TUI updates the title on session
   state and `set_name` responses; the line client sets the session id at
   startup and then updates to `sessionName` from its initial `get_state`
-  response.
+  response. Both clients emit an empty OSC 2 title during cleanup and clear
+  the cached title so a subsequent `set` can emit again.
 - The full-screen display uses notty-community 0.2.4 and zed 3.2.3. Enter
   submits a prompt while idle and sends `steer` while generation is active.
   Ctrl-F sends

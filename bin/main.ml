@@ -1453,7 +1453,9 @@ let terminal_read_input ~stdin_is_tty () =
 let run_terminal ~session_dir ~id ~provider_model ~models_path ~profile ~thinking =
   let previous_sigint = Sys.signal Sys.sigint Sys.Signal_ignore in
   Fun.protect
-    ~finally:(fun () -> Sys.set_signal Sys.sigint previous_sigint)
+    ~finally:(fun () ->
+      Terminal_title.reset ();
+      Sys.set_signal Sys.sigint previous_sigint)
     (fun () ->
   match
     Rpc.open_connection_with_options ~session_dir ~id ~provider_model ~models_path ~profile

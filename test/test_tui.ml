@@ -4478,6 +4478,36 @@ let test_terminal_title_sanitization () =
     (Terminal_title.compose ~prefix:"bad\027]2;evil " "session"
     = "bad]2;evil session")
 
+let terminal_title_sequence_helper () =
+  Terminal_title.set "demo";
+  Terminal_title.reset ();
+  Terminal_title.set "demo";
+  Terminal_title.reset ()
+
+let test_terminal_title_reset_sequence () =
+  Unix.putenv "TERM" "xterm";
+  Unix.putenv "BOILERPLATE_TITLE_PREFIX" "";
+  let script = "/usr/bin/script" in
+  let command =
+    Printf.sprintf "%s --terminal-title-sequence"
+      (Filename.quote Sys.executable_name)
+  in
+  let server_out, server_in, server_err =
+    Unix.open_process_args_full script
+      [| script; "-qec"; command; "/dev/null" |]
+      (Unix.environment ())
+  in
+  close_out server_in;
+  let output = read_all server_out in
+  let errors = read_all server_err in
+  let status = Unix.close_process_full (server_out, server_in, server_err) in
+  assert (match status with Unix.WEXITED 0 -> true | _ -> false);
+  assert (errors = "");
+  let expected =
+    "\027]2;demo\007\027]2;\007\027]2;demo\007\027]2;\007"
+  in
+  assert (contains output expected)
+
 let test_terminal_title_prefix_from_env () =
   let previous = Sys.getenv_opt "BOILERPLATE_TITLE_PREFIX" in
   Fun.protect
@@ -4541,9 +4571,10 @@ let test_state_cost_and_footer () =
   State.reset_for_session state ~session_id:"next";
   assert (state.cost = None)
 
-let () =
+let run_tests () =
   Test_support.run_tests
     [ test_terminal_title_sanitization;
+      test_terminal_title_reset_sequence;
       test_terminal_title_prefix_from_env;
       test_cancel_observes_clear_queue_before_settlement;
       test_markdown_blocks_and_inlines;
@@ -4705,3 +4736,8 @@ let () =
       test_viewport_plan_hides_indicator_at_bottom;
       test_tui_aesthetic_layout_helpers ];
   print_endline "test_tui: ok"
+
+let () =
+  if Array.length Sys.argv = 2 && Sys.argv.(1) = "--terminal-title-sequence" then
+    terminal_title_sequence_helper ()
+  else run_tests ()
