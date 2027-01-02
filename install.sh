@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Install boilerplate binary, sandbox wrapper, and documentation.
+# Usage: ./install.sh [PREFIX]
+# Default PREFIX is ~/.local
+set -euo pipefail
+
+PREFIX="${1:-$HOME/.local}"
+BIN_DIR="$PREFIX/bin"
+SHARE_DIR="$PREFIX/share/boilerplate"
+CONFIG_DIR="$PREFIX/etc/boilerplate"
+
+REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
+
+# Build if needed
+if [ ! -f "$REPO_ROOT/_build/default/bin/main.exe" ]; then
+    echo "Building boilerplate..."
+    (cd "$REPO_ROOT" && dune build @all)
+fi
+
+BINARY="$REPO_ROOT/_build/default/bin/main.exe"
+WRAPPER="$REPO_ROOT/sandbox.sh"
+
+if [ ! -f "$BINARY" ]; then
+    echo "Error: binary not found at $BINARY" >&2
+    exit 1
+fi
+
+if [ ! -f "$WRAPPER" ]; then
+    echo "Error: sandbox wrapper not found at $WRAPPER" >&2
+    exit 1
+fi
+
+echo "Installing to $PREFIX"
+
+# Create directories
+install -d "$BIN_DIR" "$SHARE_DIR/docs" "$CONFIG_DIR"
+
+# Install binary and wrapper
+install -m 0755 "$BINARY" "$BIN_DIR/boilerplate"
+install -m 0755 "$WRAPPER" "$BIN_DIR/sandbox.sh"
+
+# Install documentation
+cp -a "$REPO_ROOT/docs/." "$SHARE_DIR/docs/"
+
+# Write config file
+cat > "$CONFIG_DIR/config.toml" << EOF
+[agent]
+docs_dir = "$SHARE_DIR/docs"
+
+[sandbox]
+wrapper = "$BIN_DIR/sandbox.sh"
+EOF
+
+echo "Installed:"
+echo "  Binary:    $BIN_DIR/boilerplate"
+echo "  Wrapper:   $BIN_DIR/sandbox.sh"
+echo "  Docs:      $SHARE_DIR/docs"
+echo "  Config:    $CONFIG_DIR/config.toml"
+echo ""
+echo "Add $BIN_DIR to your PATH and set BOILERPLATE_CONFIG=$CONFIG_DIR/config.toml"
